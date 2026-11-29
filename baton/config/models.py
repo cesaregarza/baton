@@ -109,6 +109,15 @@ class Conversations:
 
 
 @dataclass(frozen=True)
+class AliasScope:
+    """Restrict an existing guest login when calls present this particular alias's proof."""
+
+    claim_sha256: str = field(repr=False)
+    read: frozenset[str]
+    post: dict[str, frozenset[str]]
+
+
+@dataclass(frozen=True)
 class Aliases:
     """Guest alias storage and hourly admission bounds; continuity never grants role authority."""
 
@@ -126,6 +135,7 @@ class Aliases:
     max_threads_per_guest_per_hour: int = 50
     # Who hears that the guest-wide thread cap filled, at most once an hour. Unset means nobody is told.
     guest_cap_alert_role: str | None = None
+    scoped: dict[str, AliasScope] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

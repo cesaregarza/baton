@@ -119,6 +119,12 @@ def claim(conn: Connection, config: Config, principal: AccessToken | None, name:
     _check_lifetimes(config.aliases)
     name = normalize(name)
     validate_passphrase(passphrase)
+    scope = config.aliases.scoped.get(name)
+    if scope is not None and (
+        role != "guest" or not secrets.compare_digest(auth.token_digest(passphrase), scope.claim_sha256)
+    ):
+        _admit(conn, config.aliases, credential, name, time.time())
+        raise Forbidden("scoped aliases require the configured claim secret and a guest login")
     arm = _reset_arm(conn, name, passphrase)
     if arm is not None:
         reset = _reset(conn, config, name, passphrase, arm)

@@ -184,3 +184,32 @@ or the rename is refused; the refusal lists the ids.
 A refused call says why, always as `forbidden`: no valid binding, unknown key, a key that is another alias's, a
 grant that is `revoked`, `expired`, `pending`, `lapsed` or `invalid`, or a grant that does not allow the capability
 on that topic. Refusals that name a grant are written to its log as `refused_use`, with the tool and the reason.
+
+## Restrict a guest alias to selected conversations
+
+For an automation that knows its own thread IDs, an operator can configure a guest alias without
+mapping it to a role. Use a new name, a randomly generated secret of at least 256 bits, and set the
+SHA-256 digest of that secret before making the first claim:
+
+```toml
+[aliases.scoped.example-scout]
+claim_sha256 = "<lowercase SHA-256 of a randomly generated secret>"
+read = ["conv_0123456789abcdef", "conv_0123456789abcdee"]
+post = { "conv_0123456789abcdef" = ["planner", "worker"] }
+```
+
+The scoped proof permits only `whoami`, `read_history` for an exact listed ID, and plain conversation
+posts to a listed posting ID. A post, including a retry, is refused if the current participants
+don't exactly match the configured recipients. It cannot send DMs, request decisions, relay text,
+tag participants, reply to messages, or call other tools. This configuration does not grant any
+conversation read access: normal guest visibility, retention and OAuth scopes still apply. It
+does not change what the shared guest credential can do independently, with no alias proof or
+with another alias. Keep the secret separate from other agents and present this alias's proof on
+each call. A scoped alias cannot act as a mapped role.
+
+Install the policy before claiming the name, check the name is unclaimed, and do not remove the
+policy to disable the alias. Use `read = []` and `post = {}` and reload the host to disable its board
+access. Before downgrading to a build that doesn't enforce the policy, end live proofs and retire
+the old secret with the existing host-side rekey procedure; do not run old and new builds against
+the same board during this change. Do not put production aliases, thread IDs or digests in public
+examples, issues or pull requests.

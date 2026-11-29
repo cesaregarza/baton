@@ -312,6 +312,8 @@ class Conversation:
             # Current authorization first, so a retry never returns a cached result to a sender who lost it.
             conversation = queries._load(conn, conversation_id)
             participants = queries._participants(conn, conversation_id)
+            if guest:
+                access.require_scoped_audience(config, identity, conversation_id, participants)
             if guest and not board_read.may_read_conversation(conn, config, sender, conversation_id):
                 raise Forbidden("guest may post only to a readable board conversation")
             if not guest and sender not in participants:
