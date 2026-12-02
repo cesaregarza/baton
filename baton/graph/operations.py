@@ -60,26 +60,27 @@ def prepare(source_path, state_path, request_path, *, batch_size=20, max_input_b
         return candidate if len(canonical(candidate).encode("utf-8")) <= max_input_bytes else None
 
     request = None
-    for count in range(1, len(posts) + 1):
-        larger = fitted(count)
-        if larger is None:
-            break
-        request = larger
-    if request is None:
-        ranked = context.ranked(posts[:1])
-        request = fitted(1, [])
+    with context.searching():  # every attempt below ranks over the same entries, so they share one index
+        for count in range(1, len(posts) + 1):
+            larger = fitted(count)
+            if larger is None:
+                break
+            request = larger
         if request is None:
-            raise InputOverflow(
-                "next whole post exceeds max-input-bytes (UTF-8) with only the graph context it must carry"
-            )
-        kept, over = 0, len(ranked)  # the longest prefix known to fit, the shortest known not to
-        while over - kept > 1:
-            middle = (kept + over) // 2
-            trimmed = fitted(1, ranked[:middle])
-            if trimmed is None:
-                over = middle
-            else:
-                kept, request = middle, trimmed
+            ranked = context.ranked(posts[:1])
+            request = fitted(1, [])
+            if request is None:
+                raise InputOverflow(
+                    "next whole post exceeds max-input-bytes (UTF-8) with only the graph context it must carry"
+                )
+            kept, over = 0, len(ranked)  # the longest prefix known to fit, the shortest known not to
+            while over - kept > 1:
+                middle = (kept + over) // 2
+                trimmed = fitted(1, ranked[:middle])
+                if trimmed is None:
+                    over = middle
+                else:
+                    kept, request = middle, trimmed
     atomic_json(request_path, request, replace=False)
     return request
 

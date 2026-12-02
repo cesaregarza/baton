@@ -15,11 +15,13 @@ showed (`shown_ids`), so an entry left out can be missed but never altered unrea
 """
 
 import re
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
 from typing import Any
 
 from baton.database import memory, store
 from baton.graph.contract import GraphError
-from baton.graph.entries import QUERY_WORDS, Entries
+from baton.graph.entries import QUERY_WORDS, Entries, Search
 from baton.graph.snapshot import ordinal_key, statement_key
 from baton.graph.validation import behind
 
@@ -38,6 +40,26 @@ class Context:
         self._behind = sorted(owed, key=ordinal_key)
         self._unsummarized = [sid for late in owed.values() for sid in late]
         self._found: dict[int, list[str]] = {}
+        self._held: ExitStack | None = None  # open while a `searching` block runs
+        self._search: Search | None = None  # its index, built for the first post the block searches
+
+    @contextmanager
+    def searching(self) -> Generator[None]:
+        """Keep one search index of the graph's entries for every `ranked` call in the block; closed when it ends.
+
+        The entries are fixed for this state, so one request's attempts at different sizes can share the index.
+        Without a block, each `ranked` call that has a post to search builds and closes its own. A nested block
+        uses the outer one's.
+        """
+        if self._held is not None:
+            yield
+            return
+        with ExitStack() as held:
+            self._held = held
+            try:
+                yield
+            finally:
+                self._held, self._search = None, None
 
     def ranked(self, posts: list[dict[str, Any]]) -> list[str]:
         """The entry ids worth showing for these new posts, the ones to keep longest first.
@@ -54,7 +76,8 @@ class Context:
             for key in sorted(state["decisions"], key=ordinal_key)
             if state["decisions"][key]["status"] == "active" and state["decisions"][key]["last_changed"] > oldest
         ]
-        hits = [uid for post in posts for uid in self._hits(post)]
+        with self.searching():
+            hits = [uid for post in posts for uid in self._hits(post)]
         return list(dict.fromkeys(recent + changed + hits))
 
     def render(self, ids: list[str]) -> dict[str, Any]:
@@ -85,7 +108,11 @@ class Context:
 
     def _hits(self, post: dict[str, Any]) -> list[str]:
         if post["seq"] not in self._found:
-            lines = self._entries.search(queries(post["text"]), HITS)
+            search, held = self._search, self._held
+            if search is None:
+                assert held is not None, "`ranked` searches inside a `searching` block"
+                search = self._search = held.enter_context(self._entries.searching())
+            lines = search(queries(post["text"]), HITS)
             self._found[post["seq"]] = [line.split(" | ", 1)[0] for line in lines]
         return self._found[post["seq"]]
 

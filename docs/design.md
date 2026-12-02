@@ -270,11 +270,14 @@ can also send replies.
 ## Storage
 
 The host uses one SQLite database in WAL mode. Writes use `BEGIN IMMEDIATE` transactions to serialize
-dependent updates across the server, CLI, and dispatcher. This revision uses schema 24 and upgrades
-schemas 2 through 23 in place in a transaction. Unknown versions are refused. Back up before an upgrade.
+dependent updates across the server, CLI, and dispatcher. This revision uses schema 25 and upgrades
+schemas 2 through 24 in place in a transaction. Unknown versions are refused. Back up before an upgrade.
 Schema 23 adds `graph_snapshots`, a summary version's optional canonical graph; existing rows have none.
 Schema 24 adds the wiki's `wiki_pages` and `wiki_revisions`, empty after an upgrade, and with SQLite FTS5 a
 `wiki_fts` index of each page's current text, rebuilt from the stored revisions whenever it is missing.
+Schema 25 adds two partial indexes and no data, which a writable upgrade installs: `messages_rate_window`, for the hourly conversation rate count,
+and `pending_wake_deadline`, for the dispatcher's poll of pending wakes. A read-only open of a schema 24 database
+is refused until the host has started once and upgraded it, as for every version.
 
 The upgrade creates topic records for existing conversation topic paths and any missing parents. It derives
 each topic's members from participants in conversations filed directly there, excluding `guest`. A topic

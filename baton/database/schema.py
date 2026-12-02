@@ -41,6 +41,15 @@ _MESSAGES = """CREATE TABLE IF NOT EXISTS messages (
         PRIMARY KEY (recipient, seq)
     )"""
 
+# Step 25's partial indexes. The hourly rate count (`conversations.delivery`) reads only participants' posts in the
+# window, and the dispatcher (`baton.wakes`) polls only pending wakes, oldest lease first; finished rows are kept.
+_MESSAGES_RATE_WINDOW = (
+    "CREATE INDEX IF NOT EXISTS messages_rate_window ON messages (conversation_id, at, id) WHERE sender IS NOT NULL"
+)
+_PENDING_WAKE_DEADLINE = (
+    "CREATE INDEX IF NOT EXISTS pending_wake_deadline ON wakes (lease_until) WHERE status = 'pending'"
+)
+
 # Created after the upgrade steps, not in `_SCHEMA`: on an older database the column arrives with step 20.
 _BINDINGS_BY_ISSUE = "CREATE UNIQUE INDEX IF NOT EXISTS alias_bindings_by_issue ON alias_bindings (alias_id, issued)"
 
@@ -123,6 +132,7 @@ _SCHEMA = (
     _MESSAGES,
     "CREATE INDEX IF NOT EXISTS messages_by_conversation ON messages (conversation_id, conversation_seq)",
     "CREATE INDEX IF NOT EXISTS messages_by_id ON messages (id)",
+    _MESSAGES_RATE_WINDOW,
     # Delivered secretary summaries live in the shared Baton database, outside each secretary's private
     # working state. Rows are append-only; the cursor is stable for principal-scoped paging.
     """CREATE TABLE IF NOT EXISTS secretary_summaries (
@@ -465,6 +475,7 @@ _SCHEMA = (
         claimed_at REAL,
         PRIMARY KEY (role, key)
     )""",
+    _PENDING_WAKE_DEADLINE,
     # The browser seat (`baton.seat`). Nothing secret is stored: a session, a pre-login form and an inbox
     # receipt are kept only as SHA-256 digests of their random values, and a session's credential only as
     # the name, digest and role that `auth.authority_live` checks again on every request. A row that ends

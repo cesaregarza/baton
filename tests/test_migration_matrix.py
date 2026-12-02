@@ -14,16 +14,19 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 from test_conversations import group_config
 from test_messages import rid
+from test_wiki_search import schema_of
 from topic_backing import back_topics
 
-from baton import conversations, events, messages
+from baton import conversations, events, messages, wakes
 from baton.config import Config
+from baton.conversations import delivery
 from baton.database import store
 from baton.database.store import MIGRATES_FROM, SCHEMA_VERSION, SchemaMismatch, connect
 
@@ -288,6 +291,53 @@ def test_schema_22_adds_message_identity_index_to_old_and_fresh_databases(tmp_pa
         assert db.execute("PRAGMA index_info(messages_by_id)").fetchone()[2] == "id"
     finally:
         db.close()
+
+
+def traced_connect(statements: list[str], path: Path) -> Any:
+    """`connect`, recording every statement the connection runs as SQLite expands it."""
+    conn = connect(path)
+    conn.set_trace_callback(statements.append)
+    return conn
+
+
+def test_schema_25_lets_the_hourly_rate_count_and_pending_wake_poll_seek(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A v24 database gains the two partial indexes a fresh one declares, and the production queries use them.
+
+    Both statements are captured as the code runs them, so a rewrite that stops the planner seeking fails here.
+    """
+    configs = {}
+    for name in ("old", "fresh"):
+        (tmp_path / name).mkdir(mode=0o700)
+        configs[name] = group_config(tmp_path / name)
+        configs[name].data_dir.mkdir(mode=0o700)
+    raw = sqlite3.connect(configs["old"].db_path)
+    raw.executescript((FIXTURES / "schema_v24.sql").read_text())
+    raw.close()
+    configs["old"].db_path.chmod(0o600)
+
+    for name, config in configs.items():
+        statements: list[str] = []
+        monkeypatch.setattr(wakes, "connect", partial(traced_connect, statements))
+        assert wakes.Dispatcher(config).pass_once() == 0  # the first open upgrades or creates the schema
+        db = traced_connect(statements, config.db_path)
+        try:
+            assert db.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION >= 25
+            assert delivery._sent_within_window(db, CONVERSATION) == 0
+            for table, index in (("messages", "messages_rate_window"), ("wakes", "pending_wake_deadline")):
+                is_partial = {row["name"]: row["partial"] for row in db.execute(f"PRAGMA index_list({table})")}
+                assert is_partial.get(index) == 1, f"{name} database has no partial {index}"
+            for prefix, index in (
+                ("SELECT COUNT(DISTINCT id) FROM messages", "messages_rate_window"),
+                ("SELECT role, key FROM wakes WHERE status = 'pending'", "pending_wake_deadline"),
+            ):
+                [sql] = [statement for statement in statements if statement.startswith(prefix)]
+                plan = " ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql))
+                assert f"INDEX {index} " in plan and "SCAN" not in plan, (name, plan)
+        finally:
+            db.close()
+    assert schema_of(configs["old"].db_path) == schema_of(configs["fresh"].db_path)
 
 
 # The tables each step adds whole, written out so a step's declared list can't quietly stand in for them.
