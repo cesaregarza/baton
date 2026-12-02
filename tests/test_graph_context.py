@@ -4,12 +4,14 @@ The synthetic thread of `test_graph_builder` after both of its batches: five pos
 """
 
 import json
+from contextlib import contextmanager
 
 import pytest
 from test_graph_builder import edge, proposal, save, snapshot, statement, strand
 
 import baton.graph.cli as graph_cli
 import baton.graph.context as context_module
+import baton.graph.entries as entries_module
 from baton.graph.context import Context, queries, shown_ids
 from baton.graph.contract import GraphError
 from baton.graph.operations import apply, prepare
@@ -94,14 +96,37 @@ def test_a_proposal_may_change_only_what_its_request_showed(tmp_path) -> None:
         build_patch(graph, candidate, posts, shown)
 
 
-def test_a_request_over_the_limit_drops_its_least_valuable_entries_before_it_is_refused(tmp_path) -> None:
+def test_a_request_over_the_limit_drops_its_least_valuable_entries_before_it_is_refused(tmp_path, monkeypatch) -> None:
     source, state = extracted(tmp_path)
-    full = prepare(source, state, tmp_path / "full.json")
+    # Every attempt one request makes, at any size, searches one index of the graph, closed before it returns.
+    built, open_now = [], []
+    real = entries_module.memory
+
+    @contextmanager
+    def counted():
+        with real() as index:
+            built.append(index)
+            open_now.append(index)
+            try:
+                yield index
+            finally:
+                open_now.remove(index)
+
+    def once(run):
+        before = len(built)
+        try:
+            return run()
+        finally:
+            assert (len(built) - before, open_now) == (1, []), "a request built more than one index or left one open"
+
+    monkeypatch.setattr(entries_module, "memory", counted)
+    full = once(lambda: prepare(source, state, tmp_path / "full.json"))
     context = Context(load_state(state, load_source(source)))
-    ranked = context.ranked(full["new_posts"])
+    ranked = once(lambda: context.ranked(full["new_posts"]))
     assert size(full, context.render(ranked)) == len(canonical(full).encode("utf-8"))
     # Room for four entries: the three ranked last go, not the three listed last.
-    trimmed = prepare(source, state, tmp_path / "trimmed.json", max_input_bytes=size(full, context.render(ranked[:4])))
+    room = size(full, context.render(ranked[:4]))
+    trimmed = once(lambda: prepare(source, state, tmp_path / "trimmed.json", max_input_bytes=room))
     assert ids(trimmed["context"]["entries"]) == ["3-1", "3-2", "4-1", "5-1"]
     assert (trimmed["new_posts"], trimmed["context"]["outline"]) == (full["new_posts"], full["context"]["outline"])
     floor = size(full, context.render([]))
@@ -109,13 +134,13 @@ def test_a_request_over_the_limit_drops_its_least_valuable_entries_before_it_is_
     assert (bare["context"]["entries"], bare["context"]["cards"]) == ([], [])
     assert bare["context"]["outline"] == full["context"]["outline"]
     with pytest.raises(GraphError, match="exceeds"):
-        prepare(source, state, tmp_path / "refused.json", max_input_bytes=floor - 1)
+        once(lambda: prepare(source, state, tmp_path / "refused.json", max_input_bytes=floor - 1))
     assert not (tmp_path / "refused.json").exists()
     # A batch takes as many whole posts as fit with their full context, never part of one.
     unread = tmp_path / "unread-state.json"
     two = prepare(source, unread, tmp_path / "two.json", batch_size=2)
     limit = len(canonical(two).encode("utf-8"))
-    six = prepare(source, unread, tmp_path / "six.json", batch_size=6, max_input_bytes=limit)
+    six = once(lambda: prepare(source, unread, tmp_path / "six.json", batch_size=6, max_input_bytes=limit))
     assert six["new_posts"] == two["new_posts"]
 
 

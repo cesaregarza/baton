@@ -7,10 +7,11 @@ import secrets
 from collections.abc import Callable
 
 from .driver import Connection
+from .schema import _MESSAGES_RATE_WINDOW, _PENDING_WAKE_DEADLINE
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 25
 # The older versions `connect` upgrades in place, oldest first; any other is refused.
-MIGRATES_FROM = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23)
+MIGRATES_FROM = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24)
 
 
 # The version-2 tables a migration rebuilds, with the columns they keep.
@@ -85,6 +86,9 @@ _BACKFILL = {
         "UPDATE generations SET last_write_at = created_at WHERE last_write_at IS NULL",
     ),
     22: ("CREATE INDEX IF NOT EXISTS messages_by_id ON messages (id)",),
+    # _SCHEMA creates both indexes on fresh databases and on upgrades before the versioned steps run.
+    # These idempotent statements mark the indexes as part of schema 25.
+    25: (_MESSAGES_RATE_WINDOW, _PENDING_WAKE_DEADLINE),
 }
 # Tables a version adds whole. `_SCHEMA` creates them (IF NOT EXISTS) during initialization, so an upgrade needs no
 # statement of its own for them; naming them here makes the version a step, and the tests check each exists.

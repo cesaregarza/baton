@@ -13,13 +13,16 @@ decision are left out, along with every connection and reference to them, and a 
 shows the text that still stands.
 
 Nothing here reads the host database or decides who may read; `baton.graph.reader` authorizes first and hands
-the snapshot in. Search runs over a throwaway in-memory index built for the one call.
+the snapshot in. Search runs over a throwaway in-memory index built for the one call, or for one block of calls
+over the same snapshot (`Entries.searching`); it is never shared beyond that.
 """
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from functools import partial
+from typing import Any, Protocol
 
 from baton.database import Connection, memory, store
 from baton.errors import GraphUnavailable
@@ -35,6 +38,12 @@ POST_ID = re.compile(r"post:([1-9][0-9]*)")
 MATCH = (
     f"SELECT id, snippet(unit, 1, '', '', ' … ', {EXCERPT_TOKENS}) FROM unit WHERE unit MATCH ? ORDER BY rank LIMIT ?"
 )
+
+
+class Search(Protocol):
+    """`Entries.search` bound to an index that is already built."""
+
+    def __call__(self, queries: list[str], limit: int, exclude: Collection[str] = ()) -> list[str]: ...
 
 
 @dataclass(frozen=True)
@@ -83,16 +92,28 @@ class Entries:
         Entries named in `exclude` are ranked as if they were not there, so a caller that names what it already
         holds gets the next best in their place.
         """
+        with self.searching() as search:
+            return search(queries, limit, exclude)
+
+    @contextmanager
+    def searching(self) -> Generator[Search]:
+        """`search` over one index of these entries, for as many calls as the block makes; closed when it ends.
+
+        The entries never change, so a caller searching them repeatedly builds the index once instead of per call.
+        """
+        with memory() as index:
+            self._load(index)
+            yield partial(self._search, index)
+
+    def _search(self, index: Connection, queries: list[str], limit: int, exclude: Collection[str] = ()) -> list[str]:
         scores: dict[str, float] = {}
         excerpts: dict[str, str] = {}
         depth, exclude = max(limit, FUSE_DEPTH), set(exclude)
-        with memory() as index:
-            self._load(index)
-            for query in queries:
-                fresh = [hit for hit in _matches(index, query, depth + len(exclude)) if hit[0] not in exclude]
-                for rank, (uid, excerpt) in enumerate(fresh[:depth], 1):
-                    scores[uid] = scores.get(uid, 0) + 1 / (FUSE_RANK + rank)
-                    excerpts.setdefault(uid, excerpt)
+        for query in queries:
+            fresh = [hit for hit in _matches(index, query, depth + len(exclude)) if hit[0] not in exclude]
+            for rank, (uid, excerpt) in enumerate(fresh[:depth], 1):
+                scores[uid] = scores.get(uid, 0) + 1 / (FUSE_RANK + rank)
+                excerpts.setdefault(uid, excerpt)
         best = sorted(scores, key=lambda uid: -scores[uid])[:limit]
         return [_hit(self._entries[uid], excerpts[uid]) for uid in best]
 
@@ -132,10 +153,12 @@ class Entries:
     def _load(self, index: Connection) -> None:
         if not store.fts5_available(index):
             raise GraphUnavailable("graph search needs SQLite FTS5, which this host does not have")
-        index.execute("CREATE VIRTUAL TABLE unit USING fts5(id UNINDEXED, text, tokenize='porter unicode61')")
-        index.executemany(
-            "INSERT INTO unit (id, text) VALUES (?, ?)", [(entry.id, entry.text) for entry in self._entries.values()]
-        )
+        with index.transaction():  # one commit for the whole corpus, not one per entry
+            index.execute("CREATE VIRTUAL TABLE unit USING fts5(id UNINDEXED, text, tokenize='porter unicode61')")
+            index.executemany(
+                "INSERT INTO unit (id, text) VALUES (?, ?)",
+                [(entry.id, entry.text) for entry in self._entries.values()],
+            )
 
 
 def _connections(edges, standing):
