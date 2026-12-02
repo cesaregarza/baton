@@ -25,6 +25,17 @@ def enabled_host(tmp_path):
     return host
 
 
+def with_guest(host):
+    token, digest = auth.new_token()
+    host.tokens["guest"] = token
+    host.config = replace(
+        host.config,
+        roles={**host.config.roles, "guest": Role(name="guest")},
+        tokens=(*host.config.tokens, StaticToken("guest-test", "guest", digest)),
+    )
+    return host
+
+
 def provision_arguments(**overrides):
     values = {
         "goal_id": "goal-synthetic",
@@ -516,14 +527,6 @@ def test_revoked_bearer_is_refused_from_its_next_request_while_other_members_kee
             {"checkpoint": "still working", "expected_checkpoint_revision": 0},
         )
         assert (saved["member_id"], saved["checkpoint"]) == ("member-review", "still working")
-        lines = [json.loads(line) for line in host.config.audit_path.read_text().split("\n") if line]
-        [revocation] = [line for line in lines if line["tool"] == "revoke_assignment"]
-        assert revocation["at"]
-        assert (revocation["role"], revocation["member_id"], revocation["outcome"]) == (
-            "planner",
-            "member-measure",
-            "ok",
-        )
 
     dispatch(host, scenario)
 
@@ -554,14 +557,7 @@ def test_revoking_a_member_again_returns_the_same_result(tmp_path):
 
 
 def test_guests_and_roles_that_are_not_issuers_cannot_revoke(tmp_path):
-    host = enabled_host(tmp_path)
-    guest_token, guest_digest = auth.new_token()
-    host.tokens["guest"] = guest_token
-    host.config = replace(
-        host.config,
-        roles={**host.config.roles, "guest": Role(name="guest")},
-        tokens=(*host.config.tokens, StaticToken("guest-test", "guest", guest_digest)),
-    )
+    host = with_guest(enabled_host(tmp_path))
 
     async def scenario(client):
         proof = await provision_member(client, host, "member-measure")
@@ -572,6 +568,42 @@ def test_guests_and_roles_that_are_not_issuers_cannot_revoke(tmp_path):
         assert (await worker_call(client, host, proof, "read_my_assignment"))["member_id"] == "member-measure"
 
     dispatch(host, scenario)
+
+
+def test_the_audit_line_names_only_a_member_the_call_resolved(tmp_path):
+    host = with_guest(enabled_host(tmp_path))
+
+    async def scenario(client):
+        await provision_member(client, host, "member-measure")
+        assert (await revoke(client, host, "member-measure", request_id="revoke-1"))["replayed"] is False
+        assert (await revoke(client, host, "member-measure", request_id="revoke-1"))["replayed"] is True
+        # Each refusal is audited, but its member_id is only what the caller sent, so the line must leave it out.
+        for role, sent in (
+            ("guest", "unresolved-from-a-guest"),
+            ("worker", "unresolved-from-a-non-issuer"),
+            ("planner", "unresolved-unknown-member"),
+            ("planner", " unresolved-malformed-member"),
+        ):
+            assert "error" in await revoke(client, host, sent, role=role)
+
+    dispatch(host, scenario)
+    text = host.config.audit_path.read_text()
+    lines = [json.loads(line) for line in text.split("\n") if line]
+    revocations = [
+        (line["role"], line["outcome"], line.get("member_id")) for line in lines if line["tool"] == "revoke_assignment"
+    ]
+    assert revocations == [
+        ("planner", "ok", "member-measure"),
+        ("planner", "ok", "member-measure"),
+        ("guest", "forbidden", None),
+        ("worker", "forbidden", None),
+        ("planner", "invalid_request", None),
+        ("planner", "invalid_request", None),
+    ]
+    assert all(line["at"] for line in lines)
+    assert "unresolved" not in text
+    [provision] = [line for line in lines if line["tool"] == "provision_assignment"]
+    assert "member_id" not in provision
 
 
 def test_revocation_survives_turning_the_feature_off_and_on(tmp_path):

@@ -91,8 +91,10 @@ feature is turned off and on again. Other members, including members of the
 same goal, keep working. Revoking the same member again returns the same
 result, and an unknown member id is refused without changing anything. A
 revocation can't be undone: to hand the work to a new worker, provision new
-member and assignment ids with a freshly generated token. Baton's audit log records each call
-with the calling role, the member id and the time.
+member and assignment ids with a freshly generated token. Baton's audit log
+records each call with the calling role, its outcome and the time. A
+revocation that succeeds also records the member id; a refused call never
+records the member id it was sent.
 
 To roll back safely, set `enabled = false` and restart. The tools disappear and
 even a previously valid worker bearer is refused by any direct call. To re-enable,

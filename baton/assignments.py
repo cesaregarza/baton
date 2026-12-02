@@ -268,11 +268,13 @@ def revoke(
         prior = _request(conn, issuer, request_id, digest, "revoke")
         if prior is not None:
             return {**json.loads(prior["result"]), "replayed": True}
-        member = conn.execute("SELECT goal_id FROM worker_memberships WHERE member_id = ?", (member_id,)).fetchone()
+        member = conn.execute(
+            "SELECT member_id, goal_id FROM worker_memberships WHERE member_id = ?", (member_id,)
+        ).fetchone()
         if member is None:
             raise InvalidRequest(f"no worker membership is named {member_id!r}; nothing was revoked")
-        conn.execute("UPDATE worker_memberships SET active = 0 WHERE member_id = ?", (member_id,))
-        result = {"goal_id": member["goal_id"], "member_id": member_id, "active": False}
+        conn.execute("UPDATE worker_memberships SET active = 0 WHERE member_id = ?", (member["member_id"],))
+        result = {"goal_id": member["goal_id"], "member_id": member["member_id"], "active": False}
         _save_request(conn, issuer, request_id, digest, "revoke", result)
     return {**result, "replayed": False}
 
