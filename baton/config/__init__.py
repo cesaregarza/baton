@@ -12,6 +12,7 @@ and reads the TOML file. This module preserves the public imports for callers an
 from .loading import CONFIG_ENV, DEFAULT_CONFIG, config_path, load
 from .models import (
     Aliases,
+    Assignments,
     Config,
     ConfigError,
     Conversations,
@@ -43,6 +44,7 @@ from .parsing import (
 
 __all__ = [
     "ALIAS_LIMITS",
+    "Assignments",
     "Aliases",
     "CONFIG_ENV",
     "Config",

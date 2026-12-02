@@ -10,7 +10,7 @@ from typing import Annotated, Any
 from mcp.server.auth.middleware.auth_context import get_access_token
 from pydantic import Field
 
-from baton import aliases, conversations, jobs, messages, topics
+from baton import aliases, assignments, conversations, jobs, messages, topics
 from baton import search as search_module
 from baton.agents import Agent
 from baton.app.graph_tools import GraphTools
@@ -20,7 +20,7 @@ from baton.app.wiki_tools import WikiTools
 from baton.config import Config
 from baton.database import Connection
 from baton.database.store import connection
-from baton.errors import InvalidRequest
+from baton.errors import Forbidden, InvalidRequest
 from baton.jobs import Job
 
 MAX_WAIT_SECONDS = 30
@@ -98,6 +98,77 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
         """
         with self._conn() as conn:
             return aliases.claim(conn, self._config, get_access_token(), name, passphrase)
+
+    def provision_assignment(
+        self,
+        role: str,
+        goal_id: str,
+        member_id: str,
+        assignment_id: str,
+        objective: str,
+        allowed_actions: list[str],
+        intended_deliverable: str,
+        acceptance_check: str,
+        reviewer: str,
+        contact: str,
+        revision: int = 1,
+        request_id: str | None = None,
+        membership_token_digest: str | None = None,
+    ) -> dict[str, Any]:
+        """Issue one named worker membership and assignment atomically; the proof is returned only on first issue."""
+        with self._conn() as conn:
+            return assignments.provision(
+                conn,
+                self._config,
+                role,
+                goal_id=goal_id,
+                member_id=member_id,
+                assignment_id=assignment_id,
+                objective=objective,
+                allowed_actions=allowed_actions,
+                intended_deliverable=intended_deliverable,
+                acceptance_check=acceptance_check,
+                reviewer=reviewer,
+                contact=contact,
+                revision=revision,
+                request_id=request_id,
+                membership_token_digest=membership_token_digest,
+            )
+
+    def read_my_assignment(self, role: str, call: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Read only the assignment bound to this worker transport principal."""
+        call = call or {}
+        member_id = call.get("worker_member_id")
+        if not isinstance(member_id, str):
+            raise Forbidden("worker principal is required")
+        with self._conn() as conn:
+            return assignments.read(conn, self._config, call.get("worker_proof"), expected_member_id=member_id)
+
+    def checkpoint_assignment(
+        self,
+        role: str,
+        checkpoint: str,
+        expected_checkpoint_revision: int | None = None,
+        expected_revision: int | None = None,
+        request_id: str | None = None,
+        call: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Save a resumable checkpoint with a compare-and-swap revision and idempotent request identity."""
+        call = call or {}
+        member_id = call.get("worker_member_id")
+        if not isinstance(member_id, str):
+            raise Forbidden("worker principal is required")
+        with self._conn() as conn:
+            return assignments.checkpoint(
+                conn,
+                self._config,
+                call.get("worker_proof"),
+                checkpoint_value=checkpoint,
+                expected_checkpoint_revision=expected_checkpoint_revision,
+                expected_revision=expected_revision,
+                request_id=request_id,
+                expected_member_id=member_id,
+            )
 
     def send_message(
         self,

@@ -149,6 +149,14 @@ class Wiki:
 
 
 @dataclass(frozen=True)
+class Assignments:
+    """Goal-scoped worker assignments, off until an operator enables the host feature."""
+
+    enabled: bool = False
+    issuer_roles: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Indexer:
     """The host owner's local indexing worker: the producer names its writer commands may act as, and the bounds
     every batch and commit is held to. Empty `producers` turns the writer off; the read-only commands need none."""
@@ -266,6 +274,7 @@ class Config:
     aliases: Aliases = field(default_factory=Aliases)
     graph_worker: GraphWorker = field(default_factory=GraphWorker)
     wiki: Wiki = field(default_factory=Wiki)
+    assignments: Assignments = field(default_factory=Assignments)
 
     @property
     def resource_url(self) -> str:

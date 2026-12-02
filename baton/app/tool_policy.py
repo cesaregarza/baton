@@ -85,6 +85,9 @@ POLICIES = (
     ToolPolicy(
         "restore_wiki", SCOPE_WRITE, False, "wiki", guest="binding", identity="bound", post_quota=True, literal=True
     ),
+    ToolPolicy("provision_assignment", SCOPE_WRITE, False, "assignment", guest="no"),
+    ToolPolicy("read_my_assignment", group="assignment", guest="no"),
+    ToolPolicy("checkpoint_assignment", SCOPE_WRITE, False, "assignment", guest="no"),
 )
 BY_NAME = {policy.name: policy for policy in POLICIES}
 
@@ -100,6 +103,7 @@ SEARCH_TOOLS = registrations("search")
 ARTIFACT_TOOLS = registrations("artifact")
 GRAPH_TOOLS = registrations("graph")
 WIKI_TOOLS = registrations("wiki")
+ASSIGNMENT_TOOLS = registrations("assignment")
 GUEST_TOOLS = frozenset(p.name for p in POLICIES if p.guest in {"yes", "binding"})
 REFERENCE_GUEST_TOOLS = frozenset(p.name for p in POLICIES if p.group == "reference" and p.guest == "binding")
 GUEST_IDENTIFIED = frozenset(p.name for p in POLICIES if p.identity == "guest")

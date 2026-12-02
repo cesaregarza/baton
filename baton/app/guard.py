@@ -162,6 +162,8 @@ class Guard:
 
     def _capability(self, name: str, call: dict[str, Any], kwargs: dict[str, Any]) -> str | None:
         """Why the role this call runs as may not make it, or None."""
+        if call.get("worker_member_id") is not None and name not in {"read_my_assignment", "checkpoint_assignment"}:
+            return "worker credentials may call only assignment tools"
         policy = BY_NAME[name]
         return Permissions.for_role(self._config, call["role"]).tool_refusal(
             name,
@@ -326,13 +328,17 @@ def _call_context(principal: Any) -> dict[str, Any]:
     """The credential's role and id (a bearer entry's name or an OAuth grant, never the token), before any proof."""
     role = auth.role_of(principal)
     authority = auth.credential_authority(principal) if principal is not None else {}
+    claims = principal.claims or {} if principal is not None else {}
+    worker_member_id = claims.get("worker_member_id")
     return {
         "credential_role": role,
-        "credential_id": authority.get("name") or authority.get("grant"),
+        "credential_id": authority.get("name") or authority.get("grant") or authority.get("member_id"),
         "authority": authority,
         "role": role,
         "identity": None,
         "grant_key": None,
+        "worker_member_id": worker_member_id,
+        "worker_proof": principal.token if worker_member_id is not None else None,
     }
 
 

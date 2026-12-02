@@ -20,7 +20,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.types import ASGIApp
 
-from baton import __version__, auth, dashboard, datadir, seat
+from baton import __version__, assignments, auth, dashboard, datadir, seat
 from baton.app.reference_tools import LiteralArguments as LiteralArguments
 from baton.app.reference_tools import ReferenceTools as ReferenceTools
 from baton.app.topic_tools import TopicTools as TopicTools
@@ -30,6 +30,7 @@ from baton.integrations import Integration, IntegrationUnavailable, load_enabled
 from baton.wakes import Dispatcher
 
 from .catalog import ARTIFACT_TOOLS as ARTIFACT_TOOLS
+from .catalog import ASSIGNMENT_TOOLS as ASSIGNMENT_TOOLS
 from .catalog import AUDITED_IDS as AUDITED_IDS
 from .catalog import CONVERSATION_TOOLS as CONVERSATION_TOOLS
 from .catalog import CORE_PROOF_NOTE as CORE_PROOF_NOTE
@@ -64,6 +65,12 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
     """Build the ASGI app. Enabled integrations add their MCP methods here (loaded from config if not given)."""
     datadir.check(config.data_dir)
     connect(config.db_path).close()
+    if config.assignments.enabled:
+        assignment_db = connect(config.db_path)
+        try:
+            assignments.ensure_schema(assignment_db)
+        finally:
+            assignment_db.close()
     if integrations is None:
         integrations = load_enabled(config)
     tools, guard = Tools(config), Guard(config)
@@ -91,6 +98,7 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
         + (CONVERSATION_TOOLS if config.conversations.enabled else ())
         + (SEARCH_TOOLS + ARTIFACT_TOOLS + GRAPH_TOOLS if config.search.enabled else ())
         + (WIKI_TOOLS if config.wiki.enabled else ())
+        + (ASSIGNMENT_TOOLS if config.assignments.enabled else ())
     ):
         server.add_tool(
             guard.wrap(name, scope, getattr(tools, name)),

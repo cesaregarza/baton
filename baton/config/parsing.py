@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import graph_worker as graph_worker_section
 from .models import (
     Aliases,
+    Assignments,
     Config,
     ConfigError,
     Conversations,
@@ -142,6 +143,7 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
         )
     resolved_data_dir = data_dir if data_dir.is_absolute() else base / data_dir
     graph_worker = graph_worker_section.parse(raw.get("graph_worker", {}), indexer, resolved_data_dir, base=base)
+    assignments = _assignments(raw.get("assignments", {}), roles)
     return Config(
         public_url=public_url,
         listen_host=str(host.get("listen_host", "127.0.0.1")),
@@ -161,7 +163,28 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
         aliases=_aliases(raw.get("aliases", {}), roles),
         graph_worker=graph_worker,
         wiki=_wiki(raw.get("wiki", {})),
+        assignments=assignments,
     )
+
+
+def _assignments(value: Any, roles: dict[str, Role]) -> Assignments:
+    table = _table(value, "assignments")
+    unknown = sorted(str(key) for key in table if key not in {"enabled", "issuer_roles"})
+    if unknown:
+        raise ConfigError(f"assignments.{unknown[0]} is not a setting")
+    enabled = _boolean(table, "enabled", False, "assignments.enabled")
+    raw_issuers = table.get("issuer_roles", [])
+    if not isinstance(raw_issuers, list) or not all(isinstance(role, str) for role in raw_issuers):
+        raise ConfigError("assignments.issuer_roles must be a list of role names")
+    issuer_roles = tuple(raw_issuers)
+    if len(set(issuer_roles)) != len(issuer_roles):
+        raise ConfigError("assignments.issuer_roles lists a role more than once")
+    unknown = [role for role in issuer_roles if role not in roles]
+    if unknown:
+        raise ConfigError(f"assignments.issuer_roles names unknown role {unknown[0]!r}")
+    if "guest" in issuer_roles or any(roles[role].display_only for role in issuer_roles):
+        raise ConfigError("assignments.issuer_roles may name only credentialed non-guest roles")
+    return Assignments(enabled=enabled, issuer_roles=issuer_roles)
 
 
 def _wiki(value: Any) -> Wiki:

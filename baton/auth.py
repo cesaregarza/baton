@@ -120,7 +120,39 @@ def static_token(config: Config, token: str) -> AccessToken | None:
                 subject=entry.role,
                 claims={"role": entry.role},
             )
+    worker = worker_token(config, token)
+    if worker is not None:
+        return worker
     return None
+
+
+def worker_token(config: Config, token: str) -> AccessToken | None:
+    """Resolve a feature-scoped worker bearer without making it a configured core or guest token."""
+    if not config.assignments.enabled:
+        return None
+    # Import lazily: auth is part of the database/config bootstrap path.
+    from baton import assignments
+    from baton.database.store import connect
+
+    conn = connect(config.db_path)
+    try:
+        assignments.ensure_schema(conn)
+        row = conn.execute(
+            "SELECT member_id FROM worker_memberships WHERE proof_digest = ? AND active = 1",
+            (token_digest(token),),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return AccessToken(
+        token=token,
+        client_id=f"worker:{row['member_id']}",
+        scopes=ALL_SCOPES,
+        resource=config.resource_url,
+        subject="worker",
+        claims={"role": "worker", "worker_member_id": row["member_id"]},
+    )
 
 
 # The revocation list as last read, by path: (inode, mtime, size) and its digests.
@@ -189,6 +221,8 @@ def credential_authority(token: AccessToken) -> dict:
     scopes and resource. Integrations store this when a client subscribes.
     """
     role = role_of(token)
+    if token.client_id.startswith("worker:"):
+        return {"kind": "worker", "member_id": token.client_id.removeprefix("worker:"), "role": role}
     if token.client_id.startswith("token:"):
         return {
             "kind": "token",
