@@ -519,3 +519,50 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS seat_receipts_by_session ON seat_receipts (session)",
     "CREATE INDEX IF NOT EXISTS seat_requests_by_session ON seat_requests (session)",
 )
+
+# These tables are optional feature state deliberately kept outside schema version 25. They are initialized only
+# when the assignment feature is enabled or an authorized provisioning operation needs them, so a disabled host
+# does not probe or mutate old databases during rollback. The assignment pilot may add these tables to a v25
+# database, but future column or constraint changes must use a normal versioned additive migration; never infer a
+# migration from a missing optional table during bearer authentication.
+WORKER_TABLES = (
+    """CREATE TABLE IF NOT EXISTS worker_goals (
+        goal_id TEXT PRIMARY KEY,
+        issuer TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS worker_memberships (
+        member_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL REFERENCES worker_goals(goal_id),
+        issuer TEXT NOT NULL,
+        proof_digest TEXT NOT NULL UNIQUE,
+        active INTEGER NOT NULL CHECK (active IN (0, 1)),
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS worker_assignments (
+        assignment_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL REFERENCES worker_goals(goal_id),
+        member_id TEXT NOT NULL UNIQUE REFERENCES worker_memberships(member_id),
+        issuer TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        allowed_actions TEXT NOT NULL,
+        intended_deliverable TEXT NOT NULL,
+        acceptance_check TEXT NOT NULL,
+        reviewer TEXT NOT NULL,
+        contact TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        checkpoint TEXT,
+        checkpoint_revision INTEGER NOT NULL CHECK (checkpoint_revision >= 0),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS worker_operations (
+        principal TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        request_digest TEXT NOT NULL,
+        result TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (principal, kind, request_id)
+    )""",
+)

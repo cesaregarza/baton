@@ -67,6 +67,7 @@ log = logging.getLogger("baton.auth")
 
 SCOPE_READ = "baton.read"
 SCOPE_WRITE = "baton.write"
+SCOPE_WORKER = "baton.worker"
 ALL_SCOPES = [SCOPE_READ, SCOPE_WRITE]
 
 # The public, unauthenticated endpoints keep state, so all of it is bounded.
@@ -95,6 +96,16 @@ def new_token() -> tuple[str, str]:
     return token, token_digest(token)
 
 
+WORKER_TOKEN_PREFIX = "baton.worker.v1."
+WORKER_ROLE_PREFIX = "worker:"
+
+
+def new_worker_token() -> tuple[str, str]:
+    """A fresh bearer reserved for one goal membership; only its digest is sent to Baton."""
+    token = WORKER_TOKEN_PREFIX + secrets.token_urlsafe(32)
+    return token, token_digest(token)
+
+
 def hash_passphrase(passphrase: str, salt: bytes | None = None) -> str:
     salt = salt or secrets.token_bytes(16)
     digest = hashlib.scrypt(passphrase.encode(), salt=salt, n=2**14, r=8, p=1)
@@ -107,6 +118,10 @@ def check_passphrase(passphrase: str, stored: str) -> bool:
 
 
 def static_token(config: Config, token: str) -> AccessToken | None:
+    # The worker namespace is never a configured role credential. This also makes a later config reload that
+    # accidentally adds the digest fail closed instead of silently changing a worker into a core role.
+    if token.startswith(WORKER_TOKEN_PREFIX):
+        return None
     digest = token_digest(token)
     for entry in config.tokens:
         if hmac.compare_digest(entry.sha256, digest):
@@ -121,6 +136,37 @@ def static_token(config: Config, token: str) -> AccessToken | None:
                 claims={"role": entry.role},
             )
     return None
+
+
+def worker_token(config: Config, token: str) -> AccessToken | None:
+    """Resolve a feature-scoped worker bearer without making it a configured core or guest token."""
+    if not config.assignments.enabled or not token.startswith(WORKER_TOKEN_PREFIX):
+        return None
+    # Import lazily: auth is part of the database/config bootstrap path.
+    from baton.database.store import connection
+
+    with connection(config.db_path, read_only=True) as conn:
+        digest = token_digest(token)
+        if any(hmac.compare_digest(entry.sha256, digest) for entry in config.tokens):
+            return None
+        row = conn.execute(
+            "SELECT member_id FROM worker_memberships WHERE proof_digest = ? AND active = 1",
+            (digest,),
+        ).fetchone()
+    if row is None:
+        return None
+    return AccessToken(
+        token=token,
+        client_id=f"worker:{row['member_id']}",
+        scopes=[SCOPE_WORKER],
+        resource=config.resource_url,
+        subject=f"{WORKER_ROLE_PREFIX}{row['member_id']}",
+        claims={
+            "role": f"{WORKER_ROLE_PREFIX}{row['member_id']}",
+            "worker_member_id": row["member_id"],
+            "worker_token_digest": digest,
+        },
+    )
 
 
 # The revocation list as last read, by path: (inode, mtime, size) and its digests.
@@ -189,6 +235,8 @@ def credential_authority(token: AccessToken) -> dict:
     scopes and resource. Integrations store this when a client subscribes.
     """
     role = role_of(token)
+    if token.client_id.startswith("worker:"):
+        return {"kind": "worker", "member_id": token.client_id.removeprefix("worker:"), "role": role}
     if token.client_id.startswith("token:"):
         return {
             "kind": "token",
@@ -253,7 +301,7 @@ class StaticTokenVerifier:
         self._config = config
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        return static_token(self._config, token)
+        return static_token(self._config, token) or worker_token(self._config, token)
 
 
 def carries_iss(uri: str) -> bool:
@@ -587,9 +635,16 @@ class PassphraseProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         return tokens
 
     async def load_access_token(self, token: str) -> AccessToken | None:
+        # A worker bearer is an MCP-only credential. Never let an accidental
+        # OAuth-state digest collision turn it into a general OAuth token.
+        if token.startswith(WORKER_TOKEN_PREFIX):
+            return worker_token(self.config, token)
         static = static_token(self.config, token)
         if static is not None:
             return static
+        worker = worker_token(self.config, token)
+        if worker is not None:
+            return worker
         self.store.sync()
         data = self.store.access.get(token_digest(token))
         if data is None or not _in_force(data, time.time()) or data["role"] not in self.config.oauth.roles:

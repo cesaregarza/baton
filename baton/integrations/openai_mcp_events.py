@@ -743,6 +743,9 @@ def _principal() -> tuple[Any, str]:
     """The caller's access token and role, from its credential only."""
     token = get_access_token()
     role = auth.role_of(token)
+    authority = auth.credential_authority(token) if token is not None else {}
+    if authority.get("kind") == "worker":
+        raise MCPError(-32600, "worker credentials may not use MCP events")
     if token is None or role is None or auth.SCOPE_READ not in token.scopes:
         raise MCPError(-32600, f"events need {auth.SCOPE_READ}")
     return token, role

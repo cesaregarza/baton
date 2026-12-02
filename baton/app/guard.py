@@ -12,8 +12,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.context import HandlerResult, ServerRequestContext
 from mcp.server.mcpserver.tools import Tool
 from mcp.server.mcpserver.utilities.func_metadata import func_metadata
+from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, TextContent
 
 from baton import aliases, auth, datadir, messages, topics
@@ -32,11 +34,63 @@ from .catalog import (
     TOKEN_ARGUMENT,
 )
 
-HOURLY_LIMITS = {auth.SCOPE_READ: 1200, auth.SCOPE_WRITE: 300}
+HOURLY_LIMITS = {auth.SCOPE_READ: 1200, auth.SCOPE_WRITE: 300, auth.SCOPE_WORKER: 1200}
+WORKER_METHODS = frozenset(
+    {
+        "initialize",
+        "notifications/initialized",
+        "notifications/cancelled",
+        "ping",
+        "server/discover",
+        "tools/list",
+        "tools/call",
+    }
+)
+WORKER_TOOLS = frozenset({"read_my_assignment", "checkpoint_assignment"})
 
 
 def _has_scope(principal: Any, call: dict[str, Any], scope: str) -> bool:
     return principal is not None and call["credential_role"] is not None and scope in principal.scopes
+
+
+async def worker_protocol_guard(ctx: ServerRequestContext[Any, Any], call_next: Any) -> HandlerResult:
+    """Give a worker bearer only the MCP handshake and its two assignment methods."""
+    principal = get_access_token()
+    claims = principal.claims or {} if principal is not None else {}
+    if claims.get("worker_member_id") is None:
+        return await call_next(ctx)
+    if ctx.method not in WORKER_METHODS:
+        raise MCPError(-32600, "worker credentials may only use assignment MCP methods")
+    if ctx.method == "tools/call":
+        params = ctx.params if isinstance(ctx.params, dict) else {}
+        if params.get("name") not in WORKER_TOOLS:
+            raise MCPError(
+                -32600,
+                "worker credentials may only call read_my_assignment or checkpoint_assignment",
+            )
+    result = await call_next(ctx)
+    if ctx.method == "tools/list":
+        if isinstance(result, dict):
+            result = {
+                **result,
+                "tools": [
+                    tool
+                    for tool in result.get("tools", [])
+                    if (tool.get("name") if isinstance(tool, dict) else tool.name) in WORKER_TOOLS
+                ],
+            }
+        elif hasattr(result, "model_copy"):
+            result = result.model_copy(update={"tools": [tool for tool in result.tools if tool.name in WORKER_TOOLS]})
+    if ctx.method == "server/discover":
+        if isinstance(result, dict):
+            capabilities = dict(result.get("capabilities") or {})
+            capabilities.pop("events", None)
+            result = {**result, "capabilities": capabilities}
+        elif hasattr(result, "model_copy"):
+            capabilities = dict(result.capabilities or {})
+            capabilities.pop("events", None)
+            result = result.model_copy(update={"capabilities": capabilities})
+    return result
 
 
 class Guard:
@@ -96,7 +150,12 @@ class Guard:
             return refuse(error.code, str(error), error.extra)
         if refusal is not None:
             return refuse("forbidden", refusal)
-        if not self._within_limit(call["role"], name, HOURLY_LIMITS[scope]):
+        # Assignment read and checkpoint share one narrow authorization scope, but retain the existing
+        # read/write budgets through the catalog's read_only marker.
+        limit = HOURLY_LIMITS[scope]
+        if scope == auth.SCOPE_WORKER and not policy.read_only:
+            limit = HOURLY_LIMITS[auth.SCOPE_WRITE]
+        if not self._within_limit(call["role"], name, limit):
             return refuse("rate_limited", f"{name} is over its hourly limit")
         if passes_context:
             kwargs["call"] = call
@@ -162,6 +221,8 @@ class Guard:
 
     def _capability(self, name: str, call: dict[str, Any], kwargs: dict[str, Any]) -> str | None:
         """Why the role this call runs as may not make it, or None."""
+        if call.get("worker_member_id") is not None and name not in WORKER_TOOLS:
+            return "worker credentials may call only assignment tools"
         policy = BY_NAME[name]
         return Permissions.for_role(self._config, call["role"]).tool_refusal(
             name,
@@ -323,16 +384,20 @@ class Guard:
 
 
 def _call_context(principal: Any) -> dict[str, Any]:
-    """The credential's role and id (a bearer entry's name or an OAuth grant, never the token), before any proof."""
+    """The credential's role and id, carrying only a derived worker digest to the assignment adapter."""
     role = auth.role_of(principal)
     authority = auth.credential_authority(principal) if principal is not None else {}
+    claims = principal.claims or {} if principal is not None else {}
+    worker_member_id = claims.get("worker_member_id")
     return {
         "credential_role": role,
-        "credential_id": authority.get("name") or authority.get("grant"),
+        "credential_id": authority.get("name") or authority.get("grant") or authority.get("member_id"),
         "authority": authority,
         "role": role,
         "identity": None,
         "grant_key": None,
+        "worker_member_id": worker_member_id,
+        "worker_token_digest": claims.get("worker_token_digest") if worker_member_id is not None else None,
     }
 
 
