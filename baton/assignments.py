@@ -253,6 +253,30 @@ def provision(
     return {**result, "replayed": False}
 
 
+def revoke(
+    conn: Connection, config: Config, issuer: str, *, member_id: str, request_id: str | None = None
+) -> dict[str, Any]:
+    """End one worker membership for good: its bearer is refused from its next request on."""
+    require_enabled(config)
+    # Unlike provisioning, any issuer may revoke any member, so whoever is on hand can stop a leaked bearer.
+    if issuer not in config.assignments.issuer_roles:
+        raise Forbidden("this role may not revoke worker memberships")
+    ensure_schema(conn)
+    member_id = _identifier(member_id, "member_id")
+    digest = events.request_digest("revoke_assignment", {"issuer": issuer, "member_id": member_id})
+    with conn.transaction():
+        prior = _request(conn, issuer, request_id, digest, "revoke")
+        if prior is not None:
+            return {**json.loads(prior["result"]), "replayed": True}
+        member = conn.execute("SELECT goal_id FROM worker_memberships WHERE member_id = ?", (member_id,)).fetchone()
+        if member is None:
+            raise InvalidRequest(f"no worker membership is named {member_id!r}; nothing was revoked")
+        conn.execute("UPDATE worker_memberships SET active = 0 WHERE member_id = ?", (member_id,))
+        result = {"goal_id": member["goal_id"], "member_id": member_id, "active": False}
+        _save_request(conn, issuer, request_id, digest, "revoke", result)
+    return {**result, "replayed": False}
+
+
 def read(conn: Connection, config: Config, proof: object, *, expected_member_id: str) -> dict[str, Any]:
     member = resolve_member(conn, config, proof, expected_member_id=expected_member_id)
     with conn.snapshot():
