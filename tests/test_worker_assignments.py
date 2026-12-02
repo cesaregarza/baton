@@ -12,7 +12,7 @@ from test_aliases import dispatch, payload, rpc
 
 from baton import auth
 from baton.app import create_app
-from baton.config import Assignments, StaticToken
+from baton.config import Assignments, Role, StaticToken
 from baton.database.store import connect
 from baton.integrations import openai_mcp_events
 
@@ -21,6 +21,17 @@ def enabled_host(tmp_path):
     host = make_config(
         tmp_path,
         extra='[assignments]\nenabled = true\nissuer_roles = ["planner"]\n',
+    )
+    return host
+
+
+def with_guest(host):
+    token, digest = auth.new_token()
+    host.tokens["guest"] = token
+    host.config = replace(
+        host.config,
+        roles={**host.config.roles, "guest": Role(name="guest")},
+        tokens=(*host.config.tokens, StaticToken("guest-test", "guest", digest)),
     )
     return host
 
@@ -55,6 +66,10 @@ async def worker_call(client, host, proof, name, arguments=None):
 
 
 async def worker_rpc(client, host, proof, method, params=None):
+    return (await worker_post(client, host, proof, method, params)).json()
+
+
+async def worker_post(client, host, proof, method, params=None):
     body = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -68,7 +83,7 @@ async def worker_rpc(client, host, proof, method, params=None):
             },
         },
     }
-    response = await client.post(
+    return await client.post(
         host.config.resource_url,
         headers={
             "Authorization": f"Bearer {proof}",
@@ -80,14 +95,48 @@ async def worker_rpc(client, host, proof, method, params=None):
         },
         content=json.dumps(body).encode("ascii"),
     )
-    return response.json()
+
+
+async def provision_member(client, host, member_id):
+    """Provision one more member of the synthetic goal and return its worker bearer."""
+    proof, digest = auth.new_worker_token()
+    issued = await call(
+        client,
+        host,
+        "provision_assignment",
+        provision_arguments(
+            member_id=member_id,
+            assignment_id=f"assignment-{member_id}",
+            request_id=f"provision-{member_id}",
+            membership_token_digest=digest,
+        ),
+    )
+    assert issued["member_id"] == member_id, issued
+    return proof
+
+
+async def revoke(client, host, member_id, *, role="planner", **arguments):
+    params = {"name": "revoke_assignment", "arguments": {"member_id": member_id, **arguments}}
+    response = await rpc(client, host, "tools/call", params, role=role)
+    # Baton's refusals are ordinary results; an MCP error result here means the tool is missing.
+    assert not response["result"].get("isError"), response
+    return payload(response)
+
+
+async def assert_refused_on_both_tools(client, host, proof):
+    for name, arguments in (
+        ("read_my_assignment", {}),
+        ("checkpoint_assignment", {"checkpoint": "after revocation", "expected_checkpoint_revision": 0}),
+    ):
+        response = await worker_post(client, host, proof, "tools/call", {"name": name, "arguments": arguments})
+        assert response.status_code == 401, (name, response.text)
 
 
 def test_assignment_tools_are_absent_by_default(host):
     async def scenario(client):
         listed = await rpc(client, host, "tools/list", {}, role="planner")
         names = {tool["name"] for tool in listed["result"]["tools"]}
-        assert not names & {"provision_assignment", "read_my_assignment", "checkpoint_assignment"}
+        assert not names & {"provision_assignment", "revoke_assignment", "read_my_assignment", "checkpoint_assignment"}
         conn = connect(host.config.db_path)
         try:
             assert not conn.table_exists("worker_goals")
@@ -453,3 +502,130 @@ def test_worker_protocol_denies_mcp_events_without_changing_event_state(tmp_path
         assert state_path.read_bytes() == before_state
 
     dispatch(host, scenario, {"openai_mcp_events": events})
+
+
+def test_revoked_bearer_is_refused_from_its_next_request_while_other_members_keep_working(tmp_path):
+    host = enabled_host(tmp_path)
+
+    async def scenario(client):
+        revoked = await provision_member(client, host, "member-measure")
+        kept = await provision_member(client, host, "member-review")
+        assert (await worker_call(client, host, revoked, "read_my_assignment"))["member_id"] == "member-measure"
+        result = await revoke(client, host, "member-measure", request_id="revoke-1")
+        assert result == {
+            "goal_id": "goal-synthetic",
+            "member_id": "member-measure",
+            "active": False,
+            "replayed": False,
+        }
+        await assert_refused_on_both_tools(client, host, revoked)
+        saved = await worker_call(
+            client,
+            host,
+            kept,
+            "checkpoint_assignment",
+            {"checkpoint": "still working", "expected_checkpoint_revision": 0},
+        )
+        assert (saved["member_id"], saved["checkpoint"]) == ("member-review", "still working")
+
+    dispatch(host, scenario)
+
+
+def test_revoking_a_member_again_returns_the_same_result(tmp_path):
+    host = enabled_host(tmp_path)
+
+    async def scenario(client):
+        await provision_member(client, host, "member-measure")
+        kept = await provision_member(client, host, "member-review")
+        first = await revoke(client, host, "member-measure", request_id="revoke-1")
+        assert (first["active"], first["replayed"]) == (False, False)
+        again = await revoke(client, host, "member-measure", request_id="revoke-2")
+        assert again == first
+        assert await revoke(client, host, "member-measure") == first
+        replay = await revoke(client, host, "member-measure", request_id="revoke-1")
+        assert replay == {**first, "replayed": True}
+        reused = await revoke(client, host, "member-review", request_id="revoke-1")
+        assert reused["error"] == "idempotency_conflict"
+        unknown = await revoke(client, host, "member-missing")
+        assert unknown == {
+            "error": "invalid_request",
+            "detail": "no worker membership is named 'member-missing'; nothing was revoked",
+        }
+        assert (await worker_call(client, host, kept, "read_my_assignment"))["member_id"] == "member-review"
+
+    dispatch(host, scenario)
+
+
+def test_guests_and_roles_that_are_not_issuers_cannot_revoke(tmp_path):
+    host = with_guest(enabled_host(tmp_path))
+
+    async def scenario(client):
+        proof = await provision_member(client, host, "member-measure")
+        guest = await revoke(client, host, "member-measure", role="guest")
+        assert guest == {"error": "forbidden", "detail": "guest may not call revoke_assignment"}
+        non_issuer = await revoke(client, host, "member-measure", role="worker")
+        assert non_issuer == {"error": "forbidden", "detail": "this role may not revoke worker memberships"}
+        assert (await worker_call(client, host, proof, "read_my_assignment"))["member_id"] == "member-measure"
+
+    dispatch(host, scenario)
+
+
+def test_the_audit_line_names_only_a_member_the_call_resolved(tmp_path):
+    host = with_guest(enabled_host(tmp_path))
+
+    async def scenario(client):
+        await provision_member(client, host, "member-measure")
+        assert (await revoke(client, host, "member-measure", request_id="revoke-1"))["replayed"] is False
+        assert (await revoke(client, host, "member-measure", request_id="revoke-1"))["replayed"] is True
+        # Each refusal is audited, but its member_id is only what the caller sent, so the line must leave it out.
+        for role, sent in (
+            ("guest", "unresolved-from-a-guest"),
+            ("worker", "unresolved-from-a-non-issuer"),
+            ("planner", "unresolved-unknown-member"),
+            ("planner", " unresolved-malformed-member"),
+        ):
+            assert "error" in await revoke(client, host, sent, role=role)
+
+    dispatch(host, scenario)
+    text = host.config.audit_path.read_text()
+    lines = [json.loads(line) for line in text.split("\n") if line]
+    revocations = [
+        (line["role"], line["outcome"], line.get("member_id")) for line in lines if line["tool"] == "revoke_assignment"
+    ]
+    assert revocations == [
+        ("planner", "ok", "member-measure"),
+        ("planner", "ok", "member-measure"),
+        ("guest", "forbidden", None),
+        ("worker", "forbidden", None),
+        ("planner", "invalid_request", None),
+        ("planner", "invalid_request", None),
+    ]
+    assert all(line["at"] for line in lines)
+    assert "unresolved" not in text
+    [provision] = [line for line in lines if line["tool"] == "provision_assignment"]
+    assert "member_id" not in provision
+
+
+def test_revocation_survives_turning_the_feature_off_and_on(tmp_path):
+    host = enabled_host(tmp_path)
+    bearers = {}
+
+    async def revoke_one(client):
+        bearers["revoked"] = await provision_member(client, host, "member-measure")
+        bearers["kept"] = await provision_member(client, host, "member-review")
+        assert (await revoke(client, host, "member-measure"))["active"] is False
+
+    async def both_refused_while_off(client):
+        for proof in bearers.values():
+            await assert_refused_on_both_tools(client, host, proof)
+
+    async def only_the_revoked_bearer_stays_refused(client):
+        await assert_refused_on_both_tools(client, host, bearers["revoked"])
+        assert (await worker_call(client, host, bearers["kept"], "read_my_assignment"))["member_id"] == "member-review"
+
+    dispatch(host, revoke_one)
+    # Each dispatch starts a fresh app on the current flag, as a restart does.
+    host.config = replace(host.config, assignments=Assignments(enabled=False, issuer_roles=("planner",)))
+    dispatch(host, both_refused_while_off)
+    host.config = replace(host.config, assignments=Assignments(enabled=True, issuer_roles=("planner",)))
+    dispatch(host, only_the_revoked_bearer_stays_refused)

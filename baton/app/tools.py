@@ -137,6 +137,20 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
                 request_id=request_id,
             )
 
+    def revoke_assignment(
+        self, role: str, member_id: str, request_id: str | None = None, call: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """End one worker membership: its bearer is refused from its next request on, with no restart.
+
+        Any issuer role may revoke any member, and revoking a member again returns the same result.
+        A revoked membership never comes back; provision a new member with a fresh worker token instead.
+        """
+        with self._conn() as conn:
+            result = assignments.revoke(conn, self._config, role, member_id=member_id, request_id=request_id)
+        if call is not None:
+            call["revoked_member"] = result["member_id"]  # the audit line's member, as resolved rather than as sent
+        return result
+
     def read_my_assignment(self, role: str, call: dict[str, Any] | None = None) -> dict[str, Any]:
         """Read only the assignment bound to this worker transport principal."""
         call = call or {}

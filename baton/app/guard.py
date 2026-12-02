@@ -356,6 +356,9 @@ class Guard:
         )
         ids.update(topics.audit_fields(name, kwargs, outcome, call.get("topic", {})))
         ids.update(wiki_pages.audit_fields(name, kwargs))
+        # A revocation names its member only as the call resolved it: a refused call's member_id is whatever was sent.
+        if outcome == "ok" and call.get("revoked_member") is not None:
+            ids["member_id"] = call["revoked_member"]
         # Neither the binding token nor the grant key may reach the line, whichever argument carried it, topic
         # fields included.
         # A refusal before the guard has taken the key out audits the raw arguments: look there too, as for the token.

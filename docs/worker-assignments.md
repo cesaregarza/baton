@@ -5,7 +5,8 @@ The first worker-assignment slice is guarded by the host feature flag
 MCP tools are not registered. Restart Baton after changing the TOML
 configuration, using the service manager or process supervisor that normally
 runs it. Disabling the flag does not delete goals, memberships, assignments,
-or checkpoints. Re-enabling it makes an unrevoked worker bearer usable again.
+or checkpoints. Re-enabling it makes each worker bearer usable again, except
+one whose membership was revoked.
 
 Configure the issuer explicitly. A guest can never issue an assignment:
 
@@ -82,6 +83,18 @@ credential. The worker's locally retained token remains usable. The assignment
 contract revision is currently fixed internally at `1`; it is not a caller
 selectable field. Checkpoint compare-and-swap uses only
 `expected_checkpoint_revision`.
+
+To cut off one worker without turning the feature off, any issuer role calls
+`revoke_assignment(member_id=..., request_id=...)`. That member's bearer is
+refused from its next request, with no restart, and stays refused when the
+feature is turned off and on again. Other members, including members of the
+same goal, keep working. Revoking the same member again returns the same
+result, and an unknown member id is refused without changing anything. A
+revocation can't be undone: to hand the work to a new worker, provision new
+member and assignment ids with a freshly generated token. Baton's audit log
+records each call with the calling role, its outcome and the time. A
+revocation that succeeds also records the member id; a refused call never
+records the member id it was sent.
 
 To roll back safely, set `enabled = false` and restart. The tools disappear and
 even a previously valid worker bearer is refused by any direct call. To re-enable,
