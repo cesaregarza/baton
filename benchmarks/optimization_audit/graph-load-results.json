@@ -1,0 +1,34 @@
+{
+  "standing": 2000,
+  "posts": 20,
+  "rebuild_per_post": {
+    "median_ms": 8037.177,
+    "samples_ms": [
+      8037.177,
+      9382.271,
+      8005.594,
+      7959.486,
+      8898.493
+    ]
+  },
+  "shared_autocommit": {
+    "median_ms": 560.663,
+    "samples_ms": [
+      568.576,
+      560.663,
+      579.473,
+      498.731,
+      504.872
+    ]
+  },
+  "shared_single_transaction": {
+    "median_ms": 155.345,
+    "samples_ms": [
+      171.279,
+      152.445,
+      155.345,
+      268.162,
+      152.589
+    ]
+  }
+}

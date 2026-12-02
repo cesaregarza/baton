@@ -1,0 +1,60 @@
+{
+  "snippets": {
+    "matching_copies": 11520,
+    "limit": 20,
+    "baseline": {
+      "median_ms": 1037.907,
+      "samples_ms": [
+        1036.436,
+        1062.636,
+        1039.1,
+        1035.986,
+        1037.907
+      ]
+    },
+    "candidate": {
+      "median_ms": 487.664,
+      "samples_ms": [
+        461.115,
+        470.097,
+        488.53,
+        487.664,
+        575.212
+      ]
+    }
+  },
+  "batch_message_revalidation": {
+    "message_ids": 120,
+    "baseline_sql": 120,
+    "candidate_sql": 1,
+    "baseline": {
+      "median_ms": 23.539,
+      "samples_ms": [
+        46.057,
+        23.539,
+        21.599,
+        21.409,
+        24.444
+      ]
+    },
+    "candidate": {
+      "median_ms": 3.448,
+      "samples_ms": [
+        3.257,
+        3.423,
+        3.448,
+        3.709,
+        4.236
+      ]
+    }
+  },
+  "dispatch_and_inbox": {
+    "events": 100,
+    "inbox_sql": 405,
+    "inbox_mailbox_updates": 100,
+    "inbox_wake_retire_updates": 100,
+    "inbox_cursor_upserts": 100,
+    "dispatcher_begin_immediate": 100,
+    "dispatcher_commits": 100
+  }
+}
