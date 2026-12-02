@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import graph_worker as graph_worker_section
 from .models import (
     Aliases,
+    AliasScope,
     Config,
     ConfigError,
     Conversations,
@@ -174,9 +175,11 @@ def _wiki(value: Any) -> Wiki:
     return Wiki(enabled=_boolean(table, "enabled", False, "wiki.enabled"))
 
 
-def _aliases(table: dict[str, Any], roles: dict[str, Role]) -> Aliases:
+def _aliases(table: Any, roles: dict[str, Role]) -> Aliases:
     if not isinstance(table, dict):
         raise ConfigError("aliases must be a table of limits")
+    if set(table) - (ALIAS_LIMITS.keys() | {"guest_cap_alert_role", "scoped"}):
+        raise ConfigError("aliases has unknown settings")
     alert_role = table.get("guest_cap_alert_role")
     # A role that cannot be delivered to would make the alert fail at the moment it matters, so it is
     # refused at load instead: an unset value is the way to ask for no alert.
@@ -185,11 +188,45 @@ def _aliases(table: dict[str, Any], roles: dict[str, Role]) -> Aliases:
     defaults = Aliases()
     return Aliases(
         guest_cap_alert_role=alert_role,
+        scoped=_scoped_aliases(table.get("scoped", {}), roles),
         **{
             key: _number(table, key, getattr(defaults, key), f"aliases.{key}", low, high, integer=True)
             for key, (low, high) in ALIAS_LIMITS.items()
         },
     )
+
+
+def _scoped_aliases(value: Any, roles: dict[str, Role]) -> dict[str, AliasScope]:
+    scopes = {}
+    for name, raw in _table(value, "aliases.scoped").items():
+        if not re.fullmatch(r"[a-z0-9-]{1,64}", name) or name in {*roles, "guest", "hilary", "system"}:
+            raise ConfigError("aliases.scoped keys must be normalized, non-role alias names")
+        where = f"aliases.scoped.{name}"
+        entry = _table(raw, where)
+        if set(entry) != {"claim_sha256", "read", "post"}:
+            raise ConfigError(f"{where} requires claim_sha256, read and post")
+        digest, read = entry["claim_sha256"], entry["read"]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ConfigError(f"{where}.claim_sha256 must be a lowercase SHA-256 digest")
+        if not isinstance(read, list) or not all(
+            isinstance(i, str) and re.fullmatch(r"conv_[0-9a-f]{16}", i) for i in read
+        ):
+            raise ConfigError(f"{where}.read must list exact conversation IDs")
+        posting = _table(entry["post"], f"{where}.post")
+        if len(set(read)) != len(read) or set(posting) - set(read):
+            raise ConfigError(f"{where} must list unique read IDs and may post only to readable IDs")
+        post = {}
+        for target, recipients in posting.items():
+            if (
+                not isinstance(recipients, list)
+                or not recipients
+                or not all(isinstance(role, str) and role in roles and role != "guest" for role in recipients)
+                or len(set(recipients)) != len(recipients)
+            ):
+                raise ConfigError(f"{where}.post must give exact, unique configured recipients for each target")
+            post[target] = frozenset(recipients)
+        scopes[name] = AliasScope(digest, frozenset(read), post)
+    return scopes
 
 
 def _indexer(table: Mapping[str, Any], roles: dict[str, Role]) -> Indexer:

@@ -84,3 +84,21 @@ def test_existing_specialized_table_refusals_keep_their_messages():
     with pytest.raises(config.ConfigError) as raised:
         config.parse({**BASE, "integrations": {"example": False}})
     assert "integrations.example must be a table" in str(raised.value)
+
+
+def test_scoped_alias_policy_rejects_accidentally_broader_config():
+    suggestions, pipeline = "conv_0123456789abcdef", "conv_0123456789abcdee"
+    good = {"claim_sha256": "0" * 64, "read": [suggestions], "post": {suggestions: ["planner"]}}
+    cases = (
+        ("EXAMPLE-SCOUT", good, "normalized, non-role alias names"),
+        ("planner", good, "normalized, non-role alias names"),
+        ("example-scout", {**good, "claim_sha256": SENSITIVE}, "lowercase SHA-256"),
+        ("example-scout", {**good, "read": ["*"]}, "exact conversation IDs"),
+        ("example-scout", {**good, "post": {pipeline: ["planner"]}}, "post only to readable IDs"),
+        ("example-scout", {**good, "post": {suggestions: ["planner", "planner"]}}, "unique configured recipients"),
+        ("example-scout", {**good, "write": {}}, "requires claim_sha256, read and post"),
+    )
+    for name, policy, reason in cases:
+        with pytest.raises(config.ConfigError, match=reason) as failure:
+            config.parse({**BASE, "aliases": {"scoped": {name: policy}}})
+        assert SENSITIVE not in str(failure.value)

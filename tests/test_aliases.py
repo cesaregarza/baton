@@ -840,3 +840,126 @@ def test_valid_unicode_passphrase_claim_and_resumption_work_in_real_dispatch(gue
         assert auth.check_passphrase(secret, row["verifier"]) is True
     finally:
         conn.close()
+
+
+def test_scoped_guest_alias_can_read_two_threads_but_only_post_to_one(tmp_path):
+    from baton import messages
+
+    phrase = "a synthetic test-only passphrase longer than thirty-two characters"
+    host = make_config(
+        tmp_path,
+        extra="""
+[roles.guest]
+can_view_all_conversations = true
+[roles.observer]
+[conversations]
+enabled = true
+""",
+    )
+    # Seed via the host's normal domain interface, before the alias can read either history.
+    from baton.config import load
+    from baton.conversations.conversation import Conversation
+
+    roles = host.config.roles
+    host.config = replace(
+        host.config, roles={**roles, "planner": replace(roles["planner"], can_create_conversations=True)}
+    )
+    conn = store.connect(host.config.db_path)
+    try:
+        targets = [
+            Conversation.create(conn, host.config, actor="planner", title=label, participants=["planner", "worker"])[
+                "conversation_id"
+            ]
+            for label in ("Suggestions", "Pipeline", "Unrelated")
+        ]
+        for target, text in zip(targets, ("suggestion", "processed", "private"), strict=True):
+            Conversation(conn, target).send(host.config, sender="planner", text=text)
+    finally:
+        conn.close()
+
+    suggestions, pipeline, unrelated = targets
+    raw, digest = auth.new_token()
+    host.tokens["guest"] = raw
+    path = tmp_path / "baton.toml"
+    with path.open("a") as config:
+        config.write(
+            f'''
+[[auth.tokens]]
+name = "guest-test"
+role = "guest"
+sha256 = "{digest}"
+[aliases.scoped.example-scout]
+claim_sha256 = "{auth.token_digest(phrase)}"
+read = ["{suggestions}", "{pipeline}"]
+post = {{ "{suggestions}" = ["planner", "worker"] }}
+'''
+        )
+    host.config = load(path)
+    roles = host.config.roles
+    host.config = replace(
+        host.config, roles={**roles, "planner": replace(roles["planner"], can_manage_participants=True)}
+    )
+
+    async def scenario(client):
+        async def call(tool, **arguments):
+            return payload(await rpc(client, host, "tools/call", {"name": tool, "arguments": arguments}))
+
+        wrong = await call("claim_alias", name="EXAMPLE-SCOUT", passphrase="wrong phrase")
+        assert wrong["error"] == "forbidden"
+        assert await call("alias_exists", name="example-scout") == {"exists": False}
+        first = await call("claim_alias", name="example-scout", passphrase=phrase)
+        proof = first["binding_token"]
+        identity = await call("whoami", token=proof)
+        assert identity["role"] == identity["effective_role"] == "guest"
+        assert identity["alias"] == "example-scout"
+        for target, text in ((suggestions, "suggestion"), (pipeline, "processed")):
+            history = await call("read_history", token=proof, conversation_id=target, limit=1)
+            assert [row["text"] for row in history["messages"]] == [text]
+        for name, arguments in (
+            ("read_history", {"conversation_id": unrelated}),
+            ("list_conversations", {}),
+            ("send_message", {"conversation_id": pipeline, "text": "forbidden"}),
+            ("send_message", {"conversation_id": unrelated, "text": "forbidden"}),
+            ("send_message", {"to": "worker", "text": "forbidden"}),
+            ("send_message", {"conversation_id": suggestions, "text": "forbidden", "attention": ["worker"]}),
+        ):
+            assert (await call(name, token=proof, **arguments))["error"] == "forbidden", name
+        written = await call(
+            "send_message",
+            token=proof,
+            conversation_id=suggestions,
+            text="digest",
+            request_id=messages.new_request_id(),
+        )
+        next_proof = (await call("claim_alias", name="example-scout", passphrase=phrase))["binding_token"]
+        replay = await call(
+            "send_message",
+            token=next_proof,
+            conversation_id=suggestions,
+            text="digest",
+            request_id=written["request_id"],
+        )
+        assert replay["message_id"] == written["message_id"] and replay["created"] is False
+        for target, expected in ((suggestions, ["suggestion", "digest"]), (pipeline, ["processed"])):
+            history = await call("read_history", token=next_proof, conversation_id=target)
+            assert [row["text"] for row in history["messages"]] == expected
+            assert history["next_seq"] == len(expected)
+        page = await call("read_history", token=next_proof, conversation_id=suggestions, after_seq=1)
+        assert page["messages"][0]["alias"] == "example-scout"
+        assert set(written["seqs"]) == {"planner", "worker"}
+        conn = store.connect(host.config.db_path)
+        try:
+            Conversation(conn, suggestions).add(host.config, "observer", actor="planner")
+        finally:
+            conn.close()
+        for request_id in (written["request_id"], messages.new_request_id()):
+            result = await call(
+                "send_message", token=next_proof, conversation_id=suggestions, text="digest", request_id=request_id
+            )
+            assert result["error"] == "forbidden"
+        history = await call("read_history", token=next_proof, conversation_id=suggestions)
+        assert sum(row["text"] == "digest" for row in history["messages"]) == 1
+        other = await call("claim_alias", name="otherwise-unrestricted", passphrase="different synthetic phrase")
+        assert (await call("read_history", token=other["binding_token"], conversation_id=unrelated))["messages"]
+
+    dispatch(host, scenario)

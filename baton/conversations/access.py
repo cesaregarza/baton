@@ -121,3 +121,12 @@ def require_enabled(config: Config) -> Conversations:
     if not config.conversations.enabled:
         raise ConversationsDisabled("this host has group conversations turned off ([conversations] enabled)")
     return config.conversations
+
+
+def require_scoped_audience(
+    config: Config, identity: dict[str, str] | None, conversation_id: str, participants: list[str]
+) -> None:
+    """Authorize an exact current audience, inside the same transaction as a post or retry."""
+    scope = config.aliases.scoped.get(identity["alias"]) if identity is not None else None
+    if scope is not None and scope.post.get(conversation_id) != frozenset(participants):
+        raise Forbidden("the scoped alias's posting destination or audience does not match")

@@ -118,6 +118,9 @@ class Guard:
     ) -> str | None:
         if proof is not None:
             self._resolve(call, proof)
+            refusal = self._scoped_alias_refusal(name, call, kwargs)
+            if refusal is not None:
+                return refusal
         refusal = self._capability(name, call, kwargs)
         if refusal is not None:
             return refusal
@@ -159,6 +162,23 @@ class Guard:
         if call["identity"]["effective_role"] not in self._config.roles:
             raise Forbidden("this alias is mapped to a role the host no longer has")
         call["role"] = call["identity"]["effective_role"]
+
+    def _scoped_alias_refusal(self, name: str, call: dict[str, Any], kwargs: dict[str, Any]) -> str | None:
+        scope = self._config.aliases.scoped.get(call["identity"]["alias"])
+        if scope is None:
+            return None
+        if call["role"] != "guest":
+            return "a scoped alias cannot act as a mapped role"
+        target = kwargs.get("conversation_id")
+        if name == "whoami" or (name == "read_history" and target in scope.read):
+            return None
+        if (
+            name == "send_message"
+            and target in scope.post
+            and not any(kwargs.get(key) for key in ("relayed", "reply_to", "attention"))
+        ):
+            return None  # Normal guest checks still forbid DMs, jobs, and decision requests.
+        return "tool or destination is outside the scoped alias's permissions"
 
     def _capability(self, name: str, call: dict[str, Any], kwargs: dict[str, Any]) -> str | None:
         """Why the role this call runs as may not make it, or None."""
