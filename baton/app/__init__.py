@@ -52,6 +52,7 @@ from .guard import Guard as Guard
 from .guard import _call_context as _call_context
 from .guard import _tool_signature as _tool_signature
 from .guard import get_access_token as get_access_token
+from .guard import worker_protocol_guard as worker_protocol_guard
 from .tools import MAX_WAIT_SECONDS as MAX_WAIT_SECONDS
 from .tools import Tools as Tools
 from .tools import _conversation_cursor as _conversation_cursor
@@ -87,7 +88,7 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
         version=__version__,
         instructions=INSTRUCTIONS,
         auth=settings,
-        middleware=middleware,
+        middleware=[worker_protocol_guard, *middleware],
         auth_server_provider=provider,
         token_verifier=auth.StaticTokenVerifier(config) if provider is None else None,
     )

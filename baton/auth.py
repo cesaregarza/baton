@@ -67,6 +67,7 @@ log = logging.getLogger("baton.auth")
 
 SCOPE_READ = "baton.read"
 SCOPE_WRITE = "baton.write"
+SCOPE_WORKER = "baton.worker"
 ALL_SCOPES = [SCOPE_READ, SCOPE_WRITE]
 
 # The public, unauthenticated endpoints keep state, so all of it is bounded.
@@ -96,6 +97,7 @@ def new_token() -> tuple[str, str]:
 
 
 WORKER_TOKEN_PREFIX = "baton.worker.v1."
+WORKER_ROLE_PREFIX = "worker:"
 
 
 def new_worker_token() -> tuple[str, str]:
@@ -141,30 +143,29 @@ def worker_token(config: Config, token: str) -> AccessToken | None:
     if not config.assignments.enabled or not token.startswith(WORKER_TOKEN_PREFIX):
         return None
     # Import lazily: auth is part of the database/config bootstrap path.
-    from baton import assignments
-    from baton.database.store import connect
+    from baton.database.store import connection
 
-    conn = connect(config.db_path)
-    try:
-        assignments.ensure_schema(conn)
+    with connection(config.db_path, read_only=True) as conn:
         digest = token_digest(token)
-        if any(entry.sha256 == digest for entry in config.tokens):
+        if any(hmac.compare_digest(entry.sha256, digest) for entry in config.tokens):
             return None
         row = conn.execute(
             "SELECT member_id FROM worker_memberships WHERE proof_digest = ? AND active = 1",
             (digest,),
         ).fetchone()
-    finally:
-        conn.close()
     if row is None:
         return None
     return AccessToken(
         token=token,
         client_id=f"worker:{row['member_id']}",
-        scopes=ALL_SCOPES,
+        scopes=[SCOPE_WORKER],
         resource=config.resource_url,
-        subject="worker",
-        claims={"role": "worker", "worker_member_id": row["member_id"]},
+        subject=f"{WORKER_ROLE_PREFIX}{row['member_id']}",
+        claims={
+            "role": f"{WORKER_ROLE_PREFIX}{row['member_id']}",
+            "worker_member_id": row["member_id"],
+            "worker_token_digest": digest,
+        },
     )
 
 

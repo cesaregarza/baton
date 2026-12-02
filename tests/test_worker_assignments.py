@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from dataclasses import replace
 
@@ -13,6 +14,7 @@ from baton import auth
 from baton.app import create_app
 from baton.config import Assignments, StaticToken
 from baton.database.store import connect
+from baton.integrations import openai_mcp_events
 
 
 def enabled_host(tmp_path):
@@ -29,7 +31,7 @@ def provision_arguments(**overrides):
         "member_id": "member-measure",
         "assignment_id": "assignment-measure",
         "objective": "Measure the synthetic handoff.",
-        "allowed_actions": ["read_assignment", "checkpoint"],
+        "allowed_actions": ["checkpoint"],
         "intended_deliverable": "A short measurement report.",
         "acceptance_check": "The report names the fixture and observed count.",
         "reviewer": "planner",
@@ -46,13 +48,19 @@ async def call(client, host, name, arguments=None, role="planner"):
 
 
 async def worker_call(client, host, proof, name, arguments=None):
+    response = await worker_rpc(client, host, proof, "tools/call", {"name": name, "arguments": arguments or {}})
+    if "error" in response:
+        return {"error": "forbidden", "detail": response["error"]["message"]}
+    return payload(response)
+
+
+async def worker_rpc(client, host, proof, method, params=None):
     body = {
         "jsonrpc": "2.0",
         "id": 1,
-        "method": "tools/call",
+        "method": method,
         "params": {
-            "name": name,
-            "arguments": arguments or {},
+            **(params or {}),
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientInfo": {"name": "worker-test", "version": "1"},
@@ -67,12 +75,12 @@ async def worker_call(client, host, proof, name, arguments=None):
             "Accept": "application/json, text/event-stream",
             "Content-Type": "application/json",
             "Mcp-Protocol-Version": "2026-07-28",
-            "Mcp-Method": "tools/call",
-            "Mcp-Name": name,
+            "Mcp-Method": method,
+            **({"Mcp-Name": params["name"]} if method == "tools/call" else {}),
         },
         content=json.dumps(body).encode("ascii"),
     )
-    return payload(response.json())
+    return response.json()
 
 
 def test_assignment_tools_are_absent_by_default(host):
@@ -117,6 +125,10 @@ def test_issue_read_checkpoint_and_reconnect_with_the_same_proof(tmp_path):
         proof, digest = auth.new_worker_token()
         issued = await call(client, host, "provision_assignment", provision_arguments(membership_token_digest=digest))
         assert "membership_proof" not in issued
+        principal = auth.worker_token(host.config, proof)
+        assert principal is not None
+        assert principal.subject == "worker:member-measure"
+        assert auth.role_of(principal) not in host.config.roles
         conn = connect(host.config.db_path)
         try:
             stored = conn.execute(
@@ -126,7 +138,15 @@ def test_issue_read_checkpoint_and_reconnect_with_the_same_proof(tmp_path):
         finally:
             conn.close()
         refused = await worker_call(client, host, proof, "whoami")
-        assert refused == {"error": "forbidden", "detail": "worker credentials may call only assignment tools"}
+        assert refused == {
+            "error": "forbidden",
+            "detail": "worker credentials may only call read_my_assignment or checkpoint_assignment",
+        }
+        listed = await worker_rpc(client, host, proof, "tools/list", {})
+        assert {tool["name"] for tool in listed["result"]["tools"]} == {
+            "read_my_assignment",
+            "checkpoint_assignment",
+        }
         first = await worker_call(client, host, proof, "read_my_assignment")
         assert first["assignment_id"] == "assignment-measure"
         assert first["checkpoint"] is None and first["checkpoint_revision"] == 0
@@ -175,6 +195,19 @@ def test_membership_proofs_are_goal_member_scoped_and_retries_are_idempotent(tmp
         assert await worker_call(client, host, first_proof, "read_my_assignment") != await worker_call(
             client, host, second_proof, "read_my_assignment"
         )
+        duplicate = await call(
+            client,
+            host,
+            "provision_assignment",
+            provision_arguments(
+                goal_id="goal-duplicate",
+                member_id="member-duplicate",
+                assignment_id="assignment-duplicate",
+                request_id="provision-duplicate",
+                membership_token_digest=first_digest,
+            ),
+        )
+        assert duplicate == {"error": "invalid_request", "detail": "membership token digest is already assigned"}
         first_saved = await worker_call(
             client,
             host,
@@ -280,7 +313,7 @@ def test_read_only_assignment_rejects_checkpoint(tmp_path):
             client,
             host,
             "provision_assignment",
-            provision_arguments(allowed_actions=["read_assignment"], membership_token_digest=digest),
+            provision_arguments(allowed_actions=[], membership_token_digest=digest),
         )
         refused = await worker_call(
             client,
@@ -303,7 +336,7 @@ def test_unsupported_assignment_capability_is_rejected(tmp_path):
             client,
             host,
             "provision_assignment",
-            provision_arguments(allowed_actions=["read_assignment", "send_message"], membership_token_digest=digest),
+            provision_arguments(allowed_actions=["send_message"], membership_token_digest=digest),
         )
         assert refused == {
             "error": "invalid_request",
@@ -337,6 +370,86 @@ def test_configured_core_role_named_worker_can_issue_but_member_bearer_cannot(tm
                 membership_token_digest=auth.new_worker_token()[1],
             ),
         )
-        assert refused == {"error": "forbidden", "detail": "worker credentials may call only assignment tools"}
+        assert refused == {
+            "error": "forbidden",
+            "detail": "worker credentials may only call read_my_assignment or checkpoint_assignment",
+        }
 
     dispatch(host, scenario)
+
+
+def test_worker_protocol_denies_mcp_events_without_changing_event_state(tmp_path):
+    host = enabled_host(tmp_path)
+    events = openai_mcp_events.McpEvents(
+        host.config,
+        openai_mcp_events.Settings(callback_prefixes=("https://callback.test/hooks/",)),
+    )
+
+    async def scenario(client):
+        proof, digest = auth.new_worker_token()
+        await call(client, host, "provision_assignment", provision_arguments(membership_token_digest=digest))
+        core_events = await rpc(client, host, "events/list", {}, role="planner")
+        assert core_events["result"]["events"]
+        secret = "whsec_" + base64.b64encode(b"synthetic-worker-event-secret-32bytes!!").decode()
+        with events._state() as state:
+            state["subscriptions"]["core-fixture"] = {
+                "id": "core-fixture",
+                "role": "planner",
+                "owner": "planner",
+                "grant": None,
+                "authority": {"kind": "token", "name": "planner"},
+                "url": "https://callback.test/hooks/core",
+                "secret": secret,
+                "previous_secrets": [],
+                "rotated_at": None,
+                "expires_at": 4102444800,
+                "active": True,
+            }
+        state_path = host.config.data_dir / openai_mcp_events.STATE_FILE
+        before_state = state_path.read_bytes()
+        conn = connect(host.config.db_path)
+        try:
+            before_events = {
+                table: conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                for table in ("events_rotations", "events_outcomes", "events_receipts")
+            }
+        finally:
+            conn.close()
+        discovered = await worker_rpc(client, host, proof, "server/discover", {})
+        assert "events" not in discovered["result"]["capabilities"]
+        methods = {
+            "events/list": {},
+            "events/subscribe": {
+                "name": openai_mcp_events.EVENT_NAME,
+                "arguments": {},
+                "delivery": {
+                    "mode": "webhook",
+                    "url": "https://callback.test/hooks/a",
+                    "secret": secret,
+                },
+                "cursor": None,
+            },
+            "events/unsubscribe": {
+                "name": openai_mcp_events.EVENT_NAME,
+                "arguments": {},
+                "delivery": {"url": "https://callback.test/hooks/a"},
+            },
+        }
+        for method, params in methods.items():
+            refused = await worker_rpc(client, host, proof, method, params)
+            assert refused["error"] == {
+                "code": -32600,
+                "message": "worker credentials may only use assignment MCP methods",
+            }
+        conn = connect(host.config.db_path)
+        try:
+            after_events = {
+                table: conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                for table in ("events_rotations", "events_outcomes", "events_receipts")
+            }
+        finally:
+            conn.close()
+        assert after_events == before_events
+        assert state_path.read_bytes() == before_state
+
+    dispatch(host, scenario, {"openai_mcp_events": events})

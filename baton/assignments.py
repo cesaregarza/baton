@@ -1,17 +1,18 @@
 """Goal-scoped worker memberships, assignments and resumable checkpoints.
 
-This module deliberately has no listing operation.  A membership proof is a
-private bearer credential and every read or write resolves it to exactly one
-member inside the transaction that performs the operation.  Only the digest of
-the proof is retained.
+This module deliberately has no listing operation. A membership bearer is
+resolved by its private digest to exactly one member inside the transaction
+that performs the operation. Only the digest is retained or passed below the
+authentication boundary.
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 from typing import Any
 
-from baton import auth, events
+from baton import events
 from baton.config import Config
 from baton.database import Connection, Row
 from baton.database.schema import WORKER_TABLES
@@ -20,7 +21,7 @@ from baton.errors import Forbidden, IdempotencyConflict, InvalidRequest, StaleRe
 MAX_ID = 128
 MAX_TEXT = 16_384
 MAX_ACTIONS = 32
-SUPPORTED_ACTIONS = frozenset({"read_assignment", "checkpoint"})
+SUPPORTED_ACTIONS = frozenset({"checkpoint"})
 
 
 def ensure_schema(conn: Connection) -> None:
@@ -29,19 +30,6 @@ def ensure_schema(conn: Connection) -> None:
         with conn.transaction():
             for statement in WORKER_TABLES:
                 conn.execute(statement)
-        return
-    columns = {row["name"] for row in conn.execute("PRAGMA table_info(worker_operations)")}
-    if "principal" in columns:
-        return
-    with conn.transaction():
-        conn.execute("ALTER TABLE worker_operations RENAME TO worker_operations_v1")
-        conn.execute(WORKER_TABLES[-1])
-        conn.execute(
-            "INSERT INTO worker_operations (principal, request_id, kind, request_digest, result, created_at) "
-            "SELECT COALESCE(json_extract(result, '$.issuer'), json_extract(result, '$.member_id')), "
-            "request_id, kind, request_digest, result, created_at FROM worker_operations_v1"
-        )
-        conn.execute("DROP TABLE worker_operations_v1")
 
 
 def require_enabled(config: Config) -> None:
@@ -62,18 +50,18 @@ def _identifier(value: object, field: str) -> str:
 def _actions(value: object) -> list[str]:
     if (
         not isinstance(value, list)
-        or not 1 <= len(value) <= MAX_ACTIONS
+        or not 0 <= len(value) <= MAX_ACTIONS
         or not all(isinstance(item, str) and item and item == item.strip() and len(item) <= 128 for item in value)
         or len(set(value)) != len(value)
     ):
-        raise InvalidRequest("allowed_actions must contain 1-32 distinct action names")
+        raise InvalidRequest("allowed_actions must contain 0-32 distinct action names")
     if set(value) - SUPPORTED_ACTIONS:
         raise InvalidRequest("allowed_actions contains an unsupported worker capability")
     return list(value)
 
 
-def _proof(value: object) -> str:
-    if not isinstance(value, str) or not value or len(value) > 256 or not value.isascii():
+def _proof_digest(value: object) -> str:
+    if not isinstance(value, str) or len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
         raise Forbidden("membership proof is missing, invalid or expired")
     return value
 
@@ -107,12 +95,14 @@ def _assignment(conn: Connection, member_id: str) -> Row:
     return row
 
 
-def resolve_member(conn: Connection, config: Config, proof: object, *, expected_member_id: str | None = None) -> Row:
-    """Resolve a proof without exposing whether any other membership exists."""
+def resolve_member(
+    conn: Connection, config: Config, proof_digest: object, *, expected_member_id: str | None = None
+) -> Row:
+    """Resolve a membership digest without exposing whether any other membership exists."""
     require_enabled(config)
-    raw = _proof(proof)
+    digest = _proof_digest(proof_digest)
     query = "SELECT * FROM worker_memberships WHERE proof_digest = ? AND active = 1"
-    params: tuple[Any, ...] = (auth.token_digest(raw),)
+    params: tuple[Any, ...] = (digest,)
     if expected_member_id is not None:
         query += " AND member_id = ?"
         params += (expected_member_id,)
@@ -162,7 +152,6 @@ def provision(
     reviewer: str,
     contact: str,
     membership_token_digest: str,
-    revision: int = 1,
     request_id: str | None = None,
 ) -> dict[str, Any]:
     """Atomically create one goal membership and its first assignment."""
@@ -179,8 +168,6 @@ def provision(
     intended_deliverable = _text(intended_deliverable, "intended_deliverable")
     acceptance_check = _text(acceptance_check, "acceptance_check")
     reviewer, contact = _identifier(reviewer, "reviewer"), _identifier(contact, "contact")
-    if type(revision) is not int or revision < 1:
-        raise InvalidRequest("revision must be a positive integer")
     action_values = _actions(allowed_actions)
     if (
         not isinstance(membership_token_digest, str)
@@ -188,7 +175,7 @@ def provision(
         or any(char not in "0123456789abcdef" for char in membership_token_digest)
     ):
         raise InvalidRequest("membership_token_digest must be a lowercase SHA-256 hex digest")
-    if any(entry.sha256 == membership_token_digest for entry in config.tokens):
+    if any(hmac.compare_digest(entry.sha256, membership_token_digest) for entry in config.tokens):
         raise InvalidRequest("membership token digest conflicts with a configured bearer credential")
     digest_body = {
         "issuer": issuer,
@@ -201,7 +188,7 @@ def provision(
         "acceptance_check": acceptance_check,
         "reviewer": reviewer,
         "contact": contact,
-        "revision": revision,
+        "contract_revision": 1,
     }
     digest_body["membership_token_digest"] = membership_token_digest
     digest = events.request_digest("provision_assignment", digest_body)
@@ -214,8 +201,7 @@ def provision(
             "SELECT * FROM worker_assignments WHERE assignment_id = ? OR member_id = ?", (assignment_id, member_id)
         ).fetchone()
         if existing is not None:
-            # A stable request may safely replay even when the operation record was lost, but a different payload
-            # must never overwrite an existing member or assignment.
+            # A reused member or assignment id must never overwrite existing state.
             if (
                 existing["assignment_id"] != assignment_id
                 or existing["member_id"] != member_id
@@ -223,6 +209,13 @@ def provision(
             ):
                 raise IdempotencyConflict("member or assignment id is already used by another goal")
             raise IdempotencyConflict("assignment already exists; retry the original request_id")
+        if (
+            conn.execute(
+                "SELECT member_id FROM worker_memberships WHERE proof_digest = ?", (membership_token_digest,)
+            ).fetchone()
+            is not None
+        ):
+            raise InvalidRequest("membership token digest is already assigned")
         if conn.execute("SELECT 1 FROM worker_goals WHERE goal_id = ?", (goal_id,)).fetchone() is None:
             conn.execute(
                 "INSERT INTO worker_goals (goal_id, issuer, created_at) VALUES (?, ?, ?)",
@@ -250,7 +243,7 @@ def provision(
                 acceptance_check,
                 reviewer,
                 contact,
-                revision,
+                1,
                 events.now(),
                 events.now(),
             ),
@@ -272,15 +265,12 @@ def checkpoint(
     proof: object,
     *,
     checkpoint_value: str,
-    expected_checkpoint_revision: int | None,
-    expected_revision: int | None = None,
+    expected_checkpoint_revision: int,
     request_id: str | None = None,
     expected_member_id: str,
 ) -> dict[str, Any]:
     member = resolve_member(conn, config, proof, expected_member_id=expected_member_id)
     checkpoint_value = _text(checkpoint_value, "checkpoint")
-    if expected_checkpoint_revision is None:
-        expected_checkpoint_revision = expected_revision
     if type(expected_checkpoint_revision) is not int or expected_checkpoint_revision < 0:
         raise InvalidRequest("expected_checkpoint_revision must be a non-negative integer")
     digest = events.request_digest(

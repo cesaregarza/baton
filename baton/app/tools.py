@@ -112,7 +112,6 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
         reviewer: str,
         contact: str,
         membership_token_digest: str,
-        revision: int = 1,
         request_id: str | None = None,
     ) -> dict[str, Any]:
         """Issue one named worker membership and assignment atomically.
@@ -135,7 +134,6 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
                 reviewer=reviewer,
                 contact=contact,
                 membership_token_digest=membership_token_digest,
-                revision=revision,
                 request_id=request_id,
             )
 
@@ -146,14 +144,13 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
         if not isinstance(member_id, str):
             raise Forbidden("worker principal is required")
         with self._conn() as conn:
-            return assignments.read(conn, self._config, call.get("worker_proof"), expected_member_id=member_id)
+            return assignments.read(conn, self._config, call.get("worker_token_digest"), expected_member_id=member_id)
 
     def checkpoint_assignment(
         self,
         role: str,
         checkpoint: str,
-        expected_checkpoint_revision: int | None = None,
-        expected_revision: int | None = None,
+        expected_checkpoint_revision: int,
         request_id: str | None = None,
         call: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -166,10 +163,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
             return assignments.checkpoint(
                 conn,
                 self._config,
-                call.get("worker_proof"),
+                call.get("worker_token_digest"),
                 checkpoint_value=checkpoint,
                 expected_checkpoint_revision=expected_checkpoint_revision,
-                expected_revision=expected_revision,
                 request_id=request_id,
                 expected_member_id=member_id,
             )

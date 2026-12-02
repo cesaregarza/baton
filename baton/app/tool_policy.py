@@ -7,7 +7,7 @@ transport boundary; compatibility views below are derived, never edited separate
 from dataclasses import dataclass
 from typing import Literal
 
-from baton.auth import SCOPE_READ, SCOPE_WRITE
+from baton.auth import SCOPE_READ, SCOPE_WORKER, SCOPE_WRITE
 
 
 @dataclass(frozen=True)
@@ -86,8 +86,8 @@ POLICIES = (
         "restore_wiki", SCOPE_WRITE, False, "wiki", guest="binding", identity="bound", post_quota=True, literal=True
     ),
     ToolPolicy("provision_assignment", SCOPE_WRITE, False, "assignment", guest="no"),
-    ToolPolicy("read_my_assignment", group="assignment", guest="no"),
-    ToolPolicy("checkpoint_assignment", SCOPE_WRITE, False, "assignment", guest="no"),
+    ToolPolicy("read_my_assignment", SCOPE_WORKER, True, "assignment", guest="no"),
+    ToolPolicy("checkpoint_assignment", SCOPE_WORKER, False, "assignment", guest="no"),
 )
 BY_NAME = {policy.name: policy for policy in POLICIES}
 

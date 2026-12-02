@@ -520,8 +520,11 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS seat_requests_by_session ON seat_requests (session)",
 )
 
-# These tables are optional feature state. They are initialized only when the assignment feature is enabled or an
-# authorized provisioning operation needs them, so a disabled host does not probe or mutate old databases.
+# These tables are optional feature state deliberately kept outside schema version 25. They are initialized only
+# when the assignment feature is enabled or an authorized provisioning operation needs them, so a disabled host
+# does not probe or mutate old databases during rollback. The assignment pilot may add these tables to a v25
+# database, but future column or constraint changes must use a normal versioned additive migration; never infer a
+# migration from a missing optional table during bearer authentication.
 WORKER_TABLES = (
     """CREATE TABLE IF NOT EXISTS worker_goals (
         goal_id TEXT PRIMARY KEY,
