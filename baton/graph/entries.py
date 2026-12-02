@@ -18,11 +18,11 @@ over the same snapshot (`Entries.searching`); it is never shared beyond that.
 """
 
 import re
-from collections.abc import Callable, Collection, Generator
+from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import Any, Protocol
 
 from baton.database import Connection, memory, store
 from baton.errors import GraphUnavailable
@@ -38,8 +38,12 @@ POST_ID = re.compile(r"post:([1-9][0-9]*)")
 MATCH = (
     f"SELECT id, snippet(unit, 1, '', '', ' … ', {EXCERPT_TOKENS}) FROM unit WHERE unit MATCH ? ORDER BY rank LIMIT ?"
 )
-# `Entries.search` bound to an index that is already built: (queries, limit, exclude=()) -> lines.
-Search = Callable[..., list[str]]
+
+
+class Search(Protocol):
+    """`Entries.search` bound to an index that is already built."""
+
+    def __call__(self, queries: list[str], limit: int, exclude: Collection[str] = ()) -> list[str]: ...
 
 
 @dataclass(frozen=True)

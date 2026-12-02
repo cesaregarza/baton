@@ -86,8 +86,8 @@ _BACKFILL = {
         "UPDATE generations SET last_write_at = created_at WHERE last_write_at IS NULL",
     ),
     22: ("CREATE INDEX IF NOT EXISTS messages_by_id ON messages (id)",),
-    # The hourly conversation rate count and the dispatcher's pending-wake poll seek on these instead of scanning
-    # a conversation's every copy, or every finished wake. `_SCHEMA` declares the same two for a fresh database.
+    # _SCHEMA creates both indexes on fresh databases and on upgrades before the versioned steps run.
+    # These idempotent statements mark the indexes as part of schema 25.
     25: (_MESSAGES_RATE_WINDOW, _PENDING_WAKE_DEADLINE),
 }
 # Tables a version adds whole. `_SCHEMA` creates them (IF NOT EXISTS) during initialization, so an upgrade needs no
