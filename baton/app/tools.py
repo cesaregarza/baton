@@ -111,11 +111,15 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
         acceptance_check: str,
         reviewer: str,
         contact: str,
+        membership_token_digest: str,
         revision: int = 1,
         request_id: str | None = None,
-        membership_token_digest: str | None = None,
     ) -> dict[str, Any]:
-        """Issue one named worker membership and assignment atomically; the proof is returned only on first issue."""
+        """Issue one named worker membership and assignment atomically.
+
+        The worker-generated bearer is never returned by this method; the issuer
+        receives only the assignment record and the worker keeps its own secret.
+        """
         with self._conn() as conn:
             return assignments.provision(
                 conn,
@@ -130,9 +134,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
                 acceptance_check=acceptance_check,
                 reviewer=reviewer,
                 contact=contact,
+                membership_token_digest=membership_token_digest,
                 revision=revision,
                 request_id=request_id,
-                membership_token_digest=membership_token_digest,
             )
 
     def read_my_assignment(self, role: str, call: dict[str, Any] | None = None) -> dict[str, Any]:

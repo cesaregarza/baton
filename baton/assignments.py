@@ -9,7 +9,6 @@ the proof is retained.
 from __future__ import annotations
 
 import json
-import secrets
 from typing import Any
 
 from baton import auth, events
@@ -162,9 +161,9 @@ def provision(
     acceptance_check: str,
     reviewer: str,
     contact: str,
+    membership_token_digest: str,
     revision: int = 1,
     request_id: str | None = None,
-    membership_token_digest: str | None = None,
 ) -> dict[str, Any]:
     """Atomically create one goal membership and its first assignment."""
     require_enabled(config)
@@ -183,14 +182,14 @@ def provision(
     if type(revision) is not int or revision < 1:
         raise InvalidRequest("revision must be a positive integer")
     action_values = _actions(allowed_actions)
-    if membership_token_digest is not None and (
+    if (
         not isinstance(membership_token_digest, str)
         or len(membership_token_digest) != 64
         or any(char not in "0123456789abcdef" for char in membership_token_digest)
     ):
         raise InvalidRequest("membership_token_digest must be a lowercase SHA-256 hex digest")
-    proof = secrets.token_urlsafe(32) if membership_token_digest is None else None
-    proof_digest = auth.token_digest(proof) if proof is not None else membership_token_digest
+    if any(entry.sha256 == membership_token_digest for entry in config.tokens):
+        raise InvalidRequest("membership token digest conflicts with a configured bearer credential")
     digest_body = {
         "issuer": issuer,
         "goal_id": goal_id,
@@ -204,14 +203,13 @@ def provision(
         "contact": contact,
         "revision": revision,
     }
-    if membership_token_digest is not None:
-        digest_body["membership_token_digest"] = proof_digest
+    digest_body["membership_token_digest"] = membership_token_digest
     digest = events.request_digest("provision_assignment", digest_body)
     with conn.transaction():
         prior = _request(conn, issuer, request_id, digest, "provision")
         if prior is not None:
             result = json.loads(prior["result"])
-            return {**result, "replayed": True, "membership_proof": None}
+            return {**result, "replayed": True}
         existing = conn.execute(
             "SELECT * FROM worker_assignments WHERE assignment_id = ? OR member_id = ?", (assignment_id, member_id)
         ).fetchone()
@@ -235,7 +233,7 @@ def provision(
         conn.execute(
             "INSERT INTO worker_memberships (member_id, goal_id, issuer, proof_digest, active, created_at) "
             "VALUES (?, ?, ?, ?, 1, ?)",
-            (member_id, goal_id, issuer, proof_digest, events.now()),
+            (member_id, goal_id, issuer, membership_token_digest, events.now()),
         )
         conn.execute(
             "INSERT INTO worker_assignments (assignment_id, goal_id, member_id, issuer, objective, allowed_actions, "
@@ -259,7 +257,7 @@ def provision(
         )
         result = _outcome(_assignment(conn, member_id))
         _save_request(conn, issuer, request_id, digest, "provision", result)
-    return {**result, "membership_proof": proof, "replayed": False}
+    return {**result, "replayed": False}
 
 
 def read(conn: Connection, config: Config, proof: object, *, expected_member_id: str) -> dict[str, Any]:

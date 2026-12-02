@@ -11,7 +11,7 @@ from test_aliases import dispatch, payload, rpc
 
 from baton import auth
 from baton.app import create_app
-from baton.config import Assignments
+from baton.config import Assignments, StaticToken
 from baton.database.store import connect
 
 
@@ -89,13 +89,34 @@ def test_assignment_tools_are_absent_by_default(host):
     dispatch(host, scenario)
 
 
+def test_worker_namespace_is_not_a_static_or_seat_credential(host):
+    worker, digest = auth.new_worker_token()
+    legacy, _ = auth.new_token()
+    assert worker.startswith("baton.worker.v1.") and not worker.startswith("baton_")
+    assert legacy.startswith("baton_") and not legacy.startswith("baton.worker.v1.")
+    assert auth.static_token(host.config, worker) is None
+    colliding = replace(
+        host.config,
+        tokens=(*host.config.tokens, StaticToken("worker-collision", "planner", digest)),
+    )
+    assert auth.static_token(colliding, worker) is None
+
+
 def test_issue_read_checkpoint_and_reconnect_with_the_same_proof(tmp_path):
     host = enabled_host(tmp_path)
 
     async def scenario(client):
-        issued = await call(client, host, "provision_assignment", provision_arguments())
-        proof = issued["membership_proof"]
-        assert len(proof) >= 32
+        legacy_digest = auth.token_digest(host.tokens["planner"])
+        collision = await call(
+            client,
+            host,
+            "provision_assignment",
+            provision_arguments(membership_token_digest=legacy_digest),
+        )
+        assert collision["error"] == "invalid_request"
+        proof, digest = auth.new_worker_token()
+        issued = await call(client, host, "provision_assignment", provision_arguments(membership_token_digest=digest))
+        assert "membership_proof" not in issued
         conn = connect(host.config.db_path)
         try:
             stored = conn.execute(
@@ -132,8 +153,10 @@ def test_membership_proofs_are_goal_member_scoped_and_retries_are_idempotent(tmp
     host = enabled_host(tmp_path)
 
     async def scenario(client):
-        first = await call(client, host, "provision_assignment", provision_arguments())
-        second = await call(
+        first_proof, first_digest = auth.new_worker_token()
+        await call(client, host, "provision_assignment", provision_arguments(membership_token_digest=first_digest))
+        second_proof, second_digest = auth.new_worker_token()
+        await call(
             client,
             host,
             "provision_assignment",
@@ -142,25 +165,27 @@ def test_membership_proofs_are_goal_member_scoped_and_retries_are_idempotent(tmp
                 member_id="member-other",
                 assignment_id="assignment-other",
                 request_id="provision-2",
+                membership_token_digest=second_digest,
             ),
         )
-        assert first["membership_proof"] != second["membership_proof"]
-        replay = await call(client, host, "provision_assignment", provision_arguments())
-        assert replay["replayed"] is True and replay["membership_proof"] is None
-        assert await worker_call(client, host, first["membership_proof"], "read_my_assignment") != await worker_call(
-            client, host, second["membership_proof"], "read_my_assignment"
+        replay = await call(
+            client, host, "provision_assignment", provision_arguments(membership_token_digest=first_digest)
+        )
+        assert replay["replayed"] is True
+        assert await worker_call(client, host, first_proof, "read_my_assignment") != await worker_call(
+            client, host, second_proof, "read_my_assignment"
         )
         first_saved = await worker_call(
             client,
             host,
-            first["membership_proof"],
+            first_proof,
             "checkpoint_assignment",
             {"checkpoint": "first", "expected_checkpoint_revision": 0, "request_id": "checkpoint-1"},
         )
         second_saved = await worker_call(
             client,
             host,
-            second["membership_proof"],
+            second_proof,
             "checkpoint_assignment",
             {"checkpoint": "second", "expected_checkpoint_revision": 0, "request_id": "checkpoint-1"},
         )
@@ -169,7 +194,7 @@ def test_membership_proofs_are_goal_member_scoped_and_retries_are_idempotent(tmp
             client,
             host,
             "provision_assignment",
-            provision_arguments(objective="different", request_id="provision-1"),
+            provision_arguments(objective="different", request_id="provision-1", membership_token_digest=first_digest),
         )
         assert conflict["error"] == "idempotency_conflict"
 
@@ -180,8 +205,8 @@ def test_stale_checkpoint_and_feature_rollback_preserve_state(tmp_path):
     host = enabled_host(tmp_path)
 
     async def scenario(client):
-        issued = await call(client, host, "provision_assignment", provision_arguments())
-        proof = issued["membership_proof"]
+        proof, digest = auth.new_worker_token()
+        await call(client, host, "provision_assignment", provision_arguments(membership_token_digest=digest))
         await worker_call(
             client,
             host,
@@ -223,7 +248,7 @@ def test_stale_checkpoint_and_feature_rollback_preserve_state(tmp_path):
 
 def test_lost_provision_response_recovers_from_a_worker_generated_digest(tmp_path):
     host = enabled_host(tmp_path)
-    raw_token, digest = auth.new_token()
+    raw_token, digest = auth.new_worker_token()
 
     async def scenario(client):
         issued = await call(
@@ -232,14 +257,14 @@ def test_lost_provision_response_recovers_from_a_worker_generated_digest(tmp_pat
             "provision_assignment",
             provision_arguments(membership_token_digest=digest),
         )
-        assert issued["membership_proof"] is None
+        assert "membership_proof" not in issued
         replay = await call(
             client,
             host,
             "provision_assignment",
             provision_arguments(membership_token_digest=digest),
         )
-        assert replay["replayed"] is True and replay["membership_proof"] is None
+        assert replay["replayed"] is True and "membership_proof" not in replay
         recovered = await worker_call(client, host, raw_token, "read_my_assignment")
         assert recovered["assignment_id"] == "assignment-measure"
 
@@ -250,20 +275,40 @@ def test_read_only_assignment_rejects_checkpoint(tmp_path):
     host = enabled_host(tmp_path)
 
     async def scenario(client):
-        issued = await call(
+        proof, digest = auth.new_worker_token()
+        await call(
             client,
             host,
             "provision_assignment",
-            provision_arguments(allowed_actions=["read_assignment"]),
+            provision_arguments(allowed_actions=["read_assignment"], membership_token_digest=digest),
         )
         refused = await worker_call(
             client,
             host,
-            issued["membership_proof"],
+            proof,
             "checkpoint_assignment",
             {"checkpoint": "should refuse", "expected_checkpoint_revision": 0},
         )
         assert refused == {"error": "forbidden", "detail": "this assignment does not allow checkpoint"}
+
+    dispatch(host, scenario)
+
+
+def test_unsupported_assignment_capability_is_rejected(tmp_path):
+    host = enabled_host(tmp_path)
+
+    async def scenario(client):
+        _, digest = auth.new_worker_token()
+        refused = await call(
+            client,
+            host,
+            "provision_assignment",
+            provision_arguments(allowed_actions=["read_assignment", "send_message"], membership_token_digest=digest),
+        )
+        assert refused == {
+            "error": "invalid_request",
+            "detail": "allowed_actions contains an unsupported worker capability",
+        }
 
     dispatch(host, scenario)
 
@@ -275,13 +320,22 @@ def test_configured_core_role_named_worker_can_issue_but_member_bearer_cannot(tm
     )
 
     async def scenario(client):
-        issued = await call(client, host, "provision_assignment", provision_arguments(), role="worker")
+        proof, digest = auth.new_worker_token()
+        await call(
+            client, host, "provision_assignment", provision_arguments(membership_token_digest=digest), role="worker"
+        )
         refused = await worker_call(
             client,
             host,
-            issued["membership_proof"],
+            proof,
             "provision_assignment",
-            provision_arguments(goal_id="other", member_id="other", assignment_id="other", request_id="other"),
+            provision_arguments(
+                goal_id="other",
+                member_id="other",
+                assignment_id="other",
+                request_id="other",
+                membership_token_digest=auth.new_worker_token()[1],
+            ),
         )
         assert refused == {"error": "forbidden", "detail": "worker credentials may call only assignment tools"}
 

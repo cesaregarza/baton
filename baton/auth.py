@@ -95,6 +95,15 @@ def new_token() -> tuple[str, str]:
     return token, token_digest(token)
 
 
+WORKER_TOKEN_PREFIX = "baton.worker.v1."
+
+
+def new_worker_token() -> tuple[str, str]:
+    """A fresh bearer reserved for one goal membership; only its digest is sent to Baton."""
+    token = WORKER_TOKEN_PREFIX + secrets.token_urlsafe(32)
+    return token, token_digest(token)
+
+
 def hash_passphrase(passphrase: str, salt: bytes | None = None) -> str:
     salt = salt or secrets.token_bytes(16)
     digest = hashlib.scrypt(passphrase.encode(), salt=salt, n=2**14, r=8, p=1)
@@ -107,6 +116,10 @@ def check_passphrase(passphrase: str, stored: str) -> bool:
 
 
 def static_token(config: Config, token: str) -> AccessToken | None:
+    # The worker namespace is never a configured role credential. This also makes a later config reload that
+    # accidentally adds the digest fail closed instead of silently changing a worker into a core role.
+    if token.startswith(WORKER_TOKEN_PREFIX):
+        return None
     digest = token_digest(token)
     for entry in config.tokens:
         if hmac.compare_digest(entry.sha256, digest):
@@ -120,15 +133,12 @@ def static_token(config: Config, token: str) -> AccessToken | None:
                 subject=entry.role,
                 claims={"role": entry.role},
             )
-    worker = worker_token(config, token)
-    if worker is not None:
-        return worker
     return None
 
 
 def worker_token(config: Config, token: str) -> AccessToken | None:
     """Resolve a feature-scoped worker bearer without making it a configured core or guest token."""
-    if not config.assignments.enabled:
+    if not config.assignments.enabled or not token.startswith(WORKER_TOKEN_PREFIX):
         return None
     # Import lazily: auth is part of the database/config bootstrap path.
     from baton import assignments
@@ -137,9 +147,12 @@ def worker_token(config: Config, token: str) -> AccessToken | None:
     conn = connect(config.db_path)
     try:
         assignments.ensure_schema(conn)
+        digest = token_digest(token)
+        if any(entry.sha256 == digest for entry in config.tokens):
+            return None
         row = conn.execute(
             "SELECT member_id FROM worker_memberships WHERE proof_digest = ? AND active = 1",
-            (token_digest(token),),
+            (digest,),
         ).fetchone()
     finally:
         conn.close()
@@ -287,7 +300,7 @@ class StaticTokenVerifier:
         self._config = config
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        return static_token(self._config, token)
+        return static_token(self._config, token) or worker_token(self._config, token)
 
 
 def carries_iss(uri: str) -> bool:
@@ -621,9 +634,16 @@ class PassphraseProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         return tokens
 
     async def load_access_token(self, token: str) -> AccessToken | None:
+        # A worker bearer is an MCP-only credential. Never let an accidental
+        # OAuth-state digest collision turn it into a general OAuth token.
+        if token.startswith(WORKER_TOKEN_PREFIX):
+            return worker_token(self.config, token)
         static = static_token(self.config, token)
         if static is not None:
             return static
+        worker = worker_token(self.config, token)
+        if worker is not None:
+            return worker
         self.store.sync()
         data = self.store.access.get(token_digest(token))
         if data is None or not _in_force(data, time.time()) or data["role"] not in self.config.oauth.roles:
