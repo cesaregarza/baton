@@ -371,6 +371,10 @@ class Guard:
         # A revocation names its member only as the call resolved it: a refused call's member_id is whatever was sent.
         if outcome == "ok" and call.get("revoked_member") is not None:
             ids["member_id"] = call["revoked_member"]
+        # Result operations likewise name only a submission the domain resolved or created. Raw caller input is
+        # omitted on every refusal, including malformed and unknown ids.
+        if outcome == "ok" and call.get("resolved_submission") is not None:
+            ids["submission_id"] = call["resolved_submission"]
         # Neither the binding token nor the grant key may reach the line, whichever argument carried it, topic
         # fields included.
         # A refusal before the guard has taken the key out audits the raw arguments: look there too, as for the token.

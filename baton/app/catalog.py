@@ -67,5 +67,4 @@ AUDITED_IDS = (
     "request_id",
     "to_state",
     "expected_revision",
-    "submission_id",
 )

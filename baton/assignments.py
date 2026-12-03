@@ -157,8 +157,10 @@ def _submission(conn: Connection, submission_id: str) -> Row | None:
     return conn.execute(
         "SELECT s.submission_id, s.assignment_id, s.assignment_revision, s.submission_revision,"
         " s.artifact, s.evidence, s.submitted_at, a.goal_id, a.member_id, a.issuer, a.objective,"
-        " a.intended_deliverable, a.acceptance_check, a.reviewer, v.verdict, v.correction, v.reviewed_at"
+        " a.intended_deliverable, a.acceptance_check, a.reviewer, m.active AS member_active,"
+        " v.verdict, v.correction, v.reviewed_at"
         " FROM worker_result_submissions s JOIN worker_assignments a ON a.assignment_id = s.assignment_id"
+        " JOIN worker_memberships m ON m.member_id = a.member_id"
         " LEFT JOIN worker_result_verdicts v ON v.submission_id = s.submission_id WHERE s.submission_id = ?",
         (submission_id,),
     ).fetchone()
@@ -203,6 +205,7 @@ def _review_view(row: Row) -> dict[str, Any]:
         "intended_deliverable": row["intended_deliverable"],
         "acceptance_check": row["acceptance_check"],
         "reviewer": row["reviewer"],
+        "member_active": bool(row["member_active"]),
         "submission": _result(row),
         "verdict": _verdict(row),
     }
@@ -598,10 +601,14 @@ def review_result(
             raise Forbidden("this result is not assigned to the authenticated reviewer")
         current = _current_submission(conn, row["assignment_id"])
         assert current is not None
-        if row["submission_revision"] != expected_submission_revision or current["submission_id"] != submission_id:
+        if row["submission_revision"] != expected_submission_revision:
             raise StaleRevision(
-                f"submission is at revision {row['submission_revision']} but is not current revision "
-                f"{current['submission_revision']}"
+                f"submission is at revision {row['submission_revision']}, expected {expected_submission_revision}"
+            )
+        if current["submission_id"] != submission_id:
+            raise StaleRevision(
+                f"submission revision {row['submission_revision']} is no longer current; "
+                f"current revision is {current['submission_revision']}"
             )
         if row["verdict"] is not None:
             raise IdempotencyConflict("submission already has a verdict; retry the original request_id")

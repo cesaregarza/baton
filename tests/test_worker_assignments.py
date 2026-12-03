@@ -585,8 +585,8 @@ def test_guests_and_roles_that_are_not_issuers_cannot_revoke(tmp_path):
     dispatch(host, scenario)
 
 
-def test_the_audit_line_names_only_a_member_the_call_resolved(tmp_path):
-    host = with_guest(enabled_host(tmp_path))
+def test_audit_names_only_members_and_submissions_resolved_by_successful_calls(tmp_path):
+    host = with_guest(enabled_host(tmp_path, result_review=True))
 
     async def scenario(client):
         await provision_member(client, host, "member-measure")
@@ -601,6 +601,69 @@ def test_the_audit_line_names_only_a_member_the_call_resolved(tmp_path):
         ):
             assert "error" in await revoke(client, host, sent, role=role)
 
+        proof, digest = auth.new_worker_token()
+        await call(
+            client,
+            host,
+            "provision_assignment",
+            provision_arguments(
+                member_id="member-audit",
+                assignment_id="assignment-audit",
+                allowed_actions=["submit_result"],
+                reviewer="planner",
+                membership_token_digest=digest,
+                request_id="provision-audit",
+            ),
+        )
+        submit_arguments = {
+            "artifact": git_artifact("a" * 40),
+            "evidence": "audit-sensitive-evidence-marker",
+            "expected_submission_revision": 0,
+            "request_id": "audit-submit",
+        }
+        submitted = await worker_call(client, host, proof, "submit_assignment_result", submit_arguments)
+        submission_id = submitted["submission"]["submission_id"]
+        assert (await worker_call(client, host, proof, "submit_assignment_result", submit_arguments))["replayed"]
+        for _ in range(2):
+            read = await call(
+                client,
+                host,
+                "read_assignment_result",
+                {"submission_id": submission_id},
+            )
+            assert read["member_active"] is True
+        assert (await revoke(client, host, "member-audit", request_id="revoke-audit"))["active"] is False
+        after_revocation = await call(
+            client,
+            host,
+            "read_assignment_result",
+            {"submission_id": submission_id},
+        )
+        assert after_revocation["member_active"] is False
+        review_arguments = {
+            "submission_id": submission_id,
+            "verdict": "changes_requested",
+            "correction": "audit-sensitive-correction-marker",
+            "expected_submission_revision": 1,
+            "request_id": "audit-review",
+        }
+        reviewed = await call(client, host, "review_assignment_result", review_arguments)
+        assert reviewed["member_active"] is False
+        assert (await call(client, host, "review_assignment_result", review_arguments))["replayed"] is True
+
+        for name in ("read_assignment_result", "review_assignment_result"):
+            suffix = "read" if name == "read_assignment_result" else "review"
+            for role, sent in (
+                ("guest", f"unresolved-guest-{suffix}"),
+                ("worker", f"unresolved-other-core-{suffix}"),
+                ("planner", f"unresolved-unknown-{suffix}"),
+                ("planner", f" unresolved-malformed-{suffix}"),
+            ):
+                arguments = {"submission_id": sent}
+                if name == "review_assignment_result":
+                    arguments |= {"verdict": "accepted", "expected_submission_revision": 1}
+                assert "error" in await call(client, host, name, arguments, role=role)
+
     dispatch(host, scenario)
     text = host.config.audit_path.read_text()
     lines = [json.loads(line) for line in text.split("\n") if line]
@@ -614,11 +677,36 @@ def test_the_audit_line_names_only_a_member_the_call_resolved(tmp_path):
         ("worker", "forbidden", None),
         ("planner", "invalid_request", None),
         ("planner", "invalid_request", None),
+        ("planner", "ok", "member-audit"),
     ]
     assert all(line["at"] for line in lines)
     assert "unresolved" not in text
-    [provision] = [line for line in lines if line["tool"] == "provision_assignment"]
-    assert "member_id" not in provision
+    assert "audit-sensitive-evidence-marker" not in text
+    assert "audit-sensitive-correction-marker" not in text
+    provisions = [line for line in lines if line["tool"] == "provision_assignment"]
+    assert len(provisions) == 2
+    assert all("member_id" not in line and "submission_id" not in line for line in provisions)
+    result_audits = [
+        (line["tool"], line["outcome"], line.get("submission_id"))
+        for line in lines
+        if line["tool"] in {"submit_assignment_result", "read_assignment_result", "review_assignment_result"}
+    ]
+    successes = [entry for entry in result_audits if entry[1] == "ok"]
+    resolved_ids = {submission_id for _, _, submission_id in successes}
+    assert len(resolved_ids) == 1
+    [resolved_id] = resolved_ids
+    assert successes == [
+        ("submit_assignment_result", "ok", resolved_id),
+        ("submit_assignment_result", "ok", resolved_id),
+        ("read_assignment_result", "ok", resolved_id),
+        ("read_assignment_result", "ok", resolved_id),
+        ("read_assignment_result", "ok", resolved_id),
+        ("review_assignment_result", "ok", resolved_id),
+        ("review_assignment_result", "ok", resolved_id),
+    ]
+    refusals = [entry for entry in result_audits if entry[1] != "ok"]
+    assert len(refusals) == 8
+    assert all(submission_id is None for _, _, submission_id in refusals)
 
 
 def test_revocation_survives_turning_the_feature_off_and_on(tmp_path):
@@ -1052,6 +1140,21 @@ def test_result_review_rejects_stale_writers_and_non_core_reviewer_paths(tmp_pat
                 "expected_submission_revision": 1,
             },
         )
+        wrong_expected = await call(
+            client,
+            host,
+            "review_assignment_result",
+            {
+                "submission_id": revised["submission"]["submission_id"],
+                "verdict": "accepted",
+                "expected_submission_revision": 1,
+            },
+            role="worker",
+        )
+        assert wrong_expected == {
+            "error": "stale_revision",
+            "detail": "submission is at revision 2, expected 1",
+        }
         stale_review = await call(
             client,
             host,
@@ -1063,7 +1166,10 @@ def test_result_review_rejects_stale_writers_and_non_core_reviewer_paths(tmp_pat
             },
             role="worker",
         )
-        assert stale_review["error"] == "stale_revision"
+        assert stale_review == {
+            "error": "stale_revision",
+            "detail": "submission revision 1 is no longer current; current revision is 2",
+        }
         assert revised["submission"]["submission_revision"] == 2
 
     dispatch(host, scenario)

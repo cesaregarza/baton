@@ -203,7 +203,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
         if not isinstance(member_id, str):
             raise Forbidden("worker principal is required")
         with self._conn() as conn:
-            return assignments.submit_result(
+            result = assignments.submit_result(
                 conn,
                 self._config,
                 call.get("worker_token_digest"),
@@ -213,6 +213,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
                 request_id=request_id,
                 expected_member_id=member_id,
             )
+        call["resolved_submission"] = result["submission"]["submission_id"]
+        return result
 
     @staticmethod
     def _require_authenticated_core(role: str, call: dict[str, Any] | None) -> None:
@@ -232,7 +234,10 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
         """Read the deliverable reference, evidence and acceptance check assigned to this core reviewer."""
         self._require_authenticated_core(role, call)
         with self._conn() as conn:
-            return assignments.read_result(conn, self._config, role, submission_id=submission_id)
+            result = assignments.read_result(conn, self._config, role, submission_id=submission_id)
+        if call is not None:
+            call["resolved_submission"] = result["submission"]["submission_id"]
+        return result
 
     def review_assignment_result(
         self,
@@ -247,7 +252,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
         """Accept the current submission or request changes with a concrete correction."""
         self._require_authenticated_core(role, call)
         with self._conn() as conn:
-            return assignments.review_result(
+            result = assignments.review_result(
                 conn,
                 self._config,
                 role,
@@ -257,6 +262,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
                 expected_submission_revision=expected_submission_revision,
                 request_id=request_id,
             )
+        if call is not None:
+            call["resolved_submission"] = result["submission"]["submission_id"]
+        return result
 
     def send_message(
         self,
