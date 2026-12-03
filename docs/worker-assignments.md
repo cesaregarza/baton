@@ -165,7 +165,8 @@ reviewer's assignments whose latest submission has no verdict, in
 leaves the list once it has a verdict. A revoked worker's pending result stays
 listed with `member_active` false. `limit` defaults to 20 and is at most 50.
 Pass `next_after` back as `after` to continue. It is null once the list is
-through. The call reads current state only and leaves the mailbox unread. It
+through. The call reads current state only and leaves the mailbox cursor in
+place. It
 takes no reviewer argument. A worker bearer, a guest, and a guest binding
 mapped to the role cannot call it.
 

@@ -25,7 +25,6 @@ from baton.wiki import pages as wiki_pages
 MAX_ID = 128
 MAX_TEXT = 16_384
 MAX_ACTIONS = 32
-MAX_PENDING_LISTED = 50
 SUPPORTED_ACTIONS = frozenset({"checkpoint", "submit_result"})
 
 
@@ -559,6 +558,9 @@ def read_result(conn: Connection, config: Config, reviewer: str, *, submission_i
         if row is None or row["reviewer"] != reviewer:
             raise Forbidden("this result is not assigned to the authenticated reviewer")
         return _review_view(row)
+
+
+MAX_PENDING_LISTED = 50
 
 
 def pending_results(

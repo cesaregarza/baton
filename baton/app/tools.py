@@ -251,7 +251,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
         """List the assignments whose latest result awaits this core reviewer's verdict, in assignment_id order.
 
         Each entry names its latest submission. Open it with read_assignment_result. Pass `next_after` back as
-        `after` to continue. It is null once the list is through. Changes nothing and leaves the mailbox unread.
+        `after` to continue. It is null once the list is through.
+        Changes nothing and leaves the mailbox cursor in place.
         """
         self._require_authenticated_core(role, call)
         with self._conn() as conn:
