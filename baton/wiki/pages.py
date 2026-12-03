@@ -24,6 +24,7 @@ from baton import events, revisions
 from baton.database import Connection
 from baton.errors import InvalidRequest, LimitExceeded, UnknownWikiPage
 from baton.topics import paths as topic_paths
+from baton.wiki import delta
 
 MAX_SEGMENTS = 4
 MAX_PAGES = 10000
@@ -210,17 +211,33 @@ def restore(
     return _write(conn, path=path, actor=actor, identity=identity, request_id=request_id, digest=digest, plan=plan)
 
 
-def read(conn: Connection, *, path: Any, revision: Any = None) -> dict[str, Any]:
-    """A page's current text, or the text of one earlier revision, exactly as it was written."""
+def read(conn: Connection, *, path: Any, revision: Any = None, since_revision: Any = None) -> dict[str, Any]:
+    """A page's current text, or the text of one earlier revision, exactly as it was written.
+
+    With `since_revision`, the answer holds what changed from that revision to the one read in place of the body
+    (`baton.wiki.delta`). Both are read in the same snapshot, and the answer names both.
+    """
     path = check_path(path)
     if revision is not None:
         revisions.check_revision(revision)
+    if since_revision is not None:
+        if not revisions.is_count(since_revision, 1):
+            raise InvalidRequest("since_revision is a whole number from 1")
+        if revision is not None and since_revision > revision:
+            raise InvalidRequest("since_revision must be at most revision")
     with conn.snapshot():  # one view, so a write in between cannot mix two revisions into one answer
         page_id, current = _existing(conn, path)
         if revision is not None:
             revisions.require_revision(UnknownWikiPage, _named(path), revision, current)
         found = REVISIONS.read(conn, page_id, current if revision is None else revision)
-        return {"path": path, "current_revision": current, "body": found["body"], **REVISIONS.summary(found)}
+        summary = REVISIONS.summary(found)
+        full: dict[str, Any] = {"path": path, "current_revision": current, "body": found["body"], **summary}
+        if since_revision is None:
+            return full
+        revisions.require_revision(UnknownWikiPage, _named(path), since_revision, current)
+        base = REVISIONS.read(conn, page_id, since_revision)["body"]
+        described = {"path": path, "current_revision": current, "since_revision": since_revision, **summary}
+        return delta.answer(described, base, full)
 
 
 def history(conn: Connection, *, path: Any, after_revision: Any = 0, limit: Any = 50) -> dict[str, Any]:

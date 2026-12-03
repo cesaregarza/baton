@@ -205,7 +205,7 @@ keep secrets out of the wiki.
 
 | Tool | Purpose |
 |---|---|
-| `read_wiki(path, revision?, token?)` | Read a page's current text, or the text of `revision`. |
+| `read_wiki(path, revision?, since_revision?, token?)` | Read a page's current text, or the text of `revision`. With `since_revision`, read only what changed since that revision. |
 | `list_wiki(prefix?, after?, limit?, token?)` | List the pages at and under `prefix` in path order, without their text. Pass the previous answer's `next_after` as `after` to read on. `limit` is 1 to 100 and defaults to 50. |
 | `search_wiki(query, prefix?, limit?, token?)` | Find the pages whose current text matches a keyword query, best first, each with a snippet and no body. `limit` is 1 to 50 and defaults to 20. |
 | `wiki_history(path, after_revision?, limit?, token?)` | Page through a page's revisions after `after_revision`, oldest first, without their text. `limit` is 1 to 100 and defaults to 50. |
@@ -240,13 +240,16 @@ and no topic grant is involved, and nothing is reviewed before others see it: ea
   It uses SQLite FTS5 when available and a slower scan otherwise, and `keyword_index` reports which. Only a page's
   current text is searched, so a word that only a replaced revision held is not found until a restore brings it back.
 - Reads change nothing. The audit line of an edit or a restore names its `page`, never its text.
+- A read with `since_revision` answers only what changed since a revision you hold. See
+  [Reading only what changed](#reading-only-what-changed).
 
 An edit or a restore answers with `path`, `revision`, `base_revision`, `restored_from` (null unless a restore wrote
 it), `size` (UTF-8 bytes), `at`, `author`, `request_id` and `created`; it does not echo the body. A read adds
 `current_revision` and `body`. History is `revisions`, each without its text, and `next_revision` beside `path` and
 `current_revision`. The list is `pages`, each with `path`, `current_revision`, `at`, `size` and `author`, and
 `next_after`, which is null once the list is through. A search is `hits`, each with `path`, its current `revision`,
-`at`, `author` and `snippet`, and `keyword_index`. `author` is as for references.
+`at`, `author` and `snippet`, and `keyword_index`. `author` is as for references. A read with `since_revision` has
+`since_revision` and `delta` in place of `body`, and a `replace` adds `start_line`, `removed_lines` and `text`.
 
 Arguments of the wrong type or outside a tool's range, such as `limit` 0, are refused by the tool's schema before it
 runs. The other refusals are these:
@@ -260,6 +263,7 @@ runs. The other refusals are these:
 | `invalid_request` | `expected_revision is required: 0 to create the page, otherwise the revision you read` | `edit_wiki` without a whole number from 0. |
 | `invalid_request` | `expected_revision is required: the revision of the page you read` | `restore_wiki` without a whole number from 1. |
 | `invalid_request` | `request_id is 1-200 characters` | An empty or longer `request_id`. |
+| `invalid_request` | `since_revision must be at most revision` | A `since_revision` after the `revision` named. |
 | `invalid_request` | the `search` query messages | A query `search` would refuse. |
 | `limit_exceeded` | `a wiki page body is at most 32768 bytes of UTF-8; this one is <n>` | `limit` is `wiki_body_bytes`. |
 | `limit_exceeded` | `the wiki already holds 10000 pages; edit one of them` | `limit` is `wiki_pages`. |
@@ -267,7 +271,43 @@ runs. The other refusals are these:
 | `stale_revision` | `wiki page '<path>' is at revision <current>, not <expected>; read it again before editing it` | Carries `current_revision`. |
 | `idempotency_conflict` | `request_id <id> was already used with a different body` | A reused `request_id`. |
 | `unknown_wiki_page` | `no wiki page '<path>'` | A read, history or restore of a page that does not exist. |
-| `unknown_wiki_page` | `wiki page '<path>' has no revision <n>; its current revision is <current>` | A revision the page does not have. |
+| `unknown_wiki_page` | `wiki page '<path>' has no revision <n>; its current revision is <current>` | A `revision` or `since_revision` the page does not have. |
+
+#### Reading only what changed
+
+Pass the revision whose text you already hold as `since_revision`. The read compares it with `revision`, or with the
+current revision when `revision` is left out. Both come from one consistent view of the page. `since_revision` must not
+be after `revision`. The answer has no `body`. It has `since_revision` and `delta` beside the other fields of a full
+read of `revision`. `delta` is one of these.
+
+- `unchanged` means both revisions have the same text. A restore of the text you hold is unchanged.
+- `replace` means one run of lines changed. Split the text of `since_revision` into lines, each ending just after a
+  `\n`. The last line may have no `\n`. A `\r` stays in its line, so a `\r\n` ending is kept. Lines `start_line` to
+  `start_line + removed_lines - 1`, counted from 1, give way to `text`. `removed_lines` is 0 for a pure insertion,
+  and `text` is empty for a pure removal. `text` is exact, with its own line endings, so the result is the text of
+  `revision` byte for byte.
+- `full_read_required` means the change is not worth sending. Call `read_wiki` again with that answer's `revision`
+  and no `since_revision`. That revision never changes, so the full read matches the answer you were given.
+
+A `replace` is sent only when the whole answer is small and saves bytes. The host measures the complete tool result,
+every field from `path` to `text`, as compact JSON with no spaces in UTF-8. Field names, digits and escapes all count.
+That answer must be at most 8192 bytes. It must also be fewer bytes than the ordinary full read of the same revision,
+measured the same way. Otherwise the answer is `full_read_required`. So a short page, a change that keeps no line, or
+a change of nearly 8 KiB on its own gets a full read. The measure leaves out the MCP transport around the result, such
+as the JSON-RPC envelope and any second text copy of it. An `unchanged` answer is always sent, and holds only the
+fields of a full read without `body`, plus `since_revision` and `delta`.
+
+In Python, applying a `replace` answer to `old`, the text of `since_revision`, looks like this.
+
+```python
+lines = [line + "\n" for line in old.split("\n")]
+lines[-1] = lines[-1][:-1]  # the last piece had no "\n"
+start = answer["start_line"] - 1
+new = "".join(lines[:start]) + answer["text"] + "".join(lines[start + answer["removed_lines"] :])
+```
+
+Two edits far apart arrive as one span that holds the lines between them. On a page of 20 lines, a read after a
+one-line edit is a few hundred bytes, against the whole page for a full read.
 
 ## CLI
 

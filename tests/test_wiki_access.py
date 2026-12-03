@@ -81,6 +81,8 @@ def test_reads_change_nothing_and_spend_no_quota(host):
             for name, arguments in every_call()[:4]:
                 succeeded(await reader.call(client, name, **arguments))
             succeeded(await reader.call(client, "read_wiki", path=PAGE, revision=1))
+            changed = succeeded(await reader.call(client, "read_wiki", path=PAGE, since_revision=1))
+            assert (changed["delta"], changed["revision"]) == ("full_read_required", 2), "a one-line page is read whole"
         assert wiki.counts(host) == before
 
     play(host, scenario)
@@ -182,7 +184,7 @@ def test_the_wiki_tools_are_offered_only_when_the_wiki_is_enabled(tmp_path):
     on.mkdir(mode=0o700)
     hosts = {False: wiki.wiki_host(off, enabled=False), True: wiki.wiki_host(on)}
     schemas = {
-        "read_wiki": ({"path", "revision", "token"}, {"path"}),
+        "read_wiki": ({"path", "revision", "since_revision", "token"}, {"path"}),
         "list_wiki": ({"prefix", "after", "limit", "token"}, set()),
         "search_wiki": ({"query", "prefix", "limit", "token"}, {"query"}),
         "wiki_history": ({"path", "after_revision", "limit", "token"}, {"path"}),
