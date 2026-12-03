@@ -10,7 +10,7 @@ from typing import Annotated, Any
 from mcp.server.auth.middleware.auth_context import get_access_token
 from pydantic import Field
 
-from baton import aliases, assignments, conversations, jobs, messages, topics
+from baton import aliases, assignment_peers, assignments, conversations, jobs, messages, topics
 from baton import search as search_module
 from baton.agents import Agent
 from baton.app.graph_tools import GraphTools
@@ -158,7 +158,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
         if not isinstance(member_id, str):
             raise Forbidden("worker principal is required")
         with self._conn() as conn:
-            return assignments.read(conn, self._config, call.get("worker_token_digest"), expected_member_id=member_id)
+            return assignment_peers.read(
+                conn, self._config, call.get("worker_token_digest"), expected_member_id=member_id
+            )
 
     def checkpoint_assignment(
         self,
@@ -180,6 +182,53 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
                 call.get("worker_token_digest"),
                 checkpoint_value=checkpoint,
                 expected_checkpoint_revision=expected_checkpoint_revision,
+                request_id=request_id,
+                expected_member_id=member_id,
+            )
+
+    def ask_assignment_peer(
+        self,
+        role: str,
+        question: Annotated[str, Field(description="Up to 2000 characters for the paired peer.")],
+        request_id: str | None = None,
+        call: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Ask the one peer the issuer paired with this assignment. Each assignment asks once.
+
+        Baton derives the peer from both assignments. The answer appears in read_my_assignment.
+        """
+        call = call or {}
+        member_id = call.get("worker_member_id")
+        if not isinstance(member_id, str):
+            raise Forbidden("worker principal is required")
+        with self._conn() as conn:
+            return assignment_peers.ask(
+                conn,
+                self._config,
+                call.get("worker_token_digest"),
+                question=question,
+                request_id=request_id,
+                expected_member_id=member_id,
+            )
+
+    def answer_assignment_peer(
+        self,
+        role: str,
+        answer: Annotated[str, Field(description="Up to 2000 characters for the paired peer.")],
+        request_id: str | None = None,
+        call: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Answer the one question your paired peer asked. Each assignment answers once."""
+        call = call or {}
+        member_id = call.get("worker_member_id")
+        if not isinstance(member_id, str):
+            raise Forbidden("worker principal is required")
+        with self._conn() as conn:
+            return assignment_peers.answer(
+                conn,
+                self._config,
+                call.get("worker_token_digest"),
+                answer=answer,
                 request_id=request_id,
                 expected_member_id=member_id,
             )

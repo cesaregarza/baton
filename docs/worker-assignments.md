@@ -105,6 +105,10 @@ This slice intentionally does not add direct messages, board access, decision
 records, or scheduling. The separate result-review extension below adds only a
 host-authored review notice; it does not grant workers ordinary messaging.
 
+The separate `peer_questions` switch lets two paired workers exchange one
+short question and answer each. The [peer question guide](assignment-peer-questions.md)
+describes pairing, limits and a trial.
+
 ## Result review
 
 Set `result_review = true` under `[assignments]` and restart to register the

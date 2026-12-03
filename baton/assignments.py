@@ -25,7 +25,7 @@ from baton.wiki import pages as wiki_pages
 MAX_ID = 128
 MAX_TEXT = 16_384
 MAX_ACTIONS = 32
-SUPPORTED_ACTIONS = frozenset({"checkpoint", "submit_result"})
+SUPPORTED_ACTIONS = frozenset({"checkpoint", "submit_result", "peer_question"})
 
 
 def ensure_schema(conn: Connection) -> None:
@@ -106,8 +106,15 @@ def _outcome(row: Row) -> dict[str, Any]:
 def _project_worker_actions(result: dict[str, Any], config: Config) -> dict[str, Any]:
     """Project stored or replayed grants onto the actions usable under this run's switches."""
     result = dict(result)
-    if not config.assignments.result_review:
-        result["allowed_actions"] = [action for action in result["allowed_actions"] if action != "submit_result"]
+    hidden = {
+        action
+        for action, switch in (
+            ("submit_result", config.assignments.result_review),
+            ("peer_question", config.assignments.peer_questions),
+        )
+        if not switch
+    }
+    result["allowed_actions"] = [action for action in result["allowed_actions"] if action not in hidden]
     return result
 
 
@@ -151,6 +158,19 @@ def _routable_reviewer(config: Config, reviewer: str) -> None:
     credentialed = any(token.role == reviewer for token in config.tokens) or reviewer in config.oauth.roles
     if reviewer == "guest" or entry is None or entry.display_only or not credentialed:
         raise InvalidRequest("submit_result requires a reviewer that is a credentialed core role")
+
+
+def _check_grant_policy(config: Config, actions: list[str], *, member_id: str, reviewer: str, contact: str) -> None:
+    """Refuse a grant that this host's switches or the assignment's own routing fields cannot support."""
+    if "submit_result" in actions:
+        if not config.assignments.result_review:
+            raise InvalidRequest("submit_result requires assignments.result_review to be enabled")
+        _routable_reviewer(config, reviewer)
+    if "peer_question" in actions:
+        if not config.assignments.peer_questions:
+            raise InvalidRequest("peer_question requires assignments.peer_questions to be enabled")
+        if contact == member_id:
+            raise InvalidRequest("peer_question requires contact to name the paired member, not this member")
 
 
 def _submission(conn: Connection, submission_id: str) -> Row | None:
@@ -296,10 +316,7 @@ def provision(
     acceptance_check = _text(acceptance_check, "acceptance_check")
     reviewer, contact = _identifier(reviewer, "reviewer"), _identifier(contact, "contact")
     action_values = _actions(allowed_actions)
-    if "submit_result" in action_values:
-        if not config.assignments.result_review:
-            raise InvalidRequest("submit_result requires assignments.result_review to be enabled")
-        _routable_reviewer(config, reviewer)
+    _check_grant_policy(config, action_values, member_id=member_id, reviewer=reviewer, contact=contact)
     if (
         not isinstance(membership_token_digest, str)
         or len(membership_token_digest) != 64
@@ -462,9 +479,10 @@ def checkpoint(
             "WHERE assignment_id = ? AND checkpoint_revision = ?",
             (checkpoint_value, next_revision, events.now(), row["assignment_id"], expected_checkpoint_revision),
         )
-        result = _worker_outcome(_assignment(conn, member["member_id"]), config)
+        # The receipt keeps the stored grant, so a replay projects it under the switches of its own run.
+        result = _outcome(_assignment(conn, member["member_id"]))
         _save_request(conn, member["member_id"], request_id, digest, "checkpoint", result)
-    return {**result, "replayed": False}
+    return {**_project_worker_actions(result, config), "replayed": False}
 
 
 def submit_result(

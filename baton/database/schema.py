@@ -589,3 +589,26 @@ WORKER_RESULT_TABLES = (
         reviewed_at TEXT NOT NULL
     )""",
 )
+
+# Peer questions are another default-off extension (baton.assignment_peers), created only while that subfeature is
+# enabled. Each assignment asks at most one question, keyed by the asker, and receives at most one, unique by its
+# recipient. An answer is a separate row so neither text is ever rewritten. A row's request columns are its own
+# retry identity, so no peer text is copied into worker_operations.
+WORKER_PEER_TABLES = (
+    """CREATE TABLE IF NOT EXISTS worker_peer_questions (
+        assignment_id TEXT PRIMARY KEY REFERENCES worker_assignments(assignment_id),
+        peer_assignment_id TEXT NOT NULL UNIQUE REFERENCES worker_assignments(assignment_id),
+        question TEXT NOT NULL,
+        request_id TEXT,
+        request_digest TEXT NOT NULL,
+        asked_at TEXT NOT NULL,
+        CHECK (peer_assignment_id <> assignment_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS worker_peer_answers (
+        assignment_id TEXT PRIMARY KEY REFERENCES worker_peer_questions(assignment_id),
+        answer TEXT NOT NULL,
+        request_id TEXT,
+        request_digest TEXT NOT NULL,
+        answered_at TEXT NOT NULL
+    )""",
+)
