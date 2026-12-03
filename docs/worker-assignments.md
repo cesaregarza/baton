@@ -145,9 +145,10 @@ Submission creates one compact host-authored notice in the configured
 reviewer's ordinary mailbox. The notice carries the server-issued
 `submission_id`; `read_assignment_result(submission_id=...)` returns the
 objective, intended deliverable, acceptance check, artifact, evidence, and
-`member_active`. The membership flag is read fresh with each reviewer read: it
-is informational, does not change review authority, and may be false for a
-retained submission after its worker was revoked.
+`member_active`. Each reviewer read reports whether the worker's membership is
+active. The named reviewer can still review a submission after the worker is
+revoked; the membership status is informational and does not change review
+authority.
 `review_assignment_result` records either `accepted`, or
 `changes_requested` with a non-empty `correction`. The call names the current
 submission revision and uses a request ID for safe retry. A revised result is

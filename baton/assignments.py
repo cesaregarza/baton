@@ -607,8 +607,8 @@ def review_result(
             )
         if current["submission_id"] != submission_id:
             raise StaleRevision(
-                f"submission revision {row['submission_revision']} is no longer current; "
-                f"current revision is {current['submission_revision']}"
+                f"Submission revision {row['submission_revision']} is no longer current. "
+                f"The current revision is {current['submission_revision']}."
             )
         if row["verdict"] is not None:
             raise IdempotencyConflict("submission already has a verdict; retry the original request_id")

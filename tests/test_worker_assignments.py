@@ -587,6 +587,7 @@ def test_guests_and_roles_that_are_not_issuers_cannot_revoke(tmp_path):
 
 def test_audit_names_only_members_and_submissions_resolved_by_successful_calls(tmp_path):
     host = with_guest(enabled_host(tmp_path, result_review=True))
+    state = {}
 
     async def scenario(client):
         await provision_member(client, host, "member-measure")
@@ -623,6 +624,7 @@ def test_audit_names_only_members_and_submissions_resolved_by_successful_calls(t
         }
         submitted = await worker_call(client, host, proof, "submit_assignment_result", submit_arguments)
         submission_id = submitted["submission"]["submission_id"]
+        state["submission_id"] = submission_id
         assert (await worker_call(client, host, proof, "submit_assignment_result", submit_arguments))["replayed"]
         for _ in range(2):
             read = await call(
@@ -687,26 +689,32 @@ def test_audit_names_only_members_and_submissions_resolved_by_successful_calls(t
     assert len(provisions) == 2
     assert all("member_id" not in line and "submission_id" not in line for line in provisions)
     result_audits = [
-        (line["tool"], line["outcome"], line.get("submission_id"))
+        (line["tool"], line["role"], line["outcome"], line.get("submission_id"))
         for line in lines
         if line["tool"] in {"submit_assignment_result", "read_assignment_result", "review_assignment_result"}
     ]
-    successes = [entry for entry in result_audits if entry[1] == "ok"]
-    resolved_ids = {submission_id for _, _, submission_id in successes}
-    assert len(resolved_ids) == 1
-    [resolved_id] = resolved_ids
+    successes = [entry for entry in result_audits if entry[2] == "ok"]
+    resolved_id = state["submission_id"]
     assert successes == [
-        ("submit_assignment_result", "ok", resolved_id),
-        ("submit_assignment_result", "ok", resolved_id),
-        ("read_assignment_result", "ok", resolved_id),
-        ("read_assignment_result", "ok", resolved_id),
-        ("read_assignment_result", "ok", resolved_id),
-        ("review_assignment_result", "ok", resolved_id),
-        ("review_assignment_result", "ok", resolved_id),
+        ("submit_assignment_result", "worker:member-audit", "ok", resolved_id),
+        ("submit_assignment_result", "worker:member-audit", "ok", resolved_id),
+        ("read_assignment_result", "planner", "ok", resolved_id),
+        ("read_assignment_result", "planner", "ok", resolved_id),
+        ("read_assignment_result", "planner", "ok", resolved_id),
+        ("review_assignment_result", "planner", "ok", resolved_id),
+        ("review_assignment_result", "planner", "ok", resolved_id),
     ]
-    refusals = [entry for entry in result_audits if entry[1] != "ok"]
-    assert len(refusals) == 8
-    assert all(submission_id is None for _, _, submission_id in refusals)
+    refusals = [entry for entry in result_audits if entry[2] != "ok"]
+    assert refusals == [
+        ("read_assignment_result", "guest", "forbidden", None),
+        ("read_assignment_result", "worker", "forbidden", None),
+        ("read_assignment_result", "planner", "forbidden", None),
+        ("read_assignment_result", "planner", "invalid_request", None),
+        ("review_assignment_result", "guest", "forbidden", None),
+        ("review_assignment_result", "worker", "forbidden", None),
+        ("review_assignment_result", "planner", "forbidden", None),
+        ("review_assignment_result", "planner", "invalid_request", None),
+    ]
 
 
 def test_revocation_survives_turning_the_feature_off_and_on(tmp_path):
@@ -1168,7 +1176,7 @@ def test_result_review_rejects_stale_writers_and_non_core_reviewer_paths(tmp_pat
         )
         assert stale_review == {
             "error": "stale_revision",
-            "detail": "submission revision 1 is no longer current; current revision is 2",
+            "detail": "Submission revision 1 is no longer current. The current revision is 2.",
         }
         assert revised["submission"]["submission_revision"] == 2
 
