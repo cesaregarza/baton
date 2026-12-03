@@ -1,9 +1,9 @@
 """Goal-scoped worker memberships, assignments and resumable checkpoints.
 
-This module deliberately has no listing operation. A membership bearer is
-resolved by its private digest to exactly one member inside the transaction
-that performs the operation. Only the digest is retained or passed below the
-authentication boundary.
+Workers have no listing operation. A membership bearer is resolved by its
+private digest to exactly one member inside the transaction that performs the
+operation. Only the digest is retained or passed below the authentication
+boundary. A reviewer can list only the pending results assigned to its own role.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from baton.wiki import pages as wiki_pages
 MAX_ID = 128
 MAX_TEXT = 16_384
 MAX_ACTIONS = 32
+MAX_PENDING_LISTED = 50
 SUPPORTED_ACTIONS = frozenset({"checkpoint", "submit_result"})
 
 
@@ -558,6 +559,46 @@ def read_result(conn: Connection, config: Config, reviewer: str, *, submission_i
         if row is None or row["reviewer"] != reviewer:
             raise Forbidden("this result is not assigned to the authenticated reviewer")
         return _review_view(row)
+
+
+def pending_results(
+    conn: Connection, config: Config, reviewer: str, *, after: object = None, limit: object = 20
+) -> dict[str, Any]:
+    """List this reviewer's assignments whose latest submission has no verdict, in assignment_id order.
+
+    `next_after` is the last assignment_id returned while more remain, and null once the list is through.
+    """
+    require_result_review(config)
+    if after is not None:
+        after = _identifier(after, "after")
+    if type(limit) is not int or not 1 <= limit <= MAX_PENDING_LISTED:
+        raise InvalidRequest(f"limit must be an integer from 1 to {MAX_PENDING_LISTED}")
+    with conn.snapshot():
+        # One past the limit, to tell a last full page from one with more after it.
+        rows = conn.execute(
+            "SELECT a.assignment_id, a.goal_id, s.submission_id, s.submission_revision, m.active AS member_active"
+            " FROM worker_assignments a JOIN worker_memberships m ON m.member_id = a.member_id"
+            " JOIN worker_result_submissions s ON s.assignment_id = a.assignment_id AND s.submission_revision ="
+            " (SELECT MAX(submission_revision) FROM worker_result_submissions WHERE assignment_id = a.assignment_id)"
+            " LEFT JOIN worker_result_verdicts v ON v.submission_id = s.submission_id"
+            " WHERE a.reviewer = ? AND a.assignment_id > ? AND v.submission_id IS NULL"
+            " ORDER BY a.assignment_id LIMIT ?",
+            (reviewer, after or "", limit + 1),
+        ).fetchall()
+    shown = rows[:limit]
+    return {
+        "pending": [
+            {
+                "assignment_id": row["assignment_id"],
+                "goal_id": row["goal_id"],
+                "submission_id": row["submission_id"],
+                "submission_revision": row["submission_revision"],
+                "member_active": bool(row["member_active"]),
+            }
+            for row in shown
+        ],
+        "next_after": shown[-1]["assignment_id"] if len(rows) > limit else None,
+    }
 
 
 def review_result(

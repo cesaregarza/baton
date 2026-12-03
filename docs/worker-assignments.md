@@ -156,6 +156,19 @@ a new immutable submission with a pending verdict; an older submission and
 its verdict remain readable by that assignment's reviewer under their exact
 submission ID.
 
+A reviewer that was interrupted or lost its notices calls
+`list_my_pending_reviews(after=..., limit=...)`. It lists the calling
+reviewer's assignments whose latest submission has no verdict, in
+`assignment_id` order. Each entry has `assignment_id`, `goal_id`,
+`submission_id`, `submission_revision`, and `member_active`. Open one with
+`read_assignment_result`. An older revision is never listed, and an entry
+leaves the list once it has a verdict. A revoked worker's pending result stays
+listed with `member_active` false. `limit` defaults to 20 and is at most 50.
+Pass `next_after` back as `after` to continue. It is null once the list is
+through. The call reads current state only and leaves the mailbox unread. It
+takes no reviewer argument. A worker bearer, a guest, and a guest binding
+mapped to the role cannot call it.
+
 The server derives the worker, member, assignment, goal, reviewer, and notice
 recipient from authenticated and stored state. Calls cannot redirect a result
 or notice. Submission, notice delivery, and retry receipt commit in one
