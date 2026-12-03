@@ -109,10 +109,11 @@ host-authored review notice; it does not grant workers ordinary messaging.
 
 Set `result_review = true` under `[assignments]` and restart to register the
 result-review tools. The switch defaults to false and has no effect unless
-`enabled = true`. Turning it off removes those tools and omits result fields
-from `read_my_assignment`, while retaining submissions and verdicts. Turning
-it back on restores the current result and verdict. The original assignment
-tables and worker read/checkpoint behavior remain usable throughout.
+`enabled = true`. Turning it off removes those tools, omits result fields, and
+hides `submit_result` from the effective `allowed_actions` returned to the
+worker, while retaining the stored grant, submissions, and verdicts. Turning
+it back on restores the action, current result, and verdict. The original
+assignment tables and worker read/checkpoint behavior remain usable throughout.
 
 An issuer grants result submission per assignment by including
 `"submit_result"` in `allowed_actions`. For such a grant, `reviewer` must name

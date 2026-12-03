@@ -63,6 +63,11 @@ def git_artifact(commit="1" * 40):
     return {"kind": "git", "repository": "owner/repository", "commit": commit}
 
 
+RESULT_GUIDANCE = (
+    "worker credentials may only call read_my_assignment, checkpoint_assignment or submit_assignment_result"
+)
+
+
 async def call(client, host, name, arguments=None, role="planner"):
     result = await rpc(client, host, "tools/call", {"name": name, "arguments": arguments or {}}, role=role)
     return payload(result)
@@ -698,6 +703,18 @@ def test_submit_review_revise_and_restore_current_result_across_restart(tmp_path
             "checkpoint_assignment",
             "submit_assignment_result",
         }
+        checkpoint = await worker_call(
+            client,
+            host,
+            proof,
+            "checkpoint_assignment",
+            {
+                "checkpoint": "result review toggle checkpoint",
+                "expected_checkpoint_revision": 0,
+                "request_id": "toggle-checkpoint",
+            },
+        )
+        assert checkpoint["allowed_actions"] == ["checkpoint", "submit_result"]
         first = await worker_call(
             client,
             host,
@@ -809,13 +826,73 @@ def test_submit_review_revise_and_restore_current_result_across_restart(tmp_path
             "checkpoint_assignment",
         }
         recovered = await worker_call(client, host, state["proof"], "read_my_assignment")
-        assert "submit_result" in recovered["allowed_actions"]
+        assert recovered["allowed_actions"] == ["checkpoint"]
         assert "submission" not in recovered and "verdict" not in recovered
+        checkpoint_replay = await worker_call(
+            client,
+            host,
+            state["proof"],
+            "checkpoint_assignment",
+            {
+                "checkpoint": "result review toggle checkpoint",
+                "expected_checkpoint_revision": 0,
+                "request_id": "toggle-checkpoint",
+            },
+        )
+        assert checkpoint_replay["replayed"] is True
+        assert (checkpoint_replay["checkpoint"], checkpoint_replay["checkpoint_revision"]) == (
+            "result review toggle checkpoint",
+            1,
+        )
+        assert checkpoint_replay["allowed_actions"] == ["checkpoint"]
+        refused = await worker_rpc(
+            client,
+            host,
+            state["proof"],
+            "tools/call",
+            {
+                "name": "submit_assignment_result",
+                "arguments": {
+                    "artifact": git_artifact("4" * 40),
+                    "evidence": "This call must stop at the paused protocol boundary.",
+                    "expected_submission_revision": 2,
+                },
+            },
+        )
+        assert refused["error"] == {
+            "code": -32600,
+            "message": "worker credentials may only call read_my_assignment or checkpoint_assignment",
+        }
 
     async def recovered_after_reenable(client):
+        listed = await worker_rpc(client, host, state["proof"], "tools/list", {})
+        assert {tool["name"] for tool in listed["result"]["tools"]} == {
+            "read_my_assignment",
+            "checkpoint_assignment",
+            "submit_assignment_result",
+        }
         recovered = await worker_call(client, host, state["proof"], "read_my_assignment")
+        assert recovered["allowed_actions"] == ["checkpoint", "submit_result"]
         assert recovered["submission"] == state["current"]
         assert recovered["verdict"]["status"] == "accepted"
+        checkpoint_replay = await worker_call(
+            client,
+            host,
+            state["proof"],
+            "checkpoint_assignment",
+            {
+                "checkpoint": "result review toggle checkpoint",
+                "expected_checkpoint_revision": 0,
+                "request_id": "toggle-checkpoint",
+            },
+        )
+        assert checkpoint_replay["replayed"] is True
+        assert checkpoint_replay["allowed_actions"] == ["checkpoint", "submit_result"]
+        guidance = await worker_call(client, host, state["proof"], "whoami")
+        assert guidance == {
+            "error": "forbidden",
+            "detail": RESULT_GUIDANCE,
+        }
 
     dispatch(host, submit_and_review)
     host.config = replace(
@@ -855,6 +932,22 @@ def test_result_review_rejects_stale_writers_and_non_core_reviewer_paths(tmp_pat
             "provision_assignment",
             provision_arguments(allowed_actions=["submit_result"], reviewer="worker", membership_token_digest=digest),
         )
+        ungranted = await provision_member(client, host, "member-no-submit")
+        denied_submission = await worker_call(
+            client,
+            host,
+            ungranted,
+            "submit_assignment_result",
+            {
+                "artifact": git_artifact("5" * 40),
+                "evidence": "A worker-specific grant is still required.",
+                "expected_submission_revision": 0,
+            },
+        )
+        assert denied_submission == {
+            "error": "forbidden",
+            "detail": "this assignment does not allow result submission",
+        }
         invalid_artifact = await worker_call(
             client,
             host,
@@ -931,7 +1024,7 @@ def test_result_review_rejects_stale_writers_and_non_core_reviewer_paths(tmp_pat
         )
         assert worker_denied == {
             "error": "forbidden",
-            "detail": "worker credentials may only call read_my_assignment or checkpoint_assignment",
+            "detail": RESULT_GUIDANCE,
         }
         missing_correction = await call(
             client,

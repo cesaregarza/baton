@@ -103,6 +103,18 @@ def _outcome(row: Row) -> dict[str, Any]:
     }
 
 
+def _project_worker_actions(result: dict[str, Any], config: Config) -> dict[str, Any]:
+    """Project stored or replayed grants onto the actions usable under this run's switches."""
+    result = dict(result)
+    if not config.assignments.result_review:
+        result["allowed_actions"] = [action for action in result["allowed_actions"] if action != "submit_result"]
+    return result
+
+
+def _worker_outcome(row: Row, config: Config) -> dict[str, Any]:
+    return _project_worker_actions(_outcome(row), config)
+
+
 def _expected_revision(value: object, field: str) -> int:
     if type(value) is not int or value < 0:
         raise InvalidRequest(f"{field} must be a non-negative integer")
@@ -399,7 +411,7 @@ def read(conn: Connection, config: Config, proof: object, *, expected_member_id:
     member = resolve_member(conn, config, proof, expected_member_id=expected_member_id)
     with conn.snapshot():
         row = _assignment(conn, member["member_id"])
-        result = _outcome(row)
+        result = _worker_outcome(row, config)
         if config.assignments.result_review:
             current = _current_submission(conn, row["assignment_id"])
             result |= {
@@ -433,7 +445,7 @@ def checkpoint(
     with conn.transaction():
         prior = _request(conn, member["member_id"], request_id, digest, "checkpoint")
         if prior is not None:
-            return {**json.loads(prior["result"]), "replayed": True}
+            return {**_project_worker_actions(json.loads(prior["result"]), config), "replayed": True}
         row = _assignment(conn, member["member_id"])
         if "checkpoint" not in json.loads(row["allowed_actions"]):
             raise Forbidden("this assignment does not allow checkpoint")
@@ -447,7 +459,7 @@ def checkpoint(
             "WHERE assignment_id = ? AND checkpoint_revision = ?",
             (checkpoint_value, next_revision, events.now(), row["assignment_id"], expected_checkpoint_revision),
         )
-        result = _outcome(_assignment(conn, member["member_id"]))
+        result = _worker_outcome(_assignment(conn, member["member_id"]), config)
         _save_request(conn, member["member_id"], request_id, digest, "checkpoint", result)
     return {**result, "replayed": False}
 

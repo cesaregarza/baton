@@ -91,7 +91,7 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
         version=__version__,
         instructions=INSTRUCTIONS,
         auth=settings,
-        middleware=[worker_protocol_guard, *middleware],
+        middleware=[worker_protocol_guard(config), *middleware],
         auth_server_provider=provider,
         token_verifier=auth.StaticTokenVerifier(config) if provider is None else None,
     )
