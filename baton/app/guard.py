@@ -46,7 +46,7 @@ WORKER_METHODS = frozenset(
         "tools/call",
     }
 )
-WORKER_TOOLS = frozenset({"read_my_assignment", "checkpoint_assignment"})
+WORKER_TOOLS = frozenset({"read_my_assignment", "checkpoint_assignment", "submit_assignment_result"})
 
 
 def _has_scope(principal: Any, call: dict[str, Any], scope: str) -> bool:

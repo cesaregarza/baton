@@ -169,10 +169,11 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
 
 def _assignments(value: Any, roles: dict[str, Role]) -> Assignments:
     table = _table(value, "assignments")
-    unknown = sorted(str(key) for key in table if key not in {"enabled", "issuer_roles"})
+    unknown = sorted(str(key) for key in table if key not in {"enabled", "result_review", "issuer_roles"})
     if unknown:
         raise ConfigError(f"assignments.{unknown[0]} is not a setting")
     enabled = _boolean(table, "enabled", False, "assignments.enabled")
+    result_review = _boolean(table, "result_review", False, "assignments.result_review")
     raw_issuers = table.get("issuer_roles", [])
     if not isinstance(raw_issuers, list) or not all(isinstance(role, str) for role in raw_issuers):
         raise ConfigError("assignments.issuer_roles must be a list of role names")
@@ -184,7 +185,7 @@ def _assignments(value: Any, roles: dict[str, Role]) -> Assignments:
         raise ConfigError(f"assignments.issuer_roles names unknown role {unknown[0]!r}")
     if "guest" in issuer_roles or any(roles[role].display_only for role in issuer_roles):
         raise ConfigError("assignments.issuer_roles may name only credentialed non-guest roles")
-    return Assignments(enabled=enabled, issuer_roles=issuer_roles)
+    return Assignments(enabled=enabled, result_review=result_review, issuer_roles=issuer_roles)
 
 
 def _wiki(value: Any) -> Wiki:

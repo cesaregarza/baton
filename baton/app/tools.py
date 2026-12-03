@@ -184,6 +184,80 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
                 expected_member_id=member_id,
             )
 
+    def submit_assignment_result(
+        self,
+        role: str,
+        artifact: dict[str, Any],
+        evidence: str,
+        expected_submission_revision: int,
+        request_id: str | None = None,
+        call: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Submit an immutable Git commit or Baton wiki revision for the assignment's configured reviewer.
+
+        Baton records the reference but never opens it. The authenticated worker, its assignment, goal,
+        reviewer and notice recipient are all derived from server-side state.
+        """
+        call = call or {}
+        member_id = call.get("worker_member_id")
+        if not isinstance(member_id, str):
+            raise Forbidden("worker principal is required")
+        with self._conn() as conn:
+            return assignments.submit_result(
+                conn,
+                self._config,
+                call.get("worker_token_digest"),
+                artifact=artifact,
+                evidence=evidence,
+                expected_submission_revision=expected_submission_revision,
+                request_id=request_id,
+                expected_member_id=member_id,
+            )
+
+    @staticmethod
+    def _require_authenticated_core(role: str, call: dict[str, Any] | None) -> None:
+        """A mapped guest proof may act as a role generally, but never as an assignment reviewer."""
+        call = call or {}
+        if (
+            role == "guest"
+            or call.get("credential_role") != role
+            or call.get("identity") is not None
+            or call.get("worker_member_id") is not None
+        ):
+            raise Forbidden("assignment review requires the configured core role's own credential")
+
+    def read_assignment_result(
+        self, role: str, submission_id: str, call: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Read the deliverable reference, evidence and acceptance check assigned to this core reviewer."""
+        self._require_authenticated_core(role, call)
+        with self._conn() as conn:
+            return assignments.read_result(conn, self._config, role, submission_id=submission_id)
+
+    def review_assignment_result(
+        self,
+        role: str,
+        submission_id: str,
+        verdict: str,
+        expected_submission_revision: int,
+        correction: str | None = None,
+        request_id: str | None = None,
+        call: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Accept the current submission or request changes with a concrete correction."""
+        self._require_authenticated_core(role, call)
+        with self._conn() as conn:
+            return assignments.review_result(
+                conn,
+                self._config,
+                role,
+                submission_id=submission_id,
+                verdict=verdict,
+                correction=correction,
+                expected_submission_revision=expected_submission_revision,
+                request_id=request_id,
+            )
+
     def send_message(
         self,
         role: str,

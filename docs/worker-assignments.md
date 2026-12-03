@@ -13,6 +13,7 @@ Configure the issuer explicitly. A guest can never issue an assignment:
 ```toml
 [assignments]
 enabled = false
+result_review = false
 issuer_roles = ["planner"]
 ```
 
@@ -101,4 +102,57 @@ even a previously valid worker bearer is refused by any direct call. To re-enabl
 restore `enabled = true` and restart; no SQL rollback or data drop is needed.
 
 This slice intentionally does not add direct messages, board access, decision
-records, result review, or scheduling.
+records, or scheduling. The separate result-review extension below adds only a
+host-authored review notice; it does not grant workers ordinary messaging.
+
+## Result review
+
+Set `result_review = true` under `[assignments]` and restart to register the
+result-review tools. The switch defaults to false and has no effect unless
+`enabled = true`. Turning it off removes those tools and omits result fields
+from `read_my_assignment`, while retaining submissions and verdicts. Turning
+it back on restores the current result and verdict. The original assignment
+tables and worker read/checkpoint behavior remain usable throughout.
+
+An issuer grants result submission per assignment by including
+`"submit_result"` in `allowed_actions`. For such a grant, `reviewer` must name
+a configured, credentialed core role. It need not be an issuer. A guest, a
+guest binding mapped to that role, a display-only role, and a worker bearer
+cannot review. The reviewer uses its own core credential.
+
+The worker calls `submit_assignment_result` with evidence, the current
+`expected_submission_revision` (zero for the first result), and exactly one
+immutable artifact reference:
+
+```json
+{"kind":"git","repository":"owner/repository","commit":"<full 40- or 64-character object id>"}
+```
+
+or:
+
+```json
+{"kind":"wiki","path":"deliverables/measurement","revision":3}
+```
+
+Baton stores but never opens the reference. It does not read a private
+repository, read the wiki page, or fetch a URL on the reviewer's behalf. The
+reviewer opens the normal reference with its own access. Each submission also
+stores short evidence describing how the assignment's acceptance check was
+run.
+
+Submission creates one compact host-authored notice in the configured
+reviewer's ordinary mailbox. The notice carries the server-issued
+`submission_id`; `read_assignment_result(submission_id=...)` returns the
+objective, intended deliverable, acceptance check, artifact, and evidence.
+`review_assignment_result` records either `accepted`, or
+`changes_requested` with a non-empty `correction`. The call names the current
+submission revision and uses a request ID for safe retry. A revised result is
+a new immutable submission with a pending verdict; an older submission and
+its verdict remain readable by that assignment's reviewer under their exact
+submission ID.
+
+The server derives the worker, member, assignment, goal, reviewer, and notice
+recipient from authenticated and stored state. Calls cannot redirect a result
+or notice. Submission, notice delivery, and retry receipt commit in one
+transaction. A full reviewer mailbox rejects the submission without creating
+either a result or a duplicate notice; retry after the reviewer reads.

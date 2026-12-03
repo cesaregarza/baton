@@ -89,6 +89,9 @@ POLICIES = (
     ToolPolicy("revoke_assignment", SCOPE_WRITE, False, "assignment", guest="no"),
     ToolPolicy("read_my_assignment", SCOPE_WORKER, True, "assignment", guest="no"),
     ToolPolicy("checkpoint_assignment", SCOPE_WORKER, False, "assignment", guest="no"),
+    ToolPolicy("submit_assignment_result", SCOPE_WORKER, False, "assignment_result", guest="no"),
+    ToolPolicy("read_assignment_result", SCOPE_READ, True, "assignment_result", guest="no"),
+    ToolPolicy("review_assignment_result", SCOPE_WRITE, False, "assignment_result", guest="no"),
 )
 BY_NAME = {policy.name: policy for policy in POLICIES}
 
@@ -105,6 +108,7 @@ ARTIFACT_TOOLS = registrations("artifact")
 GRAPH_TOOLS = registrations("graph")
 WIKI_TOOLS = registrations("wiki")
 ASSIGNMENT_TOOLS = registrations("assignment")
+ASSIGNMENT_RESULT_TOOLS = registrations("assignment_result")
 GUEST_TOOLS = frozenset(p.name for p in POLICIES if p.guest in {"yes", "binding"})
 REFERENCE_GUEST_TOOLS = frozenset(p.name for p in POLICIES if p.group == "reference" and p.guest == "binding")
 GUEST_IDENTIFIED = frozenset(p.name for p in POLICIES if p.identity == "guest")

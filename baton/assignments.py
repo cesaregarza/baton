@@ -10,18 +10,22 @@ from __future__ import annotations
 
 import hmac
 import json
+import uuid
 from typing import Any
 
 from baton import events
 from baton.config import Config
 from baton.database import Connection, Row
-from baton.database.schema import WORKER_TABLES
-from baton.errors import Forbidden, IdempotencyConflict, InvalidRequest, StaleRevision
+from baton.database.schema import WORKER_RESULT_TABLES, WORKER_TABLES
+from baton.errors import Forbidden, IdempotencyConflict, InvalidRequest, MailboxFull, StaleRevision
+from baton.messages import limits as message_limits
+from baton.messages import mailbox
+from baton.wiki import pages as wiki_pages
 
 MAX_ID = 128
 MAX_TEXT = 16_384
 MAX_ACTIONS = 32
-SUPPORTED_ACTIONS = frozenset({"checkpoint"})
+SUPPORTED_ACTIONS = frozenset({"checkpoint", "submit_result"})
 
 
 def ensure_schema(conn: Connection) -> None:
@@ -32,9 +36,24 @@ def ensure_schema(conn: Connection) -> None:
                 conn.execute(statement)
 
 
+def ensure_result_schema(conn: Connection) -> None:
+    """Initialize only the default-off result tables, without changing the original pilot tables."""
+    ensure_schema(conn)
+    if not conn.table_exists("worker_result_submissions"):
+        with conn.transaction():
+            for statement in WORKER_RESULT_TABLES:
+                conn.execute(statement)
+
+
 def require_enabled(config: Config) -> None:
     if not config.assignments.enabled:
         raise Forbidden("worker assignments are disabled")
+
+
+def require_result_review(config: Config) -> None:
+    require_enabled(config)
+    if not config.assignments.result_review:
+        raise Forbidden("assignment result review is disabled")
 
 
 def _text(value: object, field: str, *, max_length: int = MAX_TEXT) -> str:
@@ -81,6 +100,99 @@ def _outcome(row: Row) -> dict[str, Any]:
         "revision": row["revision"],
         "checkpoint": row["checkpoint"],
         "checkpoint_revision": row["checkpoint_revision"],
+    }
+
+
+def _expected_revision(value: object, field: str) -> int:
+    if type(value) is not int or value < 0:
+        raise InvalidRequest(f"{field} must be a non-negative integer")
+    return value
+
+
+def _artifact(value: object) -> dict[str, Any]:
+    """Validate an immutable reference without opening it or consulting any private source."""
+    if not isinstance(value, dict) or value.get("kind") not in {"git", "wiki"}:
+        raise InvalidRequest("artifact must be a git commit or Baton wiki revision reference")
+    if value["kind"] == "git":
+        if set(value) != {"kind", "repository", "commit"}:
+            raise InvalidRequest("a git artifact requires only kind, repository and commit")
+        repository = _text(value["repository"], "artifact.repository", max_length=1024)
+        commit = value["commit"]
+        if (
+            not isinstance(commit, str)
+            or len(commit) not in {40, 64}
+            or any(char not in "0123456789abcdef" for char in commit)
+        ):
+            raise InvalidRequest("artifact.commit must be a full 40- or 64-character lowercase Git object id")
+        return {"kind": "git", "repository": repository, "commit": commit}
+    if set(value) != {"kind", "path", "revision"}:
+        raise InvalidRequest("a wiki artifact requires only kind, path and revision")
+    revision = value["revision"]
+    if type(revision) is not int or revision < 1:
+        raise InvalidRequest("artifact.revision must be a positive integer")
+    return {"kind": "wiki", "path": wiki_pages.check_path(value["path"], "artifact.path"), "revision": revision}
+
+
+def _routable_reviewer(config: Config, reviewer: str) -> None:
+    """Require a named core role that can actually authenticate to this host."""
+    entry = config.roles.get(reviewer)
+    credentialed = any(token.role == reviewer for token in config.tokens) or reviewer in config.oauth.roles
+    if reviewer == "guest" or entry is None or entry.display_only or not credentialed:
+        raise InvalidRequest("submit_result requires a reviewer that is a credentialed core role")
+
+
+def _submission(conn: Connection, submission_id: str) -> Row | None:
+    return conn.execute(
+        "SELECT s.submission_id, s.assignment_id, s.assignment_revision, s.submission_revision,"
+        " s.artifact, s.evidence, s.submitted_at, a.goal_id, a.member_id, a.issuer, a.objective,"
+        " a.intended_deliverable, a.acceptance_check, a.reviewer, v.verdict, v.correction, v.reviewed_at"
+        " FROM worker_result_submissions s JOIN worker_assignments a ON a.assignment_id = s.assignment_id"
+        " LEFT JOIN worker_result_verdicts v ON v.submission_id = s.submission_id WHERE s.submission_id = ?",
+        (submission_id,),
+    ).fetchone()
+
+
+def _current_submission(conn: Connection, assignment_id: str) -> Row | None:
+    row = conn.execute(
+        "SELECT submission_id FROM worker_result_submissions WHERE assignment_id = ?"
+        " ORDER BY submission_revision DESC LIMIT 1",
+        (assignment_id,),
+    ).fetchone()
+    return _submission(conn, row["submission_id"]) if row is not None else None
+
+
+def _result(row: Row) -> dict[str, Any]:
+    return {
+        "submission_id": row["submission_id"],
+        "assignment_revision": row["assignment_revision"],
+        "submission_revision": row["submission_revision"],
+        "artifact": json.loads(row["artifact"]),
+        "evidence": row["evidence"],
+        "submitted_at": row["submitted_at"],
+    }
+
+
+def _verdict(row: Row) -> dict[str, Any]:
+    return {
+        "status": row["verdict"] or "pending",
+        "reviewer": row["reviewer"],
+        "correction": row["correction"],
+        "reviewed_at": row["reviewed_at"],
+    }
+
+
+def _review_view(row: Row) -> dict[str, Any]:
+    return {
+        "goal_id": row["goal_id"],
+        "member_id": row["member_id"],
+        "assignment_id": row["assignment_id"],
+        "issuer": row["issuer"],
+        "objective": row["objective"],
+        "intended_deliverable": row["intended_deliverable"],
+        "acceptance_check": row["acceptance_check"],
+        "reviewer": row["reviewer"],
+        "submission": _result(row),
+        "verdict": _verdict(row),
     }
 
 
@@ -169,6 +281,10 @@ def provision(
     acceptance_check = _text(acceptance_check, "acceptance_check")
     reviewer, contact = _identifier(reviewer, "reviewer"), _identifier(contact, "contact")
     action_values = _actions(allowed_actions)
+    if "submit_result" in action_values:
+        if not config.assignments.result_review:
+            raise InvalidRequest("submit_result requires assignments.result_review to be enabled")
+        _routable_reviewer(config, reviewer)
     if (
         not isinstance(membership_token_digest, str)
         or len(membership_token_digest) != 64
@@ -282,7 +398,15 @@ def revoke(
 def read(conn: Connection, config: Config, proof: object, *, expected_member_id: str) -> dict[str, Any]:
     member = resolve_member(conn, config, proof, expected_member_id=expected_member_id)
     with conn.snapshot():
-        return _outcome(_assignment(conn, member["member_id"]))
+        row = _assignment(conn, member["member_id"])
+        result = _outcome(row)
+        if config.assignments.result_review:
+            current = _current_submission(conn, row["assignment_id"])
+            result |= {
+                "submission": _result(current) if current is not None else None,
+                "verdict": _verdict(current) if current is not None else None,
+            }
+        return result
 
 
 def checkpoint(
@@ -297,8 +421,7 @@ def checkpoint(
 ) -> dict[str, Any]:
     member = resolve_member(conn, config, proof, expected_member_id=expected_member_id)
     checkpoint_value = _text(checkpoint_value, "checkpoint")
-    if type(expected_checkpoint_revision) is not int or expected_checkpoint_revision < 0:
-        raise InvalidRequest("expected_checkpoint_revision must be a non-negative integer")
+    _expected_revision(expected_checkpoint_revision, "expected_checkpoint_revision")
     digest = events.request_digest(
         "checkpoint_assignment",
         {
@@ -326,4 +449,157 @@ def checkpoint(
         )
         result = _outcome(_assignment(conn, member["member_id"]))
         _save_request(conn, member["member_id"], request_id, digest, "checkpoint", result)
+    return {**result, "replayed": False}
+
+
+def submit_result(
+    conn: Connection,
+    config: Config,
+    proof: object,
+    *,
+    artifact: object,
+    evidence: str,
+    expected_submission_revision: int,
+    request_id: str | None = None,
+    expected_member_id: str,
+) -> dict[str, Any]:
+    """Append one immutable result version and atomically notify its configured reviewer."""
+    require_result_review(config)
+    member = resolve_member(conn, config, proof, expected_member_id=expected_member_id)
+    artifact_value = _artifact(artifact)
+    evidence = _text(evidence, "evidence")
+    expected_submission_revision = _expected_revision(expected_submission_revision, "expected_submission_revision")
+    digest = events.request_digest(
+        "submit_assignment_result",
+        {
+            "member_id": member["member_id"],
+            "artifact": artifact_value,
+            "evidence": evidence,
+            "expected_submission_revision": expected_submission_revision,
+        },
+    )
+    ensure_result_schema(conn)
+    with conn.transaction():
+        prior = _request(conn, member["member_id"], request_id, digest, "submit_result")
+        if prior is not None:
+            return {**json.loads(prior["result"]), "replayed": True}
+        assignment = _assignment(conn, member["member_id"])
+        if "submit_result" not in json.loads(assignment["allowed_actions"]):
+            raise Forbidden("this assignment does not allow result submission")
+        _routable_reviewer(config, assignment["reviewer"])
+        current = _current_submission(conn, assignment["assignment_id"])
+        current_revision = current["submission_revision"] if current is not None else 0
+        if current_revision != expected_submission_revision:
+            raise StaleRevision(
+                f"assignment result is at revision {current_revision}, expected {expected_submission_revision}"
+            )
+        reviewer = assignment["reviewer"]
+        if mailbox.unread(conn, reviewer) >= message_limits.MAX_UNREAD:
+            raise MailboxFull(f"{reviewer} has {message_limits.MAX_UNREAD} unread messages; retry after it reads")
+        submission_id = f"submission_{uuid.uuid4().hex[:16]}"
+        next_revision = current_revision + 1
+        submitted_at = events.now()
+        conn.execute(
+            "INSERT INTO worker_result_submissions"
+            " (submission_id, assignment_id, assignment_revision, submission_revision, artifact, evidence,"
+            " submitted_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                submission_id,
+                assignment["assignment_id"],
+                assignment["revision"],
+                next_revision,
+                json.dumps(artifact_value, sort_keys=True, separators=(",", ":")),
+                evidence,
+                submitted_at,
+            ),
+        )
+        mailbox.store_copy(
+            conn,
+            message_id=mailbox.new_message_id(),
+            sender=None,
+            recipient=reviewer,
+            text="An assignment result is ready for review.",
+            notice={
+                "event": "assignment.result_submitted",
+                "assignment_id": assignment["assignment_id"],
+                "submission_id": submission_id,
+                "submission_revision": next_revision,
+            },
+        )
+        stored = _submission(conn, submission_id)
+        assert stored is not None
+        result = _review_view(stored)
+        _save_request(conn, member["member_id"], request_id, digest, "submit_result", result)
+    return {**result, "replayed": False}
+
+
+def read_result(conn: Connection, config: Config, reviewer: str, *, submission_id: str) -> dict[str, Any]:
+    """Read one assigned submission by its opaque id without opening its artifact reference."""
+    require_result_review(config)
+    submission_id = _identifier(submission_id, "submission_id")
+    with conn.snapshot():
+        row = _submission(conn, submission_id)
+        if row is None or row["reviewer"] != reviewer:
+            raise Forbidden("this result is not assigned to the authenticated reviewer")
+        return _review_view(row)
+
+
+def review_result(
+    conn: Connection,
+    config: Config,
+    reviewer: str,
+    *,
+    submission_id: str,
+    verdict: str,
+    correction: str | None,
+    expected_submission_revision: int,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Record one immutable verdict for the specifically named current submission."""
+    require_result_review(config)
+    submission_id = _identifier(submission_id, "submission_id")
+    if verdict not in {"accepted", "changes_requested"}:
+        raise InvalidRequest("verdict must be accepted or changes_requested")
+    if verdict == "changes_requested":
+        correction = _text(correction, "correction")
+    elif correction is not None:
+        raise InvalidRequest("correction is accepted only when verdict is changes_requested")
+    expected_submission_revision = _expected_revision(expected_submission_revision, "expected_submission_revision")
+    digest = events.request_digest(
+        "review_assignment_result",
+        {
+            "reviewer": reviewer,
+            "submission_id": submission_id,
+            "verdict": verdict,
+            "correction": correction,
+            "expected_submission_revision": expected_submission_revision,
+        },
+    )
+    ensure_result_schema(conn)
+    with conn.transaction():
+        prior = _request(conn, reviewer, request_id, digest, "review_result")
+        if prior is not None:
+            return {**json.loads(prior["result"]), "replayed": True}
+        row = _submission(conn, submission_id)
+        if row is None or row["reviewer"] != reviewer:
+            raise Forbidden("this result is not assigned to the authenticated reviewer")
+        current = _current_submission(conn, row["assignment_id"])
+        assert current is not None
+        if row["submission_revision"] != expected_submission_revision or current["submission_id"] != submission_id:
+            raise StaleRevision(
+                f"submission is at revision {row['submission_revision']} but is not current revision "
+                f"{current['submission_revision']}"
+            )
+        if row["verdict"] is not None:
+            raise IdempotencyConflict("submission already has a verdict; retry the original request_id")
+        conn.execute(
+            "INSERT INTO worker_result_verdicts"
+            " (submission_id, reviewer, verdict, correction, reviewed_at) VALUES (?, ?, ?, ?, ?)",
+            (submission_id, reviewer, verdict, correction, events.now()),
+        )
+        stored = _submission(conn, submission_id)
+        assert stored is not None
+        result = _review_view(stored)
+        _save_request(conn, reviewer, request_id, digest, "review_result", result)
     return {**result, "replayed": False}

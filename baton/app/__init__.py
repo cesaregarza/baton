@@ -30,6 +30,7 @@ from baton.integrations import Integration, IntegrationUnavailable, load_enabled
 from baton.wakes import Dispatcher
 
 from .catalog import ARTIFACT_TOOLS as ARTIFACT_TOOLS
+from .catalog import ASSIGNMENT_RESULT_TOOLS as ASSIGNMENT_RESULT_TOOLS
 from .catalog import ASSIGNMENT_TOOLS as ASSIGNMENT_TOOLS
 from .catalog import AUDITED_IDS as AUDITED_IDS
 from .catalog import CONVERSATION_TOOLS as CONVERSATION_TOOLS
@@ -70,6 +71,8 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
         assignment_db = connect(config.db_path)
         try:
             assignments.ensure_schema(assignment_db)
+            if config.assignments.result_review:
+                assignments.ensure_result_schema(assignment_db)
         finally:
             assignment_db.close()
     if integrations is None:
@@ -100,6 +103,7 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
         + (SEARCH_TOOLS + ARTIFACT_TOOLS + GRAPH_TOOLS if config.search.enabled else ())
         + (WIKI_TOOLS if config.wiki.enabled else ())
         + (ASSIGNMENT_TOOLS if config.assignments.enabled else ())
+        + (ASSIGNMENT_RESULT_TOOLS if config.assignments.enabled and config.assignments.result_review else ())
     ):
         server.add_tool(
             guard.wrap(name, scope, getattr(tools, name)),
