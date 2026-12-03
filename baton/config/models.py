@@ -153,6 +153,7 @@ class Assignments:
     """Goal-scoped worker assignments, off until an operator enables the host feature."""
 
     enabled: bool = False
+    result_review: bool = False
     issuer_roles: tuple[str, ...] = ()
 
 

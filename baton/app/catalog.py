@@ -5,6 +5,7 @@ from typing import Annotated
 from pydantic import Field
 
 from baton.app.tool_policy import ARTIFACT_TOOLS as ARTIFACT_TOOLS
+from baton.app.tool_policy import ASSIGNMENT_RESULT_TOOLS as ASSIGNMENT_RESULT_TOOLS
 from baton.app.tool_policy import ASSIGNMENT_TOOLS as ASSIGNMENT_TOOLS
 from baton.app.tool_policy import CONVERSATION_TOOLS as CONVERSATION_TOOLS
 from baton.app.tool_policy import GRANT_TOOLS as GRANT_TOOLS

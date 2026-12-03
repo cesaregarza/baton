@@ -10,17 +10,19 @@ import httpx
 from conftest import make_config
 from test_aliases import dispatch, payload, rpc
 
-from baton import auth
+from baton import aliases, auth
 from baton.app import create_app
 from baton.config import Assignments, Role, StaticToken
 from baton.database.store import connect
 from baton.integrations import openai_mcp_events
+from baton.messages import mailbox
 
 
-def enabled_host(tmp_path):
+def enabled_host(tmp_path, *, result_review=False):
+    result_flag = str(result_review).lower()
     host = make_config(
         tmp_path,
-        extra='[assignments]\nenabled = true\nissuer_roles = ["planner"]\n',
+        extra=f'[assignments]\nenabled = true\nresult_review = {result_flag}\nissuer_roles = ["planner"]\n',
     )
     return host
 
@@ -51,6 +53,19 @@ def provision_arguments(**overrides):
     }
     values.update(overrides)
     return values
+
+
+def wiki_artifact(revision=3):
+    return {"kind": "wiki", "path": "deliverables/measurement", "revision": revision}
+
+
+def git_artifact(commit="1" * 40):
+    return {"kind": "git", "repository": "owner/repository", "commit": commit}
+
+
+RESULT_GUIDANCE = (
+    "worker credentials may only call read_my_assignment, checkpoint_assignment or submit_assignment_result"
+)
 
 
 async def call(client, host, name, arguments=None, role="planner"):
@@ -570,8 +585,9 @@ def test_guests_and_roles_that_are_not_issuers_cannot_revoke(tmp_path):
     dispatch(host, scenario)
 
 
-def test_the_audit_line_names_only_a_member_the_call_resolved(tmp_path):
-    host = with_guest(enabled_host(tmp_path))
+def test_audit_names_only_members_and_submissions_resolved_by_successful_calls(tmp_path):
+    host = with_guest(enabled_host(tmp_path, result_review=True))
+    state = {}
 
     async def scenario(client):
         await provision_member(client, host, "member-measure")
@@ -586,6 +602,70 @@ def test_the_audit_line_names_only_a_member_the_call_resolved(tmp_path):
         ):
             assert "error" in await revoke(client, host, sent, role=role)
 
+        proof, digest = auth.new_worker_token()
+        await call(
+            client,
+            host,
+            "provision_assignment",
+            provision_arguments(
+                member_id="member-audit",
+                assignment_id="assignment-audit",
+                allowed_actions=["submit_result"],
+                reviewer="planner",
+                membership_token_digest=digest,
+                request_id="provision-audit",
+            ),
+        )
+        submit_arguments = {
+            "artifact": git_artifact("a" * 40),
+            "evidence": "audit-sensitive-evidence-marker",
+            "expected_submission_revision": 0,
+            "request_id": "audit-submit",
+        }
+        submitted = await worker_call(client, host, proof, "submit_assignment_result", submit_arguments)
+        submission_id = submitted["submission"]["submission_id"]
+        state["submission_id"] = submission_id
+        assert (await worker_call(client, host, proof, "submit_assignment_result", submit_arguments))["replayed"]
+        for _ in range(2):
+            read = await call(
+                client,
+                host,
+                "read_assignment_result",
+                {"submission_id": submission_id},
+            )
+            assert read["member_active"] is True
+        assert (await revoke(client, host, "member-audit", request_id="revoke-audit"))["active"] is False
+        after_revocation = await call(
+            client,
+            host,
+            "read_assignment_result",
+            {"submission_id": submission_id},
+        )
+        assert after_revocation["member_active"] is False
+        review_arguments = {
+            "submission_id": submission_id,
+            "verdict": "changes_requested",
+            "correction": "audit-sensitive-correction-marker",
+            "expected_submission_revision": 1,
+            "request_id": "audit-review",
+        }
+        reviewed = await call(client, host, "review_assignment_result", review_arguments)
+        assert reviewed["member_active"] is False
+        assert (await call(client, host, "review_assignment_result", review_arguments))["replayed"] is True
+
+        for name in ("read_assignment_result", "review_assignment_result"):
+            suffix = "read" if name == "read_assignment_result" else "review"
+            for role, sent in (
+                ("guest", f"unresolved-guest-{suffix}"),
+                ("worker", f"unresolved-other-core-{suffix}"),
+                ("planner", f"unresolved-unknown-{suffix}"),
+                ("planner", f" unresolved-malformed-{suffix}"),
+            ):
+                arguments = {"submission_id": sent}
+                if name == "review_assignment_result":
+                    arguments |= {"verdict": "accepted", "expected_submission_revision": 1}
+                assert "error" in await call(client, host, name, arguments, role=role)
+
     dispatch(host, scenario)
     text = host.config.audit_path.read_text()
     lines = [json.loads(line) for line in text.split("\n") if line]
@@ -599,11 +679,42 @@ def test_the_audit_line_names_only_a_member_the_call_resolved(tmp_path):
         ("worker", "forbidden", None),
         ("planner", "invalid_request", None),
         ("planner", "invalid_request", None),
+        ("planner", "ok", "member-audit"),
     ]
     assert all(line["at"] for line in lines)
     assert "unresolved" not in text
-    [provision] = [line for line in lines if line["tool"] == "provision_assignment"]
-    assert "member_id" not in provision
+    assert "audit-sensitive-evidence-marker" not in text
+    assert "audit-sensitive-correction-marker" not in text
+    provisions = [line for line in lines if line["tool"] == "provision_assignment"]
+    assert len(provisions) == 2
+    assert all("member_id" not in line and "submission_id" not in line for line in provisions)
+    result_audits = [
+        (line["tool"], line["role"], line["outcome"], line.get("submission_id"))
+        for line in lines
+        if line["tool"] in {"submit_assignment_result", "read_assignment_result", "review_assignment_result"}
+    ]
+    successes = [entry for entry in result_audits if entry[2] == "ok"]
+    resolved_id = state["submission_id"]
+    assert successes == [
+        ("submit_assignment_result", "worker:member-audit", "ok", resolved_id),
+        ("submit_assignment_result", "worker:member-audit", "ok", resolved_id),
+        ("read_assignment_result", "planner", "ok", resolved_id),
+        ("read_assignment_result", "planner", "ok", resolved_id),
+        ("read_assignment_result", "planner", "ok", resolved_id),
+        ("review_assignment_result", "planner", "ok", resolved_id),
+        ("review_assignment_result", "planner", "ok", resolved_id),
+    ]
+    refusals = [entry for entry in result_audits if entry[2] != "ok"]
+    assert refusals == [
+        ("read_assignment_result", "guest", "forbidden", None),
+        ("read_assignment_result", "worker", "forbidden", None),
+        ("read_assignment_result", "planner", "forbidden", None),
+        ("read_assignment_result", "planner", "invalid_request", None),
+        ("review_assignment_result", "guest", "forbidden", None),
+        ("review_assignment_result", "worker", "forbidden", None),
+        ("review_assignment_result", "planner", "forbidden", None),
+        ("review_assignment_result", "planner", "invalid_request", None),
+    ]
 
 
 def test_revocation_survives_turning_the_feature_off_and_on(tmp_path):
@@ -629,3 +740,500 @@ def test_revocation_survives_turning_the_feature_off_and_on(tmp_path):
     dispatch(host, both_refused_while_off)
     host.config = replace(host.config, assignments=Assignments(enabled=True, issuer_roles=("planner",)))
     dispatch(host, only_the_revoked_bearer_stays_refused)
+
+
+def test_result_review_is_separately_off_and_requires_an_explicit_grant(tmp_path):
+    host = enabled_host(tmp_path)
+
+    async def scenario(client):
+        listed = await rpc(client, host, "tools/list", {}, role="planner")
+        names = {tool["name"] for tool in listed["result"]["tools"]}
+        assert not names & {
+            "submit_assignment_result",
+            "read_assignment_result",
+            "review_assignment_result",
+        }
+        proof, digest = auth.new_worker_token()
+        refused = await call(
+            client,
+            host,
+            "provision_assignment",
+            provision_arguments(allowed_actions=["submit_result"], membership_token_digest=digest),
+        )
+        assert refused == {
+            "error": "invalid_request",
+            "detail": "submit_result requires assignments.result_review to be enabled",
+        }
+        conn = connect(host.config.db_path)
+        try:
+            assert not conn.table_exists("worker_result_submissions")
+        finally:
+            conn.close()
+        direct = await worker_post(client, host, proof, "tools/call", {"name": "submit_assignment_result"})
+        assert direct.status_code == 401
+
+    dispatch(host, scenario)
+
+
+def test_submit_review_revise_and_restore_current_result_across_restart(tmp_path):
+    host = enabled_host(tmp_path, result_review=True)
+    state = {}
+
+    async def submit_and_review(client):
+        proof, digest = auth.new_worker_token()
+        state["proof"] = proof
+        issued = await call(
+            client,
+            host,
+            "provision_assignment",
+            provision_arguments(
+                allowed_actions=["checkpoint", "submit_result"],
+                reviewer="worker",
+                membership_token_digest=digest,
+            ),
+        )
+        assert issued["reviewer"] == "worker"  # a credentialed non-issuer may review this assignment
+        listed = await worker_rpc(client, host, proof, "tools/list", {})
+        assert {tool["name"] for tool in listed["result"]["tools"]} == {
+            "read_my_assignment",
+            "checkpoint_assignment",
+            "submit_assignment_result",
+        }
+        checkpoint = await worker_call(
+            client,
+            host,
+            proof,
+            "checkpoint_assignment",
+            {
+                "checkpoint": "result review toggle checkpoint",
+                "expected_checkpoint_revision": 0,
+                "request_id": "toggle-checkpoint",
+            },
+        )
+        assert checkpoint["allowed_actions"] == ["checkpoint", "submit_result"]
+        first = await worker_call(
+            client,
+            host,
+            proof,
+            "submit_assignment_result",
+            {
+                "artifact": wiki_artifact(),
+                "evidence": "Opened the synthetic fixture and observed the expected count of three.",
+                "expected_submission_revision": 0,
+                "request_id": "submit-1",
+            },
+        )
+        assert "error" not in first, first
+        assert "verdict" in first, first
+        assert first["verdict"] == {
+            "status": "pending",
+            "reviewer": "worker",
+            "correction": None,
+            "reviewed_at": None,
+        }
+        assert first["submission"]["artifact"] == wiki_artifact()
+        replay = await worker_call(
+            client,
+            host,
+            proof,
+            "submit_assignment_result",
+            {
+                "artifact": wiki_artifact(),
+                "evidence": "Opened the synthetic fixture and observed the expected count of three.",
+                "expected_submission_revision": 0,
+                "request_id": "submit-1",
+            },
+        )
+        assert replay == {**first, "replayed": True}
+        inbox = await call(client, host, "read_messages", role="worker")
+        [notice] = inbox["messages"]
+        assert notice["sender"] is None and notice["author_kind"] is None
+        assert notice["notice"] == {
+            "event": "assignment.result_submitted",
+            "assignment_id": "assignment-measure",
+            "submission_id": first["submission"]["submission_id"],
+            "submission_revision": 1,
+        }
+        opened = await call(
+            client,
+            host,
+            "read_assignment_result",
+            {"submission_id": first["submission"]["submission_id"]},
+            role="worker",
+        )
+        assert opened["acceptance_check"] == "The report names the fixture and observed count."
+        assert opened["submission"] == first["submission"]
+        changes = await call(
+            client,
+            host,
+            "review_assignment_result",
+            {
+                "submission_id": first["submission"]["submission_id"],
+                "verdict": "changes_requested",
+                "correction": "Name the exact synthetic fixture in the evidence.",
+                "expected_submission_revision": 1,
+                "request_id": "review-1",
+            },
+            role="worker",
+        )
+        assert changes["verdict"]["status"] == "changes_requested"
+        assert changes["verdict"]["correction"] == "Name the exact synthetic fixture in the evidence."
+        revised = await worker_call(
+            client,
+            host,
+            proof,
+            "submit_assignment_result",
+            {
+                "artifact": git_artifact(),
+                "evidence": "Ran the acceptance check against fixture synthetic-three; observed three rows.",
+                "expected_submission_revision": 1,
+                "request_id": "submit-2",
+            },
+        )
+        assert revised["submission"]["submission_revision"] == 2
+        assert revised["verdict"]["status"] == "pending"
+        historical = await call(
+            client,
+            host,
+            "read_assignment_result",
+            {"submission_id": first["submission"]["submission_id"]},
+            role="worker",
+        )
+        assert historical["verdict"]["status"] == "changes_requested"
+        accepted = await call(
+            client,
+            host,
+            "review_assignment_result",
+            {
+                "submission_id": revised["submission"]["submission_id"],
+                "verdict": "accepted",
+                "expected_submission_revision": 2,
+                "request_id": "review-2",
+            },
+            role="worker",
+        )
+        assert accepted["verdict"]["status"] == "accepted"
+        state["current"] = accepted["submission"]
+
+    async def result_review_off_after_restart(client):
+        listed = await worker_rpc(client, host, state["proof"], "tools/list", {})
+        assert {tool["name"] for tool in listed["result"]["tools"]} == {
+            "read_my_assignment",
+            "checkpoint_assignment",
+        }
+        recovered = await worker_call(client, host, state["proof"], "read_my_assignment")
+        assert recovered["allowed_actions"] == ["checkpoint"]
+        assert "submission" not in recovered and "verdict" not in recovered
+        checkpoint_replay = await worker_call(
+            client,
+            host,
+            state["proof"],
+            "checkpoint_assignment",
+            {
+                "checkpoint": "result review toggle checkpoint",
+                "expected_checkpoint_revision": 0,
+                "request_id": "toggle-checkpoint",
+            },
+        )
+        assert checkpoint_replay["replayed"] is True
+        assert (checkpoint_replay["checkpoint"], checkpoint_replay["checkpoint_revision"]) == (
+            "result review toggle checkpoint",
+            1,
+        )
+        assert checkpoint_replay["allowed_actions"] == ["checkpoint"]
+        refused = await worker_rpc(
+            client,
+            host,
+            state["proof"],
+            "tools/call",
+            {
+                "name": "submit_assignment_result",
+                "arguments": {
+                    "artifact": git_artifact("4" * 40),
+                    "evidence": "This call must stop at the paused protocol boundary.",
+                    "expected_submission_revision": 2,
+                },
+            },
+        )
+        assert refused["error"] == {
+            "code": -32600,
+            "message": "worker credentials may only call read_my_assignment or checkpoint_assignment",
+        }
+
+    async def recovered_after_reenable(client):
+        listed = await worker_rpc(client, host, state["proof"], "tools/list", {})
+        assert {tool["name"] for tool in listed["result"]["tools"]} == {
+            "read_my_assignment",
+            "checkpoint_assignment",
+            "submit_assignment_result",
+        }
+        recovered = await worker_call(client, host, state["proof"], "read_my_assignment")
+        assert recovered["allowed_actions"] == ["checkpoint", "submit_result"]
+        assert recovered["submission"] == state["current"]
+        assert recovered["verdict"]["status"] == "accepted"
+        checkpoint_replay = await worker_call(
+            client,
+            host,
+            state["proof"],
+            "checkpoint_assignment",
+            {
+                "checkpoint": "result review toggle checkpoint",
+                "expected_checkpoint_revision": 0,
+                "request_id": "toggle-checkpoint",
+            },
+        )
+        assert checkpoint_replay["replayed"] is True
+        assert checkpoint_replay["allowed_actions"] == ["checkpoint", "submit_result"]
+        guidance = await worker_call(client, host, state["proof"], "whoami")
+        assert guidance == {
+            "error": "forbidden",
+            "detail": RESULT_GUIDANCE,
+        }
+
+    dispatch(host, submit_and_review)
+    host.config = replace(
+        host.config,
+        assignments=Assignments(enabled=True, result_review=False, issuer_roles=("planner",)),
+    )
+    dispatch(host, result_review_off_after_restart)
+    host.config = replace(
+        host.config,
+        assignments=Assignments(enabled=True, result_review=True, issuer_roles=("planner",)),
+    )
+    dispatch(host, recovered_after_reenable)
+
+
+def test_result_review_rejects_stale_writers_and_non_core_reviewer_paths(tmp_path):
+    host = with_guest(enabled_host(tmp_path, result_review=True))
+
+    async def scenario(client):
+        proof, digest = auth.new_worker_token()
+        unroutable = await call(
+            client,
+            host,
+            "provision_assignment",
+            provision_arguments(
+                allowed_actions=["submit_result"],
+                reviewer="not-configured",
+                membership_token_digest=digest,
+            ),
+        )
+        assert unroutable == {
+            "error": "invalid_request",
+            "detail": "submit_result requires a reviewer that is a credentialed core role",
+        }
+        await call(
+            client,
+            host,
+            "provision_assignment",
+            provision_arguments(allowed_actions=["submit_result"], reviewer="worker", membership_token_digest=digest),
+        )
+        ungranted = await provision_member(client, host, "member-no-submit")
+        denied_submission = await worker_call(
+            client,
+            host,
+            ungranted,
+            "submit_assignment_result",
+            {
+                "artifact": git_artifact("5" * 40),
+                "evidence": "A worker-specific grant is still required.",
+                "expected_submission_revision": 0,
+            },
+        )
+        assert denied_submission == {
+            "error": "forbidden",
+            "detail": "this assignment does not allow result submission",
+        }
+        invalid_artifact = await worker_call(
+            client,
+            host,
+            proof,
+            "submit_assignment_result",
+            {
+                "artifact": {"kind": "git", "repository": "owner/repository", "commit": "short"},
+                "evidence": "This invalid reference must not become a submission.",
+                "expected_submission_revision": 0,
+            },
+        )
+        assert invalid_artifact["error"] == "invalid_request"
+        first = await worker_call(
+            client,
+            host,
+            proof,
+            "submit_assignment_result",
+            {
+                "artifact": git_artifact(),
+                "evidence": "The synthetic acceptance check passed.",
+                "expected_submission_revision": 0,
+            },
+        )
+        assert "error" not in first, first
+        stale_submit = await worker_call(
+            client,
+            host,
+            proof,
+            "submit_assignment_result",
+            {
+                "artifact": git_artifact("2" * 40),
+                "evidence": "A competing stale writer tried another result.",
+                "expected_submission_revision": 0,
+            },
+        )
+        assert stale_submit["error"] == "stale_revision"
+        denied = await call(
+            client,
+            host,
+            "read_assignment_result",
+            {"submission_id": first["submission"]["submission_id"]},
+            role="planner",
+        )
+        assert denied == {"error": "forbidden", "detail": "this result is not assigned to the authenticated reviewer"}
+        conn = connect(host.config.db_path)
+        try:
+            aliases.arm_enrol(conn, host.config, "worker")
+        finally:
+            conn.close()
+        binding = await call(
+            client,
+            host,
+            "claim_alias",
+            {"name": "worker", "passphrase": "synthetic reviewer passphrase"},
+            role="worker",
+        )
+        mapped_guest = await call(
+            client,
+            host,
+            "read_assignment_result",
+            {"submission_id": first["submission"]["submission_id"], "token": binding["binding_token"]},
+            role="guest",
+        )
+        assert mapped_guest == {
+            "error": "forbidden",
+            "detail": "assignment review requires the configured core role's own credential",
+        }
+        worker_denied = await worker_call(
+            client,
+            host,
+            proof,
+            "read_assignment_result",
+            {"submission_id": first["submission"]["submission_id"]},
+        )
+        assert worker_denied == {
+            "error": "forbidden",
+            "detail": RESULT_GUIDANCE,
+        }
+        missing_correction = await call(
+            client,
+            host,
+            "review_assignment_result",
+            {
+                "submission_id": first["submission"]["submission_id"],
+                "verdict": "changes_requested",
+                "expected_submission_revision": 1,
+            },
+            role="worker",
+        )
+        assert missing_correction == {
+            "error": "invalid_request",
+            "detail": "correction must be non-empty text of at most 16384 characters",
+        }
+        revised = await worker_call(
+            client,
+            host,
+            proof,
+            "submit_assignment_result",
+            {
+                "artifact": git_artifact("3" * 40),
+                "evidence": "The newer synthetic acceptance check passed.",
+                "expected_submission_revision": 1,
+            },
+        )
+        wrong_expected = await call(
+            client,
+            host,
+            "review_assignment_result",
+            {
+                "submission_id": revised["submission"]["submission_id"],
+                "verdict": "accepted",
+                "expected_submission_revision": 1,
+            },
+            role="worker",
+        )
+        assert wrong_expected == {
+            "error": "stale_revision",
+            "detail": "submission is at revision 2, expected 1",
+        }
+        stale_review = await call(
+            client,
+            host,
+            "review_assignment_result",
+            {
+                "submission_id": first["submission"]["submission_id"],
+                "verdict": "accepted",
+                "expected_submission_revision": 1,
+            },
+            role="worker",
+        )
+        assert stale_review == {
+            "error": "stale_revision",
+            "detail": "Submission revision 1 is no longer current. The current revision is 2.",
+        }
+        assert revised["submission"]["submission_revision"] == 2
+
+    dispatch(host, scenario)
+
+
+def test_full_reviewer_mailbox_rolls_back_submission_and_retry_notice(tmp_path):
+    host = enabled_host(tmp_path, result_review=True)
+
+    async def scenario(client):
+        proof, digest = auth.new_worker_token()
+        await call(
+            client,
+            host,
+            "provision_assignment",
+            provision_arguments(allowed_actions=["submit_result"], reviewer="worker", membership_token_digest=digest),
+        )
+        conn = connect(host.config.db_path)
+        try:
+            with conn.transaction():
+                for index in range(500):
+                    mailbox.store_copy(
+                        conn,
+                        message_id=mailbox.new_message_id(),
+                        sender=None,
+                        recipient="worker",
+                        text=f"synthetic capacity item {index}",
+                    )
+        finally:
+            conn.close()
+        arguments = {
+            "artifact": wiki_artifact(),
+            "evidence": "The synthetic acceptance check passed.",
+            "expected_submission_revision": 0,
+            "request_id": "capacity-submit",
+        }
+        refused = await worker_call(client, host, proof, "submit_assignment_result", arguments)
+        assert refused["error"] == "mailbox_full"
+        conn = connect(host.config.db_path)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM worker_result_submissions").one()[0] == 0
+            with conn.transaction():
+                mailbox.mark_read(conn, "worker", 500)
+        finally:
+            conn.close()
+        saved = await worker_call(client, host, proof, "submit_assignment_result", arguments)
+        assert "error" not in saved, saved
+        replay = await worker_call(client, host, proof, "submit_assignment_result", arguments)
+        assert saved["replayed"] is False and replay == {**saved, "replayed": True}
+        conn = connect(host.config.db_path)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM worker_result_submissions").one()[0] == 1
+            notices = conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE recipient = 'worker' AND notice IS NOT NULL"
+            ).one()[0]
+            assert notices == 1
+        finally:
+            conn.close()
+
+    dispatch(host, scenario)

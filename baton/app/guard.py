@@ -9,10 +9,10 @@ import time
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.context import HandlerResult, ServerRequestContext
+from mcp.server.context import CallNext, HandlerResult, ServerMiddleware, ServerRequestContext
 from mcp.server.mcpserver.tools import Tool
 from mcp.server.mcpserver.utilities.func_metadata import func_metadata
 from mcp.shared.exceptions import MCPError
@@ -46,51 +46,63 @@ WORKER_METHODS = frozenset(
         "tools/call",
     }
 )
-WORKER_TOOLS = frozenset({"read_my_assignment", "checkpoint_assignment"})
+LEGACY_WORKER_TOOLS = frozenset({"read_my_assignment", "checkpoint_assignment"})
+WORKER_TOOLS = LEGACY_WORKER_TOOLS | {"submit_assignment_result"}
 
 
 def _has_scope(principal: Any, call: dict[str, Any], scope: str) -> bool:
     return principal is not None and call["credential_role"] is not None and scope in principal.scopes
 
 
-async def worker_protocol_guard(ctx: ServerRequestContext[Any, Any], call_next: Any) -> HandlerResult:
-    """Give a worker bearer only the MCP handshake and its two assignment methods."""
-    principal = get_access_token()
-    claims = principal.claims or {} if principal is not None else {}
-    if claims.get("worker_member_id") is None:
-        return await call_next(ctx)
-    if ctx.method not in WORKER_METHODS:
-        raise MCPError(-32600, "worker credentials may only use assignment MCP methods")
-    if ctx.method == "tools/call":
-        params = ctx.params if isinstance(ctx.params, dict) else {}
-        if params.get("name") not in WORKER_TOOLS:
-            raise MCPError(
-                -32600,
-                "worker credentials may only call read_my_assignment or checkpoint_assignment",
-            )
-    result = await call_next(ctx)
-    if ctx.method == "tools/list":
-        if isinstance(result, dict):
-            result = {
-                **result,
-                "tools": [
-                    tool
-                    for tool in result.get("tools", [])
-                    if (tool.get("name") if isinstance(tool, dict) else tool.name) in WORKER_TOOLS
-                ],
-            }
-        elif hasattr(result, "model_copy"):
-            result = result.model_copy(update={"tools": [tool for tool in result.tools if tool.name in WORKER_TOOLS]})
-    if ctx.method == "server/discover":
-        if isinstance(result, dict):
-            capabilities = dict(result.get("capabilities") or {})
-            capabilities.pop("events", None)
-            result = {**result, "capabilities": capabilities}
-        elif hasattr(result, "model_copy"):
-            capabilities = dict(result.capabilities or {})
-            capabilities.pop("events", None)
-            result = result.model_copy(update={"capabilities": capabilities})
-    return result
+def worker_protocol_guard(config: Config) -> ServerMiddleware[Any]:
+    """Bind worker discovery, direct-call admission and denial guidance to this app's registered surface."""
+    worker_tools = (
+        WORKER_TOOLS if config.assignments.enabled and config.assignments.result_review else LEGACY_WORKER_TOOLS
+    )
+    guidance = (
+        "worker credentials may only call read_my_assignment, checkpoint_assignment or submit_assignment_result"
+        if "submit_assignment_result" in worker_tools
+        else "worker credentials may only call read_my_assignment or checkpoint_assignment"
+    )
+
+    async def guard(ctx: ServerRequestContext[Any, Any], call_next: CallNext) -> HandlerResult:
+        principal = get_access_token()
+        claims = principal.claims or {} if principal is not None else {}
+        if claims.get("worker_member_id") is None:
+            return await call_next(ctx)
+        if ctx.method not in WORKER_METHODS:
+            raise MCPError(-32600, "worker credentials may only use assignment MCP methods")
+        if ctx.method == "tools/call":
+            params = ctx.params if isinstance(ctx.params, dict) else {}
+            if params.get("name") not in worker_tools:
+                raise MCPError(-32600, guidance)
+        result: Any = await call_next(ctx)
+        if ctx.method == "tools/list":
+            if isinstance(result, dict):
+                result = {
+                    **result,
+                    "tools": [
+                        tool
+                        for tool in result.get("tools", [])
+                        if (tool.get("name") if isinstance(tool, dict) else tool.name) in worker_tools
+                    ],
+                }
+            elif hasattr(result, "model_copy"):
+                result = result.model_copy(
+                    update={"tools": [tool for tool in result.tools if tool.name in worker_tools]}
+                )
+        if ctx.method == "server/discover":
+            if isinstance(result, dict):
+                capabilities = dict(result.get("capabilities") or {})
+                capabilities.pop("events", None)
+                result = {**result, "capabilities": capabilities}
+            elif hasattr(result, "model_copy"):
+                capabilities = dict(result.capabilities or {})
+                capabilities.pop("events", None)
+                result = result.model_copy(update={"capabilities": capabilities})
+        return result
+
+    return cast(ServerMiddleware[Any], guard)
 
 
 class Guard:
@@ -359,6 +371,10 @@ class Guard:
         # A revocation names its member only as the call resolved it: a refused call's member_id is whatever was sent.
         if outcome == "ok" and call.get("revoked_member") is not None:
             ids["member_id"] = call["revoked_member"]
+        # Result operations likewise name only a submission the domain resolved or created. Raw caller input is
+        # omitted on every refusal, including malformed and unknown ids.
+        if outcome == "ok" and call.get("resolved_submission") is not None:
+            ids["submission_id"] = call["resolved_submission"]
         # Neither the binding token nor the grant key may reach the line, whichever argument carried it, topic
         # fields included.
         # A refusal before the guard has taken the key out audits the raw arguments: look there too, as for the token.

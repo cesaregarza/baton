@@ -566,3 +566,26 @@ WORKER_TABLES = (
         PRIMARY KEY (principal, kind, request_id)
     )""",
 )
+
+# Result review is a separate, default-off extension of the assignment pilot. Its tables are created only while
+# that subfeature is enabled. In particular, opening an older v25 database with assignments or result review off
+# neither probes nor rewrites the pilot tables, and the original tables above keep their rollback shape.
+WORKER_RESULT_TABLES = (
+    """CREATE TABLE IF NOT EXISTS worker_result_submissions (
+        submission_id TEXT PRIMARY KEY,
+        assignment_id TEXT NOT NULL REFERENCES worker_assignments(assignment_id),
+        assignment_revision INTEGER NOT NULL CHECK (assignment_revision >= 1),
+        submission_revision INTEGER NOT NULL CHECK (submission_revision >= 1),
+        artifact TEXT NOT NULL,
+        evidence TEXT NOT NULL,
+        submitted_at TEXT NOT NULL,
+        UNIQUE (assignment_id, submission_revision)
+    )""",
+    """CREATE TABLE IF NOT EXISTS worker_result_verdicts (
+        submission_id TEXT PRIMARY KEY REFERENCES worker_result_submissions(submission_id),
+        reviewer TEXT NOT NULL,
+        verdict TEXT NOT NULL CHECK (verdict IN ('accepted', 'changes_requested')),
+        correction TEXT,
+        reviewed_at TEXT NOT NULL
+    )""",
+)
