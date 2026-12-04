@@ -91,6 +91,7 @@ POLICIES = (
     ToolPolicy("checkpoint_assignment", SCOPE_WORKER, False, "assignment", guest="no"),
     ToolPolicy("submit_assignment_result", SCOPE_WORKER, False, "assignment_result", guest="no"),
     ToolPolicy("read_assignment_result", SCOPE_READ, True, "assignment_result", guest="no"),
+    ToolPolicy("list_my_pending_reviews", SCOPE_READ, True, "assignment_result", guest="no"),
     ToolPolicy("review_assignment_result", SCOPE_WRITE, False, "assignment_result", guest="no"),
 )
 BY_NAME = {policy.name: policy for policy in POLICIES}

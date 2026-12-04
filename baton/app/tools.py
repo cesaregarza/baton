@@ -8,7 +8,7 @@ from contextlib import AbstractContextManager
 from typing import Annotated, Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
-from pydantic import Field
+from pydantic import Field, StrictInt
 
 from baton import aliases, assignments, conversations, jobs, messages, topics
 from baton import search as search_module
@@ -238,6 +238,25 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
         if call is not None:
             call["resolved_submission"] = result["submission"]["submission_id"]
         return result
+
+    def list_my_pending_reviews(
+        self,
+        role: str,
+        after: Annotated[
+            str | None, Field(description="The previous answer's next_after. The list continues after it.")
+        ] = None,
+        limit: Annotated[StrictInt, Field(ge=1, le=assignments.MAX_PENDING_LISTED)] = 20,
+        call: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """List the assignments whose latest result awaits this core reviewer's verdict, in assignment_id order.
+
+        Each entry names its latest submission. Open it with read_assignment_result. Pass `next_after` back as
+        `after` to continue. It is null once the list is through.
+        Changes nothing and leaves the mailbox cursor in place.
+        """
+        self._require_authenticated_core(role, call)
+        with self._conn() as conn:
+            return assignments.pending_results(conn, self._config, role, after=after, limit=limit)
 
     def review_assignment_result(
         self,

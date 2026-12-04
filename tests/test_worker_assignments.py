@@ -112,7 +112,7 @@ async def worker_post(client, host, proof, method, params=None):
     )
 
 
-async def provision_member(client, host, member_id):
+async def provision_member(client, host, member_id, **overrides):
     """Provision one more member of the synthetic goal and return its worker bearer."""
     proof, digest = auth.new_worker_token()
     issued = await call(
@@ -124,6 +124,7 @@ async def provision_member(client, host, member_id):
             assignment_id=f"assignment-{member_id}",
             request_id=f"provision-{member_id}",
             membership_token_digest=digest,
+            **overrides,
         ),
     )
     assert issued["member_id"] == member_id, issued
@@ -751,6 +752,7 @@ def test_result_review_is_separately_off_and_requires_an_explicit_grant(tmp_path
         assert not names & {
             "submit_assignment_result",
             "read_assignment_result",
+            "list_my_pending_reviews",
             "review_assignment_result",
         }
         proof, digest = auth.new_worker_token()
@@ -1179,6 +1181,117 @@ def test_result_review_rejects_stale_writers_and_non_core_reviewer_paths(tmp_pat
             "detail": "Submission revision 1 is no longer current. The current revision is 2.",
         }
         assert revised["submission"]["submission_revision"] == 2
+
+    dispatch(host, scenario)
+
+
+def test_interrupted_reviewer_lists_only_its_latest_pending_results(tmp_path):
+    host = with_guest(enabled_host(tmp_path, result_review=True))
+
+    async def scenario(client):
+        grant = {"allowed_actions": ["submit_result"], "reviewer": "worker"}
+        proofs = {
+            "a": await provision_member(client, host, "a", **grant),
+            "b": await provision_member(client, host, "b", **grant),
+            "c": await provision_member(client, host, "c", allowed_actions=["submit_result"]),
+            "d": await provision_member(client, host, "d", **grant),
+        }
+        submitted = {}
+
+        async def submit(member, expected):
+            result = await worker_call(
+                client,
+                host,
+                proofs[member],
+                "submit_assignment_result",
+                {
+                    "artifact": git_artifact(str(expected + 1) * 40),
+                    "evidence": f"Synthetic evidence for {member} revision {expected + 1}.",
+                    "expected_submission_revision": expected,
+                },
+            )
+            assert "error" not in result, result
+            submitted[member] = result["submission"]
+            return result
+
+        def entry(member, active=True):
+            return {
+                "assignment_id": f"assignment-{member}",
+                "goal_id": "goal-synthetic",
+                "submission_id": submitted[member]["submission_id"],
+                "submission_revision": submitted[member]["submission_revision"],
+                "member_active": active,
+            }
+
+        async def pending(role="worker", **arguments):
+            return await call(client, host, "list_my_pending_reviews", arguments, role=role)
+
+        async def accept(member):
+            arguments = {
+                "submission_id": submitted[member]["submission_id"],
+                "verdict": "accepted",
+                "expected_submission_revision": submitted[member]["submission_revision"],
+            }
+            reviewed = await call(client, host, "review_assignment_result", arguments, role="worker")
+            assert reviewed["verdict"]["status"] == "accepted", reviewed
+
+        await submit("a", 0)
+        await submit("a", 1)
+        await submit("b", 0)
+        await submit("c", 0)
+        await submit("d", 0)
+        await accept("b")
+        assert (await revoke(client, host, "a"))["active"] is False
+
+        conn = connect(host.config.db_path)
+        try:
+            positions = mailbox.positions(conn, "worker")
+        finally:
+            conn.close()
+        assert positions == (4, 0)  # the interrupted reviewer has read none of its notices
+        first = await pending(limit=1)
+        assert first == {"pending": [entry("a", active=False)], "next_after": "assignment-a"}
+        second = await pending(after=first["next_after"], limit=1)
+        assert second == {"pending": [entry("d")], "next_after": None}
+        assert await pending(after="assignment-d") == {"pending": [], "next_after": None}
+        assert await pending() == {"pending": [entry("a", active=False), entry("d")], "next_after": None}
+        assert await pending(role="planner") == {"pending": [entry("c")], "next_after": None}
+        conn = connect(host.config.db_path)
+        try:
+            assert mailbox.positions(conn, "worker") == positions
+        finally:
+            conn.close()
+
+        await accept("a")
+        assert await pending() == {"pending": [entry("d")], "next_after": None}
+
+        listed = await rpc(client, host, "tools/list", {}, role="worker")
+        [tool] = [tool for tool in listed["result"]["tools"] if tool["name"] == "list_my_pending_reviews"]
+        assert set(tool["inputSchema"]["properties"]) == {"after", "limit", "token"}
+        assert await pending(role="guest") == {
+            "error": "forbidden",
+            "detail": "guest may not call list_my_pending_reviews",
+        }
+        conn = connect(host.config.db_path)
+        try:
+            aliases.arm_enrol(conn, host.config, "worker")
+        finally:
+            conn.close()
+        binding = await call(
+            client,
+            host,
+            "claim_alias",
+            {"name": "worker", "passphrase": "synthetic reviewer passphrase"},
+            role="worker",
+        )
+        assert await pending(role="guest", token=binding["binding_token"]) == {
+            "error": "forbidden",
+            "detail": "assignment review requires the configured core role's own credential",
+        }
+        assert await worker_call(client, host, proofs["d"], "list_my_pending_reviews") == {
+            "error": "forbidden",
+            "detail": RESULT_GUIDANCE,
+        }
 
     dispatch(host, scenario)
 
