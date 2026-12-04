@@ -137,11 +137,13 @@ description = "Picks up jobs and reports back"
 # max_activation_reconcile = 10000            # (conversation, kind) pairs one activation may check
 # max_vectors_per_generation = 1000000        # vectors one generation may hold; past it a commit is refused
 
-# Optional: bounded worker assignments. Both switches default off. Result review is effective only while the
-# assignment feature is enabled; disabling either switch retains all assignment, submission and verdict state.
+# Optional: bounded worker assignments. Every switch defaults off. Result review and peer questions are effective
+# only while the assignment feature is enabled; disabling any switch retains all assignment, submission, verdict
+# and peer question state.
 # [assignments]
 # enabled = false
 # result_review = false
+# peer_questions = false                      # one question and answer between reciprocally paired workers
 # issuer_roles = ["planner"]
 
 # Optional: the background graph producer. Off unless enabled; see docs/graph-builder.md before a bounded pilot.

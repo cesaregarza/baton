@@ -89,6 +89,9 @@ POLICIES = (
     ToolPolicy("revoke_assignment", SCOPE_WRITE, False, "assignment", guest="no"),
     ToolPolicy("read_my_assignment", SCOPE_WORKER, True, "assignment", guest="no"),
     ToolPolicy("checkpoint_assignment", SCOPE_WORKER, False, "assignment", guest="no"),
+    # Peer questions route only to the member a reciprocal grant pairs with this one; no argument names a recipient.
+    ToolPolicy("ask_assignment_peer", SCOPE_WORKER, False, "assignment_peer", guest="no"),
+    ToolPolicy("answer_assignment_peer", SCOPE_WORKER, False, "assignment_peer", guest="no"),
     ToolPolicy("submit_assignment_result", SCOPE_WORKER, False, "assignment_result", guest="no"),
     ToolPolicy("read_assignment_result", SCOPE_READ, True, "assignment_result", guest="no"),
     ToolPolicy("list_my_pending_reviews", SCOPE_READ, True, "assignment_result", guest="no"),
@@ -109,6 +112,7 @@ ARTIFACT_TOOLS = registrations("artifact")
 GRAPH_TOOLS = registrations("graph")
 WIKI_TOOLS = registrations("wiki")
 ASSIGNMENT_TOOLS = registrations("assignment")
+ASSIGNMENT_PEER_TOOLS = registrations("assignment_peer")
 ASSIGNMENT_RESULT_TOOLS = registrations("assignment_result")
 GUEST_TOOLS = frozenset(p.name for p in POLICIES if p.guest in {"yes", "binding"})
 REFERENCE_GUEST_TOOLS = frozenset(p.name for p in POLICIES if p.group == "reference" and p.guest == "binding")

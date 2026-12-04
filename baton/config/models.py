@@ -155,6 +155,7 @@ class Assignments:
     enabled: bool = False
     result_review: bool = False
     issuer_roles: tuple[str, ...] = ()
+    peer_questions: bool = False
 
 
 @dataclass(frozen=True)

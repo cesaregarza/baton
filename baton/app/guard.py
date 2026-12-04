@@ -46,24 +46,31 @@ WORKER_METHODS = frozenset(
         "tools/call",
     }
 )
-LEGACY_WORKER_TOOLS = frozenset({"read_my_assignment", "checkpoint_assignment"})
-WORKER_TOOLS = LEGACY_WORKER_TOOLS | {"submit_assignment_result"}
+LEGACY_WORKER_TOOLS = ("read_my_assignment", "checkpoint_assignment")
+RESULT_WORKER_TOOLS = ("submit_assignment_result",)
+PEER_WORKER_TOOLS = ("ask_assignment_peer", "answer_assignment_peer")
+WORKER_TOOLS = frozenset(LEGACY_WORKER_TOOLS + RESULT_WORKER_TOOLS + PEER_WORKER_TOOLS)
 
 
 def _has_scope(principal: Any, call: dict[str, Any], scope: str) -> bool:
     return principal is not None and call["credential_role"] is not None and scope in principal.scopes
 
 
+def registered_worker_tools(config: Config) -> tuple[str, ...]:
+    """The worker tools this app registers under its switches, in the order guidance names them."""
+    enabled = config.assignments.enabled
+    return (
+        LEGACY_WORKER_TOOLS
+        + (RESULT_WORKER_TOOLS if enabled and config.assignments.result_review else ())
+        + (PEER_WORKER_TOOLS if enabled and config.assignments.peer_questions else ())
+    )
+
+
 def worker_protocol_guard(config: Config) -> ServerMiddleware[Any]:
     """Bind worker discovery, direct-call admission and denial guidance to this app's registered surface."""
-    worker_tools = (
-        WORKER_TOOLS if config.assignments.enabled and config.assignments.result_review else LEGACY_WORKER_TOOLS
-    )
-    guidance = (
-        "worker credentials may only call read_my_assignment, checkpoint_assignment or submit_assignment_result"
-        if "submit_assignment_result" in worker_tools
-        else "worker credentials may only call read_my_assignment or checkpoint_assignment"
-    )
+    names = registered_worker_tools(config)
+    worker_tools = frozenset(names)
+    guidance = f"worker credentials may only call {', '.join(names[:-1])} or {names[-1]}"
 
     async def guard(ctx: ServerRequestContext[Any, Any], call_next: CallNext) -> HandlerResult:
         principal = get_access_token()
