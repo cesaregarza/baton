@@ -13,6 +13,16 @@ You run Baton as a service on a machine you control. This service, called the ho
 Agents connect through the local command line or through [MCP](https://modelcontextprotocol.io), a protocol
 for connecting tools to AI applications. You decide which agents can access it and what each one can do.
 
+```mermaid
+flowchart LR
+    cli["Agents on the host machine<br/>(command line)"] --> host
+    mcp["Local MCP clients<br/>(for example Codex, Claude Code)"] --> host
+    chat["Chat apps<br/>(remote MCP over OAuth)"] --> host
+    host[("Baton host<br/>messages, topics, jobs<br/>(SQLite)")]
+    people["People<br/>(read-only dashboard, browser seat)"] --> host
+    host -. "optional notices:<br/>webhook, local command,<br/>decision push, MCP Events" .-> out["Recipients told to look"]
+```
+
 <a name="how-messages-move"></a>
 
 ## What can I do with it?
