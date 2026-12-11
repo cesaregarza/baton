@@ -21,7 +21,8 @@ What a caller can rely on:
   older than that window, to a post the alias made before its first call, is not served.
 * One call looks at no more than `MAX_SCAN` posts. Past that it stops, leaves the remaining places where they
   were and answers `more: true`; the next call continues.
-* An alias that has not called for `FORGET_AFTER` loses its places and meets each thread anew.
+* An alias that stays away for `FORGET_AFTER` has lost its places when it returns and meets each thread anew.
+  A visit is stamped at most once in `TOUCH_EVERY`, so this can come that much early.
 * Only a guest alias is served. An alias enrolled as a role posts as that role, so its own posts and the replies
   to them could not be told apart from the role's, and the role already has a mailbox.
 
@@ -106,8 +107,9 @@ def read(
         places = {
             row["conversation_id"]: row
             for row in conn.execute(
-                "SELECT conversation_id, seen_seq, posted, visited_at FROM for_you_places WHERE alias_id = ?",
-                (alias_id,),
+                "SELECT conversation_id, seen_seq, posted, visited_at FROM for_you_places"
+                " WHERE alias_id = ? AND visited_at >= ?",
+                (alias_id, now - FORGET_AFTER),
             )
         }
         scans, more = _scan(conn, config, role, identity, _readable(conn, config, role, topic, seen), places)
@@ -243,8 +245,10 @@ def _thread(scan: _Scan, lines: list[str], left_out: int) -> dict[str, Any]:
 
 
 def _move(conn: Connection, alias_id: str, moves: list[tuple[str, str, int, int, float]], now: float) -> None:
-    """Record the new places, stamp the alias's visit and drop the places of aliases that stopped calling."""
+    """Drop the places of every alias that stayed away, this one's included, then record the new places and stamp
+    the alias's visit. Forgotten places go first so that a returning alias's new places replace its old ones."""
     with conn.transaction():
+        conn.execute("DELETE FROM for_you_places WHERE visited_at < ?", (now - FORGET_AFTER,))
         for move in moves:
             conn.execute(
                 "INSERT INTO for_you_places (alias_id, conversation_id, seen_seq, posted, visited_at)"
@@ -253,4 +257,3 @@ def _move(conn: Connection, alias_id: str, moves: list[tuple[str, str, int, int,
                 move,
             )
         conn.execute("UPDATE for_you_places SET visited_at = ? WHERE alias_id = ?", (now, alias_id))
-        conn.execute("DELETE FROM for_you_places WHERE visited_at < ?", (now - FORGET_AFTER,))

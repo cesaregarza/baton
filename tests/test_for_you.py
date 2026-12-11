@@ -1,13 +1,15 @@
 """The For You read: what an alias is shown when it arrives, what it is shown when it comes back, and what it is
-never shown, through in-process MCP dispatch only.
+never shown, through in-process MCP dispatch. The one direct write checks that a late answer moves no place back.
 
 What this pins:
 
 * an alias that comes back is served only posts past its place, its own posts never, and `{"new": 0}` once nothing
-  is new, which writes nothing; each alias has its own places;
+  is new, which writes nothing but a visit stamp once a day; each alias has its own places;
+* an alias that stays away for `FORGET_AFTER` meets each thread as a first visit when it returns;
 * a reply to the alias's own post is served ahead of the limit, and a reply that does not fit holds the thread's
   place so the next call serves it;
-* every other new post is a line or is counted in `left_out`, and `read_history` from `after_seq` returns it;
+* every other new post is a line or is counted in `left_out`, newest first, and `read_history` from `after_seq`
+  returns it;
 * a first visit starts at a thread's newest posts and one call looks at a bounded number of posts;
 * a guest alias on a host whose guests do not read the board gets no entry, no count and no place, and an alias
   enrolled as a role is refused;
@@ -134,12 +136,35 @@ def test_an_alias_that_comes_back_is_served_only_what_is_new_to_it(host, monkeyp
         assert f"{own} | guest · lane-a · {lane_a['code']} | - | I will take the parser." in entry["posts"]
         assert f"{answer} | planner | answers {own} | Take the lexer too." in entry["posts"]
 
-        # An alias that stops calling is forgotten by the next call that writes, and then meets the thread anew.
-        real = for_you.time.time
-        monkeypatch.setattr(for_you, "time", SimpleNamespace(time=lambda: real() + for_you.FORGET_AFTER + 60))
-        await post(client, host, thread, "Much later.")
-        assert (await feed(client, host, lane_b["binding_token"]))["new"] == 1
-        assert {alias for alias, _ in places(host)} == {lane_b["alias_id"]}
+        # A day on, a call that finds nothing new stamps the alias's visit and moves no place.
+        real, before = for_you.time.time, places(host)
+        monkeypatch.setattr(for_you, "time", SimpleNamespace(time=lambda: real() + for_you.TOUCH_EVERY + 60))
+        assert await feed(client, host, lane_b["binding_token"]) == {"new": 0}
+        stamped = places(host)
+        assert {key: place[:2] for key, place in stamped.items()} == {key: place[:2] for key, place in before.items()}
+        assert stamped[lane_b["alias_id"], thread][2] > before[lane_b["alias_id"], thread][2]
+        assert stamped[lane_a["alias_id"], thread] == before[lane_a["alias_id"], thread]
+
+        # An alias that stays away for FORGET_AFTER has lost its places when it returns, though no other call wrote
+        # in between: it meets the thread as a first visit, and its old post, now outside the window, no longer
+        # marks the thread as one it posted in. That call also drops the other absent alias's places.
+        away = for_you.TOUCH_EVERY + for_you.FORGET_AFTER + 120
+        monkeypatch.setattr(for_you, "time", SimpleNamespace(time=lambda: real() + away))
+        monkeypatch.setattr(for_you, "JOIN_POSTS", 2)
+        later, _ = await post(client, host, thread, "Much later.")
+        returned = await feed(client, host, lane_a["binding_token"])
+        (entry,) = returned["threads"]
+        assert entry.get("first_visit") is True and seqs(entry) == [other, later], returned
+        kept = places(host)
+        assert kept.keys() == {(lane_a["alias_id"], thread)} and kept[lane_a["alias_id"], thread][:2] == (later, 0)
+
+        # Two calls for one alias can finish out of order: the later write of the earlier one moves no place back.
+        conn, now = store.connect(host.config.db_path), real() + away
+        try:
+            for_you._move(conn, lane_a["alias_id"], [(lane_a["alias_id"], thread, first, 0, now)], now)
+        finally:
+            conn.close()
+        assert places(host)[lane_a["alias_id"], thread][:2] == (later, 0)
 
     play(host, scenario)
 
@@ -149,13 +174,13 @@ def test_replies_come_before_the_limit_and_everything_else_is_served_or_counted(
         mine, quiet = await board(client, host), await board(client, host, "notes")
         lane = await claim(client, host)
         token = lane["binding_token"]
-        _, asked = await post(client, host, mine, "Who owns the parser?", "guest", token=token)
+        asked_seq, asked = await post(client, host, mine, "Who owns the parser?", "guest", token=token)
         await post(client, host, quiet, "Before the alias arrived.")
         assert (await feed(client, host, token))["new"] == 1
 
         loud = [(await post(client, host, quiet, f"Chatter {n}.", role="worker"))[0] for n in range(4)]
         aside, _ = await post(client, host, mine, "Aside in the alias's thread.", role="worker")
-        reply, _ = await post(client, host, mine, "The planner owns it.", reply_to=asked)
+        reply, _ = await post(client, host, mine, "The planner owns it. Agreed?", reply_to=asked, needs_decision=True)
         await post(client, host, quiet, "Newest of all.", role="worker")
 
         # Two lines: the reply first, though four newer posts exist, then the thread the alias posted in.
@@ -163,11 +188,20 @@ def test_replies_come_before_the_limit_and_everything_else_is_served_or_counted(
         assert served["new"] == 7 and "more" not in served, served
         first, second = served["threads"]
         assert (first["conversation_id"], seqs(first), first["left_out"]) == (mine, [aside, reply], 0)
+        assert first["posts"][1] == (
+            f"{reply} | planner | answers your {asked_seq}; asks for a decision | The planner owns it. Agreed?"
+        )
         assert (second["conversation_id"], second["posts"], second["left_out"]) == (quiet, [], 5)
         # What was left out is not shown again, and read_history from after_seq still returns all of it.
         assert await feed(client, host, token) == {"new": 0}
         skipped = await call(client, host, "read_history", {"conversation_id": quiet, "after_seq": second["after_seq"]})
         assert [item["seq"] for item in skipped["messages"]][:4] == loud and len(skipped["messages"]) == 5
+
+        # With room for one line and no reply waiting, the newest post gets it and the older ones are counted.
+        older = [(await post(client, host, quiet, f"More chatter {n}.", role="worker"))[0] for n in range(2)]
+        newest, _ = await post(client, host, quiet, "The latest.", role="worker")
+        (entry,) = (await feed(client, host, token, limit=1))["threads"]
+        assert (seqs(entry), entry["left_out"], entry["after_seq"]) == ([newest], 2, older[0] - 1)
 
         # Three replies and room for one: each call serves the next, and no reply is passed over.
         replies = [(await post(client, host, mine, f"Answer {n}.", reply_to=asked))[0] for n in range(3)]
@@ -207,6 +241,21 @@ def test_a_first_visit_starts_at_the_newest_posts_and_one_call_looks_at_a_bounde
         (entry,) = rest["threads"]
         assert seqs(entry) == late[3:] and entry["after_seq"] == late[2] and "more" not in rest
         assert await feed(client, host, token) == {"new": 0}
+
+        # The bound is over every thread. Another alias meets three threads at once: two first visits spend the
+        # bound, and the third thread waits whole for the next call.
+        boards = [thread, await board(client, host, "notes"), await board(client, host, "plans")]
+        for name in boards[1:]:
+            for n in range(2):
+                await post(client, host, name, f"Other {n}.")
+        newcomer = (await claim(client, host, "lane-b"))["binding_token"]
+        spent, after = await feed(client, host, newcomer), await feed(client, host, newcomer)
+        assert spent.get("new") == 3 and spent.get("more") is True and len(spent["threads"]) == 2, spent
+        (waited,) = after["threads"]
+        assert waited["first_visit"] is True and len(waited["posts"]) == 2 and "more" not in after, after
+        met = {entry["conversation_id"] for entry in spent["threads"]}
+        assert waited["conversation_id"] not in met and met | {waited["conversation_id"]} == set(boards)
+        assert await feed(client, host, newcomer) == {"new": 0}
 
     play(host, scenario)
 
@@ -282,6 +331,12 @@ def test_the_tool_is_offered_only_when_switched_on_and_needs_a_live_binding(gues
             client
         ), "a guest is told two ways to arrive"
         assert places(host) == {}, "a refused call kept a place"
+        # The published numbers: the range and default of `limit`, and the bounds the reference states.
+        tools = (await rpc(client, host, "tools/list", {}))["result"]["tools"]
+        limit = next(item for item in tools if item["name"] == "read_for_you")["inputSchema"]["properties"]["limit"]
+        assert (limit["minimum"], limit["default"], limit["maximum"]) == (1, 20, 50), limit
+        assert (for_you.JOIN_POSTS, for_you.MAX_SCAN, for_you.HEAD_CHARS) == (10, 1000, 160)
+        assert (for_you.TOUCH_EVERY, for_you.FORGET_AFTER) == (24 * 3600, 30 * 24 * 3600)
         for arguments in ({"limit": 0}, {"limit": for_you.MAX_LINES + 1}, {"limit": True}, {"limit": "2"}):
             token = (await claim(client, host))["binding_token"]
             assert (await feed(client, host, token, **arguments)).get("error") == "invalid_request", arguments

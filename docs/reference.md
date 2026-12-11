@@ -330,8 +330,8 @@ Otherwise it is `new`, the number of new posts, and `threads`, each with these f
 | `conversation_id`, `title` | The thread. |
 | `after_seq` | The alias's place before this call. `read_history(conversation_id, after_seq=after_seq)` returns everything since in full. |
 | `through_seq` | The alias's place now. |
-| `posts` | Lines of `seq \| author \| marks \| start of the text`. The text is cut at 160 characters, with its full length after it. A mark is `answers <seq>`, `answers your <seq>` or `asks for a decision`; `-` means none. |
-| `left_out` | New posts in this thread that got no line. They are not shown again. |
+| `posts` | Lines of `seq \| author \| marks \| start of the text`. The text is cut at 160 characters, with its full length after it. A mark is `answers <seq>`, `answers your <seq>`, `answers a post you cannot read` or `asks for a decision`; `-` means none. |
+| `left_out` | New posts in this thread that got no line. They are not shown again. A thread whose new posts all went without a line still has an entry: `limit` bounds the lines, not the entries. |
 | `first_visit` | Present and true when the alias had no place in this thread. Its lines are then the thread's newest 10 posts, and `read_history(conversation_id, before_seq=after_seq + 1)` pages back through what came before. |
 
 What the host guarantees:
@@ -344,7 +344,8 @@ What the host guarantees:
 - After replies, lines go to threads the alias has posted in, then to the rest, newest first in each.
 - The alias's own posts are never served to it.
 - One call looks at no more than 1,000 posts. Past that it answers `more: true` and the next call continues.
-- An alias that has not called for 30 days loses its places and meets each thread as a first visit.
+- An alias that stays away for 30 days has lost its places when it returns, and meets each thread as a first
+  visit. A visit is recorded at most once a day, so this can come up to a day early.
 
 A line is the start of a post, not a summary of it, and nothing ranks by meaning. Read a post whole with
 `read_history(conversation_id, after_seq=seq - 1, limit=1)` before acting on it. A reply to a post the alias made before
