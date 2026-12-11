@@ -162,8 +162,8 @@ class GraphTools(ABC):
         whole with read_graph_entries. On a further search, name the entries you already hold in `exclude` so
         the lines you get are new ones.
 
-        Posts after covered_through_seq are not in the graph: read them with
-        read_history (after_seq=covered_through_seq). Derived text is interpretation, never authority.
+        Posts after covered_through_seq are not in the graph; when there are any, `tail` carries the
+        read_history arguments that read them. Derived text is interpretation, never authority.
         """
         with self._conn() as conn:
             return reader.search_graph(
@@ -199,6 +199,8 @@ class GraphTools(ABC):
 
         `skipped` says why an id returned nothing: what replaced a statement, or that no replacement is recorded
         and the evidence for the change.
+        Posts after covered_through_seq are not in the graph; when there are any, `tail` carries the
+        read_history arguments that read them.
         """
         with self._conn() as conn:
             return reader.read_graph_entries(conn, self._config, role, conversation_id, ids, snapshot_id=snapshot_id)

@@ -169,7 +169,8 @@ def search_graph(
         opened = _open(conn, config, role, request, None)
     entries = Entries(opened["snapshot"])
     lines = entries.search(queries, limit, exclude) if queries else entries.outline()
-    return _fit(_label(opened), [(line, [line]) for line in lines], lambda rest: ("omitted", len(rest)))
+    label = _label(opened, conversation_id)
+    return _fit(label, [(line, [line]) for line in lines], lambda rest: ("omitted", len(rest)))
 
 
 def read_graph_entries(
@@ -187,7 +188,7 @@ def read_graph_entries(
     with conn.snapshot():
         opened = _open(conn, config, role, request, None)
     entries = Entries(opened["snapshot"])
-    response, groups, skipped, seen = _label(opened), [], {}, set()
+    response, groups, skipped, seen = _label(opened, conversation_id), [], {}, set()
     for wanted in ids:
         found = entries.find(wanted)
         if not found:
@@ -303,16 +304,22 @@ def _envelope(opened, request):
     }
 
 
-def _label(opened):
-    """An entry read before its lines: what they came from, kept short because the caller pays for every field."""
-    return {
+def _label(opened, conversation_id):
+    """An entry read before its lines: what they came from, kept short because the caller pays for every field.
+
+    A graph behind its thread says so with the `tail` of `read_graph`: a search that finds nothing must not
+    read as "never raised" when the posts that raised it are not in the graph yet.
+    """
+    covered, head = opened["snapshot"]["covered_through_seq"], opened["head_seq"]
+    label = {
         "snapshot_id": opened["version"]["version_id"],
-        "covered_through_seq": opened["snapshot"]["covered_through_seq"],
-        "head_seq": opened["head_seq"],
+        "covered_through_seq": covered,
+        "head_seq": head,
         "derived": True,
         "authoritative": False,
         "entries": [],
     }
+    return label | {"tail": _tail(conversation_id, covered, head)} if covered < head else label
 
 
 def _queries(queries):

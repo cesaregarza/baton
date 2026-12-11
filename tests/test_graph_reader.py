@@ -284,15 +284,19 @@ def test_pages_stop_between_whole_rows_and_cursors_are_bound(graphed, monkeypatc
         assert walked == ["2-1", "3-2", "4-1", "5-1"], cap
 
 
-def test_entry_reads_answer_a_search_with_single_lines_and_ids_with_whole_entries(graphed) -> None:
+def test_entry_reads_answer_a_search_with_single_lines_and_ids_with_whole_entries(graphed, tmp_path) -> None:
     db, config, cid, result = graphed
     before = table_snapshot(db)
+    # The graph is two posts behind its thread, so every entry read says so the way `read_graph` does.
+    tail = reader.read_graph(db, config, "reviewer", cid)["tail"]
+    assert tail["status"] == "unprocessed" and tail["read_history_args"]["after_seq"] == 5
     label = {
         "snapshot_id": result["versions"][0]["version_id"],
         "covered_through_seq": 5,
         "head_seq": 7,
         "derived": True,
         "authoritative": False,
+        "tail": tail,
     }
     # No query: one line per strand, the resolved one included.
     assert reader.search_graph(db, config, "reviewer", cid) == label | {
@@ -339,6 +343,12 @@ def test_entry_reads_answer_a_search_with_single_lines_and_ids_with_whole_entrie
         },
     }
     assert table_snapshot(db) == before
+    # A graph that has reached the head of its thread adds nothing to the label.
+    current = thread(db, config, count=5)
+    build_graph(db, config, current, tmp_path / "current")
+    assert "tail" not in reader.search_graph(db, config, "reviewer", current, queries=["quotes"])
+    assert "tail" not in reader.read_graph_entries(db, config, "reviewer", current, ["4-1", "post:9"])
+    assert reader.read_graph(db, config, "reviewer", current)["tail"]["status"] == "complete"
 
     for arguments in (
         {"queries": "json"},
@@ -370,11 +380,13 @@ def test_entry_reads_stop_between_whole_ids_and_say_what_is_left(graphed, monkey
     assert len(whole) == 5 and "remaining" not in whole and "omitted" not in outline
 
     # What did not fit is named in the response, and that note is inside the cap too. Asking again for the
-    # remaining ids loads everything, whatever the cap.
-    monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", 420)
+    # remaining ids loads everything, whatever the cap. This graph is behind its thread, so every response
+    # also spends `tail` bytes on saying so.
+    tail = len(canonical({"tail": outline["tail"]}).encode("utf-8")) - 1  # the field and its comma
+    monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", 420 + tail)
     first = reader.read_graph_entries(db, config, "reviewer", cid, ids)
     assert first["entries"] == whole[:2] and first["remaining"] == ["post:3", "D1"]
-    for cap in range(350, 620, 9):
+    for cap in range(350 + tail, 620 + tail, 9):
         monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", cap)
         loaded, wanted = [], ids
         while wanted:
@@ -389,9 +401,10 @@ def test_entry_reads_stop_between_whole_ids_and_say_what_is_left(graphed, monkey
     cut = reader.search_graph(db, config, "reviewer", cid)
     assert cut["entries"] == outline["entries"][:1] and cut["omitted"] == 1
     # An entry is never returned in part.
-    monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", 150)
+    monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", 150 + tail)
     refused("item_too_large", reader.search_graph, db, config, "reviewer", cid)
-    refused("item_too_large", reader.read_graph_entries, db, config, "reviewer", cid, ["S2"])
+    error = refused("item_too_large", reader.read_graph_entries, db, config, "reviewer", cid, ["4-1"])
+    assert "never returned in part" in str(error)
 
 
 def test_reasons_for_skipped_ids_count_toward_the_cap_with_or_without_entries(graphed, monkeypatch) -> None:
