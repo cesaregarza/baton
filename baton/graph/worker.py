@@ -15,6 +15,7 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -89,22 +90,49 @@ class Paths:
     def request(self, watermark: int, revision: int) -> Path:
         return self.root / "requests" / f"w{watermark}-r{revision}.json"
 
-    def proposal(self, request_id: str, attempt: int) -> Path:
-        return self.root / "proposals" / f"{request_id}.{attempt}.json"
+    def proposal(self, request_id: str, number: int) -> Path:
+        return self.root / "proposals" / f"{request_id}.{number}.json"
 
     def proposals_for(self, request_id: str) -> list[Path]:
+        """The answers saved for one request, in the order they were saved."""
         folder = self.root / "proposals"
-        return sorted(folder.glob(f"{request_id}.*.json")) if folder.exists() else []
+        return _in_order(folder.glob(f"{request_id}.*.json")) if folder.exists() else []
+
+    def next_proposal(self, request_id: str) -> Path:
+        return self.proposal(request_id, _next_number(self.proposals_for(request_id)))
 
     def compact_view(self, graph_digest: str) -> Path:
         return self.root / "compact" / f"{graph_digest}.json"
 
-    def compact_candidate(self, graph_digest: str, attempt: int) -> Path:
-        return self.root / "compact" / f"{graph_digest}.candidate.{attempt}.json"
+    def compact_candidate(self, graph_digest: str, number: int) -> Path:
+        return self.root / "compact" / f"{graph_digest}.candidate.{number}.json"
 
     def compact_candidates(self, graph_digest: str) -> list[Path]:
+        """The views saved for one graph, in the order they were saved."""
         folder = self.root / "compact"
-        return sorted(folder.glob(f"{graph_digest}.candidate.*.json")) if folder.exists() else []
+        return _in_order(folder.glob(f"{graph_digest}.candidate.*.json")) if folder.exists() else []
+
+    def next_compact_candidate(self, graph_digest: str) -> Path:
+        return self.compact_candidate(graph_digest, _next_number(self.compact_candidates(graph_digest)))
+
+
+def _number(saved: Path) -> int:
+    """The number a saved answer is filed under, the last part of its name before `.json`; 0 when it has none."""
+    number = saved.name.split(".")[-2]
+    return int(number) if number.isascii() and number.isdigit() else 0
+
+
+def _in_order(saved: Iterable[Path]) -> list[Path]:
+    return sorted(saved, key=lambda path: (_number(path), path.name))
+
+
+def _next_number(saved: list[Path]) -> int:
+    """A number no saved answer has taken.
+
+    An operator reset starts the attempt count again while the rejected answers stay on disk, so an answer is
+    filed after the ones already saved and not under its attempt. A saved answer is never replaced.
+    """
+    return max((_number(path) for path in saved), default=0) + 1
 
 
 class Worker:
@@ -372,10 +400,10 @@ class Worker:
             inexact,
             "restored" if binding else "copied exactly",
         )
-        attempt = ledger.record(conversation_id)["attempts"]
-        atomic_json(paths.proposal(request_id, attempt), candidate, replace=False)
+        saved = paths.next_proposal(request_id)
+        atomic_json(saved, candidate, replace=False)
         try:
-            apply(paths.source, paths.state, request_path, paths.proposal(request_id, attempt))
+            apply(paths.source, paths.state, request_path, saved)
         except GraphError:
             raise self._retry_or_block(
                 ledger, conversation_id, EXTRACTION_CALLS, "extraction_failed", "rejected"
@@ -462,8 +490,7 @@ class Worker:
             raise self._retry_or_block(
                 ledger, conversation_id, COMPACT_CALLS, "compact_failed", failed.category
             ) from None
-        attempt = ledger.record(conversation_id)["attempts"]
-        atomic_json(paths.compact_candidate(graph_digest, attempt), candidate, replace=False)
+        atomic_json(paths.next_compact_candidate(graph_digest), candidate, replace=False)
         try:
             compact.validate_compact(candidate, snapshot, source, **self._bounds())
         except GraphError:
