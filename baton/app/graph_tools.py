@@ -194,9 +194,11 @@ class GraphTools(ABC):
         """Load whole entries of a conversation's derived graph by id, as the lines search_graph describes.
 
         A statement or decision id loads that entry, a strand id its summary and open work, and a post id every
-        standing statement taken from that post. Entries come back in the order asked, each once. `skipped` says
-        why an id returned nothing, such as a statement that was replaced in full and what replaced it;
-        `remaining` lists the ids that did not fit in this response, to ask for again.
+        standing statement taken from that post. Entries come back in the order asked, each once. `remaining`
+        lists the ids that did not fit in this response, to ask for again.
+
+        `skipped` says why an id returned nothing: what replaced a statement, or that no replacement is recorded
+        and the evidence for the change.
         """
         with self._conn() as conn:
             return reader.read_graph_entries(conn, self._config, role, conversation_id, ids, snapshot_id=snapshot_id)
