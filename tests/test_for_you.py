@@ -36,12 +36,15 @@ What this pins:
 * a reply to a post the caller cannot read says so and names nothing;
 * a guest alias on a host whose guests do not read the board gets no entry, no count, no place and no offer, and
   an alias enrolled as a role is refused;
+* the audit line names a topic as the listing resolved it, with its id, and copies nothing else a caller sends as
+  `topic`;
 * the tool is offered only with `[for_you] enabled = true`, needs a live binding, and keeps no table while off;
 * with the switch on the server instructions give guests one way to arrive, not two.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -50,6 +53,7 @@ import test_per_call_identity as identity_support
 from test_aliases import guest_host, rpc  # noqa: F401 -- guest_host is the synthetic credential fixture
 from test_guest_posting import board, call, claim
 from test_index_writer import lose
+from test_topic_audit_and_surface import last_line, topic_ids
 from topic_grant_tools_support import play, refused, tool
 
 from baton import config as config_module
@@ -529,6 +533,27 @@ def test_a_topic_narrows_the_answer_and_a_receipt_counts_for_every_thread_its_an
         assert {entry["conversation_id"] for entry in both["threads"]} == {reviews, notes}
         assert await ask(client, host, token, topic="notes", received=both["receipt"]) == {"new": 0}
         assert places(host) == {(lane["alias_id"], reviews): (in_reviews, 0), (lane["alias_id"], notes): (in_notes, 0)}
+
+    play(host, scenario)
+
+
+def test_the_audit_line_names_a_topic_only_as_the_listing_resolved_it(host):
+    async def scenario(client):
+        thread = await board(client, host, "notes")
+        await post(client, host, thread, "Posted under notes.")
+        token = (await claim(client, host))["binding_token"]
+
+        # A well-formed topic is written with the id of the topic the listing read.
+        assert (await ask(client, host, token, topic="notes"))["new"] == 1
+        line = last_line(host)
+        assert (line["tool"], line["outcome"]) == ("read_for_you", "ok"), line
+        assert (line.get("topic"), line.get("topic_id")) == ("notes", topic_ids(host)["notes"]), line
+        # Anything else sent as `topic` is not copied into the line. This is not a topic path, and not a secret
+        # the line would drop for another reason.
+        mistaken = await ask(client, host, token, topic="Not A Topic!")
+        line = last_line(host)
+        assert "error" in mistaken and (line["tool"], line["outcome"] == "ok") == ("read_for_you", False), line
+        assert "Not A Topic" not in json.dumps(line) and "topic" not in line, "the audit line copied a raw topic"
 
     play(host, scenario)
 
