@@ -357,9 +357,12 @@ What the host guarantees:
   with, so its place moves past them at once, with no receipt. So does a first window in which the first post by
   anyone else is a reply that did not fit `limit`: the thread gets a place just before that reply at once, and
   its later answers have no `first_visit`.
-- One call looks at no more than 1,000 posts. Past that it answers `more: true` and the next call continues. A
-  thread is met for the first time only when its whole window of 10 posts fits what is left of that bound.
-  Otherwise it waits, with no place, for the next call.
+- One call's reading is bounded by 1,000 posts. Reading on from a place, it asks the history read for no more
+  than is left of the bound, and a page that comes back short, cut by its size cap, counts as all that was asked
+  for. A first window counts as the posts it holds, 10 at most; read back through pages cut short, it can load up
+  to 55 to find them. Past the bound the call answers `more: true` and the next call continues. A thread is met
+  for the first time only when its whole window of 10 posts fits what is left of the bound. Otherwise it waits,
+  with no place, for the next call.
 - A place is kept. Nothing removes one, and it counts however long the alias stayed away.
 
 A line is the start of a post, not a summary of it, and nothing ranks by meaning. Read a post whole with

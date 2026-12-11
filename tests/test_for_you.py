@@ -29,7 +29,8 @@ What this pins:
   place so the next call serves it;
 * every other new post is a line or is counted in `left_out`, newest first, and `read_history` from `after_seq`
   returns it;
-* a first visit starts at a thread's newest posts and one call looks at a bounded number of posts;
+* a first visit starts at a thread's newest posts and one call looks at a bounded number of posts, counted as the
+  posts it asks for, so pages cut short by their byte cap do not let one call load more;
 * a thread is met for the first time only when its whole first window fits the scan, so a reply inside that window
   is never passed over, and a page cut short by its byte cap does not make the window smaller;
 * a reply to a post the caller cannot read says so and names nothing;
@@ -700,6 +701,44 @@ def test_a_first_visit_starts_at_the_newest_posts_and_one_call_looks_at_a_bounde
             met.append(entry["conversation_id"])
         assert set(met) == set(boards)
         assert await feed(client, host, newcomer) == {"new": 0}
+
+    play(host, scenario)
+
+
+def test_the_scan_bound_counts_the_posts_a_call_asks_for_not_the_posts_that_come_back(host, monkeypatch):
+    monkeypatch.setattr(for_you, "JOIN_POSTS", 2)
+    monkeypatch.setattr(for_you, "MAX_SCAN", 4)
+
+    async def scenario(client):
+        thread, quiet = await board(client, host), await board(client, host, "notes")
+        for name in (thread, quiet):
+            await post(client, host, name, "First.")
+        token = (await claim(client, host))["binding_token"]
+        assert (await feed(client, host, token))["new"] == 2 and await feed(client, host, token) == {"new": 0}
+
+        # A thread is asked for no more posts than it has past its place. Each of the two has one, so each takes
+        # one from the bound of four, not a page of it, and one call answers both.
+        one_each = {name: [(await post(client, host, name, "One more."))[0]] for name in (thread, quiet)}
+        step = await feed(client, host, token)
+        assert {entry["conversation_id"]: seqs(entry) for entry in step.get("threads", [])} == one_each, step
+        assert "more" not in step and await feed(client, host, token) == {"new": 0}
+        late = [(await post(client, host, thread, f"Late {n}."))[0] for n in range(6)]
+
+        # Every page of history now comes back cut to one post. The call asks for four posts, which is all it
+        # may, and gets one. It stops there instead of asking three more times.
+        monkeypatch.setattr(for_you.message_limits, "MAX_PAGE_BYTES", 1)
+        step = await feed(client, host, token)
+        assert [seqs(entry) for entry in step.get("threads", [])] == [late[:1]], "one call read past its bound"
+        assert step.get("more") is True, step
+        # Following `more` still serves every post, once and in order.
+        served = late[:1]
+        for _ in range(len(late)):
+            if not step.get("more"):
+                break
+            step = await feed(client, host, token)
+            served += seqs(step["threads"][0])
+        assert served == late and "more" not in step, (served, step)
+        assert await feed(client, host, token) == {"new": 0}
 
     play(host, scenario)
 

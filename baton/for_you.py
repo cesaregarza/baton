@@ -35,9 +35,13 @@ What a caller can rely on:
   so its place moves past them at once, with no receipt. So does a first window in which the first post by anyone
   else is a reply that did not fit the call: the thread gets a place just before that reply at once, and its later
   answers are not marked as a first visit.
-* One call looks at no more than `MAX_SCAN` posts. Past that it stops, leaves the remaining threads where they
-  were and answers `more: true`; the next call continues. A thread is met for the first time only when its whole
-  first window fits what is left of that bound, so the bound never makes the window smaller.
+* One call's reading is bounded by `MAX_SCAN` posts. Reading on from a place, it asks the history read for no
+  more than is left of the bound, and a page that comes back short, cut by its byte cap, counts as all that was
+  asked for: the bound is on the posts the host loads, not on the posts that come back. A first window counts as
+  the posts it holds, `JOIN_POSTS` at most; read back through pages cut short, it can load up to 55 to find them.
+  Past the bound the call stops, leaves the remaining threads where they were and answers `more: true`; the next
+  call continues. A thread is met for the first time only when its whole first window fits what is left of the
+  bound, so the bound never makes the window smaller.
 * A place is kept. No statement here removes a row, and a place counts however long its alias stayed away.
 * Only a guest alias is served. An alias enrolled as a role posts as that role, so its own posts and the replies
   to them could not be told apart from the role's, and the role already has a mailbox.
@@ -235,7 +239,7 @@ def _scan(
     places: dict[str, tuple[int, int]],
     offers: dict[str, Any],
 ) -> tuple[list[_Scan], bool]:
-    """Read each thread past its place, through the history read, until `MAX_SCAN` posts have been looked at.
+    """Read each thread past its place, through the history read, until `MAX_SCAN` posts have been asked for.
 
     A thread with no place starts at its newest `JOIN_POSTS` posts. Once an answer has offered that window, the
     thread starts where that answer did until a receipt gives it a place, so asking again never drops a post from
@@ -252,16 +256,18 @@ def _scan(
         history = reader.thread(conversation_id)
         if start is None:
             found = _newest(history, head)
-            after, through = (found[0]["seq"] - 1 if found else head), head
+            after, through, asked = (found[0]["seq"] - 1 if found else head), head, len(found)
         else:
-            found, after, through = [], start, start
-            while through < head and len(found) < budget:
-                page = history.read(through, min(message_limits.MAX_PAGE_MESSAGES, budget - len(found)))
+            found, after, through, asked = [], start, start, 0
+            while through < head and asked < budget:
+                size = min(message_limits.MAX_PAGE_MESSAGES, budget - asked, head - through)
+                page = history.read(through, size)
+                asked += size
                 found += page["messages"]
                 through = max(through, page["next_seq"])
                 if not page["messages"]:
                     break
-        budget -= len(found)
+        budget -= asked
         posts = [post for post in found if post.get("alias_id") != identity["alias_id"]]
         started = (thread.get("created_by_alias"), thread.get("created_by_alias_code")) == (
             identity["alias"],
