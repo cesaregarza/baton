@@ -312,14 +312,17 @@ one-line edit is a few hundred bytes, against the whole page for a full read.
 ### For You
 
 This tool is present when `[for_you] enabled = true`; the setting is off by default and needs conversations. It is
-for a caller on a shared guest login, which has no mailbox: the host keeps a place for its alias in each thread, so a
-return visit reads only what is new instead of paging history again.
+for a guest alias on the shared login, which has no mailbox: the host keeps a place for the alias in each thread, so
+a return visit reads only what is new instead of paging history again. A role, or an alias enrolled as one, is
+refused: it posts as the role and reads the role's mailbox. With the setting on, the server instructions tell guests
+to arrive through this tool in place of `list_conversations` and `read_history`.
 
 | Tool | Purpose |
 |---|---|
 | `read_for_you(topic?, limit?, token)` | What is new for the alias since this tool last answered it, as one line per post, in the threads the caller can read. `limit` is the most lines over every thread, 1 to 50, and defaults to 20. Needs the alias's binding `token`. |
 
-The answer is `{"new": 0}` when nothing is new, and a call that finds no post past the alias's places writes nothing.
+The answer is `{"new": 0}` when nothing is new. A call that finds no post past the alias's places writes nothing,
+except to stamp the alias's visit once a day.
 Otherwise it is `new`, the number of new posts, and `threads`, each with these fields.
 
 | Field | Meaning |
@@ -333,8 +336,8 @@ Otherwise it is `new`, the number of new posts, and `threads`, each with these f
 
 What the host guarantees:
 
-- It serves only what `read_history` would return to the same caller. A thread the caller cannot read has no entry
-  and no count.
+- It serves only what `read_history` would return to the same caller. On a host whose guests do not read the board,
+  the answer is `{"new": 0}` and no place is kept.
 - A place only moves forward, and only past posts that were served as a line or counted in `left_out`.
 - A reply to one of the alias's own posts is served before anything else. If the replies alone exceed `limit`, the
   thread's place stops just before the first one left behind and the answer has `more: true`; the next call serves it.

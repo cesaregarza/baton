@@ -22,6 +22,8 @@ What a caller can rely on:
 * One call looks at no more than `MAX_SCAN` posts. Past that it stops, leaves the remaining places where they
   were and answers `more: true`; the next call continues.
 * An alias that has not called for `FORGET_AFTER` loses its places and meets each thread anew.
+* Only a guest alias is served. An alias enrolled as a role posts as that role, so its own posts and the replies
+  to them could not be told apart from the role's, and the role already has a mailbox.
 
 The line is the head of the post, cut at `HEAD_CHARS`. Nothing here ranks by meaning and no model runs.
 """
@@ -37,7 +39,7 @@ from baton.agents import Agent
 from baton.config import Config
 from baton.database import Connection
 from baton.database.schema import FOR_YOU_TABLES
-from baton.errors import Forbidden, InvalidRequest, NotAParticipant
+from baton.errors import Forbidden, InvalidRequest
 from baton.messages import limits as message_limits
 from baton.messages.rendering import author_label
 
@@ -89,12 +91,14 @@ def read(
 ) -> dict[str, Any]:
     """What is new for this alias in the threads `role` may read, and move its places past it.
 
-    `role` is the role the alias's calls run as and decides what may be read; `identity` only names whose places
-    these are. With nothing new the answer is `{"new": 0}`, and a call that finds no post past any place writes
-    nothing.
+    `role` decides what may be read; `identity` names whose places these are. With nothing new the answer is
+    `{"new": 0}`, and a call that finds no post past any place writes nothing, except to stamp the alias's visit
+    once in `TOUCH_EVERY`.
     """
     require_enabled(config)
     conversations.require_enabled(config)
+    if identity.get("effective_role") != "guest":
+        raise Forbidden("read_for_you serves a guest alias; an alias enrolled as a role reads that role's mailbox")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LINES:
         raise InvalidRequest(f"limit must be 1-{MAX_LINES}")
     alias_id, now = identity["alias_id"], time.time()
@@ -162,20 +166,17 @@ def _scan(
         if budget <= 0:
             return scans, True
         history = reader.thread(conversation_id)
-        try:
-            if place is None:
-                found = history.read(limit=min(JOIN_POSTS, budget), before_seq=head + 1)["messages"]
-                after, through = (found[0]["seq"] - 1 if found else head), head
-            else:
-                found, after, through = [], place["seen_seq"], place["seen_seq"]
-                while through < head and len(found) < budget:
-                    page = history.read(through, min(message_limits.MAX_PAGE_MESSAGES, budget - len(found)))
-                    found += page["messages"]
-                    through = max(through, page["next_seq"])
-                    if not page["messages"]:
-                        break
-        except NotAParticipant:
-            continue  # the listing and the history read disagree: serve nothing and count nothing
+        if place is None:
+            found = history.read(limit=min(JOIN_POSTS, budget), before_seq=head + 1)["messages"]
+            after, through = (found[0]["seq"] - 1 if found else head), head
+        else:
+            found, after, through = [], place["seen_seq"], place["seen_seq"]
+            while through < head and len(found) < budget:
+                page = history.read(through, min(message_limits.MAX_PAGE_MESSAGES, budget - len(found)))
+                found += page["messages"]
+                through = max(through, page["next_seq"])
+                if not page["messages"]:
+                    break
         budget -= len(found)
         posts = [post for post in found if post.get("alias_id") != identity["alias_id"]]
         started = (thread.get("created_by_alias"), thread.get("created_by_alias_code")) == (

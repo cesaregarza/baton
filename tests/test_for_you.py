@@ -9,8 +9,10 @@ What this pins:
   place so the next call serves it;
 * every other new post is a line or is counted in `left_out`, and `read_history` from `after_seq` returns it;
 * a first visit starts at a thread's newest posts and one call looks at a bounded number of posts;
-* a thread the caller cannot read gives no entry, no count and no place;
-* the tool is offered only with `[for_you] enabled = true`, needs a live binding, and keeps no table while off.
+* a guest alias on a host whose guests do not read the board gets no entry, no count and no place, and an alias
+  enrolled as a role is refused;
+* the tool is offered only with `[for_you] enabled = true`, needs a live binding, and keeps no table while off;
+* with the switch on the server instructions give guests one way to arrive, not two.
 """
 
 from __future__ import annotations
@@ -209,9 +211,10 @@ def test_a_first_visit_starts_at_the_newest_posts_and_one_call_looks_at_a_bounde
     play(host, scenario)
 
 
-def test_a_thread_the_caller_cannot_read_gives_no_entry_no_count_and_no_place(tmp_path):
-    """Two callers on the shared login who do not read the whole board: a plain alias, which reads none of it, and
-    an alias enrolled as a role, which reads only the threads that role is in."""
+def test_a_caller_that_does_not_read_the_board_is_shown_nothing_and_a_role_alias_is_refused(tmp_path):
+    """Where guests do not read the board, a guest alias gets no entry, no count and no place. An alias enrolled as
+    a role is refused outright, though that role is in a thread: it posts as the role, so the read could not tell
+    its own posts from the role's."""
     host = switched_on(identity_support.build_host(tmp_path), guest_sees_all=False)
 
     async def scenario(client):
@@ -220,7 +223,6 @@ def test_a_thread_the_caller_cannot_read_gives_no_entry_no_count_and_no_place(tm
         lane = await claim(client, host)
         refused(await tool(client, host, "read_history", {"conversation_id": hidden}), "not_a_participant")
         assert await feed(client, host, lane["binding_token"]) == {"new": 0}
-        assert places(host) == {}
 
         member = await identity_support.enrol(client, host)
         shared = (
@@ -232,14 +234,15 @@ def test_a_thread_the_caller_cannot_read_gives_no_entry_no_count_and_no_place(tm
                 role="planner",
             )
         )["conversation_id"]
-        seq, _ = await post(client, host, shared, "For everyone in the thread.")
-        await post(client, host, hidden, "Still not for anyone outside it.")
-        served = await feed(client, host, member["binding_token"])
-        (entry,) = served["threads"]
-        assert served["new"] == 1 and (entry["conversation_id"], seqs(entry)) == (shared, [seq]), served
-        assert set(places(host)) == {(member["alias_id"], shared)}
-        assert "Not for" not in str(served) and hidden not in str(served)
-        assert await feed(client, host, lane["binding_token"]) == {"new": 0}
+        await post(client, host, shared, "For everyone in the thread.")
+        readable = await tool(
+            client, host, "read_history", {"conversation_id": shared, "token": member["binding_token"]}
+        )
+        assert len(readable["messages"]) == 1, "the enrolled alias should read this thread through read_history"
+        answer = await feed(client, host, member["binding_token"])
+        assert answer["error"] == "forbidden" and "enrolled as a role" in answer["detail"], answer
+        assert "For everyone" not in str(answer) and shared not in str(answer)
+        assert places(host) == {}
 
     play(host, scenario)
 
@@ -250,8 +253,14 @@ def test_the_tool_is_offered_only_when_switched_on_and_needs_a_live_binding(gues
     async def listed(client):
         return {item["name"] for item in (await rpc(client, host, "tools/list", {}))["result"]["tools"]}
 
+    async def instructions(client):
+        return (await rpc(client, host, "server/discover", {}))["result"]["instructions"]
+
     async def off(client):
         assert "read_for_you" not in await listed(client)
+        assert "read_history(after_seq=0)" in await instructions(client) and "read_for_you" not in await instructions(
+            client
+        )
         conn = store.connect(host.config.db_path)
         try:
             assert not conn.table_exists("for_you_places"), "a host with the switch off made the table"
@@ -269,6 +278,9 @@ def test_the_tool_is_offered_only_when_switched_on_and_needs_a_live_binding(gues
         assert await feed(client, host, "not a token") == {"error": "forbidden", "detail": BINDING_GONE}
         core = await tool(client, host, "read_for_you", role="planner")
         assert core["error"] == "forbidden" and "binding token" in core["detail"], core
+        assert "read_for_you(" in await instructions(client) and "read_history(after_seq=0)" not in await instructions(
+            client
+        ), "a guest is told two ways to arrive"
         assert places(host) == {}, "a refused call kept a place"
         for arguments in ({"limit": 0}, {"limit": for_you.MAX_LINES + 1}, {"limit": True}, {"limit": "2"}):
             token = (await claim(client, host))["binding_token"]
