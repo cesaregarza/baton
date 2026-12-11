@@ -730,6 +730,45 @@ def test_guest_reads_the_graph_through_mcp_and_follows_the_raw_tail_to_the_captu
     dispatch(host, scenario)
 
 
+def test_a_guest_whose_search_finds_nothing_follows_the_tail_to_the_decision_the_graph_has_not_reached(
+    tmp_path,
+) -> None:
+    host = guest_graph_host(tmp_path)
+    config = host.config
+    decision = "Decision: embargo the announcement until Friday."
+    with connect(config.db_path) as db:
+        cid = conversations.create(db, config, actor="planner", title="Board", participants=["planner", "worker"])[
+            "conversation_id"
+        ]
+        for text in TEXTS[:5]:
+            say(db, config, cid, text, sender="planner")
+        say(db, config, cid, decision, sender="planner")  # seq 6: the first post after the graph's coverage
+        say(db, config, cid, "tail seven", sender="worker")
+        build_graph(db, config, cid, tmp_path / "graph")
+
+    async def scenario(client):
+        # A returning guest starts at the search. The decision is in no entry, so the graph has nothing for it,
+        # while words the graph does hold still find their line: the empty answer is not a search that failed.
+        found = await call(client, host, "search_graph", {"conversation_id": cid, "queries": ["embargo announcement"]})
+        assert found["entries"] == [] and (found["covered_through_seq"], found["head_seq"]) == (5, 7), found
+        held = await call(client, host, "search_graph", {"conversation_id": cid, "queries": ["files sqlite"]})
+        assert held["entries"] == ["3-2 | S2 | responds_to<4-1 | Use files instead of SQLite."]
+        # The empty answer carries the tail `read_graph` gives for the same head, and following it as returned
+        # reads the decision.
+        tail = found.get("tail")
+        opened = await call(client, host, "read_graph", {"conversation_id": cid, "limit": 1})
+        assert tail == opened["tail"] and held.get("tail") == tail, found
+        assert tail["read_history_args"] == {"conversation_id": cid, "after_seq": 5, "through_seq": 7, "limit": 20}
+        page = await call(client, host, "read_history", tail["read_history_args"])
+        assert [(m["seq"], m["text"]) for m in page["messages"]] == [(6, decision), (7, "tail seven")], page
+        # A read by id says the same of the post that holds it.
+        loaded = await call(client, host, "read_graph_entries", {"conversation_id": cid, "ids": ["post:6"]})
+        assert loaded["entries"] == [] and loaded.get("tail") == tail, loaded
+        assert loaded["skipped"] == {"post:6": "that post is after this graph's coverage; read it with read_history"}
+
+    dispatch(host, scenario)
+
+
 def test_guest_without_board_visibility_gains_nothing_from_the_graph_tools(tmp_path) -> None:
     host = guest_graph_host(tmp_path, board_visible=False)
     config = host.config
