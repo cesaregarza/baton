@@ -614,9 +614,10 @@ WORKER_PEER_TABLES = (
 )
 
 # What the For You read keeps (`baton.for_you`), for one alias in one thread. A place is the last post the alias has
-# confirmed it was shown or had counted as left out, and whether the alias has posted there. An offer is the range
-# the latest answer for that thread covered and the receipt that answer carried; the place moves to `through_seq`
-# when the receipt comes back. Optional feature state outside schema version 25, created only while
+# confirmed it was shown or had counted as left out, or a first window before its own post where it met the thread
+# by posting, and whether the alias has posted there. An offer is the range the latest answer for that thread
+# covered and the receipt that answer carried; the place moves to `through_seq` when the receipt comes back.
+# Optional feature state outside schema version 25, created only while
 # `[for_you] enabled = true`, so a host with the switch off never probes or changes an older database. There are no
 # foreign keys on purpose: neither table must ever block removing an alias or a thread. Rows are kept: nothing in
 # Baton deletes one. A later answer for the same thread overwrites its offer row in place.

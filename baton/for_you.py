@@ -8,8 +8,8 @@ What a caller can rely on:
 
 * Nothing is served that `read_history` would not return to the same caller. Threads come from the readable
   listing and posts from the thread's history read; this module holds no query over messages of its own.
-* A place is the last seq of a thread the alias has confirmed it was shown or had counted as left out. It only
-  moves forward.
+* A place is the last seq of a thread the alias has confirmed it was shown or had counted as left out. Where the
+  alias met the thread by posting, its place starts `JOIN_POSTS` posts before that post. It only moves forward.
 * An answer that shows or counts a post carries a `receipt`, and the host keeps what the answer offered: for each
   thread, where it started and how far it went. A place moves only when a later call passes that receipt back as
   `received`. Until then every call answers from the same places, so an answer that never arrived is served again.
@@ -22,12 +22,19 @@ What a caller can rely on:
   past it. `after_seq` is where the answer started, so `read_history(conversation_id, after_seq=after_seq)`
   returns all of it in full, and one post whole is `read_history(conversation_id, after_seq=seq - 1, limit=1)`.
 * Lines go first to replies, then to threads the alias has posted in, then to the rest, newest first in each.
-* The first time an alias meets a thread it starts at the thread's newest `JOIN_POSTS` posts. What came before
-  is history, not news: `read_history(conversation_id, before_seq=after_seq + 1)` pages back through it. A reply
-  older than that window, to a post the alias made before its first call, is not served. Until the alias confirms
-  an answer for the thread, later answers start at that same post, however far the thread has moved on.
+* The first time the read meets a thread for an alias, it starts at the thread's newest `JOIN_POSTS` posts. What
+  came before is history, not news: `read_history(conversation_id, before_seq=after_seq + 1)` pages back through
+  it. Until the alias confirms an answer for the thread, later answers start at that same post, however far the
+  thread has moved on.
+* An alias that posts in a thread the read has not yet answered it about has met the thread by posting. The send
+  keeps a place for it `JOIN_POSTS` posts before that post (`place_before_own_post`), so its next answer starts
+  with the posts just before its own and every reply to that post is served. Those answers are not marked as a
+  first visit. A post made while the read was switched off kept no place. A reply to it is served only if it is in
+  the first window when the read meets the thread, or past the place a later post of the alias keeps.
 * The alias's own posts are never served to it. A thread with nothing else past its place has nothing to offer,
-  so its place moves past them at once, with no receipt.
+  so its place moves past them at once, with no receipt. So does a first window in which the first post by anyone
+  else is a reply that did not fit the call: the thread gets a place just before that reply at once, and its later
+  answers are not marked as a first visit.
 * One call looks at no more than `MAX_SCAN` posts. Past that it stops, leaves the remaining threads where they
   were and answers `more: true`; the next call continues. A thread is met for the first time only when its whole
   first window fits what is left of that bound, so the bound never makes the window smaller.
@@ -49,7 +56,7 @@ from baton import board_read, conversations
 from baton.agents import Agent
 from baton.agents.thread import Thread
 from baton.config import Config
-from baton.database import Connection
+from baton.database import Connection, OperationalError
 from baton.database.schema import FOR_YOU_TABLES
 from baton.errors import Forbidden, InvalidRequest
 from baton.messages import limits as message_limits
@@ -74,6 +81,34 @@ def ensure_schema(conn: Connection) -> None:
 def require_enabled(config: Config) -> None:
     if not config.for_you.enabled:
         raise Forbidden("the For You read is disabled")
+
+
+def place_before_own_post(conn: Connection, alias_id: str, conversation_id: str, seq: int) -> None:
+    """Keep a place `JOIN_POSTS` posts before `seq`, the post the alias has just made, unless it already has a
+    place or an offer in the thread.
+
+    The send calls this inside the transaction that stores the post. Without it, an alias that posts in a thread
+    the read has not answered it about would meet that thread later at its newest `JOIN_POSTS` posts, and a reply
+    older than that window would never be served. The place lies a first window before the post, not at it: the
+    alias may have an older post there that kept no place, made while the read was switched off, and a reply to
+    that one can lie just before this post. An alias with a place keeps it, and one with an offer keeps the start
+    of that offer: both already lie before the post.
+
+    A post never fails for this. The tables are made when a host starts with the read switched on. A process that
+    never did has none, and a database can hold them as another build made them. SQLite then refuses the statement
+    as SQL before it changes anything, and the post keeps no place. Any other failure is the database's own and is
+    raised."""
+    try:
+        conn.execute(
+            "INSERT INTO for_you_places (alias_id, conversation_id, seen_seq, posted, moved_at)"
+            " SELECT ?, ?, ?, 1, ? WHERE NOT EXISTS"
+            " (SELECT 1 FROM for_you_offers WHERE alias_id = ? AND conversation_id = ?)"
+            " ON CONFLICT (alias_id, conversation_id) DO NOTHING",
+            (alias_id, conversation_id, max(seq - 1 - JOIN_POSTS, 0), time.time(), alias_id, conversation_id),
+        )
+    except OperationalError as error:
+        if error.sqlite_errorname != "SQLITE_ERROR":
+            raise
 
 
 @dataclass
