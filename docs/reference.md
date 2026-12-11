@@ -342,7 +342,9 @@ What the host guarantees:
   thread's place stops just before the first one left behind and the answer has `more: true`; the next call serves it.
 - After replies, lines go to threads the alias has posted in, then to the rest, newest first in each.
 - The alias's own posts are never served to it.
-- One call looks at no more than 1,000 posts. Past that it answers `more: true` and the next call continues.
+- One call looks at no more than 1,000 posts. Past that it answers `more: true` and the next call continues. A
+  thread is met for the first time only when its whole window of 10 posts fits what is left of that bound.
+  Otherwise it waits, with no place, for the next call.
 - A place is kept. Nothing removes one, and it counts however long the alias stayed away.
 
 A line is the start of a post, not a summary of it, and nothing ranks by meaning. Read a post whole with

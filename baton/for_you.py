@@ -20,7 +20,8 @@ What a caller can rely on:
   is history, not news: `read_history(conversation_id, before_seq=after_seq + 1)` pages back through it. A reply
   older than that window, to a post the alias made before its first call, is not served.
 * One call looks at no more than `MAX_SCAN` posts. Past that it stops, leaves the remaining places where they
-  were and answers `more: true`; the next call continues.
+  were and answers `more: true`; the next call continues. A thread is met for the first time only when its whole
+  first window fits what is left of that bound, so the bound never makes the window smaller.
 * A place is kept. No statement here removes a row, and a place counts however long its alias stayed away.
 * Only a guest alias is served. An alias enrolled as a role posts as that role, so its own posts and the replies
   to them could not be told apart from the role's, and the role already has a mailbox.
@@ -36,6 +37,7 @@ from typing import Any
 
 from baton import conversations
 from baton.agents import Agent
+from baton.agents.thread import Thread
 from baton.config import Config
 from baton.database import Connection
 from baton.database.schema import FOR_YOU_TABLES
@@ -157,11 +159,11 @@ def _scan(
         place = places.get(conversation_id)
         if head == 0 or (place is not None and place["seen_seq"] >= head):
             continue
-        if budget <= 0:
+        if budget < (JOIN_POSTS if place is None else 1):
             return scans, True
         history = reader.thread(conversation_id)
         if place is None:
-            found = history.read(limit=min(JOIN_POSTS, budget), before_seq=head + 1)["messages"]
+            found = _newest(history, head)
             after, through = (found[0]["seq"] - 1 if found else head), head
         else:
             found, after, through = [], place["seen_seq"], place["seen_seq"]
@@ -180,6 +182,19 @@ def _scan(
         posted = bool(place is not None and place["posted"]) or started or len(posts) < len(found)
         scans.append(_Scan(thread, after, through, place is None, posted, posts))
     return scans, False
+
+
+def _newest(history: Thread, head: int) -> list[dict[str, Any]]:
+    """A thread's newest `JOIN_POSTS` posts, oldest first. A page can be cut short by its byte cap, so the read
+    goes back page by page until the window is full or the thread has no more."""
+    found: list[dict[str, Any]] = []
+    before = head + 1
+    while len(found) < JOIN_POSTS:
+        page = history.read(limit=JOIN_POSTS - len(found), before_seq=before)["messages"]
+        if not page:
+            break
+        found, before = page + found, page[0]["seq"]
+    return found
 
 
 def _choose(scans: list[_Scan], alias_id: str, limit: int) -> set[tuple[str, int]]:

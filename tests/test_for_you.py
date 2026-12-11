@@ -11,6 +11,8 @@ What this pins:
 * every other new post is a line or is counted in `left_out`, newest first, and `read_history` from `after_seq`
   returns it;
 * a first visit starts at a thread's newest posts and one call looks at a bounded number of posts;
+* a thread is met for the first time only when its whole first window fits the scan, so a reply inside that window
+  is never passed over, and a page cut short by its byte cap does not make the window smaller;
 * a guest alias on a host whose guests do not read the board gets no entry, no count and no place, and an alias
   enrolled as a role is refused;
 * the tool is offered only with `[for_you] enabled = true`, needs a live binding, and keeps no table while off;
@@ -230,20 +232,60 @@ def test_a_first_visit_starts_at_the_newest_posts_and_one_call_looks_at_a_bounde
         assert seqs(entry) == late[3:] and entry["after_seq"] == late[2] and "more" not in rest
         assert await feed(client, host, token) == {"new": 0}
 
-        # The bound is over every thread. Another alias meets three threads at once: two first visits spend the
-        # bound, and the third thread waits whole for the next call.
+        # The bound is over every thread. Another alias meets three threads: each call has room for one whole
+        # first window, and the other threads wait untouched for the calls after it.
         boards = [thread, await board(client, host, "notes"), await board(client, host, "plans")]
         for name in boards[1:]:
             for n in range(2):
                 await post(client, host, name, f"Other {n}.")
         newcomer = (await claim(client, host, "lane-b"))["binding_token"]
-        spent, after = await feed(client, host, newcomer), await feed(client, host, newcomer)
-        assert spent.get("new") == 3 and spent.get("more") is True and len(spent["threads"]) == 2, spent
-        (waited,) = after["threads"]
-        assert waited["first_visit"] is True and len(waited["posts"]) == 2 and "more" not in after, after
-        met = {entry["conversation_id"] for entry in spent["threads"]}
-        assert waited["conversation_id"] not in met and met | {waited["conversation_id"]} == set(boards)
+        met = []
+        for n in range(3):
+            step = await feed(client, host, newcomer)
+            (entry,) = step["threads"]
+            assert entry["first_visit"] is True and len(entry["posts"]) == 2 and step["new"] == 2, step
+            assert step.get("more") is (True if n < 2 else None), step
+            met.append(entry["conversation_id"])
+        assert set(met) == set(boards)
         assert await feed(client, host, newcomer) == {"new": 0}
+
+    play(host, scenario)
+
+
+def test_a_thread_is_met_for_the_first_time_only_when_its_whole_window_fits_the_scan(host, monkeypatch):
+    monkeypatch.setattr(for_you, "JOIN_POSTS", 3)
+    monkeypatch.setattr(for_you, "MAX_SCAN", 4)
+
+    async def scenario(client):
+        old = await board(client, host, "notes")
+        lane = await claim(client, host)
+        token = lane["binding_token"]
+        asked_seq, asked = await post(client, host, old, "Who reviews the parser?", "guest", token=token)
+        reply, _ = await post(client, host, old, "The worker does.", reply_to=asked)
+        newest, _ = await post(client, host, old, "Newest in the old thread.", role="worker")
+        new = await board(client, host)
+        fresh = [(await post(client, host, new, f"Fresh {n}."))[0] for n in range(3)]
+
+        # The newer thread's first window takes three of the four posts one call may look at. One is left, which
+        # is not room for the older thread's window: that thread waits, with no place and no entry.
+        first = await feed(client, host, token)
+        assert [entry["conversation_id"] for entry in first["threads"]] == [new] and first["more"] is True, first
+        assert seqs(first["threads"][0]) == fresh and set(places(host)) == {(lane["alias_id"], new)}
+        # The next call meets it whole: the reply to the alias's own post is served, not passed over.
+        second = await feed(client, host, token)
+        (entry,) = second["threads"]
+        assert (entry["conversation_id"], seqs(entry), entry["after_seq"]) == (old, [reply, newest], asked_seq - 1)
+        assert entry["first_visit"] is True and "more" not in second, second
+        assert entry["posts"][0] == f"{reply} | planner | answers your {asked_seq} | The worker does."
+
+        # A page of history can be cut short by its byte cap. The window is read back page by page, so another
+        # alias still starts at the newest three posts of the thread, not at the one a single page held.
+        other = (await claim(client, host, "lane-b"))["binding_token"]
+        with monkeypatch.context() as patch:
+            patch.setattr(for_you.message_limits, "MAX_PAGE_BYTES", 1)
+            cut = await feed(client, host, other)
+        (entry,) = cut["threads"]
+        assert (entry["conversation_id"], seqs(entry)) == (new, fresh) and cut["more"] is True, cut
 
     play(host, scenario)
 
