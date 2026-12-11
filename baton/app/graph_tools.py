@@ -74,12 +74,16 @@ class GraphTools(ABC):
         snapshot_id: str,
         strand_id: str,
         collection: Annotated[
-            str, Field(description='"statements" of this strand or applicable "decisions".')
+            str, Field(description='"statements" of this strand, applicable "decisions", or its "card" in parts.')
         ] = "statements",
         limit: LIMIT = 20,
         cursor: CURSOR = None,
     ) -> dict[str, Any]:
-        """One strand's summary, open work and evidence, with its statements or the shared decisions that apply.
+        """One strand with its statements, the shared decisions that apply, or its card in numbered parts.
+
+        The first page of statements or decisions carries the card (summary, open work, evidence) when it is
+        small, and otherwise strand.card: its size and the arguments that read it in parts. Later pages carry
+        neither. The summary parts joined in order are the summary.
 
         Statement rows carry stable {post}-{ordinal} ids and source attribution, never raw post bodies; use
         get_message(message_id) for the original text. Derived, not authoritative.
@@ -198,8 +202,8 @@ class GraphTools(ABC):
         lists the ids that did not fit in this response, to ask for again.
 
         `skipped` says why an id returned nothing: what replaced a statement, or that no replacement is recorded
-        and the evidence for the change.
-        Posts after covered_through_seq are not in the graph; when there are any, `tail` carries the
+        and the evidence for the change; for a strand too large for the response, the read that returns it in
+        parts. Posts after covered_through_seq are not in the graph; when there are any, `tail` carries the
         read_history arguments that read them.
         """
         with self._conn() as conn:

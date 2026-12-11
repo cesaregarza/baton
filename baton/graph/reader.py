@@ -9,6 +9,10 @@ snapshot, tool, collection, target and captured head. Nothing here writes, and n
 The entry reads (`search_graph`, `read_graph_entries`) are how scoped work loads a thread: a search or a list
 of ids answered with the one-line entries of `baton.graph.entries`. They keep the same byte cap but take no
 cursor, because the response itself names what did not fit.
+
+Nothing bounds a strand's summary when it is written, so a strand's card (its summary, open work and evidence)
+is sent whole only while it is at most half the cap. A larger one is pointed to and read in numbered parts
+through the `card` collection of `read_graph_strand`.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 from typing import Any
 
 from baton import search
@@ -35,10 +40,16 @@ MAX_QUERY_CHARS = 200
 MAX_IDS = 12
 MAX_EXCLUDE = 200
 MAX_ID_CHARS = 32
+PART_BYTES = 4096  # the most text one part of a strand's card holds, measured as the response carries it
+EVIDENCE_REFS = 200  # evidence references in one part of a strand's card
+STRAND_FIELDS = ("id", "title", "state", "summary_through")
+CARD_FIELDS = ("summary", "open_work", "evidence")
+# Where a part of a card may end, best first; a part ends after the last match it can hold.
+BREAKS = (re.compile(r"\n+"), re.compile(r"[.!?][\"')\]]*\s+"), re.compile(r"\s+"))
 STATES = ("active", "all")
 COLLECTIONS = {
     "read_graph": ("strands", "decisions"),
-    "read_graph_strand": ("statements", "decisions"),
+    "read_graph_strand": ("statements", "decisions", "card"),
     "read_graph_statement": ("edges", "strands"),
     "search_graph": ("entries",),
     "read_graph_entries": ("entries",),
@@ -91,7 +102,11 @@ def read_graph_strand(
     limit: int = 20,
     cursor: str | None = None,
 ) -> dict[str, Any]:
-    """One strand's summary with its member statements or the shared decisions that apply to it."""
+    """One strand with its member statements, the shared decisions that apply to it, or its card in parts.
+
+    The first page of statements or decisions carries the card whole when it is small enough to leave room
+    for a row. Otherwise the strand says how large the card is and how to read it.
+    """
     request = _Request("read_graph_strand", conversation_id, snapshot_id, collection, limit, cursor, target=strand_id)
     with conn.snapshot():
         opened = _open(conn, config, role, request, None)
@@ -104,13 +119,31 @@ def read_graph_strand(
                 _statement_row(snapshot["statements"][sid])
                 for sid in sorted(strand["statement_ids"], key=statement_key)
             ]
-        else:
+        elif collection == "decisions":
             rows = _decisions(snapshot, {strand_id}, history=True)
+        else:
+            rows = _card_parts(strand)
         response = _envelope(opened, request)
-        response["strand"] = {
-            key: strand[key] for key in ("id", "title", "state", "summary", "open_work", "summary_through", "evidence")
+        named = {key: strand[key] for key in STRAND_FIELDS}
+        if collection == "card" or request.after is not None:
+            return _page(response | {"strand": named}, rows, request, opened)
+        if not _card_apart(strand):
+            try:
+                whole = named | {key: strand[key] for key in CARD_FIELDS}
+                return _page(response | {"strand": whole}, rows, request, opened)
+            except ItemTooLarge:
+                pass  # the card and the first row do not fit one page together: the row goes, the card waits
+        pointer = {
+            "bytes": _card_bytes(strand),
+            "read_graph_strand_args": {
+                "conversation_id": conversation_id,
+                "snapshot_id": request.snapshot_id,
+                "strand_id": strand_id,
+                "collection": "card",
+            },
+            "notice": "The summary, open work and evidence are not on this page; read them in parts.",
         }
-        return _page(response, rows, request, opened)
+        return _page(response | {"strand": named | {"card": pointer}}, rows, request, opened)
 
 
 def read_graph_statement(
@@ -196,9 +229,21 @@ def read_graph_entries(
             continue
         groups.append((wanted, [text for uid, text in found if uid not in seen]))
         seen.update(uid for uid, _ in found)
-    if skipped:
-        response["skipped"] = skipped
-    return _fit(response, groups, lambda rest: ("remaining", [wanted for wanted, _ in rest]))
+    while True:
+        if skipped:
+            response["skipped"] = skipped
+        try:
+            return _fit(response, groups, lambda rest: ("remaining", [wanted for wanted, _ in rest]))
+        except ItemTooLarge:
+            # Nothing bounds a strand's summary, so its entry may be too large to open a response. The read
+            # then says where the card is read in parts and goes on to the next id.
+            if not groups or groups[0][0] not in opened["snapshot"]["strands"]:
+                raise
+            wanted, lines = groups.pop(0)
+            skipped[wanted] = (
+                f"its entry is {_size(lines[0])} bytes and does not fit this response; "
+                "read it in parts with read_graph_strand, collection card"
+            )
 
 
 class _Request:
@@ -423,12 +468,78 @@ def _statement_row(statement):
     return {key: statement[key] for key in ("id", "seq", "text", "surviving_text", "relevance", "strand_ids", "source")}
 
 
+def _size(value):
+    return len(canonical(value).encode("utf-8"))
+
+
+def _card_bytes(strand):
+    return _size({key: strand[key] for key in CARD_FIELDS})
+
+
+def _card_apart(strand):
+    """Whether a strand's card is too large to travel whole beside rows or as one entry."""
+    return _card_bytes(strand) > MAX_RESPONSE_BYTES // 2
+
+
+def _card_parts(strand):
+    """A strand's card as numbered rows: its summary in order, each open-work item, then its evidence.
+
+    The text of the summary parts joined in order is the stored summary, and likewise each open-work item.
+    """
+    rows = [{"section": "summary", "text": piece} for piece in _pieces(strand["summary"])]
+    for item, text in enumerate(strand["open_work"], 1):
+        rows += [{"section": "open_work", "item": item, "text": piece} for piece in _pieces(text)]
+    refs = strand["evidence"]
+    for at in range(0, len(refs), EVIDENCE_REFS):
+        rows.append({"section": "evidence", "refs": refs[at : at + EVIDENCE_REFS]})
+    return [{"part": part, **row} for part, row in enumerate(rows, 1)]
+
+
+def _pieces(text):
+    """Cut text into consecutive pieces of at most PART_BYTES each; joined, they are the text again.
+
+    A piece ends after the last paragraph break it can hold, otherwise the last sentence end, otherwise the
+    last run of spaces, otherwise between two characters.
+    """
+    pieces, start = [], 0
+    while start < len(text):
+        window = text[start : start + PART_BYTES]  # a character is at least one byte, so no piece is longer
+        fits = _longest_fit(window)
+        if start + fits < len(text):  # more text follows, so end at a break when the piece holds one
+            fits = _last_break(window[:fits]) or fits
+        pieces.append(window[:fits])
+        start += fits
+    return pieces
+
+
+def _longest_fit(window):
+    """How many leading characters of the window fit in one part; never fewer than one."""
+    low, high = 1, len(window)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _size(window[:middle]) <= PART_BYTES:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _last_break(piece):
+    for pattern in BREAKS:
+        ends = [match.end() for match in pattern.finditer(piece)]
+        if ends:
+            return ends[-1]
+    return 0
+
+
 def _row_key(request, row):
     match request.collection:
         case "statements":
             return list(statement_key(row["id"]))
         case "edges":
             return [row["from"], row["to"], row["kind"]]
+        case "card":
+            return row["part"]
         case _:
             return ordinal_key(row["id"])
 
