@@ -62,7 +62,8 @@ class ForYouTools(ABC):
         whole with read_history(conversation_id, after_seq=<seq - 1>, limit=1) before you act on it, and everything
         since your place with read_history(conversation_id, after_seq=<after_seq>).
 
-        `first_visit` marks a thread your alias has no place in: its lines start at the thread's latest posts, and
+        `first_visit` marks a thread your alias has no place in: its lines start a few posts back from where the
+        thread stood when you first asked, or from your own first post there, and
         read_history(conversation_id, before_seq=<after_seq + 1>) pages back. `more` means call again, with
         `received`, for the rest.
 

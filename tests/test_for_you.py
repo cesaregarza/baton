@@ -1,7 +1,7 @@
 """The For You read: what an alias is shown when it arrives, what it is shown when it comes back, and what it is
-never shown, through in-process MCP dispatch. Four things are done below the tool layer and say so where they
-are: the one direct write, the calls that overlap another, a post on a host that never made the tables, and a
-place kept on a database that has no room for it.
+never shown, through in-process MCP dispatch. Five things are done below the tool layer and say so where they
+are: the one direct write, the calls that overlap another, the posts, reads and rename that land partway through
+a call, a post on a host that never made the tables, and a start kept on a database that has no room for it.
 
 What this pins:
 
@@ -14,10 +14,14 @@ What this pins:
 * `topic` narrows the answer, and a receipt counts for every thread its answer held, whatever the topic of the call
   that passes it;
 * a thread the caller can no longer read is not served again, and a receipt writes nothing about it;
-* an alias that posts in a thread the read has not shown it has a place one first window before that post from
-  then on, so a reply to it is served however far the thread moves on, with the posts just before its own and no
-  earlier one; a post in a thread it has an offer or a place in keeps nothing new, and a second post does not move
-  the place the first one kept;
+* an alias that posts in a thread that has no start for it is answered from one first window before that post,
+  so a reply to it is served however far the thread moves on, with the posts just before its own and no earlier
+  one; that start is an offer of nothing and never a place; a post in a thread it has an offer in keeps nothing
+  new, and a second post does not move the start the first one fixed;
+* a thread's start is fixed once and saved before the thread is read, so a post or another call that lands partway
+  through a call leaves every answer for the thread starting at the same post, and no answer that never arrived
+  holds a post the next answer lacks; a thread that turns up while a call is fixing starts waits for the next call;
+* a thread the alias met by posting counts as posted in even when a read stops before it reaches that post;
 * a post made with the switch off keeps nothing, though the tables are there, and neither does its replay with
   the switch on; a reply to it is still served when the alias posts again before it reads;
 * a post does not fail where the tables were never made or are another build's, and a database failure of any
@@ -29,15 +33,16 @@ What this pins:
   place so the next call serves it;
 * every other new post is a line or is counted in `left_out`, newest first, and `read_history` from `after_seq`
   returns it;
-* a first visit starts at a thread's newest posts and one call looks at a bounded number of posts, counted as the
-  posts it asks for, so pages cut short by their byte cap do not let one call load more;
-* a thread is met for the first time only when its whole first window fits the scan, so a reply inside that window
-  is never passed over, and a page cut short by its byte cap does not make the window smaller;
+* a first visit starts `JOIN_POSTS` posts back from the thread's head, and a thread a call did not reach keeps
+  the start that call fixed, however far it moves on before it is read;
+* one call asks the history read for a bounded number of posts, whatever comes back, so pages cut short by their
+  byte cap do not let one call ask for more, on a first visit or after it; a first visit the bound stops partway
+  is answered as far as it was read and continued by the next call, with no post passed over;
 * a reply to a post the caller cannot read says so and names nothing;
 * a guest alias on a host whose guests do not read the board gets no entry, no count, no place and no offer, and
   an alias enrolled as a role is refused;
-* the audit line names a topic as the listing resolved it, with its id, and copies nothing else a caller sends as
-  `topic`;
+* the audit line names a topic as the listing the answer came from resolved it, with its id, and copies nothing
+  else a caller sends as `topic`;
 * the tool is offered only with `[for_you] enabled = true`, needs a live binding, and keeps no table while off;
 * with the switch on the server instructions give guests one way to arrive, not two.
 """
@@ -57,7 +62,8 @@ from test_topic_audit_and_surface import last_line, topic_ids
 from topic_grant_tools_support import play, refused, tool
 
 from baton import config as config_module
-from baton import conversations, for_you, messages
+from baton import conversations, for_you, messages, topics
+from baton.agents.thread import Thread
 from baton.config import ConfigError, Role
 from baton.database import OperationalError, store
 
@@ -134,6 +140,26 @@ def places(host):
         }
     finally:
         conn.close()
+
+
+def offers(host):
+    """Each offer as (after_seq, through_seq, receipt, posted)."""
+    conn = store.connect(host.config.db_path)
+    try:
+        return {
+            (row["alias_id"], row["conversation_id"]): tuple(
+                row[column] for column in ("after_seq", "through_seq", "receipt", "posted")
+            )
+            for row in conn.execute("SELECT * FROM for_you_offers")
+        }
+    finally:
+        conn.close()
+
+
+def start(seq, posted=1):
+    """A thread's start as a post fixes it, or with `posted=0` a read: an offer that starts after `seq`, covers
+    nothing, and has the empty receipt no call can pass."""
+    return (seq, seq, "", posted)
 
 
 def test_an_alias_that_comes_back_is_served_only_what_is_new_to_it(host, monkeypatch):
@@ -345,11 +371,14 @@ def test_an_alias_that_posts_in_a_thread_the_read_has_not_shown_it_is_served_the
         assert (await feed(client, host, token))["new"] == 1 and await feed(client, host, token) == {"new": 0}
 
         # A thread made after the alias's last read. The alias posts in it before any read has shown it the
-        # thread, and the post keeps a place: one first window, here two posts, before its own seq.
+        # thread, and the post keeps a start: one first window, here two posts, before its own seq. The start is
+        # an offer of nothing. It is not a place, because the alias has confirmed nothing there.
         unmet = await board(client, host, "notes")
         opening = [(await post(client, host, unmet, f"Opening {n}."))[0] for n in range(3)]
         own, own_id = await post(client, host, unmet, "Who reviews the parser?", "guest", token=token)
-        assert places(host).get((lane["alias_id"], unmet)) == (opening[0], 1), "a post in an unmet thread kept no place"
+        kept = (lane["alias_id"], unmet)
+        assert offers(host).get(kept) == start(opening[0]), "a post in an unmet thread kept no start"
+        assert kept not in places(host), "a post gave the alias a place it never confirmed"
         # The reply is followed by more posts than a first window holds. It is served all the same. The answer
         # starts two posts before the alias's own, not at the thread's newest two and not one post earlier.
         reply, _ = await post(client, host, unmet, "The worker does.", reply_to=own_id)
@@ -359,26 +388,27 @@ def test_an_alias_that_posts_in_a_thread_the_read_has_not_shown_it_is_served_the
         assert reply in seqs(entry), "a reply to the alias's own post was passed over"
         assert f"{reply} | planner | answers your {own} | The worker does." in entry["posts"]
         assert (entry["after_seq"], seqs(entry)) == (opening[0], [*opening[1:], reply, *later])
-        assert "first_visit" not in entry and back["new"] == 6
+        # The alias has no place in the thread yet, so the answer is marked as a first visit like any other.
+        assert entry["first_visit"] is True and back["new"] == 6
         assert await feed(client, host, token) == {"new": 0}
 
-        # With a place in the thread, another post of its own keeps nothing more. Nothing else is new there, so
-        # the next read offers nothing and moves the place past that post at once.
+        # The alias has been answered about the thread, so another post of its own keeps nothing more. Nothing
+        # else is new there, so the next read offers nothing and moves the place past that post at once.
         written = stored(host)
         again, _ = await post(client, host, unmet, "Thanks.", "guest", token=token)
-        assert stored(host) == written, "a post in a thread the alias has a place in wrote something"
+        assert stored(host) == written, "a post in a thread the alias was answered about wrote something"
         assert await feed(client, host, token) == {"new": 0}
         assert places(host)[lane["alias_id"], unmet] == (again, 1)
 
         # The alias posts twice in a thread before it reads, with a reply to the first post and a first window of
-        # other posts in between. The place stays where the first post put it. Moved to the second post's window,
+        # other posts in between. The start stays where the first post put it. Moved to the second post's window,
         # it would lie past that reply.
         twice = await board(client, host, "plans")
         asked, asked_id = await post(client, host, twice, "Who reviews the lexer?", "guest", token=token)
         answered, _ = await post(client, host, twice, "The planner does.", reply_to=asked_id)
         between = [(await post(client, host, twice, f"Between {n}.", role="worker"))[0] for n in range(2)]
         await post(client, host, twice, "Noted.", "guest", token=token)
-        assert places(host)[lane["alias_id"], twice] == (0, 1), "a second post moved the place the first one kept"
+        assert offers(host)[lane["alias_id"], twice] == start(0), "a second post moved the start the first one kept"
         (entry,) = (await feed(client, host, token))["threads"]
         assert entry["posts"][0] == f"{answered} | planner | answers your {asked} | The planner does."
         assert (entry["after_seq"], seqs(entry)) == (0, [answered, *between])
@@ -409,6 +439,7 @@ def test_a_post_made_with_the_switch_off_keeps_nothing_and_a_later_post_still_re
     monkeypatch.setattr(for_you, "JOIN_POSTS", 2)
     host = switched_on(guest_host)
     held = {}
+    nothing = {"for_you_places": [], "for_you_offers": []}
 
     async def on(client):
         # The host starts with the read on, which makes the tables. The alias neither reads nor posts yet.
@@ -417,21 +448,25 @@ def test_a_post_made_with_the_switch_off_keeps_nothing_and_a_later_post_still_re
         held["lane"] = await claim(client, host)
 
     async def off(client):
-        token = held["lane"]["binding_token"]
+        held["sent"] = {"token": held["lane"]["binding_token"], "request_id": messages.new_request_id()}
         held["asked_seq"], held["asked"] = await post(
-            client, host, held["thread"], "Who reviews the parser?", "guest", token=token
+            client, host, held["thread"], "Who reviews the parser?", "guest", **held["sent"]
         )
-        nothing = {"for_you_places": [], "for_you_offers": []}
         assert stored(host) == nothing, "a post made with the read switched off kept a place"
 
     async def back_on(client):
         thread, lane = held["thread"], held["lane"]
         token = lane["binding_token"]
+        # The same send, replayed now that the read is on, is still that old post and fixes no start either.
+        again = {"conversation_id": thread, "text": "Who reviews the parser?", **held["sent"]}
+        replayed = await call(client, host, "send_message", again, "guest")
+        assert (replayed["message_id"], replayed["created"]) == (held["asked"], False), replayed
+        assert stored(host) == nothing, "a replayed send fixed a start"
         reply, _ = await post(client, host, thread, "The worker does.", reply_to=held["asked"])
-        # The alias posts again before it has read. That post keeps a place two posts before itself, which is
-        # before the reply: a place at the post itself would lie past the reply, and no read would serve it.
+        # The alias posts again before it has read. That post keeps a start two posts before itself, which is
+        # before the reply: a start at the post itself would lie past the reply, and no read would serve it.
         own, _ = await post(client, host, thread, "Thanks.", "guest", token=token)
-        assert places(host) == {(lane["alias_id"], thread): (own - 3, 1)}
+        assert offers(host) == {(lane["alias_id"], thread): start(own - 3)} and places(host) == {}
         later = [(await post(client, host, thread, f"Later {n}.", role="worker"))[0] for n in range(3)]
         (entry,) = (await feed(client, host, token)).get("threads", [])
         assert entry["posts"][0] == f"{reply} | planner | answers your {held['asked_seq']} | The worker does."
@@ -484,20 +519,21 @@ def test_a_post_does_not_fail_where_the_tables_were_never_made_or_are_another_bu
         conn.close()
 
     async def other_build(client):
-        # Through MCP, on a host that started with the read on and that table in its way. The post is stored,
-        # and nothing is kept in a table this build does not know.
+        # Through MCP, on a host that started with the read on and that table in its way. The post is stored and
+        # keeps its start. The send neither reads nor writes the places table, so its shape cannot fail a post.
         posting = {"conversation_id": held["thread"], "text": "Posted.", "token": held["lane"]["binding_token"]}
         sent = await call(client, host, "send_message", posting, "guest")
         assert sent.get("created") is True, f"the post failed: {sent}"
         history = await call(client, host, "read_history", {"conversation_id": held["thread"]}, "planner")
         assert sent["message_id"] in [item["message_id"] for item in history["messages"]], "the post was not stored"
         assert stored(host)["for_you_places"] == []
+        assert offers(host) == {(held["lane"]["alias_id"], held["thread"]): start(0)}
 
     play(host, other_build)
 
 
-def test_a_place_is_passed_over_only_for_its_tables_and_any_other_database_failure_is_raised(host):
-    """Below the tool layer. The place a post keeps is written directly, on a database with no room for it."""
+def test_a_start_is_passed_over_only_where_its_table_is_missing_and_any_other_database_failure_is_raised(host):
+    """Below the tool layer. The start a post keeps is written directly, on a database with no room for it."""
 
     held = {}
 
@@ -510,7 +546,7 @@ def test_a_place_is_passed_over_only_for_its_tables_and_any_other_database_failu
         pages = conn.execute("PRAGMA page_count").fetchone()[0]
         conn.execute(f"PRAGMA max_page_count = {pages}")
         with pytest.raises(OperationalError) as full:
-            for_you.place_before_own_post(conn, "a" * 4_000_000, held["thread"], 1)
+            for_you.start_before_own_post(conn, "a" * 4_000_000, held["thread"], 1)
         assert full.value.sqlite_errorname == "SQLITE_FULL", full.value
     finally:
         conn.close()
@@ -537,10 +573,38 @@ def test_a_topic_narrows_the_answer_and_a_receipt_counts_for_every_thread_its_an
     play(host, scenario)
 
 
-def test_the_audit_line_names_a_topic_only_as_the_listing_resolved_it(host):
+def test_the_audit_line_names_a_topic_only_as_the_listing_resolved_it(host, monkeypatch):
+    listing = for_you._readable
+    then: list = []
+
+    def listed(conn, config, role, topic, seen):
+        found = listing(conn, config, role, topic, seen)
+        while then:
+            then.pop()()
+        return found
+
+    monkeypatch.setattr(for_you, "_readable", listed)
+
+    def moved_away():
+        """Below the tool layer: the topic is renamed on its own connection, partway through the call, by a
+        planner that this one config lets change topics."""
+        planner = replace(host.config.roles["planner"], can_create_topics=True)
+        conn = store.connect(host.config.db_path)
+        try:
+            topics.rename(
+                conn,
+                replace(host.config, roles={**host.config.roles, "planner": planner}),
+                actor="planner",
+                path="plans",
+                new_path="shelved",
+            )
+        finally:
+            conn.close()
+
     async def scenario(client):
         thread = await board(client, host, "notes")
         await post(client, host, thread, "Posted under notes.")
+        await post(client, host, await board(client, host, "plans"), "Posted under plans.")
         token = (await claim(client, host))["binding_token"]
 
         # A well-formed topic is written with the id of the topic the listing read.
@@ -548,6 +612,14 @@ def test_the_audit_line_names_a_topic_only_as_the_listing_resolved_it(host):
         line = last_line(host)
         assert (line["tool"], line["outcome"]) == ("read_for_you", "ok"), line
         assert (line.get("topic"), line.get("topic_id")) == ("notes", topic_ids(host)["notes"]), line
+        # A call that meets a thread lists twice: once to fix the start, once to answer. The topic is renamed in
+        # between, so the listing the answer comes from finds no topic at that path and no thread. The line names
+        # the path and no id: the id the first listing read is not the answer's.
+        then.append(moved_away)
+        assert await ask(client, host, token, topic="plans") == {"new": 0}
+        line = last_line(host)
+        assert (line["tool"], line["outcome"], line.get("topic")) == ("read_for_you", "ok", "plans"), line
+        assert "topic_id" not in line, "the audit line named a topic the answer's listing did not read"
         # Anything else sent as `topic` is not copied into the line. This is not a topic path, and not a secret
         # the line would drop for another reason.
         mistaken = await ask(client, host, token, topic="Not A Topic!")
@@ -633,6 +705,155 @@ def test_two_calls_for_one_alias_at_the_same_moment_lose_nothing_and_move_no_pla
     play(host, scenario)
 
 
+def test_a_post_or_a_call_that_lands_partway_through_a_call_leaves_one_start_and_loses_nothing(
+    guest_host,  # noqa: F811
+    monkeypatch,
+):
+    """Below the tool layer, for the reason the overlap test gives: in-process dispatch runs one tool call at a
+    time. The outer read goes through MCP and is stopped at one of two points, where other work for the same
+    alias runs whole, each piece on its own connection. `stage["listed"]` runs when the outer call has listed its
+    threads for the first time and has fixed no start yet. `stage["scanned"]` runs when it has read the threads it
+    answers and has not yet saved. The work is posts and, in the third part, another whole read, whose save is
+    held and lands just after the outer call's, as it would for a call that was slower to write."""
+    monkeypatch.setattr(for_you, "JOIN_POSTS", 2)
+    host = switched_on(guest_host, enabled=False)
+    held: dict = {}
+    stage: dict = {}
+    readable, choose, record = for_you._readable, for_you._choose, for_you._record
+
+    def direct(run):
+        conn = store.connect(host.config.db_path)
+        try:
+            return run(conn)
+        finally:
+            conn.close()
+
+    def sends(thread, sender, text, identity=None):
+        def step():
+            direct(
+                lambda conn: conversations.send(
+                    conn, host.config, sender=sender, conversation_id=thread, text=text, identity=identity
+                )
+            )
+
+        return step
+
+    def reads_and_saves_late(topic):
+        def step():
+            stage["hold"] = True
+            stage["inner"] = direct(
+                lambda conn: for_you.read(conn, host.config, "guest", held["identity"], topic=topic)
+            )
+
+        return step
+
+    def listed(conn, config, role, topic, seen):
+        found = readable(conn, config, role, topic, seen)
+        for step in stage.pop("listed", ()):
+            step()
+        return found
+
+    def scanned(scans, alias_id, limit):
+        for step in stage.pop("scanned", ()):
+            step()
+        return choose(scans, alias_id, limit)
+
+    def save(conn, moves, offered):
+        if stage.pop("hold", False):
+            stage["late"] = (moves, offered)
+            return
+        record(conn, moves, offered)
+        if "late" in stage:
+            late = stage.pop("late")
+            direct(lambda own: record(own, *late))
+
+    monkeypatch.setattr(for_you, "_readable", listed)
+    monkeypatch.setattr(for_you, "_choose", scanned)
+    monkeypatch.setattr(for_you, "_record", save)
+
+    async def before(client):
+        # The alias posts in three threads while the read is switched off, so it has no row in any of them.
+        held["lane"] = lane = await claim(client, host)
+        held["identity"] = {key: lane[key] for key in ("alias_id", "alias", "code")} | {"effective_role": "guest"}
+        for topic in ("reviews", "notes", "plans"):
+            thread = await board(client, host, topic)
+            asked = await post(client, host, thread, "Who reviews the parser?", "guest", token=lane["binding_token"])
+            held[topic] = (thread, *asked)
+
+    async def scenario(client):
+        identity, token = held["identity"], held["lane"]["binding_token"]
+        alias = held["lane"]["alias_id"]
+
+        async def opened(topic):
+            """A reply to the alias's old post, then one more post: the two posts a first window holds."""
+            thread, asked, asked_id = held[topic]
+            reply, _ = await post(client, host, thread, "The planner does.", reply_to=asked_id)
+            newest, _ = await post(client, host, thread, "Noted.", role="worker")
+            return thread, asked, reply, newest, f"{reply} | planner | answers your {asked} | The planner does."
+
+        # A post while the answer is on its way. The read has fixed the thread's start and read the thread when
+        # someone else posts and then the alias does. The read's answer never arrives. The post found a start and
+        # left it, and gave the alias no place, so asking again serves the lost answer whole, reply included, with
+        # what came after. This comes out as the read first and then the post.
+        thread, asked, reply, newest, line = await opened("reviews")
+        stage["scanned"] = [sends(thread, "worker", "Meanwhile."), sends(thread, "guest", "Thanks.", identity)]
+        (lost,) = (await ask(client, host, token, topic="reviews"))["threads"]
+        assert (lost["after_seq"], seqs(lost)) == (asked, [reply, newest])
+        assert places(host) == {}, "a post gave the alias a place while its first answer was unconfirmed"
+        retry = await ask(client, host, token, topic="reviews")
+        (again,) = retry["threads"]
+        assert line in again["posts"], "a post made while a first answer was on its way put the alias past a reply"
+        assert (again["after_seq"], seqs(again)) == (asked, [reply, newest, newest + 1])
+        assert again["first_visit"] is True
+        assert await ask(client, host, token, topic="reviews", received=retry["receipt"]) == {"new": 0}
+
+        # The same two posts, earlier: the read has listed the thread and has fixed no start. The alias's post
+        # fixes it, two posts before itself, and the read finds that start and leaves it. This comes out as the
+        # post first and then the read: the answer begins where the post put it, and the reply to the alias's old
+        # post, made with the read off, lies before the start and is in no answer. The answer never arrives, and
+        # asking again serves the same one. It held no post that the next answer lacks.
+        thread, asked, reply, newest, line = await opened("notes")
+        stage["listed"] = [sends(thread, "worker", "Meanwhile."), sends(thread, "guest", "Thanks.", identity)]
+        (lost,) = (await ask(client, host, token, topic="notes"))["threads"]
+        assert offers(host)[alias, thread][0] == reply, "a read moved the start a post had fixed"
+        (again,) = (await ask(client, host, token, topic="notes"))["threads"]
+        assert set(lost["posts"]) <= set(again["posts"]), "an answer that never arrived held a post the next one lacks"
+        assert again == lost and (lost["after_seq"], seqs(lost)) == (reply, [newest, newest + 1])
+        assert line not in lost["posts"] and (alias, thread) not in places(host)
+
+        # Two calls. The outer one has listed the thread and fixed no start when someone else posts and a second
+        # call runs whole: it fixes the start, two posts back from the head it sees, and answers. The outer call
+        # finds that start and leaves it, though the head it listed would have put the start one post earlier. So
+        # both answers start at the same post and hold the same posts. The outer answer never arrives. The inner
+        # one saves last, arrives, and its receipt comes back: nothing the lost answer held is passed over.
+        thread, asked, reply, newest, line = await opened("plans")
+        stage["listed"] = [sends(thread, "worker", "Meanwhile."), reads_and_saves_late("plans")]
+        (lost,) = (await ask(client, host, token, topic="plans"))["threads"]
+        (later,) = stage["inner"]["threads"]
+        assert (lost["after_seq"], later["after_seq"]) == (reply, reply), "two calls that overlap started apart"
+        assert set(lost["posts"]) <= set(later["posts"]), "an answer that never arrived held a post no other did"
+        assert lost == later and seqs(later) == [newest, newest + 1]
+        assert await ask(client, host, token, topic="plans", received=stage["inner"]["receipt"]) == {"new": 0}
+        assert places(host)[alias, thread] == (newest + 1, 0)
+
+        # A thread gets its first post while a call is fixing starts. The call listed it empty, so it fixed no
+        # start for it, and it works none out in passing: the thread waits, the answer says there is more, and
+        # the next call fixes its start and serves it.
+        known, empty = await board(client, host, "fresh"), await board(client, host, "fresh")
+        first, _ = await post(client, host, known, "Already here.")
+        stage["listed"] = [sends(empty, "worker", "First post.")]
+        answer = await ask(client, host, token, topic="fresh")
+        assert [(entry["conversation_id"], seqs(entry)) for entry in answer["threads"]] == [(known, [first])]
+        assert answer.get("more") is True and (alias, empty) not in offers(host), "a thread with no start was read"
+        rest = await ask(client, host, token, topic="fresh", received=answer["receipt"])
+        assert [(entry["conversation_id"], seqs(entry)) for entry in rest["threads"]] == [(empty, [1])]
+        assert rest["threads"][0]["first_visit"] is True and "more" not in rest
+
+    play(host, before)
+    switched_on(host)
+    play(host, scenario)
+
+
 def test_replies_come_before_the_limit_and_everything_else_is_served_or_counted(host):
     async def scenario(client):
         mine, quiet = await board(client, host), await board(client, host, "notes")
@@ -684,7 +905,7 @@ def test_replies_come_before_the_limit_and_everything_else_is_served_or_counted(
     play(host, scenario)
 
 
-def test_a_first_visit_starts_at_the_newest_posts_and_one_call_looks_at_a_bounded_number(host, monkeypatch):
+def test_a_first_visit_starts_a_window_back_from_the_head_and_one_call_looks_at_a_bounded_number(host, monkeypatch):
     monkeypatch.setattr(for_you, "JOIN_POSTS", 2)
     monkeypatch.setattr(for_you, "MAX_SCAN", 3)
 
@@ -709,22 +930,33 @@ def test_a_first_visit_starts_at_the_newest_posts_and_one_call_looks_at_a_bounde
         assert seqs(entry) == late[3:] and entry["after_seq"] == late[2] and "more" not in rest
         assert await feed(client, host, token) == {"new": 0}
 
-        # The bound is over every thread. Another alias meets three threads: each call has room for one whole
-        # first window, and the other threads wait untouched for the calls after it.
-        boards = [thread, await board(client, host, "notes"), await board(client, host, "plans")]
-        for name in boards[1:]:
-            for n in range(2):
-                await post(client, host, name, f"Other {n}.")
-        newcomer = (await claim(client, host, "lane-b"))["binding_token"]
-        met = []
-        for n in range(3):
-            step = await feed(client, host, newcomer)
-            assert len(step.get("threads", [])) == 1, "one call met more than one whole first window, or none"
-            (entry,) = step["threads"]
-            assert entry["first_visit"] is True and len(entry["posts"]) == 2 and step["new"] == 2, step
-            assert step.get("more") is (True if n < 2 else None), step
-            met.append(entry["conversation_id"])
-        assert set(met) == set(boards)
+        # The bound is over every thread. Another alias meets three threads, the newest last. Its first call fixes
+        # a start in all three before it reads any, and has room to read three posts: the newest thread's two and
+        # one of the next thread's. The oldest thread is not reached and has only its start.
+        notes, plans = await board(client, host, "notes"), await board(client, host, "plans")
+        other = {
+            name: [(await post(client, host, name, f"Other {n}."))[0] for n in range(2)] for name in (notes, plans)
+        }
+        lane = await claim(client, host, "lane-b")
+        newcomer, alias = lane["binding_token"], lane["alias_id"]
+        step = await feed(client, host, newcomer)
+        assert [(entry["conversation_id"], seqs(entry)) for entry in step["threads"]] == [
+            (plans, other[plans]),
+            (notes, other[notes][:1]),
+        ], step
+        assert step["more"] is True and all(entry["first_visit"] is True for entry in step["threads"])
+        assert offers(host)[alias, thread] == start(late[-1] - 2, posted=0) and (alias, thread) not in places(host)
+        # That thread moves on before the alias reads it. Its answer still starts where the first call fixed the
+        # start, not two posts back from the new head. Following `more` serves every post once, in order.
+        moved_on, _ = await post(client, host, thread, "After the start was fixed.")
+        step = await feed(client, host, newcomer)
+        assert [(entry["conversation_id"], entry["after_seq"], seqs(entry)) for entry in step["threads"]] == [
+            (thread, late[-1] - 2, late[-2:]),
+            (notes, other[notes][0], other[notes][1:]),
+        ], step
+        assert step["more"] is True and step["threads"][0]["first_visit"] is True
+        (entry,) = (await feed(client, host, newcomer))["threads"]
+        assert (entry["conversation_id"], seqs(entry)) == (thread, [moved_on]) and "first_visit" not in entry
         assert await feed(client, host, newcomer) == {"new": 0}
 
     play(host, scenario)
@@ -768,58 +1000,97 @@ def test_the_scan_bound_counts_the_posts_a_call_asks_for_not_the_posts_that_come
     play(host, scenario)
 
 
-def test_a_thread_is_met_for_the_first_time_only_when_its_whole_window_fits_the_scan(guest_host, monkeypatch):  # noqa: F811
+def test_a_first_visit_never_asks_past_the_scan_bound_and_one_the_bound_stops_partway_is_continued(host, monkeypatch):
     monkeypatch.setattr(for_you, "JOIN_POSTS", 3)
-    monkeypatch.setattr(for_you, "MAX_SCAN", 4)
-    host = switched_on(guest_host, enabled=False)
-    held = {}
+    asked: list[int] = []
+    read_page = Thread.read
 
-    async def before(client):
-        # The alias posts while the read is switched off, so the post keeps it no place in the thread.
-        held["old"] = await board(client, host, "notes")
-        held["lane"] = await claim(client, host)
-        held["sent"] = {"token": held["lane"]["binding_token"], "request_id": messages.new_request_id()}
-        held["asked_seq"], held["asked"] = await post(
-            client, host, held["old"], "Who reviews the parser?", "guest", **held["sent"]
-        )
+    def counted(self, after_seq=0, limit=50, **named):
+        asked.append(limit)
+        return read_page(self, after_seq, limit, **named)
 
     async def scenario(client):
-        old, lane, asked_seq, asked = held["old"], held["lane"], held["asked_seq"], held["asked"]
+        # Three threads, the newest last: one post, then four and four. A first visit starts three posts back
+        # from the head, so it asks for three posts when no page is cut short. With every page cut to one post by
+        # its byte cap it asks for three, then two, then one.
+        short, older, newer = [await board(client, host, topic) for topic in ("plans", "notes", "reviews")]
+        posts = {short: [(await post(client, host, short, "Only post."))[0]]}
+        for name in (older, newer):
+            posts[name] = [(await post(client, host, name, f"Post {n}."))[0] for n in range(4)]
+        whole = {name: posts[name][1:] for name in (older, newer)}
+        lanes = [await claim(client, host, f"lane-{letter}") for letter in "abc"]
+        monkeypatch.setattr(Thread, "read", counted)
+
+        async def step(lane, bound, cut, lost=False):
+            """One call that may ask for `bound` posts: the posts each thread was served, and the whole answer.
+            `lost` asks without the receipt of the answer before, as a caller does when that answer never came."""
+            asked.clear()
+            if lost:
+                RECEIPTS.pop(lane["binding_token"], None)
+            with monkeypatch.context() as patch:
+                patch.setattr(for_you, "MAX_SCAN", bound)
+                if cut:
+                    patch.setattr(for_you.message_limits, "MAX_PAGE_BYTES", 1)
+                answer = await feed(client, host, lane["binding_token"])
+            return {entry["conversation_id"]: seqs(entry) for entry in answer.get("threads", [])}, answer
+
+        # Eleven posts may be asked for. The newest thread's first visit takes six of them. Five are left: the
+        # next thread is asked for three and then for the two that remain, never for more than is left. Its first
+        # visit stops one post short, and the answer goes that far and says there is more. The one-post thread
+        # is not reached: it has its start and nothing else.
+        alias = lanes[0]["alias_id"]
+        served, answer = await step(lanes[0], 11, cut=True)
+        assert asked == [3, 2, 1, 3, 2], "a first visit read through cut pages asked past the bound, or not up to it"
+        assert served == {newer: whole[newer], older: whole[older][:2]} and answer["more"] is True, answer
+        assert offers(host)[alias, short] == start(0, posted=0)
+        assert not [key for key in places(host) if key[0] == alias], "a place moved with no receipt"
+        # That answer never arrives. Asked for again, it is the same answer, from the same starts.
+        again, answer = await step(lanes[0], 11, cut=True, lost=True)
+        assert (again, asked) == (served, [3, 2, 1, 3, 2]) and answer["more"] is True
+        # With its receipt the next call continues: the post the bound cut off, then the one-post thread. No post
+        # is passed over and none is served twice.
+        served, answer = await step(lanes[0], 11, cut=True)
+        assert (served, asked) == ({older: whole[older][2:], short: posts[short]}, [1, 1]), (served, asked)
+        assert "more" not in answer
+
+        # Twelve: after the first thread exactly six are left, which the second thread's first visit uses up.
+        # Twelve posts are asked for, all the call may, and the one-post thread waits for the next call.
+        served, answer = await step(lanes[1], 12, cut=True)
+        assert (served, asked) == (whole, [3, 2, 1, 3, 2, 1]) and answer["more"] is True, (served, asked, answer)
+        served, answer = await step(lanes[1], 12, cut=True)
+        assert (served, asked) == ({short: posts[short]}, [1]) and "more" not in answer, (served, asked, answer)
+
+        # No page cut short: each first visit asks for its three posts once, and the one-post thread for its one.
+        served, answer = await step(lanes[2], 12, cut=False)
+        assert asked == [3, 3, 1] and served == {**whole, short: posts[short]} and "more" not in answer
+
+    play(host, scenario)
+
+
+def test_a_thread_met_by_posting_counts_as_posted_in_before_a_read_reaches_the_post(host, monkeypatch):
+    monkeypatch.setattr(for_you, "JOIN_POSTS", 2)
+    monkeypatch.setattr(for_you, "MAX_SCAN", 4)
+
+    async def scenario(client):
+        quiet, busy = await board(client, host, "notes"), await board(client, host)
+        lane = await claim(client, host)
         token = lane["binding_token"]
-        # The same send, replayed now that the read is on, is still that old post and keeps no place either.
-        again = {"conversation_id": old, "text": "Who reviews the parser?", **held["sent"]}
-        replayed = await call(client, host, "send_message", again, "guest")
-        assert (replayed["message_id"], replayed["created"]) == (asked, False), replayed
-        assert stored(host) == {"for_you_places": [], "for_you_offers": []}, "a replayed send kept a place"
-        reply, _ = await post(client, host, old, "The worker does.", reply_to=asked)
-        newest, _ = await post(client, host, old, "Newest in the old thread.", role="worker")
-        new = await board(client, host)
-        fresh = [(await post(client, host, new, f"Fresh {n}."))[0] for n in range(3)]
+        early = [(await post(client, host, quiet, f"Early {n}."))[0] for n in range(2)]
+        own, _ = await post(client, host, quiet, "Who reviews the parser?", "guest", token=token)
+        fresh = [(await post(client, host, busy, f"Fresh {n}."))[0] for n in range(2)]
 
-        # The newer thread's first window takes three of the four posts one call may look at. One is left, which
-        # is not room for the older thread's window: that thread waits, with no place, no offer and no entry.
-        first = await feed(client, host, token)
-        assert [entry["conversation_id"] for entry in first["threads"]] == [new] and first["more"] is True, first
-        assert seqs(first["threads"][0]) == fresh and places(host) == {}
-        assert [row[:2] for row in stored(host)["for_you_offers"]] == [(lane["alias_id"], new)]
-        # The next call meets it whole: the reply to the alias's own post is served, not passed over.
-        second = await feed(client, host, token)
-        (entry,) = second["threads"]
-        assert (entry["conversation_id"], seqs(entry), entry["after_seq"]) == (old, [reply, newest], asked_seq - 1)
-        assert entry["first_visit"] is True and "more" not in second, second
-        assert entry["posts"][0] == f"{reply} | planner | answers your {asked_seq} | The worker does."
+        # The busier thread's first window takes two of the four posts one call may ask for. The two left reach
+        # the posts before the alias's own in the other thread and stop short of that post. The thread still
+        # counts as one the alias has posted in, so it comes first, ahead of the thread with later activity.
+        answer = await feed(client, host, token)
+        assert [(entry["conversation_id"], seqs(entry)) for entry in answer["threads"]] == [
+            (quiet, early),
+            (busy, fresh),
+        ], "a thread the alias met by posting was not ordered as one it has posted in"
+        assert answer["more"] is True
+        assert await feed(client, host, token) == {"new": 0}
+        assert places(host)[lane["alias_id"], quiet] == (own, 1)
 
-        # A page of history can be cut short by its byte cap. The window is read back page by page, so another
-        # alias still starts at the newest three posts of the thread, not at the one a single page held.
-        other = (await claim(client, host, "lane-b"))["binding_token"]
-        with monkeypatch.context() as patch:
-            patch.setattr(for_you.message_limits, "MAX_PAGE_BYTES", 1)
-            cut = await feed(client, host, other)
-        assert [(entry["conversation_id"], seqs(entry)) for entry in cut["threads"]] == [(new, fresh)], cut
-        assert cut["more"] is True
-
-    play(host, before)
-    switched_on(host)
     play(host, scenario)
 
 
@@ -969,7 +1240,7 @@ def test_the_tool_is_offered_only_when_switched_on_and_needs_a_live_binding(gues
             {"limit": for_you.MAX_LINES + 1},
             {"limit": True},
             {"limit": "2"},
-            {"received": ""},
+            {"received": ""},  # the receipt a start is kept under (`NO_RECEIPT`): no call can pass it
             {"received": "r" * (for_you.RECEIPT_CHARS + 1)},
             {"received": 7},
         ):

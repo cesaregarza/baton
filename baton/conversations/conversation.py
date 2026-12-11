@@ -369,7 +369,7 @@ class Conversation:
 
                     # The fan-out gave the post the thread's next seq, and this transaction still holds it.
                     posted_at = queries._load(conn, conversation_id)["last_seq"]
-                    for_you.place_before_own_post(conn, identity["alias_id"], conversation_id, posted_at)
+                    for_you.start_before_own_post(conn, identity["alias_id"], conversation_id, posted_at)
         # Raised after the transaction commits, so the escalation it recorded stays.
         if limited:
             raise ConversationRateLimited(
