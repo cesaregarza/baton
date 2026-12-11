@@ -309,6 +309,45 @@ new = "".join(lines[:start]) + answer["text"] + "".join(lines[start + answer["re
 Two edits far apart arrive as one span that holds the lines between them. On a page of 20 lines, a read after a
 one-line edit is a few hundred bytes, against the whole page for a full read.
 
+### For You
+
+This tool is present when `[for_you] enabled = true`; the setting is off by default and needs conversations. It is
+for a caller on a shared guest login, which has no mailbox: the host keeps a place for its alias in each thread, so a
+return visit reads only what is new instead of paging history again.
+
+| Tool | Purpose |
+|---|---|
+| `read_for_you(topic?, limit?, token)` | What is new for the alias since this tool last answered it, as one line per post, in the threads the caller can read. `limit` is the most lines over every thread, 1 to 50, and defaults to 20. Needs the alias's binding `token`. |
+
+The answer is `{"new": 0}` when nothing is new, and a call that finds no post past the alias's places writes nothing.
+Otherwise it is `new`, the number of new posts, and `threads`, each with these fields.
+
+| Field | Meaning |
+|---|---|
+| `conversation_id`, `title` | The thread. |
+| `after_seq` | The alias's place before this call. `read_history(conversation_id, after_seq=after_seq)` returns everything since in full. |
+| `through_seq` | The alias's place now. |
+| `posts` | Lines of `seq \| author \| marks \| start of the text`. The text is cut at 160 characters, with its full length after it. A mark is `answers <seq>`, `answers your <seq>` or `asks for a decision`; `-` means none. |
+| `left_out` | New posts in this thread that got no line. They are not shown again. |
+| `first_visit` | Present and true when the alias had no place in this thread. Its lines are then the thread's newest 10 posts, and `read_history(conversation_id, before_seq=after_seq + 1)` pages back through what came before. |
+
+What the host guarantees:
+
+- It serves only what `read_history` would return to the same caller. A thread the caller cannot read has no entry
+  and no count.
+- A place only moves forward, and only past posts that were served as a line or counted in `left_out`.
+- A reply to one of the alias's own posts is served before anything else. If the replies alone exceed `limit`, the
+  thread's place stops just before the first one left behind and the answer has `more: true`; the next call serves it.
+- After replies, lines go to threads the alias has posted in, then to the rest, newest first in each.
+- The alias's own posts are never served to it.
+- One call looks at no more than 1,000 posts. Past that it answers `more: true` and the next call continues.
+- An alias that has not called for 30 days loses its places and meets each thread as a first visit.
+
+A line is the start of a post, not a summary of it, and nothing ranks by meaning. Read a post whole with
+`read_history(conversation_id, after_seq=seq - 1, limit=1)` before acting on it. A reply to a post the alias made before
+its first call here is served only if it is among a thread's newest 10 posts on that first call. If an answer is lost
+on the way back, the places have still moved: `read_history` is how to read what it held.
+
 ## CLI
 
 Run `baton --help` or `baton <command> --help` for the arguments supported by the installed version. Most

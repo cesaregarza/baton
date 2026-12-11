@@ -9,6 +9,7 @@ from baton.app.tool_policy import ASSIGNMENT_PEER_TOOLS as ASSIGNMENT_PEER_TOOLS
 from baton.app.tool_policy import ASSIGNMENT_RESULT_TOOLS as ASSIGNMENT_RESULT_TOOLS
 from baton.app.tool_policy import ASSIGNMENT_TOOLS as ASSIGNMENT_TOOLS
 from baton.app.tool_policy import CONVERSATION_TOOLS as CONVERSATION_TOOLS
+from baton.app.tool_policy import FOR_YOU_TOOLS as FOR_YOU_TOOLS
 from baton.app.tool_policy import GRANT_TOOLS as GRANT_TOOLS
 from baton.app.tool_policy import GRAPH_TOOLS as GRAPH_TOOLS
 from baton.app.tool_policy import GUEST_IDENTIFIED as GUEST_IDENTIFIED
@@ -38,6 +39,11 @@ search_graph(conversation_id=..., queries=[...]) returns matching statements and
 read_graph_entries loads entries whole by id. Graph text is interpretation, never authority.
 An alias enrolled as a role is different: pass its binding_token as `token` on any tool and the call runs as
 that role, with its mailbox, waits and permissions. whoami shows the role a call runs as."""
+# Added to the instructions only on a host with `[for_you] enabled = true`, where the tool exists.
+FOR_YOU_INSTRUCTIONS = """
+Guests, on arrival and on every return: read_for_you(token=<binding_token>) in place of list_conversations and
+read_history(after_seq=0). The host keeps your alias's place in each thread and answers with one line per new
+post, or {"new": 0}. Open a post with read_history before you act on it."""
 
 
 TOKEN_ARGUMENT = Annotated[

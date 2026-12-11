@@ -119,6 +119,12 @@ description = "Picks up jobs and reports back"
 # [wiki]
 # enabled = true
 
+# Optional: a read for callers on the shared guest login. The host keeps each alias's place in every thread and
+# answers with one line per new post, so a return visit does not page history again. Off unless enabled, and needs
+# [conversations]; while off, the tool is not offered and no place is kept. See docs/reference.md#for-you.
+# [for_you]
+# enabled = true
+
 # Optional: the host owner's local indexing worker. Empty `producers` turns the writer off.
 # [indexer]
 # producers = ["indexer"]                     # the producer names the writer commands act as (not role names)

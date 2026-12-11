@@ -22,9 +22,11 @@ topic_host_without_wiki = surface.topic_host
 
 @pytest.fixture
 def topic_host(topic_host_without_wiki):
-    """The topic host with the wiki switched on, so every optional tool group is listed."""
+    """The topic host with the wiki and the For You read switched on, so every optional tool group is listed."""
     config = topic_host_without_wiki.config
-    topic_host_without_wiki.config = replace(config, wiki=replace(config.wiki, enabled=True))
+    topic_host_without_wiki.config = replace(
+        config, wiki=replace(config.wiki, enabled=True), for_you=replace(config.for_you, enabled=True)
+    )
     return topic_host_without_wiki
 
 
@@ -74,6 +76,7 @@ TOOL_NAMES = [
     "wiki_history",
     "edit_wiki",
     "restore_wiki",
+    "read_for_you",
 ]
 GRANT_ARGUMENTS = {
     "grant_token": {"create_topic", "set_topic", "edit_reference"},
@@ -104,6 +107,7 @@ GUEST_MAY_CALL = {
     "wiki_history",
     "edit_wiki",
     "restore_wiki",
+    "read_for_you",
 }
 
 

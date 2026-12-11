@@ -35,6 +35,8 @@ def _host(tmp_path, *, events: bool = False, guest_view_all: bool = False) -> tu
         enabled = true
         [wiki]
         enabled = true
+        [for_you]
+        enabled = true
     """
     if events:
         extra += '\n[integrations.openai_mcp_events]\nenabled = true\ncallback_prefixes = ["https://callbacks.example.test/hooks"]\n'
@@ -168,6 +170,7 @@ def test_guest_policy_enumerates_every_registered_tool_and_allows_only_the_read_
             "wiki_history",
             "edit_wiki",
             "restore_wiki",
+            "read_for_you",
         }
         if hasattr(app_module, "GUEST_TOOLS"):
             assert app_module.GUEST_TOOLS & registered == allowed

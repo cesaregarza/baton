@@ -304,6 +304,8 @@ def test_valid_proof_does_not_allow_guest_authority_or_forged_identity(posting_h
             "wiki_history",
             "edit_wiki",
             "restore_wiki",
+            # The For You read: an alias with a live binding reads what is new to it. Off on this host.
+            "read_for_you",
         }
         assert app.GUEST_TOOLS == allowed
         for tool in listed:

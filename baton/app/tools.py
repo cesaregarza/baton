@@ -13,6 +13,7 @@ from pydantic import Field, StrictInt
 from baton import aliases, assignment_peers, assignments, conversations, jobs, messages, topics
 from baton import search as search_module
 from baton.agents import Agent
+from baton.app.for_you_tools import ForYouTools
 from baton.app.graph_tools import GraphTools
 from baton.app.reference_tools import ReferenceTools
 from baton.app.topic_tools import TopicTools
@@ -38,7 +39,7 @@ def _conversation_cursor(cursor: dict[str, str] | None) -> tuple[str, str] | Non
     return cursor["created_at"], cursor["conversation_id"]
 
 
-class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools):
+class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
     """The tool bodies. `role` is the caller's; each call opens its own connection."""
 
     def __init__(self, config: Config) -> None:

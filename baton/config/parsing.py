@@ -21,6 +21,7 @@ from .models import (
     ConfigError,
     Conversations,
     Dashboard,
+    ForYou,
     Indexer,
     Jobs,
     JobState,
@@ -163,6 +164,7 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
         aliases=_aliases(raw.get("aliases", {}), roles),
         graph_worker=graph_worker,
         wiki=_wiki(raw.get("wiki", {})),
+        for_you=_for_you(raw.get("for_you", {}), conversations),
         assignments=assignments,
     )
 
@@ -200,6 +202,19 @@ def _wiki(value: Any) -> Wiki:
     if unknown:
         raise ConfigError(f"wiki.{unknown[0]} is not a setting: [wiki] takes only enabled")
     return Wiki(enabled=_boolean(table, "enabled", False, "wiki.enabled"))
+
+
+def _for_you(value: Any, conversations: Conversations) -> ForYou:
+    """The `[for_you]` section, whose one setting is `enabled`. Any other key is refused, as in `[wiki]`, and so is
+    switching it on without conversations, which are all it reads."""
+    table = _table(value, "for_you")
+    unknown = sorted(str(key) for key in table if key != "enabled")
+    if unknown:
+        raise ConfigError(f"for_you.{unknown[0]} is not a setting: [for_you] takes only enabled")
+    enabled = _boolean(table, "enabled", False, "for_you.enabled")
+    if enabled and not conversations.enabled:
+        raise ConfigError("for_you.enabled needs [conversations] enabled = true: it reads only conversations")
+    return ForYou(enabled=enabled)
 
 
 def _aliases(table: dict[str, Any], roles: dict[str, Role]) -> Aliases:

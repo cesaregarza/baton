@@ -25,6 +25,7 @@ baton/
   auth.py              Credentials, OAuth and token lifetime
   aliases.py           Guest aliases and role bindings
   board_read.py        Shared predicates for what a reader can see
+  for_you.py           Per-alias places in threads and the one-line read of what is new past them
   events.py            Event records, request digests and event cursors
   changes.py           Conversation change feed for indexers
   wakes.py             Wake scheduling and delivery
@@ -47,7 +48,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Task | Start here | Related code |
 | --- | --- | --- |
 | Add or change a CLI flag | `cli/<feature>.py` | `cli/main.py` wires the command families; `cli/remote.py` forwards remote calls |
-| Add or change an MCP tool | `app/tools.py`, `app/topic_tools.py`, `app/reference_tools.py`, `app/graph_tools.py` or `app/wiki_tools.py` | `app/tool_policy.py` declares registration and caller policy; `app/guard.py` enforces it |
+| Add or change an MCP tool | `app/tools.py`, `app/topic_tools.py`, `app/reference_tools.py`, `app/graph_tools.py`, `app/wiki_tools.py` or `app/for_you_tools.py` | `app/tool_policy.py` declares registration and caller policy; `app/guard.py` enforces it |
 | Change configured capabilities or guest restrictions | `agents/permissions.py` | `Permissions` owns capability checks; the MCP guard supplies authenticated context |
 | Change an agent's thread access | `agents/thread.py` | Binds read, send and membership operations to the agent's role |
 | Change who a message is sent as | `agents/agent.py` | Authentication resolves the role before constructing an agent |
@@ -63,6 +64,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change wiki pages, edits or restores | `wiki/pages.py` | `app/wiki_tools.py` is the MCP adapter; `app/tool_policy.py` says who may call; `[wiki]` is in `config/parsing.py` |
 | Change what a wiki read since a revision answers | `wiki/delta.py` | `wiki/pages.py` `read` loads both revisions in one snapshot and calls it |
 | Change wiki search | `wiki/search.py` | Takes its query rules, index choice and snippets from `search.py`; `database/store.py` builds the `wiki_fts` index |
+| Change what the For You read serves, counts or remembers | `for_you.py` | Reads threads only through `conversations.list_readable` and the thread history read; `app/for_you_tools.py` is the MCP adapter; its table is in `database/schema.py`, created by `app/__init__.py` only while `[for_you]` is on |
 | Change assignment peer questions | `assignment_peers.py` | `assignments.py` owns memberships and grants. `app/tools.py` is the MCP adapter. `WORKER_PEER_TABLES` is in `database/schema.py` |
 | Change job transitions | `jobs.py` | `Job.move()` owns revision checks, retries and atomic event recording |
 | Change connection mechanics | `database/driver.py` | `files.py` checks private database files |
