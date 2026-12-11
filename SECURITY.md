@@ -232,8 +232,7 @@ The data directory contains the following. Protect backups as carefully as the l
   attempts are retained for their hourly windows. Guest post copies include alias attribution; a mapped
   alias call acts as its mapped role. Proofs and passphrases are not stored in plaintext.
 - With the For You read enabled, `baton.db` also records how far each guest alias has read in each thread and
-  when the alias last called. These rows hold no message text. They are deleted once the alias has stayed away
-  30 days.
+  when that last changed. These rows hold no message text. They are kept: nothing deletes them.
 - `oauth.json`: client metadata and token digests, expiry, scopes, roles, and how and when a token ended; no
   cleartext OAuth tokens. A confidential client's secret is stored as issued, and deleted with its
   registration by the first write after the registration has been left unused for 24 hours.

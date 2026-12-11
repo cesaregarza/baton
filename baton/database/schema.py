@@ -616,16 +616,15 @@ WORKER_PEER_TABLES = (
 # The places the For You read keeps (`baton.for_you`): for one alias in one thread, the last post the host has shown
 # it or counted for it as left out, and whether the alias has posted there. Optional feature state outside schema
 # version 25, created only while `[for_you] enabled = true`, so a host with the switch off never probes or changes
-# an older database. There are no foreign keys on purpose: a place must never block removing an alias or a thread,
-# and a row left behind is deleted with the rest of its alias's places once that alias stops calling.
+# an older database. There are no foreign keys on purpose: a place must never block removing an alias or a thread.
+# Rows are kept: nothing in Baton deletes one, and `moved_at` says when a row last changed.
 FOR_YOU_TABLES = (
     """CREATE TABLE IF NOT EXISTS for_you_places (
         alias_id TEXT NOT NULL,
         conversation_id TEXT NOT NULL,
         seen_seq INTEGER NOT NULL CHECK (seen_seq >= 0),
         posted INTEGER NOT NULL CHECK (posted IN (0, 1)),
-        visited_at REAL NOT NULL,
+        moved_at REAL NOT NULL,
         PRIMARY KEY (alias_id, conversation_id)
     )""",
-    "CREATE INDEX IF NOT EXISTS for_you_places_visited ON for_you_places (visited_at)",
 )

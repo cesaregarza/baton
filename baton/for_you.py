@@ -21,8 +21,7 @@ What a caller can rely on:
   older than that window, to a post the alias made before its first call, is not served.
 * One call looks at no more than `MAX_SCAN` posts. Past that it stops, leaves the remaining places where they
   were and answers `more: true`; the next call continues.
-* An alias that stays away for `FORGET_AFTER` has lost its places when it returns and meets each thread anew.
-  A visit is stamped at most once in `TOUCH_EVERY`, so this can come that much early.
+* A place is kept. No statement here removes a row, and a place counts however long its alias stayed away.
 * Only a guest alias is served. An alias enrolled as a role posts as that role, so its own posts and the replies
   to them could not be told apart from the role's, and the role already has a mailbox.
 
@@ -49,9 +48,6 @@ MAX_LINES = 50
 JOIN_POSTS = 10
 MAX_SCAN = 1000
 HEAD_CHARS = 160
-FORGET_AFTER = 30 * 24 * 3600
-# An alias's rows are stamped again at most this often, so a call that finds nothing new usually writes nothing.
-TOUCH_EVERY = 24 * 3600
 
 
 def ensure_schema(conn: Connection) -> None:
@@ -93,8 +89,7 @@ def read(
     """What is new for this alias in the threads `role` may read, and move its places past it.
 
     `role` decides what may be read; `identity` names whose places these are. With nothing new the answer is
-    `{"new": 0}`, and a call that finds no post past any place writes nothing, except to stamp the alias's visit
-    once in `TOUCH_EVERY`.
+    `{"new": 0}`, and a call that finds no post past any place writes nothing.
     """
     require_enabled(config)
     conversations.require_enabled(config)
@@ -107,9 +102,7 @@ def read(
         places = {
             row["conversation_id"]: row
             for row in conn.execute(
-                "SELECT conversation_id, seen_seq, posted, visited_at FROM for_you_places"
-                " WHERE alias_id = ? AND visited_at >= ?",
-                (alias_id, now - FORGET_AFTER),
+                "SELECT conversation_id, seen_seq, posted FROM for_you_places WHERE alias_id = ?", (alias_id,)
             )
         }
         scans, more = _scan(conn, config, role, identity, _readable(conn, config, role, topic, seen), places)
@@ -122,9 +115,8 @@ def read(
         moves.append((alias_id, conversation_id, scan.through, int(scan.posted), now))
         if lines or left_out:
             threads.append((scan, lines, left_out))
-    stale = any(row["visited_at"] < now - TOUCH_EVERY for row in places.values())
-    if moves or stale:
-        _move(conn, alias_id, moves, now)
+    if moves:
+        _move(conn, moves)
     answer: dict[str, Any] = {"new": sum(len(lines) + left_out for _, lines, left_out in threads)}
     if threads:
         # Stable sorts, least important key first: activity, then threads posted in, then threads with a reply.
@@ -244,16 +236,15 @@ def _thread(scan: _Scan, lines: list[str], left_out: int) -> dict[str, Any]:
     return entry
 
 
-def _move(conn: Connection, alias_id: str, moves: list[tuple[str, str, int, int, float]], now: float) -> None:
-    """Drop the places of every alias that stayed away, this one's included, then record the new places and stamp
-    the alias's visit. Forgotten places go first so that a returning alias's new places replace its old ones."""
+def _move(conn: Connection, moves: list[tuple[str, str, int, int, float]]) -> None:
+    """Record places as (alias_id, conversation_id, seen_seq, posted, moved_at). A place only moves forward, so a
+    move that would take one back, or change nothing, leaves its row as it was."""
     with conn.transaction():
-        conn.execute("DELETE FROM for_you_places WHERE visited_at < ?", (now - FORGET_AFTER,))
         for move in moves:
             conn.execute(
-                "INSERT INTO for_you_places (alias_id, conversation_id, seen_seq, posted, visited_at)"
+                "INSERT INTO for_you_places (alias_id, conversation_id, seen_seq, posted, moved_at)"
                 " VALUES (?, ?, ?, ?, ?) ON CONFLICT (alias_id, conversation_id) DO UPDATE SET"
-                " seen_seq = MAX(seen_seq, excluded.seen_seq), posted = MAX(posted, excluded.posted)",
+                " seen_seq = MAX(seen_seq, excluded.seen_seq), posted = MAX(posted, excluded.posted),"
+                " moved_at = excluded.moved_at WHERE excluded.seen_seq > seen_seq OR excluded.posted > posted",
                 move,
             )
-        conn.execute("UPDATE for_you_places SET visited_at = ? WHERE alias_id = ?", (now, alias_id))

@@ -4,8 +4,8 @@ never shown, through in-process MCP dispatch. The one direct write checks that a
 What this pins:
 
 * an alias that comes back is served only posts past its place, its own posts never, and `{"new": 0}` once nothing
-  is new, which writes nothing but a visit stamp once a day; each alias has its own places;
-* an alias that stays away for `FORGET_AFTER` meets each thread as a first visit when it returns;
+  is new, which writes nothing; each alias has its own places;
+* a place is kept and still counts however long its alias stays away, and no row is removed;
 * a reply to the alias's own post is served ahead of the limit, and a reply that does not fit holds the thread's
   place so the next call serves it;
 * every other new post is a line or is counted in `left_out`, newest first, and `read_history` from `after_seq`
@@ -77,7 +77,7 @@ def places(host):
     conn = store.connect(host.config.db_path)
     try:
         return {
-            (row["alias_id"], row["conversation_id"]): (row["seen_seq"], row["posted"], row["visited_at"])
+            (row["alias_id"], row["conversation_id"]): (row["seen_seq"], row["posted"])
             for row in conn.execute("SELECT * FROM for_you_places")
         }
     finally:
@@ -108,7 +108,7 @@ def test_an_alias_that_comes_back_is_served_only_what_is_new_to_it(host, monkeyp
         }
         written = places(host)
         assert set(written) == {(lane_a["alias_id"], thread)}
-        assert written[lane_a["alias_id"], thread][:2] == (long_seq, 0)
+        assert written[lane_a["alias_id"], thread] == (long_seq, 0)
 
         assert await feed(client, host, lane_a["binding_token"]) == {"new": 0}
         assert places(host) == written, "a call with nothing new wrote something"
@@ -126,7 +126,7 @@ def test_an_alias_that_comes_back_is_served_only_what_is_new_to_it(host, monkeyp
             f"{answer} | planner | answers your {own} | Take the lexer too.",
             f"{other} | worker | - | Unrelated note.",
         ]
-        assert places(host)[lane_a["alias_id"], thread][:2] == (other, 1)
+        assert places(host)[lane_a["alias_id"], thread] == (other, 1)
         assert await feed(client, host, lane_a["binding_token"]) == {"new": 0}
 
         # Another alias has its own place: it meets the thread for the first time, the first alias's post included.
@@ -136,35 +136,23 @@ def test_an_alias_that_comes_back_is_served_only_what_is_new_to_it(host, monkeyp
         assert f"{own} | guest · lane-a · {lane_a['code']} | - | I will take the parser." in entry["posts"]
         assert f"{answer} | planner | answers {own} | Take the lexer too." in entry["posts"]
 
-        # A day on, a call that finds nothing new stamps the alias's visit and moves no place.
+        # A place is kept however long its alias stays away. A year on, the alias is served only what came after
+        # its place, not a first visit, and no row of either alias has gone.
         real, before = for_you.time.time, places(host)
-        monkeypatch.setattr(for_you, "time", SimpleNamespace(time=lambda: real() + for_you.TOUCH_EVERY + 60))
-        assert await feed(client, host, lane_b["binding_token"]) == {"new": 0}
-        stamped = places(host)
-        assert {key: place[:2] for key, place in stamped.items()} == {key: place[:2] for key, place in before.items()}
-        assert stamped[lane_b["alias_id"], thread][2] > before[lane_b["alias_id"], thread][2]
-        assert stamped[lane_a["alias_id"], thread] == before[lane_a["alias_id"], thread]
-
-        # An alias that stays away for FORGET_AFTER has lost its places when it returns, though no other call wrote
-        # in between: it meets the thread as a first visit, and its old post, now outside the window, no longer
-        # marks the thread as one it posted in. That call also drops the other absent alias's places.
-        away = for_you.TOUCH_EVERY + for_you.FORGET_AFTER + 120
-        monkeypatch.setattr(for_you, "time", SimpleNamespace(time=lambda: real() + away))
-        monkeypatch.setattr(for_you, "JOIN_POSTS", 2)
+        monkeypatch.setattr(for_you, "time", SimpleNamespace(time=lambda: real() + 365 * 24 * 3600))
         later, _ = await post(client, host, thread, "Much later.")
         returned = await feed(client, host, lane_a["binding_token"])
         (entry,) = returned["threads"]
-        assert entry.get("first_visit") is True and seqs(entry) == [other, later], returned
-        kept = places(host)
-        assert kept.keys() == {(lane_a["alias_id"], thread)} and kept[lane_a["alias_id"], thread][:2] == (later, 0)
+        assert "first_visit" not in entry and (entry["after_seq"], seqs(entry)) == (other, [later]), returned
+        assert places(host) == {**before, (lane_a["alias_id"], thread): (later, 1)}
 
         # Two calls for one alias can finish out of order: the later write of the earlier one moves no place back.
-        conn, now = store.connect(host.config.db_path), real() + away
+        conn = store.connect(host.config.db_path)
         try:
-            for_you._move(conn, lane_a["alias_id"], [(lane_a["alias_id"], thread, first, 0, now)], now)
+            for_you._move(conn, [(lane_a["alias_id"], thread, first, 0, real())])
         finally:
             conn.close()
-        assert places(host)[lane_a["alias_id"], thread][:2] == (later, 0)
+        assert places(host)[lane_a["alias_id"], thread] == (later, 1)
 
     play(host, scenario)
 
@@ -336,7 +324,6 @@ def test_the_tool_is_offered_only_when_switched_on_and_needs_a_live_binding(gues
         limit = next(item for item in tools if item["name"] == "read_for_you")["inputSchema"]["properties"]["limit"]
         assert (limit["minimum"], limit["default"], limit["maximum"]) == (1, 20, 50), limit
         assert (for_you.JOIN_POSTS, for_you.MAX_SCAN, for_you.HEAD_CHARS) == (10, 1000, 160)
-        assert (for_you.TOUCH_EVERY, for_you.FORGET_AFTER) == (24 * 3600, 30 * 24 * 3600)
         for arguments in ({"limit": 0}, {"limit": for_you.MAX_LINES + 1}, {"limit": True}, {"limit": "2"}):
             token = (await claim(client, host))["binding_token"]
             assert (await feed(client, host, token, **arguments)).get("error") == "invalid_request", arguments

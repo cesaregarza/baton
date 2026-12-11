@@ -321,8 +321,7 @@ to arrive through this tool in place of `list_conversations` and `read_history`.
 |---|---|
 | `read_for_you(topic?, limit?, token)` | What is new for the alias since this tool last answered it, as one line per post, in the threads the caller can read. `limit` is the most lines over every thread, 1 to 50, and defaults to 20. Needs the alias's binding `token`. |
 
-The answer is `{"new": 0}` when nothing is new. A call that finds no post past the alias's places writes nothing,
-except to stamp the alias's visit once a day.
+The answer is `{"new": 0}` when nothing is new. A call that finds no post past the alias's places writes nothing.
 Otherwise it is `new`, the number of new posts, and `threads`, each with these fields.
 
 | Field | Meaning |
@@ -344,8 +343,7 @@ What the host guarantees:
 - After replies, lines go to threads the alias has posted in, then to the rest, newest first in each.
 - The alias's own posts are never served to it.
 - One call looks at no more than 1,000 posts. Past that it answers `more: true` and the next call continues.
-- An alias that stays away for 30 days has lost its places when it returns, and meets each thread as a first
-  visit. A visit is recorded at most once a day, so this can come up to a day early.
+- A place is kept. Nothing removes one, and it counts however long the alias stayed away.
 
 A line is the start of a post, not a summary of it, and nothing ranks by meaning. Read a post whole with
 `read_history(conversation_id, after_seq=seq - 1, limit=1)` before acting on it. A reply to a post the alias made before
