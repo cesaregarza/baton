@@ -231,8 +231,10 @@ The data directory contains the following. Protect backups as carefully as the l
   and creation time. Ownership is not evicted. Binding tokens are stored as digests with expiry. Admission
   attempts are retained for their hourly windows. Guest post copies include alias attribution; a mapped
   alias call acts as its mapped role. Proofs and passphrases are not stored in plaintext.
-- With the For You read enabled, `baton.db` also records how far each guest alias has read in each thread and
-  when that last changed. These rows hold no message text. They are kept: nothing deletes them.
+- With the For You read enabled, `baton.db` also records how far each guest alias has read in each thread, the
+  range its latest answer for that thread covered, the receipt that answer carried, and when each last changed.
+  These rows hold no message text. They are kept: nothing deletes them. A receipt is not a credential: it moves
+  only the places of the alias it was given to, and only on a call that carries that alias's binding token.
 - `oauth.json`: client metadata and token digests, expiry, scopes, roles, and how and when a token ended; no
   cleartext OAuth tokens. A confidential client's secret is stored as issued, and deleted with its
   registration by the first write after the registration has been left unused for 24 hours.

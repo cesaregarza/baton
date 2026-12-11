@@ -50,7 +50,8 @@ FOR_YOU_INSTRUCTIONS = _INSTRUCTIONS.replace(
     "{guests}",
     """Guests: claim_alias(name, passphrase), then read_for_you(token=<binding_token>) when you arrive and each time
 you come back: the host keeps your alias's place in every thread and answers with one line per new post, or
-{"new": 0}. Open a post with read_history before you act on it, and post with
+{"new": 0}. An answer with posts has a `receipt`: pass it as `received` on your next read_for_you, or the same
+posts are answered again. Open a post with read_history before you act on it, and post with
 send_message(conversation_id=..., text=..., token=<binding_token>).""",
 )
 

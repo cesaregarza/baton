@@ -613,11 +613,13 @@ WORKER_PEER_TABLES = (
     )""",
 )
 
-# The places the For You read keeps (`baton.for_you`): for one alias in one thread, the last post the host has shown
-# it or counted for it as left out, and whether the alias has posted there. Optional feature state outside schema
-# version 25, created only while `[for_you] enabled = true`, so a host with the switch off never probes or changes
-# an older database. There are no foreign keys on purpose: a place must never block removing an alias or a thread.
-# Rows are kept: nothing in Baton deletes one, and `moved_at` says when a row last changed.
+# What the For You read keeps (`baton.for_you`), for one alias in one thread. A place is the last post the alias has
+# confirmed it was shown or had counted as left out, and whether the alias has posted there. An offer is the range
+# the latest answer for that thread covered and the receipt that answer carried; the place moves to `through_seq`
+# when the receipt comes back. Optional feature state outside schema version 25, created only while
+# `[for_you] enabled = true`, so a host with the switch off never probes or changes an older database. There are no
+# foreign keys on purpose: neither table must ever block removing an alias or a thread. Rows are kept: nothing in
+# Baton deletes one. A later answer for the same thread overwrites its offer row in place.
 FOR_YOU_TABLES = (
     """CREATE TABLE IF NOT EXISTS for_you_places (
         alias_id TEXT NOT NULL,
@@ -625,6 +627,16 @@ FOR_YOU_TABLES = (
         seen_seq INTEGER NOT NULL CHECK (seen_seq >= 0),
         posted INTEGER NOT NULL CHECK (posted IN (0, 1)),
         moved_at REAL NOT NULL,
+        PRIMARY KEY (alias_id, conversation_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS for_you_offers (
+        alias_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        receipt TEXT NOT NULL,
+        after_seq INTEGER NOT NULL CHECK (after_seq >= 0),
+        through_seq INTEGER NOT NULL CHECK (through_seq >= after_seq),
+        posted INTEGER NOT NULL CHECK (posted IN (0, 1)),
+        offered_at REAL NOT NULL,
         PRIMARY KEY (alias_id, conversation_id)
     )""",
 )

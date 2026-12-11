@@ -1,10 +1,20 @@
 """The For You read: what an alias is shown when it arrives, what it is shown when it comes back, and what it is
-never shown, through in-process MCP dispatch. The one direct write checks that a late answer moves no place back.
+never shown, through in-process MCP dispatch. Two things are done below the tool layer and say so where they are:
+the one direct write, and the second of two overlapping calls.
 
 What this pins:
 
 * an alias that comes back is served only posts past its place, its own posts never, and `{"new": 0}` once nothing
   is new, which writes nothing; each alias has its own places;
+* a place moves only when the receipt of the answer comes back: an answer that never arrived is served again, a
+  first visit from the same post on, and a receipt that is unknown, repeated, replaced or another alias's changes
+  nothing;
+* an offer and a receipt both outlast a restart;
+* `topic` narrows the answer, and a receipt counts for every thread its answer held, whatever the topic of the call
+  that passes it;
+* a thread the caller can no longer read is not served again, and a receipt writes nothing about it;
+* a first visit held back by a reply that does not fit `limit` still serves that reply after the thread moves on;
+* two calls for one alias at the same moment lose nothing and move no place back;
 * a place is kept and still counts however long its alias stays away, and no row is removed;
 * a reply to the alias's own post is served ahead of the limit, and a reply that does not fit holds the thread's
   place so the next call serves it;
@@ -13,8 +23,9 @@ What this pins:
 * a first visit starts at a thread's newest posts and one call looks at a bounded number of posts;
 * a thread is met for the first time only when its whole first window fits the scan, so a reply inside that window
   is never passed over, and a page cut short by its byte cap does not make the window smaller;
-* a guest alias on a host whose guests do not read the board gets no entry, no count and no place, and an alias
-  enrolled as a role is refused;
+* a reply to a post the caller cannot read says so and names nothing;
+* a guest alias on a host whose guests do not read the board gets no entry, no count, no place and no offer, and
+  an alias enrolled as a role is refused;
 * the tool is offered only with `[for_you] enabled = true`, needs a live binding, and keeps no table while off;
 * with the switch on the server instructions give guests one way to arrive, not two.
 """
@@ -28,6 +39,7 @@ import pytest
 import test_per_call_identity as identity_support
 from test_aliases import guest_host, rpc  # noqa: F401 -- guest_host is the synthetic credential fixture
 from test_guest_posting import board, call, claim
+from test_index_writer import lose
 from topic_grant_tools_support import play, refused, tool
 
 from baton import config as config_module
@@ -36,6 +48,8 @@ from baton.config import ConfigError, Role
 from baton.database import store
 
 BINDING_GONE = "alias binding is missing, invalid or expired"
+LAST = object()  # in the overlap test: pass the receipt of the inner answer just before
+RECEIPTS: dict[str, str] = {}
 
 
 def switched_on(host, *, guest_sees_all=True, enabled=True):
@@ -67,12 +81,34 @@ async def post(client, host, conversation_id, text, role="planner", **extra):
     ]
 
 
-async def feed(client, host, token, **arguments):
+async def ask(client, host, token, **arguments):
+    """One call with exactly these arguments: a receipt is passed only where the test passes it."""
     return await tool(client, host, "read_for_you", {"token": token, **arguments})
+
+
+async def feed(client, host, token, **arguments):
+    """Read the way the tool tells a guest to: pass the receipt of this token's last answer, and keep the next."""
+    held = RECEIPTS.pop(token, None)
+    answer = await ask(client, host, token, **({"received": held} if held else {}), **arguments)
+    if "receipt" in answer:
+        RECEIPTS[token] = answer["receipt"]
+    return answer
 
 
 def seqs(thread):
     return [int(line.split(" | ")[0]) for line in thread["posts"]]
+
+
+def stored(host):
+    """Every row of both tables, whole. Equal before and after a call means the call wrote nothing."""
+    conn = store.connect(host.config.db_path)
+    try:
+        return {
+            table: sorted(tuple(row) for row in conn.execute(f"SELECT * FROM {table}"))
+            for table in ("for_you_places", "for_you_offers")
+        }
+    finally:
+        conn.close()
 
 
 def places(host):
@@ -108,12 +144,13 @@ def test_an_alias_that_comes_back_is_served_only_what_is_new_to_it(host, monkeyp
             "left_out": 0,
             "first_visit": True,
         }
-        written = places(host)
-        assert set(written) == {(lane_a["alias_id"], thread)}
-        assert written[lane_a["alias_id"], thread] == (long_seq, 0)
+        assert places(host) == {}, "a place moved before the receipt of its answer came back"
 
         assert await feed(client, host, lane_a["binding_token"]) == {"new": 0}
-        assert places(host) == written, "a call with nothing new wrote something"
+        assert places(host) == {(lane_a["alias_id"], thread): (long_seq, 0)}
+        written = stored(host)
+        assert await feed(client, host, lane_a["binding_token"]) == {"new": 0}
+        assert stored(host) == written, "a call with nothing new wrote something"
 
         # The alias posts, is answered, and someone else posts: only the two posts by others are new to it.
         token = lane_a["binding_token"]
@@ -128,8 +165,8 @@ def test_an_alias_that_comes_back_is_served_only_what_is_new_to_it(host, monkeyp
             f"{answer} | planner | answers your {own} | Take the lexer too.",
             f"{other} | worker | - | Unrelated note.",
         ]
-        assert places(host)[lane_a["alias_id"], thread] == (other, 1)
         assert await feed(client, host, lane_a["binding_token"]) == {"new": 0}
+        assert places(host)[lane_a["alias_id"], thread] == (other, 1)
 
         # Another alias has its own place: it meets the thread for the first time, the first alias's post included.
         fresh = await feed(client, host, lane_b["binding_token"])
@@ -137,24 +174,242 @@ def test_an_alias_that_comes_back_is_served_only_what_is_new_to_it(host, monkeyp
         assert entry["first_visit"] is True and seqs(entry) == [first, long_seq, own, answer, other]
         assert f"{own} | guest · lane-a · {lane_a['code']} | - | I will take the parser." in entry["posts"]
         assert f"{answer} | planner | answers {own} | Take the lexer too." in entry["posts"]
+        assert await feed(client, host, lane_b["binding_token"]) == {"new": 0}
 
         # A place is kept however long its alias stays away. A year on, the alias is served only what came after
         # its place, not a first visit, and no row of either alias has gone.
         real, before = for_you.time.time, places(host)
+        assert set(before) == {(lane_a["alias_id"], thread), (lane_b["alias_id"], thread)}
         monkeypatch.setattr(for_you, "time", SimpleNamespace(time=lambda: real() + 365 * 24 * 3600))
         later, _ = await post(client, host, thread, "Much later.")
         returned = await feed(client, host, lane_a["binding_token"])
         (entry,) = returned["threads"]
         assert "first_visit" not in entry and (entry["after_seq"], seqs(entry)) == (other, [later]), returned
+        assert await feed(client, host, lane_a["binding_token"]) == {"new": 0}
         assert places(host) == {**before, (lane_a["alias_id"], thread): (later, 1)}
 
-        # Two calls for one alias can finish out of order: the later write of the earlier one moves no place back.
+        # Two calls for one alias can finish out of order. Written directly, below the tool layer: the later write
+        # of the earlier call changes no row when it has nothing newer, and moves no place back when it has.
+        written = stored(host)
         conn = store.connect(host.config.db_path)
         try:
-            for_you._move(conn, [(lane_a["alias_id"], thread, first, 0, real())])
+            for_you._record(conn, [(lane_a["alias_id"], thread, first, 0, real())], [])
+            assert stored(host) == written, "a write with nothing newer changed a row"
+            for_you._record(conn, [(lane_b["alias_id"], thread, first, 1, real())], [])
         finally:
             conn.close()
-        assert places(host)[lane_a["alias_id"], thread] == (later, 1)
+        assert places(host) == {(lane_a["alias_id"], thread): (later, 1), (lane_b["alias_id"], thread): (other, 1)}
+
+    play(host, scenario)
+
+
+def test_an_answer_that_never_arrived_is_served_again_until_its_receipt_comes_back(host, monkeypatch):
+    monkeypatch.setattr(for_you, "JOIN_POSTS", 2)
+
+    async def scenario(client):
+        thread = await board(client, host)
+        early = [(await post(client, host, thread, f"Early {n}."))[0] for n in range(3)]
+        lane, other = await claim(client, host), await claim(client, host, "lane-b")
+        token, place = lane["binding_token"], (lane["alias_id"], thread)
+
+        # The first answer is lost on its way. The caller never held its receipt, so it asks again with none.
+        lost = await ask(client, host, token)
+        assert seqs(lost["threads"][0]) == early[1:] and lost["new"] == 2, lost
+        again = await ask(client, host, token)
+        assert again["new"] == 2 and again["threads"] == lost["threads"], "the lost answer was not served again"
+        assert again["receipt"] != lost["receipt"] and places(host) == {}, "a place moved with no receipt"
+
+        # The thread moves on. The first window is not worked out again from the new head, which would drop the
+        # posts the lost answer held: the answer starts where the lost one did.
+        late = [(await post(client, host, thread, f"Late {n}."))[0] for n in range(2)]
+        latest = await ask(client, host, token)
+        (entry,) = latest["threads"]
+        assert (entry["after_seq"], seqs(entry), entry.get("first_visit")) == (early[0], early[1:] + late, True)
+
+        # Receipts that change nothing, none of them an error: two that a later answer replaced, one never issued,
+        # and this alias's current one passed by another alias.
+        for stale in (lost["receipt"], again["receipt"], "never-issued"):
+            latest = await ask(client, host, token, received=stale)
+            assert places(host) == {} and latest.get("threads") == [entry], stale
+        theirs = await ask(client, host, other["binding_token"], received=latest["receipt"])
+        assert places(host) == {}, "one alias's receipt moved a place"
+        assert [seqs(item) for item in theirs.get("threads", [])] == [late], "another alias's receipt changed an answer"
+
+        # The receipt of the latest answer moves the place past everything that answer held, once.
+        assert await ask(client, host, token, received=latest["receipt"]) == {"new": 0}
+        assert places(host) == {place: (late[-1], 0)}
+        written = stored(host)
+        assert await ask(client, host, token, received=latest["receipt"]) == {"new": 0}
+        assert stored(host) == written, "a receipt passed a second time wrote something"
+
+        # The same on a return visit: a lost answer is served again from the confirmed place, not past it.
+        newer, _ = await post(client, host, thread, "Newer.")
+        lost = await ask(client, host, token)
+        again = await ask(client, host, token)
+        (entry,) = again["threads"]
+        assert again["threads"] == lost["threads"] and (entry["after_seq"], seqs(entry)) == (late[-1], [newer])
+        assert "first_visit" not in entry and places(host) == {place: (late[-1], 0)}
+        assert await ask(client, host, token, received=again["receipt"]) == {"new": 0}
+        assert places(host) == {place: (newer, 0)}
+
+    play(host, scenario)
+
+
+def test_an_offer_and_a_receipt_both_outlast_a_restart(host):
+    held = {}
+
+    async def before(client):
+        held["thread"] = await board(client, host)
+        held["posts"] = [(await post(client, host, held["thread"], f"Post {n}."))[0] for n in range(2)]
+        held["lanes"] = [await claim(client, host), await claim(client, host, "lane-b")]
+        held["answers"] = [await ask(client, host, lane["binding_token"]) for lane in held["lanes"]]
+        assert places(host) == {}, "a place moved with no receipt"
+        assert [answer["new"] for answer in held["answers"]] == [2, 2]
+
+    async def after(client):
+        (lane_a, lane_b), (answer_a, answer_b) = held["lanes"], held["answers"]
+        # lane-a's answer arrived before the restart: its receipt still moves the place.
+        assert await ask(client, host, lane_a["binding_token"], received=answer_a["receipt"]) == {"new": 0}
+        assert places(host) == {(lane_a["alias_id"], held["thread"]): (held["posts"][-1], 0)}
+        # lane-b's answer was lost with the restart: asked for again, it is served whole.
+        again = await ask(client, host, lane_b["binding_token"])
+        assert again["threads"] == answer_b["threads"] and again["threads"][0]["first_visit"] is True
+
+    play(host, before)
+    play(host, after)  # a second dispatch over the same data directory: the host after a restart
+
+
+def test_a_thread_the_caller_can_no_longer_read_is_not_served_again(host):
+    held = {}
+
+    async def readable(client):
+        held["thread"] = await board(client, host)
+        held["seq"], _ = await post(client, host, held["thread"], "Posted while guests read the board.")
+        held["lanes"] = [await claim(client, host), await claim(client, host, "lane-b")]
+        held["answers"] = [await ask(client, host, lane["binding_token"]) for lane in held["lanes"]]
+        assert places(host) == {}, "a place moved with no receipt"
+        assert [answer["new"] for answer in held["answers"]] == [1, 1]
+
+    async def revoked(client):
+        (lane_a, lane_b), (answer_a, _) = held["lanes"], held["answers"]
+        refused(await tool(client, host, "read_history", {"conversation_id": held["thread"]}), "not_a_participant")
+        # lane-b's answer never arrived. Asked for again, it is not served: the thread is not the caller's to read.
+        # lane-a's answer did arrive, and its receipt serves nothing either. Neither call writes anything.
+        written = stored(host)
+        assert await ask(client, host, lane_b["binding_token"]) == {"new": 0}
+        assert await ask(client, host, lane_a["binding_token"], received=answer_a["receipt"]) == {"new": 0}
+        assert stored(host) == written and places(host) == {}, "a call wrote about a thread its caller cannot read"
+
+    async def restored(client):
+        (lane_a, lane_b), (answer_a, _) = held["lanes"], held["answers"]
+        newer, _ = await post(client, host, held["thread"], "Posted after access came back.")
+        # With the thread readable again, lane-a's receipt counts: it is served only the newer post.
+        (entry,) = (await ask(client, host, lane_a["binding_token"], received=answer_a["receipt"]))["threads"]
+        assert seqs(entry) == [newer] and "first_visit" not in entry, "a confirmed post was served again"
+        assert places(host) == {(lane_a["alias_id"], held["thread"]): (held["seq"], 0)}
+        # lane-b never had a receipt: its first answer comes again, whole, with what followed.
+        (entry,) = (await ask(client, host, lane_b["binding_token"]))["threads"]
+        assert seqs(entry) == [held["seq"], newer] and entry["first_visit"] is True, "the lost answer was dropped"
+
+    play(host, readable)
+    switched_on(host, guest_sees_all=False)
+    play(host, revoked)
+    switched_on(host)
+    play(host, restored)
+
+
+def test_a_topic_narrows_the_answer_and_a_receipt_counts_for_every_thread_its_answer_held(host):
+    async def scenario(client):
+        reviews, notes = await board(client, host), await board(client, host, "notes")
+        in_reviews, _ = await post(client, host, reviews, "Posted under reviews.")
+        in_notes, _ = await post(client, host, notes, "Posted under notes.")
+        lane = await claim(client, host)
+        token = lane["binding_token"]
+
+        # Narrowed to one topic, the answer holds only that topic's thread, and nothing is kept for the other.
+        narrowed = await ask(client, host, token, topic="notes")
+        assert [entry["conversation_id"] for entry in narrowed.get("threads", [])] == [notes], narrowed
+        assert [row[:2] for row in stored(host)["for_you_offers"]] == [(lane["alias_id"], notes)]
+        # An answer over both threads, then its receipt on a call narrowed to one: both places move.
+        both = await ask(client, host, token)
+        assert {entry["conversation_id"] for entry in both["threads"]} == {reviews, notes}
+        assert await ask(client, host, token, topic="notes", received=both["receipt"]) == {"new": 0}
+        assert places(host) == {(lane["alias_id"], reviews): (in_reviews, 0), (lane["alias_id"], notes): (in_notes, 0)}
+
+    play(host, scenario)
+
+
+def test_two_calls_for_one_alias_at_the_same_moment_lose_nothing_and_move_no_place_back(host, monkeypatch):
+    """In-process dispatch runs one tool call at a time, so the overlap is made here: while the outer call, sent
+    through MCP, is choosing its lines, other calls for the same alias run whole, one after another, each on its
+    own connection below the tool layer. The outer call has read its places and offers by then and has not yet
+    written. `inner["armed"]` lists what each inner call passes as `received`; LAST is the receipt of the inner
+    answer before it."""
+    inner: dict = {}
+    choose = for_you._choose
+
+    def overlapped(scans, alias_id, limit):
+        for received in inner.pop("armed", ()):
+            conn = store.connect(host.config.db_path)
+            try:
+                inner["answer"] = for_you.read(
+                    conn,
+                    host.config,
+                    "guest",
+                    inner["identity"],
+                    received=inner["answer"]["receipt"] if received is LAST else received,
+                )
+            finally:
+                conn.close()
+        return choose(scans, alias_id, limit)
+
+    monkeypatch.setattr(for_you, "_choose", overlapped)
+
+    async def scenario(client):
+        thread = await board(client, host)
+        first = [(await post(client, host, thread, f"First {n}."))[0] for n in range(2)]
+        lane = await claim(client, host)
+        token, place = lane["binding_token"], (lane["alias_id"], thread)
+        inner["identity"] = {key: lane[key] for key in ("alias_id", "alias", "code")} | {"effective_role": "guest"}
+
+        # Two reads overlap. Both answer with the same posts; the outer call's offer is the one that stands.
+        inner["armed"] = [None]
+        outer = await ask(client, host, token)
+        assert inner["answer"]["threads"] == outer["threads"] and seqs(outer["threads"][0]) == first
+        assert await ask(client, host, token, received=outer["receipt"]) == {"new": 0}
+        assert places(host) == {place: (first[-1], 0)}
+
+        # A read overlaps a call that passes a receipt. The read ran before the receipt was saved, so it answers
+        # from the old place and replaces the offer the outer call is confirming. The receipt still counts.
+        second, _ = await post(client, host, thread, "Second.")
+        offered = await ask(client, host, token)
+        third, _ = await post(client, host, thread, "Third.")
+        inner["armed"] = [None]
+        outer = await ask(client, host, token, received=offered["receipt"])
+        assert seqs(inner["answer"]["threads"][0]) == [second, third] and seqs(outer["threads"][0]) == [third]
+        assert places(host) == {place: (second, 0)}
+
+        # The other way round: the inner call passes the receipt, after the outer call has read its places. The
+        # outer call serves the post again, which is a repeat and not a loss, and its receipt moves nothing back.
+        inner["armed"] = [outer["receipt"]]
+        outer = await ask(client, host, token)
+        assert inner["answer"] == {"new": 0} and seqs(outer["threads"][0]) == [third]
+        assert places(host) == {place: (third, 0)}
+        assert await ask(client, host, token, received=outer["receipt"]) == {"new": 0}
+        assert places(host) == {place: (third, 0)}
+
+        # A write that would move a place back. The outer call confirms an answer that ended at the fourth post.
+        # Before it saves, two calls run whole: a read that is answered through the fifth post, and the call that
+        # confirms that read. The place is at the fifth post when the outer call saves the fourth, and stays there.
+        fourth, _ = await post(client, host, thread, "Fourth.")
+        offered = await ask(client, host, token)
+        fifth, _ = await post(client, host, thread, "Fifth.")
+        inner["armed"] = [None, LAST]
+        outer = await ask(client, host, token, received=offered["receipt"])
+        assert inner["answer"] == {"new": 0} and seqs(outer["threads"][0]) == [fifth]
+        assert places(host) == {place: (fifth, 0)}, "a call that finished late moved a place back"
+        assert await ask(client, host, token, received=outer["receipt"]) == {"new": 0}
+        assert places(host) == {place: (fifth, 0)}
 
     play(host, scenario)
 
@@ -167,6 +422,8 @@ def test_replies_come_before_the_limit_and_everything_else_is_served_or_counted(
         asked_seq, asked = await post(client, host, mine, "Who owns the parser?", "guest", token=token)
         await post(client, host, quiet, "Before the alias arrived.")
         assert (await feed(client, host, token))["new"] == 1
+        # The alias's own post is all its thread held. Nothing was offered there, so that place moved at once.
+        assert places(host) == {(lane["alias_id"], mine): (asked_seq, 1)}
 
         loud = [(await post(client, host, quiet, f"Chatter {n}.", role="worker"))[0] for n in range(4)]
         aside, _ = await post(client, host, mine, "Aside in the alias's thread.", role="worker")
@@ -242,6 +499,7 @@ def test_a_first_visit_starts_at_the_newest_posts_and_one_call_looks_at_a_bounde
         met = []
         for n in range(3):
             step = await feed(client, host, newcomer)
+            assert len(step.get("threads", [])) == 1, "one call met more than one whole first window, or none"
             (entry,) = step["threads"]
             assert entry["first_visit"] is True and len(entry["posts"]) == 2 and step["new"] == 2, step
             assert step.get("more") is (True if n < 2 else None), step
@@ -267,10 +525,11 @@ def test_a_thread_is_met_for_the_first_time_only_when_its_whole_window_fits_the_
         fresh = [(await post(client, host, new, f"Fresh {n}."))[0] for n in range(3)]
 
         # The newer thread's first window takes three of the four posts one call may look at. One is left, which
-        # is not room for the older thread's window: that thread waits, with no place and no entry.
+        # is not room for the older thread's window: that thread waits, with no place, no offer and no entry.
         first = await feed(client, host, token)
         assert [entry["conversation_id"] for entry in first["threads"]] == [new] and first["more"] is True, first
-        assert seqs(first["threads"][0]) == fresh and set(places(host)) == {(lane["alias_id"], new)}
+        assert seqs(first["threads"][0]) == fresh and places(host) == {}
+        assert [row[:2] for row in stored(host)["for_you_offers"]] == [(lane["alias_id"], new)]
         # The next call meets it whole: the reply to the alias's own post is served, not passed over.
         second = await feed(client, host, token)
         (entry,) = second["threads"]
@@ -284,16 +543,63 @@ def test_a_thread_is_met_for_the_first_time_only_when_its_whole_window_fits_the_
         with monkeypatch.context() as patch:
             patch.setattr(for_you.message_limits, "MAX_PAGE_BYTES", 1)
             cut = await feed(client, host, other)
-        (entry,) = cut["threads"]
-        assert (entry["conversation_id"], seqs(entry)) == (new, fresh) and cut["more"] is True, cut
+        assert [(entry["conversation_id"], seqs(entry)) for entry in cut["threads"]] == [(new, fresh)], cut
+        assert cut["more"] is True
+
+    play(host, scenario)
+
+
+def test_a_first_visit_held_back_by_a_reply_that_does_not_fit_still_serves_that_reply(host, monkeypatch):
+    monkeypatch.setattr(for_you, "JOIN_POSTS", 1)
+
+    async def scenario(client):
+        old, new = await board(client, host, "notes"), await board(client, host)
+        lane = await claim(client, host)
+        token = lane["binding_token"]
+        _, asked_old = await post(client, host, old, "Who reviews the parser?", "guest", token=token)
+        _, asked_new = await post(client, host, new, "Who reviews the lexer?", "guest", token=token)
+        held, _ = await post(client, host, old, "The worker does.", reply_to=asked_old)
+        served, _ = await post(client, host, new, "The planner does.", reply_to=asked_new)
+
+        # Room for one line, and each thread's first window is a reply to the alias. The newer thread's reply gets
+        # the line. The older thread is held just before its reply: a place there, and nothing offered.
+        first = await feed(client, host, token, limit=1)
+        assert [seqs(entry) for entry in first["threads"]] == [[served]] and first["more"] is True, first
+        assert places(host) == {(lane["alias_id"], old): (held - 1, 0)}
+        # The older thread moves on. Its first window is not worked out again, which would pass the reply over.
+        after, _ = await post(client, host, old, "A later post.", role="worker")
+        second = await feed(client, host, token, limit=1)
+        (entry,) = second["threads"]
+        assert (entry["conversation_id"], seqs(entry), entry["left_out"]) == (old, [held], 1), second
+        assert entry["after_seq"] == held - 1 and entry["through_seq"] == after
+        # The thread has a place by now, so this answer is not marked as a first visit.
+        assert "first_visit" not in entry
+
+    play(host, scenario)
+
+
+def test_a_reply_to_a_post_the_caller_cannot_read_says_so_and_names_nothing(host):
+    async def scenario(client):
+        thread = await board(client, host)
+        _, parent = await post(client, host, thread, "A post that goes missing.")
+        reply, _ = await post(client, host, thread, "An answer to it.", role="worker", reply_to=parent)
+        conn = store.connect(host.config.db_path)
+        try:
+            lose(conn, parent)
+        finally:
+            conn.close()
+        answer = await ask(client, host, (await claim(client, host))["binding_token"])
+        (entry,) = answer["threads"]
+        assert entry["posts"] == [f"{reply} | worker | answers a post you cannot read | An answer to it."]
+        assert parent not in str(answer) and "goes missing" not in str(answer)
 
     play(host, scenario)
 
 
 def test_a_caller_that_does_not_read_the_board_is_shown_nothing_and_a_role_alias_is_refused(tmp_path):
-    """Where guests do not read the board, a guest alias gets no entry, no count and no place. An alias enrolled as
-    a role is refused outright, though that role is in a thread: it posts as the role, so the read could not tell
-    its own posts from the role's."""
+    """Where guests do not read the board, a guest alias gets no entry, no count, no place and no offer. An alias
+    enrolled as a role is refused outright, though that role is in a thread: it posts as the role, so the read
+    could not tell its own posts from the role's."""
     host = switched_on(identity_support.build_host(tmp_path), guest_sees_all=False)
 
     async def scenario(client):
@@ -319,9 +625,9 @@ def test_a_caller_that_does_not_read_the_board_is_shown_nothing_and_a_role_alias
         )
         assert len(readable["messages"]) == 1, "the enrolled alias should read this thread through read_history"
         answer = await feed(client, host, member["binding_token"])
-        assert answer["error"] == "forbidden" and "enrolled as a role" in answer["detail"], answer
+        assert answer.get("error") == "forbidden" and "enrolled as a role" in answer["detail"], answer
         assert "For everyone" not in str(answer) and shared not in str(answer)
-        assert places(host) == {}
+        assert stored(host) == {"for_you_places": [], "for_you_offers": []}
 
     play(host, scenario)
 
@@ -342,7 +648,8 @@ def test_the_tool_is_offered_only_when_switched_on_and_needs_a_live_binding(gues
         )
         conn = store.connect(host.config.db_path)
         try:
-            assert not conn.table_exists("for_you_places"), "a host with the switch off made the table"
+            made = [name for name in ("for_you_places", "for_you_offers") if conn.table_exists(name)]
+            assert not made, "a host with the switch off made a table"
         finally:
             conn.close()
 
@@ -354,22 +661,33 @@ def test_the_tool_is_offered_only_when_switched_on_and_needs_a_live_binding(gues
         thread = await board(client, host)
         await post(client, host, thread, "Something to read.")
         assert await tool(client, host, "read_for_you") == {"error": "forbidden", "detail": BINDING_GONE}
-        assert await feed(client, host, "not a token") == {"error": "forbidden", "detail": BINDING_GONE}
+        assert await ask(client, host, "not a token") == {"error": "forbidden", "detail": BINDING_GONE}
         core = await tool(client, host, "read_for_you", role="planner")
         assert core["error"] == "forbidden" and "binding token" in core["detail"], core
-        assert "read_for_you(" in await instructions(client) and "read_history(after_seq=0)" not in await instructions(
-            client
-        ), "a guest is told two ways to arrive"
-        assert places(host) == {}, "a refused call kept a place"
+        told = await instructions(client)
+        assert "read_for_you(" in told and "read_history(after_seq=0)" not in told, "a guest is told two ways to arrive"
+        assert "`received`" in told, "a guest is not told to pass the receipt back"
+        nothing = {"for_you_places": [], "for_you_offers": []}
+        assert stored(host) == nothing, "a refused call kept a place or an offer"
         # The published numbers: the range and default of `limit`, and the bounds the reference states.
         tools = (await rpc(client, host, "tools/list", {}))["result"]["tools"]
-        limit = next(item for item in tools if item["name"] == "read_for_you")["inputSchema"]["properties"]["limit"]
+        published = next(item for item in tools if item["name"] == "read_for_you")
+        limit = published["inputSchema"]["properties"]["limit"]
         assert (limit["minimum"], limit["default"], limit["maximum"]) == (1, 20, 50), limit
+        assert "received" in published["inputSchema"]["properties"] and "`received`" in published["description"]
         assert (for_you.JOIN_POSTS, for_you.MAX_SCAN, for_you.HEAD_CHARS) == (10, 1000, 160)
-        for arguments in ({"limit": 0}, {"limit": for_you.MAX_LINES + 1}, {"limit": True}, {"limit": "2"}):
-            token = (await claim(client, host))["binding_token"]
-            assert (await feed(client, host, token, **arguments)).get("error") == "invalid_request", arguments
-        assert places(host) == {}
+        token = (await claim(client, host))["binding_token"]
+        for arguments in (
+            {"limit": 0},
+            {"limit": for_you.MAX_LINES + 1},
+            {"limit": True},
+            {"limit": "2"},
+            {"received": ""},
+            {"received": "r" * (for_you.RECEIPT_CHARS + 1)},
+            {"received": 7},
+        ):
+            assert (await ask(client, host, token, **arguments)).get("error") == "invalid_request", arguments
+        assert stored(host) == nothing
 
     play(host, on)
 

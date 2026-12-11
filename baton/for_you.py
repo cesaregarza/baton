@@ -8,18 +8,27 @@ What a caller can rely on:
 
 * Nothing is served that `read_history` would not return to the same caller. Threads come from the readable
   listing and posts from the thread's history read; this module holds no query over messages of its own.
-* A place is the last seq of a thread the host has shown this alias or counted for it as left out. It only moves
-  forward.
+* A place is the last seq of a thread the alias has confirmed it was shown or had counted as left out. It only
+  moves forward.
+* An answer that shows or counts a post carries a `receipt`, and the host keeps what the answer offered: for each
+  thread, where it started and how far it went. A place moves only when a later call passes that receipt back as
+  `received`. Until then every call answers from the same places, so an answer that never arrived is served again.
+* A receipt belongs to one alias and to the latest answer for a thread. One that is unknown, was already passed,
+  or has been replaced by a later answer changes nothing, and is not an error. Nor does it move a place in a
+  thread the caller can no longer read: nothing is written about a thread it has lost.
 * A reply to one of the alias's own posts is served before anything else. When a call cannot hold every such
-  reply, the thread's place stops just before the first one left behind, so the next call starts there.
-* Every other new post is served as a line or counted in its thread's `left_out`, and the place moves past it.
-  `after_seq` is the place before the call, so `read_history(conversation_id, after_seq=after_seq)` returns all
-  of it in full, and one post whole is `read_history(conversation_id, after_seq=seq - 1, limit=1)`.
+  reply, the answer for that thread stops just before the first one left behind, so the next call starts there.
+* Every other new post is served as a line or counted in its thread's `left_out`, and the receipt moves the place
+  past it. `after_seq` is where the answer started, so `read_history(conversation_id, after_seq=after_seq)`
+  returns all of it in full, and one post whole is `read_history(conversation_id, after_seq=seq - 1, limit=1)`.
 * Lines go first to replies, then to threads the alias has posted in, then to the rest, newest first in each.
 * The first time an alias meets a thread it starts at the thread's newest `JOIN_POSTS` posts. What came before
   is history, not news: `read_history(conversation_id, before_seq=after_seq + 1)` pages back through it. A reply
-  older than that window, to a post the alias made before its first call, is not served.
-* One call looks at no more than `MAX_SCAN` posts. Past that it stops, leaves the remaining places where they
+  older than that window, to a post the alias made before its first call, is not served. Until the alias confirms
+  an answer for the thread, later answers start at that same post, however far the thread has moved on.
+* The alias's own posts are never served to it. A thread with nothing else past its place has nothing to offer,
+  so its place moves past them at once, with no receipt.
+* One call looks at no more than `MAX_SCAN` posts. Past that it stops, leaves the remaining threads where they
   were and answers `more: true`; the next call continues. A thread is met for the first time only when its whole
   first window fits what is left of that bound, so the bound never makes the window smaller.
 * A place is kept. No statement here removes a row, and a place counts however long its alias stayed away.
@@ -31,11 +40,12 @@ The line is the head of the post, cut at `HEAD_CHARS`. Nothing here ranks by mea
 
 from __future__ import annotations
 
+import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
 
-from baton import conversations
+from baton import board_read, conversations
 from baton.agents import Agent
 from baton.agents.thread import Thread
 from baton.config import Config
@@ -50,11 +60,12 @@ MAX_LINES = 50
 JOIN_POSTS = 10
 MAX_SCAN = 1000
 HEAD_CHARS = 160
+RECEIPT_CHARS = 64
 
 
 def ensure_schema(conn: Connection) -> None:
-    """Create the places table on a host that has the read switched on."""
-    if not conn.table_exists("for_you_places"):
+    """Create the places and offers tables on a host that has the read switched on."""
+    if not (conn.table_exists("for_you_places") and conn.table_exists("for_you_offers")):
         with conn.transaction():
             for statement in FOR_YOU_TABLES:
                 conn.execute(statement)
@@ -67,7 +78,7 @@ def require_enabled(config: Config) -> None:
 
 @dataclass
 class _Scan:
-    """One thread's new posts by others, oldest first, between the place before the call and `through`."""
+    """One thread's new posts by others, oldest first, from where the answer starts (`after`) through `through`."""
 
     thread: dict[str, Any]
     after: int
@@ -86,12 +97,14 @@ def read(
     *,
     topic: Any = None,
     limit: int = DEFAULT_LINES,
+    received: Any = None,
     seen: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """What is new for this alias in the threads `role` may read, and move its places past it.
+    """What is new for this alias in the threads `role` may read, offered under a receipt.
 
-    `role` decides what may be read; `identity` names whose places these are. With nothing new the answer is
-    `{"new": 0}`, and a call that finds no post past any place writes nothing.
+    `role` decides what may be read; `identity` names whose places these are. `received` is the receipt of an
+    earlier answer: the places that answer offered move before anything is read. With nothing new the answer is
+    `{"new": 0}`, and a call that moves no place and finds no post past one writes nothing.
     """
     require_enabled(config)
     conversations.require_enabled(config)
@@ -99,35 +112,69 @@ def read(
         raise Forbidden("read_for_you serves a guest alias; an alias enrolled as a role reads that role's mailbox")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LINES:
         raise InvalidRequest(f"limit must be 1-{MAX_LINES}")
+    if received is not None and not (isinstance(received, str) and 1 <= len(received) <= RECEIPT_CHARS):
+        raise InvalidRequest("received must be the receipt of an earlier answer")
     alias_id, now = identity["alias_id"], time.time()
     with conn.snapshot():
         places = {
-            row["conversation_id"]: row
+            row["conversation_id"]: (row["seen_seq"], row["posted"])
             for row in conn.execute(
                 "SELECT conversation_id, seen_seq, posted FROM for_you_places WHERE alias_id = ?", (alias_id,)
             )
         }
-        scans, more = _scan(conn, config, role, identity, _readable(conn, config, role, topic, seen), places)
+        offers = {
+            row["conversation_id"]: row
+            for row in conn.execute(
+                "SELECT conversation_id, receipt, after_seq, through_seq, posted FROM for_you_offers"
+                " WHERE alias_id = ?",
+                (alias_id,),
+            )
+        }
+        # The receipt is honoured here, from the offers as this call read them, and saved below with this call's
+        # own offers. A call that overlaps this one and replaces those offer rows therefore cannot undo it.
+        moved = {
+            conversation_id
+            for conversation_id, offer in offers.items()
+            if offer["receipt"] == received
+            and board_read.may_read_conversation(conn, config, role, conversation_id)
+            and _advance(places, conversation_id, offer["through_seq"], offer["posted"])
+        }
+        scans, more = _scan(conn, config, role, identity, _readable(conn, config, role, topic, seen), places, offers)
     served = _choose(scans, alias_id, limit)
-    threads, moves = [], []
+    receipt = secrets.token_urlsafe(9)
+    threads, offered = [], []
     for scan in scans:
         conversation_id = scan.thread["conversation_id"]
         lines = [_line(post, alias_id) for post in scan.posts if (conversation_id, post["seq"]) in served]
         left_out = sum(1 for post in scan.posts if post["seq"] <= scan.through) - len(lines)
-        moves.append((alias_id, conversation_id, scan.through, int(scan.posted), now))
         if lines or left_out:
             threads.append((scan, lines, left_out))
-    if moves:
-        _move(conn, moves)
+            offered.append((alias_id, conversation_id, receipt, scan.after, scan.through, int(scan.posted), now))
+        elif _advance(places, conversation_id, scan.through, int(scan.posted)):
+            # Nothing by anyone else lies in this range, so nothing is offered and nothing can fail to arrive. On a
+            # first visit held back by a reply that did not fit, this is what keeps the reply from being passed
+            # over: the thread gets a place just before it instead of a new first window next time.
+            moved.add(conversation_id)
+    if moved or offered:
+        _record(conn, [(alias_id, key, *places[key], now) for key in sorted(moved)], offered)
     answer: dict[str, Any] = {"new": sum(len(lines) + left_out for _, lines, left_out in threads)}
     if threads:
         # Stable sorts, least important key first: activity, then threads posted in, then threads with a reply.
         threads.sort(key=lambda item: item[0].thread["last_activity_at"], reverse=True)
         threads.sort(key=lambda item: (not item[0].answered, not item[0].posted))
         answer["threads"] = [_thread(scan, lines, left_out) for scan, lines, left_out in threads]
+        answer["receipt"] = receipt
     if more or any(scan.through < scan.thread["last_seq"] for scan in scans):
         answer["more"] = True
     return answer
+
+
+def _advance(places: dict[str, tuple[int, int]], conversation_id: str, seen_seq: int, posted: int) -> bool:
+    """Move one place forward in `places`. False when that would take it back or change nothing."""
+    held = places.get(conversation_id)
+    target = (seen_seq, posted) if held is None else (max(held[0], seen_seq), max(held[1], posted))
+    places[conversation_id] = target
+    return target != held
 
 
 def _readable(conn: Connection, config: Config, role: str, topic: Any, seen: dict[str, Any] | None) -> list[dict]:
@@ -150,23 +197,29 @@ def _scan(
     role: str,
     identity: dict[str, str],
     threads: list[dict[str, Any]],
-    places: dict[str, Any],
+    places: dict[str, tuple[int, int]],
+    offers: dict[str, Any],
 ) -> tuple[list[_Scan], bool]:
-    """Read each thread past its place, through the history read, until `MAX_SCAN` posts have been looked at."""
+    """Read each thread past its place, through the history read, until `MAX_SCAN` posts have been looked at.
+
+    A thread with no place starts at its newest `JOIN_POSTS` posts. Once an answer has offered that window, the
+    thread starts where that answer did until a receipt gives it a place, so asking again never drops a post from
+    the window."""
     reader, scans, budget = Agent(conn, config, role), [], MAX_SCAN
     for thread in threads:
         conversation_id, head = thread["conversation_id"], thread["last_seq"]
-        place = places.get(conversation_id)
-        if head == 0 or (place is not None and place["seen_seq"] >= head):
+        place, offer = places.get(conversation_id), offers.get(conversation_id)
+        start = place[0] if place is not None else offer["after_seq"] if offer is not None else None
+        if head == 0 or (start is not None and start >= head):
             continue
-        if budget < (JOIN_POSTS if place is None else 1):
+        if budget < (JOIN_POSTS if start is None else 1):
             return scans, True
         history = reader.thread(conversation_id)
-        if place is None:
+        if start is None:
             found = _newest(history, head)
             after, through = (found[0]["seq"] - 1 if found else head), head
         else:
-            found, after, through = [], place["seen_seq"], place["seen_seq"]
+            found, after, through = [], start, start
             while through < head and len(found) < budget:
                 page = history.read(through, min(message_limits.MAX_PAGE_MESSAGES, budget - len(found)))
                 found += page["messages"]
@@ -179,7 +232,7 @@ def _scan(
             identity["alias"],
             identity["code"],
         )
-        posted = bool(place is not None and place["posted"]) or started or len(posts) < len(found)
+        posted = bool(place is not None and place[1]) or started or len(posts) < len(found)
         scans.append(_Scan(thread, after, through, place is None, posted, posts))
     return scans, False
 
@@ -251,9 +304,13 @@ def _thread(scan: _Scan, lines: list[str], left_out: int) -> dict[str, Any]:
     return entry
 
 
-def _move(conn: Connection, moves: list[tuple[str, str, int, int, float]]) -> None:
-    """Record places as (alias_id, conversation_id, seen_seq, posted, moved_at). A place only moves forward, so a
-    move that would take one back, or change nothing, leaves its row as it was."""
+def _record(conn: Connection, moves: list[tuple[Any, ...]], offers: list[tuple[Any, ...]]) -> None:
+    """Save moved places and one answer's offers together, so no offer starts past a place that was not saved.
+
+    A move is (alias_id, conversation_id, seen_seq, posted, moved_at). A place only moves forward, so a move that
+    would take one back, or change nothing, leaves its row as it was. An offer is (alias_id, conversation_id,
+    receipt, after_seq, through_seq, posted, offered_at) and takes the place of the alias's earlier offer for that
+    thread, which ends the earlier receipt there."""
     with conn.transaction():
         for move in moves:
             conn.execute(
@@ -262,4 +319,13 @@ def _move(conn: Connection, moves: list[tuple[str, str, int, int, float]]) -> No
                 " seen_seq = MAX(seen_seq, excluded.seen_seq), posted = MAX(posted, excluded.posted),"
                 " moved_at = excluded.moved_at WHERE excluded.seen_seq > seen_seq OR excluded.posted > posted",
                 move,
+            )
+        for offer in offers:
+            conn.execute(
+                "INSERT INTO for_you_offers"
+                " (alias_id, conversation_id, receipt, after_seq, through_seq, posted, offered_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (alias_id, conversation_id) DO UPDATE SET"
+                " receipt = excluded.receipt, after_seq = excluded.after_seq, through_seq = excluded.through_seq,"
+                " posted = excluded.posted, offered_at = excluded.offered_at",
+                offer,
             )
