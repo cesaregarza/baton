@@ -284,15 +284,19 @@ def test_pages_stop_between_whole_rows_and_cursors_are_bound(graphed, monkeypatc
         assert walked == ["2-1", "3-2", "4-1", "5-1"], cap
 
 
-def test_entry_reads_answer_a_search_with_single_lines_and_ids_with_whole_entries(graphed) -> None:
+def test_entry_reads_answer_a_search_with_single_lines_and_ids_with_whole_entries(graphed, tmp_path) -> None:
     db, config, cid, result = graphed
     before = table_snapshot(db)
+    # The graph is two posts behind its thread, so every entry read says so the way `read_graph` does.
+    tail = reader.read_graph(db, config, "reviewer", cid)["tail"]
+    assert tail["status"] == "unprocessed" and tail["read_history_args"]["after_seq"] == 5
     label = {
         "snapshot_id": result["versions"][0]["version_id"],
         "covered_through_seq": 5,
         "head_seq": 7,
         "derived": True,
         "authoritative": False,
+        "tail": tail,
     }
     # No query: one line per strand, the resolved one included.
     assert reader.search_graph(db, config, "reviewer", cid) == label | {
@@ -339,6 +343,12 @@ def test_entry_reads_answer_a_search_with_single_lines_and_ids_with_whole_entrie
         },
     }
     assert table_snapshot(db) == before
+    # A graph that has reached the head of its thread adds nothing to the label.
+    current = thread(db, config, count=5)
+    build_graph(db, config, current, tmp_path / "current")
+    assert "tail" not in reader.search_graph(db, config, "reviewer", current, queries=["quotes"])
+    assert "tail" not in reader.read_graph_entries(db, config, "reviewer", current, ["4-1", "post:9"])
+    assert reader.read_graph(db, config, "reviewer", current)["tail"]["status"] == "complete"
 
     for arguments in (
         {"queries": "json"},
@@ -370,11 +380,13 @@ def test_entry_reads_stop_between_whole_ids_and_say_what_is_left(graphed, monkey
     assert len(whole) == 5 and "remaining" not in whole and "omitted" not in outline
 
     # What did not fit is named in the response, and that note is inside the cap too. Asking again for the
-    # remaining ids loads everything, whatever the cap.
-    monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", 420)
+    # remaining ids loads everything, whatever the cap. This graph is behind its thread, so every response
+    # also spends `tail` bytes on saying so.
+    tail = len(canonical({"tail": outline["tail"]}).encode("utf-8")) - 1  # the field and its comma
+    monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", 420 + tail)
     first = reader.read_graph_entries(db, config, "reviewer", cid, ids)
     assert first["entries"] == whole[:2] and first["remaining"] == ["post:3", "D1"]
-    for cap in range(350, 620, 9):
+    for cap in range(350 + tail, 620 + tail, 9):
         monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", cap)
         loaded, wanted = [], ids
         while wanted:
@@ -388,10 +400,11 @@ def test_entry_reads_stop_between_whole_ids_and_say_what_is_left(graphed, monkey
     monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", len(canonical(outline).encode("utf-8")) - 1)
     cut = reader.search_graph(db, config, "reviewer", cid)
     assert cut["entries"] == outline["entries"][:1] and cut["omitted"] == 1
-    # An entry is never returned in part.
-    monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", 150)
+    # An entry is never returned in part. Under a cap too small even for the note that skips it, the read is refused.
+    monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", 150 + tail)
     refused("item_too_large", reader.search_graph, db, config, "reviewer", cid)
-    refused("item_too_large", reader.read_graph_entries, db, config, "reviewer", cid, ["S2"])
+    error = refused("item_too_large", reader.read_graph_entries, db, config, "reviewer", cid, ["4-1"])
+    assert "notes alone exceed" in str(error)
 
 
 def test_reasons_for_skipped_ids_count_toward_the_cap_with_or_without_entries(graphed, monkeypatch) -> None:
@@ -713,6 +726,45 @@ def test_guest_reads_the_graph_through_mcp_and_follows_the_raw_tail_to_the_captu
         assert cid not in refused_page["detail"]
         core = await call(client, host, "read_graph", {"conversation_id": cid}, role="planner")
         assert core["error"] == "graph_unavailable"
+
+    dispatch(host, scenario)
+
+
+def test_a_guest_whose_search_finds_nothing_follows_the_tail_to_the_decision_the_graph_has_not_reached(
+    tmp_path,
+) -> None:
+    host = guest_graph_host(tmp_path)
+    config = host.config
+    decision = "Decision: embargo the announcement until Friday."
+    with connect(config.db_path) as db:
+        cid = conversations.create(db, config, actor="planner", title="Board", participants=["planner", "worker"])[
+            "conversation_id"
+        ]
+        for text in TEXTS[:5]:
+            say(db, config, cid, text, sender="planner")
+        say(db, config, cid, decision, sender="planner")  # seq 6: the first post after the graph's coverage
+        say(db, config, cid, "tail seven", sender="worker")
+        build_graph(db, config, cid, tmp_path / "graph")
+
+    async def scenario(client):
+        # A returning guest starts at the search. The decision is in no entry, so the graph has nothing for it,
+        # while words the graph does hold still find their line: the empty answer is not a search that failed.
+        found = await call(client, host, "search_graph", {"conversation_id": cid, "queries": ["embargo announcement"]})
+        assert found["entries"] == [] and (found["covered_through_seq"], found["head_seq"]) == (5, 7), found
+        held = await call(client, host, "search_graph", {"conversation_id": cid, "queries": ["files sqlite"]})
+        assert held["entries"] == ["3-2 | S2 | responds_to<4-1 | Use files instead of SQLite."]
+        # The empty answer carries the tail `read_graph` gives for the same head, and following it as returned
+        # reads the decision.
+        tail = found.get("tail")
+        opened = await call(client, host, "read_graph", {"conversation_id": cid, "limit": 1})
+        assert tail == opened["tail"] and held.get("tail") == tail, found
+        assert tail["read_history_args"] == {"conversation_id": cid, "after_seq": 5, "through_seq": 7, "limit": 20}
+        page = await call(client, host, "read_history", tail["read_history_args"])
+        assert [(m["seq"], m["text"]) for m in page["messages"]] == [(6, decision), (7, "tail seven")], page
+        # A read by id says the same of the post that holds it.
+        loaded = await call(client, host, "read_graph_entries", {"conversation_id": cid, "ids": ["post:6"]})
+        assert loaded["entries"] == [] and loaded.get("tail") == tail, loaded
+        assert loaded["skipped"] == {"post:6": "that post is after this graph's coverage; read it with read_history"}
 
     dispatch(host, scenario)
 
