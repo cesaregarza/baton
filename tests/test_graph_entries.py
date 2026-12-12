@@ -16,7 +16,9 @@ from baton.graph.entries import WHOLE_BYTES, Entries
 LONG = "Rotate the signing key every ninety days. " + "The schedule is reviewed by the operator each quarter. " * 8
 
 
-def statement(sid: str, text: str, strands: list[str], *, relevance="directly_relevant", surviving=None) -> dict:
+def statement(
+    sid: str, text: str, strands: list[str], *, relevance="directly_relevant", surviving=None, evidence=()
+) -> dict:
     return {
         "id": sid,
         "seq": int(sid.split("-")[0]),
@@ -24,6 +26,7 @@ def statement(sid: str, text: str, strands: list[str], *, relevance="directly_re
         "strand_ids": strands,
         "relevance": relevance,
         "surviving_text": surviving,
+        "relevance_evidence": list(evidence),
     }
 
 
@@ -171,6 +174,54 @@ def test_a_reason_names_the_latest_replacers_and_counts_the_rest() -> None:
     assert reason(5) == "replaced in full by 13-1 13-2 13-3 13-4 13-5 and 1 more before them"
     # However many there are, the reason stays one short line: a reader pays for every byte of it.
     assert reason(5000) == "replaced in full by 13-4996 13-4997 13-4998 13-4999 13-5000 and 4996 more before them"
+
+
+def test_a_reason_follows_replacers_to_what_stands_and_never_calls_evidence_a_replacement() -> None:
+    def gone(sid: str, *evidence: str) -> dict:
+        return statement(sid, "Old.", ["S2"], relevance="completely_superseded", evidence=evidence)
+
+    def reason(added: list[dict], replaced: list[tuple[str, str]]) -> str:
+        """Why 20-1 is missing in the graph with these statements and these (replacer, replaced) edges added."""
+        chained = graph() | {"covered_through_seq": 30}
+        chained["statements"] |= {item["id"]: item for item in added}
+        chained["edges"] += [{"from": source, "to": target, "kind": "supersedes"} for source, target in replaced]
+        return Entries(chained).why_missing("20-1")
+
+    stands = statement("22-1", "New.", ["S2"])
+    partly = statement("22-1", "New, at length.", ["S2"], relevance="partially_superseded", surviving="New.")
+    # A replacer that was itself replaced is followed to the statement that stands; a partly replaced one stands.
+    chain = [("21-1", "20-1"), ("22-1", "21-1")]
+    assert reason([gone("20-1"), gone("21-1"), stands], chain) == "replaced in full by 22-1"
+    assert reason([gone("20-1"), gone("21-1"), partly], chain) == "replaced in full by 22-1"
+    # Of two branches only the one that reaches a standing statement is named.
+    forked = [("21-1", "20-1"), ("22-1", "20-1")]
+    assert reason([gone("20-1"), gone("21-1", "post:25"), stands], forked) == "replaced in full by 22-1"
+    # A chain that ends at a replaced statement says so, and offers that statement's evidence as evidence only:
+    # every reference it recorded, each once, whether or not the statement it names still stands.
+    ended = reason([gone("20-1", "post:21"), gone("21-1", "post:25", "3-2", "2-1", "3-2")], [("21-1", "20-1")])
+    assert ended == (
+        "replaced in full by 21-1, replaced in turn; no standing replacement recorded; "
+        "evidence for the change: post:25 3-2 2-1"
+    )
+    # With no edge at all the statement's own evidence is offered, at most five references and a count.
+    assert reason([gone("20-1", "post:25", "3-2")], []) == (
+        "replaced in full; no replacement recorded; evidence for the change: post:25 3-2"
+    )
+    posts = [f"post:{seq}" for seq in range(21, 29)]
+    assert reason([gone("20-1", *posts)], []) == (
+        "replaced in full; no replacement recorded; "
+        "evidence for the change: post:21 post:22 post:23 post:24 post:25 and 3 more"
+    )
+    assert reason([gone("20-1")], []) == "replaced in full; no replacement recorded"
+    # Of many ends the latest five are named, and the evidence offered is theirs.
+    ends = [gone(f"{seq}-1", f"post:{seq}") for seq in range(21, 29)]
+    assert reason([gone("20-1"), *ends], [(end["id"], "20-1") for end in ends]) == (
+        "replaced in full by 24-1 25-1 26-1 27-1 28-1 and 3 more before them, replaced in turn; "
+        "no standing replacement recorded; evidence for the change: post:24 post:25 post:26 post:27 post:28"
+    )
+    # Stored edges are a DAG. Were a loop stored, following it must still end.
+    looped = reason([gone("20-1"), gone("21-1")], [("21-1", "20-1"), ("20-1", "21-1")])
+    assert looped == "replaced in full; no replacement recorded"
 
 
 def test_search_matches_any_word_stemmed_and_ranks_across_queries() -> None:

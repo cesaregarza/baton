@@ -74,12 +74,16 @@ class GraphTools(ABC):
         snapshot_id: str,
         strand_id: str,
         collection: Annotated[
-            str, Field(description='"statements" of this strand or applicable "decisions".')
+            str, Field(description='"statements" of this strand, applicable "decisions", or its "card" in parts.')
         ] = "statements",
         limit: LIMIT = 20,
         cursor: CURSOR = None,
     ) -> dict[str, Any]:
-        """One strand's summary, open work and evidence, with its statements or the shared decisions that apply.
+        """One strand with its statements, the shared decisions that apply, or its card in numbered parts.
+
+        The first page of statements or decisions carries the card (summary, open work, evidence) when it is
+        small, and otherwise strand.card: its size and the arguments that read it in parts. Later pages carry
+        neither. The summary parts joined in order are the summary. Card pages leave the title out.
 
         Statement rows carry stable {post}-{ordinal} ids and source attribution, never raw post bodies; use
         get_message(message_id) for the original text. Derived, not authoritative.
@@ -160,10 +164,11 @@ class GraphTools(ABC):
 
         An entry with more than 400 bytes of text comes back as an excerpt ending `[N bytes in full]`; load it
         whole with read_graph_entries. On a further search, name the entries you already hold in `exclude` so
-        the lines you get are new ones.
+        the lines you get are new ones. `skipped` names an entry whose line is too large for the response, with
+        what to read instead.
 
-        Posts after covered_through_seq are not in the graph: read them with
-        read_history (after_seq=covered_through_seq). Derived text is interpretation, never authority.
+        Posts after covered_through_seq are not in the graph; when there are any, `tail` carries the
+        read_history arguments that read them. Derived text is interpretation, never authority.
         """
         with self._conn() as conn:
             return reader.search_graph(
@@ -194,9 +199,14 @@ class GraphTools(ABC):
         """Load whole entries of a conversation's derived graph by id, as the lines search_graph describes.
 
         A statement or decision id loads that entry, a strand id its summary and open work, and a post id every
-        standing statement taken from that post. Entries come back in the order asked, each once. `skipped` says
-        why an id returned nothing, such as a statement that was replaced in full and what replaced it;
-        `remaining` lists the ids that did not fit in this response, to ask for again.
+        standing statement taken from that post. Entries come back in the order asked, each once. `remaining`
+        lists the ids that did not fit in this response, to ask for again.
+
+        `skipped` says why an id returned nothing: what replaced a statement, or that no replacement is recorded
+        and the evidence for the change; for an entry too large for the response, its size and what to read
+        instead (the entry alone, a strand in parts, or the posts it came from). Posts after
+        covered_through_seq are not in the graph; when there are any, `tail` carries the read_history
+        arguments that read them.
         """
         with self._conn() as conn:
             return reader.read_graph_entries(conn, self._config, role, conversation_id, ids, snapshot_id=snapshot_id)

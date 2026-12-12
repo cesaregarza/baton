@@ -18,7 +18,7 @@ over the same snapshot (`Entries.searching`); it is never shared beyond that.
 """
 
 import re
-from collections.abc import Collection, Generator
+from collections.abc import Collection, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -33,7 +33,7 @@ QUERY_WORDS = 16
 FUSE_DEPTH = 20  # each query feeds at least this many of its best hits into the fusion
 FUSE_RANK = 60  # reciprocal rank fusion: a hit at rank r scores 1 / (FUSE_RANK + r)
 EXCERPT_TOKENS = 24
-REPLACERS_NAMED = 5  # the reason a replaced statement is missing names this many replacers and counts the rest
+NAMED = 5  # the reason a replaced statement is missing names this many replacers or references, then counts
 POST_ID = re.compile(r"post:([1-9][0-9]*)")
 MATCH = (
     f"SELECT id, snippet(unit, 1, '', '', ' … ', {EXCERPT_TOKENS}) FROM unit WHERE unit MATCH ? ORDER BY rank LIMIT ?"
@@ -135,12 +135,7 @@ class Entries:
     def why_missing(self, wanted: str) -> str:
         """Why `find` returned nothing for this id: one short line a reader can act on, whatever the snapshot holds."""
         if wanted in self._snapshot["statements"]:
-            replacers = self._replaced_by.get(wanted, [])
-            if not replacers:
-                return "replaced in full"
-            earlier = len(replacers) - REPLACERS_NAMED
-            latest = " ".join(replacers[-REPLACERS_NAMED:])
-            return f"replaced in full by {latest}" + (f" and {earlier} more before them" if earlier > 0 else "")
+            return self._replacement(wanted)
         if wanted in self._snapshot["decisions"]:
             return "superseded decision"
         post = POST_ID.fullmatch(wanted)
@@ -149,6 +144,57 @@ class Entries:
         if int(post.group(1)) > self._snapshot["covered_through_seq"]:
             return "that post is after this graph's coverage; read it with read_history"
         return "no standing statements from that post"
+
+    def instead(self, wanted: str, ids: Sequence[str]) -> str:
+        """What to read when the entries `find` gave for this id (`ids`) are too large to return: one instruction.
+
+        Only a strand is ever read in parts. Anything else is read where it came from: a statement at its post,
+        a decision at the posts its evidence names, and a post's statements one id at a time or at the post.
+        """
+        if wanted in self._snapshot["strands"]:
+            return "read it in parts with read_graph_strand, collection card"
+        if wanted in self._snapshot["decisions"]:
+            refs = self._snapshot["decisions"][wanted]["evidence"]
+            posts = {int(ref[5:]) if POST_ID.fullmatch(ref) else statement_key(ref)[0] for ref in refs}
+            if not posts:
+                return "its evidence names no post to read in its place"
+            return f"read the posts it rests on with read_history: {_latest([str(seq) for seq in sorted(posts)])}"
+        post = statement_key(ids[0])[0]
+        if len(ids) == 1:
+            return f"read post {post} with read_history"
+        return f"ask for them by id, {ids[0]} through {ids[-1]}, or read post {post} with read_history"
+
+    def _replacement(self, replaced: str) -> str:
+        """What a fully replaced statement gave way to: the standing statements its replacers lead to, if any.
+
+        A replacer that was replaced in turn is followed. When nothing standing is reached, the chain ends at
+        statements that no edge replaces. The relevance evidence of the ends it names is offered as evidence for
+        the change and never as the replacement, because the graph does not record that it is one.
+        """
+        standing, ends, seen, unvisited = set(), [], {replaced}, [replaced]
+        while unvisited:
+            node = unvisited.pop()
+            replacers = self._replaced_by.get(node, [])
+            if not replacers:
+                ends.append(node)
+            for replacer in replacers:
+                if replacer in self._entries:
+                    standing.add(replacer)
+                elif replacer not in seen:
+                    seen.add(replacer)
+                    unvisited.append(replacer)
+        if standing:
+            return f"replaced in full by {_latest(sorted(standing, key=statement_key))}"
+        ends.sort(key=statement_key)
+        reason = "replaced in full; no replacement recorded"
+        if replaced not in ends and ends:
+            reason = f"replaced in full by {_latest(ends)}, replaced in turn; no standing replacement recorded"
+        cited = (ref for end in ends[-NAMED:] for ref in self._snapshot["statements"][end]["relevance_evidence"])
+        refs = list(dict.fromkeys(cited))
+        if refs:
+            more = f" and {len(refs) - NAMED} more" if len(refs) > NAMED else ""
+            reason += f"; evidence for the change: {' '.join(refs[:NAMED])}{more}"
+        return reason
 
     def _load(self, index: Connection) -> None:
         if not store.fts5_available(index):
@@ -173,6 +219,12 @@ def _connections(edges, standing):
         elif kind == "supersedes" and target not in standing:
             replaced_by.setdefault(target, []).append(source)
     return links, replaced_by
+
+
+def _latest(ids):
+    """The last few of these ids, and how many came before them."""
+    earlier = len(ids) - NAMED
+    return " ".join(ids[-NAMED:]) + (f" and {earlier} more before them" if earlier > 0 else "")
 
 
 def _statement(statement, links):

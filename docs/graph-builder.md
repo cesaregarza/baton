@@ -343,6 +343,9 @@ with the service stopped it applies at once; while the service runs (and holds t
 leaves a reset request in `state_dir`, says so, and the worker applies it under its own lock at the start of
 its next cycle and removes it. A request names one conversation that has a ledger record and carries
 nothing else; the command refuses any other, and the worker ignores and removes any other it finds.
+A reset starts the attempt count again and keeps the answers already saved for the request: they are
+checked again before any new call, the latest rejected one is sent back as the correction, and a new
+answer is saved after them under the next free number, never over one of them.
 The manual export/prepare/apply/publish commands above remain diagnostic and test harnesses.
 
 A thread is graphed when a batch is due: `batch_size` posts (default 20) are waiting past the accepted
@@ -555,7 +558,14 @@ post's statements whole by id; a reader loads the part of the thread its work ne
 The other three carry the full records: `read_graph` opens the working view with strand
 cards, applicable decisions and a `tail` naming the raw posts after W, `read_graph_strand` lists a
 strand's statements or decisions, and `read_graph_statement` returns one immutable statement with quotes,
-evidence and its edges or strands. A graph is served only when the caller may read every source message,
+evidence and its edges or strands. The two entry reads carry the same `tail` whenever the graph is behind
+its thread, so a search that finds nothing is not read as a topic never raised. No summary is bounded when
+it is written, so a strand's card (summary, open work, evidence) is sent whole only on a first page and only
+up to half the response cap; a larger one is pointed to and read in numbered parts through
+`read_graph_strand` with `collection="card"`, and the parts join to the stored text exactly. A statement
+replaced in full is explained by the standing statements at the end of its `supersedes` edges; where no
+edge leads to one, the reason says no replacement is recorded and lists the relevance evidence as evidence
+only. A graph is served only when the caller may read every source message,
 through the same predicate as `read_artifacts`; a guest with `can_view_all_conversations` therefore
 reads board graphs, and a guest without it gains nothing. Follow `tail.read_history_args` with
 `read_history`, keeping `through_seq` fixed and replacing `after_seq` with `next_seq` until it reaches the
