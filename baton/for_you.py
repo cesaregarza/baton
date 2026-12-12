@@ -12,7 +12,8 @@ What a caller can rely on:
   moves forward.
 * An answer that shows or counts a post carries a `receipt`, and the host keeps what the answer offered: for each
   thread, where it started and how far it went. A place moves only when a later call passes that receipt back as
-  `received`. Until then every call answers from the same places, so an answer that never arrived is served again.
+  `received`. Until then every call answers from the same places, so the posts of an answer that never arrived
+  are served again, by the next call or by the calls its `more` asks for.
 * A receipt belongs to one alias and to the latest answer for a thread. One that is unknown, was already passed,
   or has been replaced by a later answer changes nothing, and is not an error. Nor does it move a place in a
   thread the caller can no longer read: nothing is written about a thread it has lost.
@@ -42,9 +43,20 @@ What a caller can rely on:
   thread starts at the same post, so nothing another answer holds lies behind a place made this way.
 * One call asks the history read for at most `MAX_SCAN` posts. Every request counts as the posts it asks for,
   whatever comes back: a page cut short by its byte cap was still asked for in full, and no request asks for more
-  than is left of the bound. Past the bound the call stops and answers `more: true`. A thread it was partway
-  through, a first answer included, is answered as far as it was read, and the remaining threads are left where
-  they were. The next call continues.
+  than is left of the bound. A thread the call has no room left for is not read: it is left as it was, with no
+  place and no offer changed, and the call answers `more: true`. A thread it was partway through, a first answer
+  included, is answered as far as it was read. The next call continues.
+* A read fixes a start only in a thread its bound reaches, which it goes on to read in the same call. Before it
+  reads a post it counts each listed thread toward the same bound: the posts past where its answer starts, and for
+  a thread with no start its first window. A thread the bound does not reach is given no start, and the host keeps
+  no row for it. A later call that reaches it fixes its start then, back from where the thread stands by then. A
+  start is saved before its thread is read, so it stays when the call then does not read the thread: the thread
+  is gone from the second pass's listing, another call for the alias read it in between, or the call fails.
+* For each thread the bound reaches in which the alias has a start and no place yet, the call holds one post of
+  the bound back until it reads that thread, so the thread is read whatever the threads before it used. That
+  takes room from an earlier thread only when reading asks for more posts than were counted: when a page comes
+  back with fewer posts than were asked for and ends before the thread's head, as a page cut by its byte cap
+  does, or when the board moves between the call's two passes.
 * A place is kept. No statement here removes a row, and a place counts however long its alias stayed away.
 * Only a guest alias is served. An alias enrolled as a role posts as that role, so its own posts and the replies
   to them could not be told apart from the role's, and the role already has a mailbox.
@@ -160,30 +172,35 @@ def read(
     if received is not None and not (isinstance(received, str) and 1 <= len(received) <= RECEIPT_CHARS):
         raise InvalidRequest("received must be the receipt of an earlier answer")
     alias_id, now = identity["alias_id"], time.time()
-    # At most two passes. A pass that lists a thread with no start for the alias answers nothing: it fixes those
-    # starts, and the next pass reads again from the top and answers. A thread that turns up between the two has
-    # no start yet, and `_scan` leaves it for the next call.
-    fixed = False
+    # At most two passes. Each finds the threads this call's bound reaches in which the alias has no place yet.
+    # If the first finds any with no start it answers nothing: it fixes their starts, and the second pass reads
+    # again from the top and answers. A thread that has no start by then is left for a later call, with no row:
+    # the bound did not reach it, or it turned up between the two passes.
+    fixed: list[str] | None = None
     while True:
         with conn.snapshot():
             places, offers = _held(conn, alias_id)
             listed = _readable(conn, config, role, topic, seen)
-            unmet = [] if fixed else _without_start(listed, places, offers)
+            # The receipt is honoured here, from the offers as this pass read them, and saved below with this
+            # call's own offers. A call that replaces those offer rows after the answering pass has read them
+            # therefore cannot undo it. One that replaces them between the two passes ends the receipt, and the
+            # posts are served again. It is honoured in both passes, so the first counts each thread from where
+            # the second reads.
+            moved = {
+                conversation_id
+                for conversation_id, offer in offers.items()
+                if offer["receipt"] == received
+                and board_read.may_read_conversation(conn, config, role, conversation_id)
+                and _advance(places, conversation_id, offer["through_seq"], offer["posted"])
+            }
+            reached = _in_reach(listed, places, offers)
+            unmet = [thread for thread in reached if thread["conversation_id"] not in offers] if fixed is None else []
             if not unmet:
-                # The receipt is honoured here, from the offers as this call read them, and saved below with this
-                # call's own offers. A call that overlaps this one and replaces those offer rows therefore cannot
-                # undo it.
-                moved = {
-                    conversation_id
-                    for conversation_id, offer in offers.items()
-                    if offer["receipt"] == received
-                    and board_read.may_read_conversation(conn, config, role, conversation_id)
-                    and _advance(places, conversation_id, offer["through_seq"], offer["posted"])
-                }
-                scans, more = _scan(conn, config, role, identity, listed, places, offers)
+                hold = _owed(fixed or [], reached, offers)
+                scans, more = _scan(conn, config, role, identity, listed, places, offers, hold)
                 break
         _fix_starts(conn, alias_id, unmet, now)
-        fixed = True
+        fixed = [thread["conversation_id"] for thread in unmet]
     served = _choose(scans, alias_id, limit)
     receipt = secrets.token_urlsafe(9)
     threads, offered = [], []
@@ -265,32 +282,37 @@ def _scan(
     threads: list[dict[str, Any]],
     places: dict[str, tuple[int, int]],
     offers: dict[str, Any],
+    hold: set[str],
 ) -> tuple[list[_Scan], bool]:
     """Read each thread past its place, through the history read, until `MAX_SCAN` posts have been asked for.
 
     A thread with no place is read from its start, which its offer holds: an answer for it starts there until a
-    receipt gives the thread a place, so asking again never drops a post from an answer. No start is worked out
-    here. A thread that has neither is not read: a start worked out in passing, and not saved before the thread
-    is read, is one that two calls could work out differently."""
+    receipt gives the thread a place, so no answer for the thread starts past a post an earlier one held. No start
+    is worked out here. A thread that has neither is not read: a start worked out in passing, and not saved before
+    the thread is read, is one that two calls could work out differently.
+
+    `hold` names the threads one post of the bound is held back for until the scan gets to them (`_owed`), so
+    each of them is read whatever the threads before it used."""
     reader, scans, budget, more = Agent(conn, config, role), [], MAX_SCAN, False
+    owed = {thread["conversation_id"] for thread in threads} & hold
     for thread in threads:
         conversation_id, head = thread["conversation_id"], thread["last_seq"]
+        owed.discard(conversation_id)
         place, offer = places.get(conversation_id), offers.get(conversation_id)
-        if place is not None:
-            start = place[0]
-        elif offer is not None:
-            start = offer["after_seq"]
-        else:
+        start = _start(place, offer)
+        if start is None:
             more = more or head > 0
             continue
         if start >= head:
             continue
-        if budget < 1:
-            return scans, True
+        room = budget - len(owed)
+        if room < 1:
+            more = True
+            continue
         found, through, asked = [], start, 0
         history = reader.thread(conversation_id)
-        while through < head and asked < budget:
-            size = min(message_limits.MAX_PAGE_MESSAGES, budget - asked, head - through)
+        while through < head and asked < room:
+            size = min(message_limits.MAX_PAGE_MESSAGES, room - asked, head - through)
             page = history.read(through, size)
             asked += size
             found += page["messages"]
@@ -314,12 +336,55 @@ def _scan(
     return scans, more
 
 
-def _without_start(
+def _start(place: tuple[int, int] | None, offer: Any) -> int | None:
+    """The post after which the alias's next answer for a thread starts: its place, or else the start its offer
+    holds. None when it has neither."""
+    if place is not None:
+        return place[0]
+    if offer is not None:
+        return offer["after_seq"]
+    return None
+
+
+def _in_reach(
     threads: list[dict[str, Any]], places: dict[str, tuple[int, int]], offers: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """The threads with a post in them that the alias has neither a place nor an offer in."""
-    met = places.keys() | offers.keys()
-    return [thread for thread in threads if thread["last_seq"] > 0 and thread["conversation_id"] not in met]
+    """The threads this call's bound reaches in which the alias has no place and there is a post to read.
+
+    No post is read for this. It is the scan's walk: the same order, the same bound, and each thread counted as
+    the posts between where its answer starts and its head, a thread with no start as its first window. A thread
+    the walk gets to with none of the bound left is not reached. If it has no start it gets none, and so no row,
+    until a later call reaches it."""
+    budget, reached = MAX_SCAN, []
+    for thread in threads:
+        if budget < 1:
+            break
+        conversation_id, head = thread["conversation_id"], thread["last_seq"]
+        place = places.get(conversation_id)
+        start = _start(place, offers.get(conversation_id))
+        if start is None:
+            start = max(head - JOIN_POSTS, 0)
+        if place is None and start < head:
+            reached.append(thread)
+        budget -= max(head - start, 0)
+    return reached
+
+
+def _owed(fixed: list[str], reached: list[dict[str, Any]], offers: dict[str, Any]) -> set[str]:
+    """The threads the scan holds one post of the bound back for until it gets to them.
+
+    They are the threads the bound reaches in which the alias has a start and no place: each has a row and
+    nothing confirmed. The scan can ask for more than the walk counted, when a page comes back with fewer posts
+    than were asked for and ends before the thread's head, and without the post held back such a thread could be
+    left unread by what the threads before it used. Which threads these are comes from what the host holds for
+    the alias, not from which call fixed a start, so it is not something two calls work out differently.
+
+    The threads this call fixed a start in come first and the rest follow in the listing's order, `MAX_SCAN` at
+    most. The walk reaches no more than that, so the limit can only cut when the board moved between the two
+    passes, and then it keeps the posts held back within the bound: a thread this call gave a row still has a
+    post of the bound when the scan gets to it."""
+    started = [thread["conversation_id"] for thread in reached if thread["conversation_id"] in offers]
+    return set(list(dict.fromkeys(fixed + started))[:MAX_SCAN])
 
 
 def _fix_starts(conn: Connection, alias_id: str, threads: list[dict[str, Any]], now: float) -> None:
@@ -394,7 +459,8 @@ def _record(conn: Connection, moves: list[tuple[Any, ...]], offers: list[tuple[A
     would take one back, or change nothing, leaves its row as it was. An offer is (alias_id, conversation_id,
     receipt, after_seq, through_seq, posted, offered_at) and takes the place of the alias's earlier offer for that
     thread, which ends the earlier receipt there. With no place the two start at the same post, the thread's
-    start, so the newer offer holds every post the earlier one did."""
+    start. The newer offer can end before the earlier one did, when its call had less room or a smaller `limit`.
+    No post is lost by that: the earlier receipt has ended, and a later answer starts at the same post."""
     with conn.transaction():
         for move in moves:
             conn.execute(

@@ -333,7 +333,7 @@ again continues.
 | `through_seq` | Where this answer ends. It becomes the alias's place when the `receipt` comes back. |
 | `posts` | Lines of `seq \| author \| marks \| start of the text`. Runs of whitespace become one space, and the text is cut at 160 characters with its length after it. A mark is `answers <seq>`, `answers your <seq>`, `answers a post you cannot read` or `asks for a decision`; `-` means none. |
 | `left_out` | New posts in this thread that got no line. The `receipt` moves the place past them too, and they are not shown again. A thread whose new posts all went without a line still has an entry: `limit` bounds the lines, not the entries. |
-| `first_visit` | Present and true when the alias has no place in this thread. The answer then starts at the thread's start for the alias: 10 posts back from the thread's head when a read first met the thread for it, or 10 posts before the alias's own post where it met the thread by posting. `read_history(conversation_id, before_seq=after_seq + 1)` pages back through what came before. |
+| `first_visit` | Present and true when the alias has no place in this thread. The answer then starts at the thread's start for the alias: 10 posts back from the thread's head when a read first reached the thread for it, or 10 posts before the alias's own post where it met the thread by posting. `read_history(conversation_id, before_seq=after_seq + 1)` pages back through what came before. |
 
 What the host guarantees:
 
@@ -341,19 +341,20 @@ What the host guarantees:
   the answer is `{"new": 0}` and nothing is kept.
 - A place only moves forward. It moves past a post served as a line or counted in `left_out` only when the caller
   passes back the `receipt` of that answer. Until then every call answers from the same places, with whatever has
-  been posted since. An answer that was lost on the way is served again by calling without `received`.
+  been posted since. The posts of an answer that was lost on the way are served again by calling without
+  `received`: by that call, or by the calls its `more: true` asks for.
 - A `receipt` counts for the alias it was given to, and for the latest answer for a thread. One that is unknown,
   was already passed, or has been replaced by a later answer changes nothing and is not an error. A receipt moves
   a place only in a thread the caller can still read: for a thread it has lost, nothing is written and nothing is
   served.
 - Until the alias has a place in a thread, every answer there starts at one post: the thread's start for the
-  alias. The start is fixed once, and saved before any answer for the thread is worked out. A read that lists a
-  thread with no start fixes one 10 posts back from the thread's head, for every such thread it lists, and only
-  then reads. A start that is there is never changed. So asking again never drops a post from an earlier answer,
-  and two calls that overlap answer from the same post: no receipt moves a place past a post that only another
-  answer held.
+  alias. The start is fixed once, and saved before any answer for the thread is worked out. A read fixes one 10
+  posts back from the thread's head, for each thread with no start that it is about to read, and only then
+  reads. A start that is there is never changed. So no answer for a thread starts past a post an earlier answer
+  for it held, and two calls that overlap answer from the same post: no receipt moves a place past a post that
+  only another answer held.
 - A thread that gets its first post while a call is fixing starts has none yet. That call does not read it and
-  answers `more: true`; the next call fixes its start and serves it.
+  answers `more: true`; a later call that reaches the thread fixes its start and serves it.
 - An alias that posts in a thread that has no start for it fixes the start itself: 10 posts before its own post.
   `send_message` saves it when it stores the post. It is a start and not a place, because the alias has
   confirmed nothing. The next answer begins with those 10 posts, every reply to the post is served, and the
@@ -370,15 +371,29 @@ What the host guarantees:
   thread that had no place gets one this way, and its later answers have no `first_visit`.
 - One call asks the history read for at most 1,000 posts. Every request counts as the posts it asks for, and a
   page that comes back short, cut by its size cap, counts as all that was asked for. No request asks for more
-  than is left of the bound. Past the bound the call stops and answers `more: true`. A thread it was partway
-  through, a first answer included, is answered as far as it was read, and the threads after it are left as
-  they were. The next call continues.
+  than is left of the bound. A thread the call has no room left for is not read: it is left as it was, and the
+  call answers `more: true`. A thread it was partway through, a first answer included, is answered as far as it
+  was read. The next call continues.
+- A read fixes a start only in a thread its bound reaches, and reads that thread in the same call. Before it
+  reads a post it counts each listed thread toward the same 1,000: the posts past where its answer starts, and
+  for a thread with no start the 10 of its first window. A thread the bound does not reach gets no start, and the
+  host keeps nothing about it. The call answers `more: true`, and a later call that reaches the thread fixes its
+  start then, 10 posts back from where the thread stands by then.
+- The start is saved before the thread is read. So it stays when the call then does not read the thread: when
+  the thread has left the call's listing by the time it reads (moved out of the topic asked for, or lost to the
+  caller), when another call for the same alias read it in between, or when the call fails. A later call that
+  lists the thread reads it from that start.
+- For each thread the bound reaches in which the alias has a start and no place yet, the call holds one post of
+  the bound back until it reads that thread, so the thread is read whatever the threads before it used. That
+  takes room from an earlier thread only when reading asks for more posts than were counted: when a page comes
+  back with fewer posts than were asked for and ends before the thread's head, as a page cut by its size cap
+  does, or when the board moves while the call runs.
 - A place is kept. Nothing removes one, and it counts however long the alias stayed away.
 
 A line is the start of a post, not a summary of it, and nothing ranks by meaning. Read a post whole with
 `read_history(conversation_id, after_seq=seq - 1, limit=1)` before acting on it. A post the alias made while this
 read was switched off fixed no start. A reply to such a post is served only if it lies past the start that is
-fixed later: no more than 10 posts back from the head when a read first lists the thread for the alias, or no
+fixed later: no more than 10 posts back from the head when a read first reaches the thread for the alias, or no
 more than 10 posts before a post the alias makes there before that.
 
 The cost of the receipt is one more call. A caller that reads an answer and stops without passing the receipt back

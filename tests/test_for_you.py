@@ -33,16 +33,25 @@ What this pins:
   place so the next call serves it;
 * every other new post is a line or is counted in `left_out`, newest first, and `read_history` from `after_seq`
   returns it;
-* a first visit starts `JOIN_POSTS` posts back from the thread's head, and a thread a call did not reach keeps
-  the start that call fixed, however far it moves on before it is read;
+* a first visit starts `JOIN_POSTS` posts back from the thread's head; a read fixes a start only in a thread it
+  reads in the same call, with whole pages or cut ones, and a thread its bound does not reach has no row until a
+  later call reaches it and fixes its start then; the bound counts the unread posts of threads the alias has a
+  place in ahead of a thread it has not met, from where a receipt has just put those places;
 * one call asks the history read for a bounded number of posts, whatever comes back, so pages cut short by their
   byte cap do not let one call ask for more, on a first visit or after it; a first visit the bound stops partway
   is answered as far as it was read and continued by the next call, with no post passed over;
+* a thread the bound leaves no room for is said to be waiting and is left as it was, with no place kept for it, and
+  the scan goes on past it to a thread the call fixed a start in;
+* the post a call holds back is held for every thread its bound reaches in which the alias has a start and no
+  place, so an answer the bound cut is the same answer when it is asked for again with nothing changed; the
+  threads the call itself fixed a start in come first, and are read even when a post between its two passes
+  brings in another;
 * a reply to a post the caller cannot read says so and names nothing;
 * a guest alias on a host whose guests do not read the board gets no entry, no count, no place and no offer, and
   an alias enrolled as a role is refused;
 * the audit line names a topic as the listing the answer came from resolved it, with its id, and copies nothing
-  else a caller sends as `topic`;
+  else a caller sends as `topic`; a start the call fixed stays when the thread has left its listing before it
+  is read, and a later call reads the thread from there;
 * the tool is offered only with `[for_you] enabled = true`, needs a live binding, and keeps no table while off;
 * with the switch on the server instructions give guests one way to arrive, not two.
 """
@@ -604,8 +613,10 @@ def test_the_audit_line_names_a_topic_only_as_the_listing_resolved_it(host, monk
     async def scenario(client):
         thread = await board(client, host, "notes")
         await post(client, host, thread, "Posted under notes.")
-        await post(client, host, await board(client, host, "plans"), "Posted under plans.")
-        token = (await claim(client, host))["binding_token"]
+        shelved = await board(client, host, "plans")
+        only, _ = await post(client, host, shelved, "Posted under plans.")
+        lane = await claim(client, host)
+        token, alias = lane["binding_token"], lane["alias_id"]
 
         # A well-formed topic is written with the id of the topic the listing read.
         assert (await ask(client, host, token, topic="notes"))["new"] == 1
@@ -620,6 +631,12 @@ def test_the_audit_line_names_a_topic_only_as_the_listing_resolved_it(host, monk
         line = last_line(host)
         assert (line["tool"], line["outcome"], line.get("topic")) == ("read_for_you", "ok", "plans"), line
         assert "topic_id" not in line, "the audit line named a topic the answer's listing did not read"
+        # The first listing held the thread, and the call fixed its start before the rename. The answer's listing
+        # no longer holds it, so the call did not read it. The start stays, with no place, and a call whose
+        # listing holds the thread reads it from there.
+        assert offers(host)[alias, shelved] == start(0, posted=0) and (alias, shelved) not in places(host)
+        (entry,) = (await ask(client, host, token, topic="shelved"))["threads"]
+        assert (entry["conversation_id"], seqs(entry), entry.get("first_visit")) == (shelved, [only], True)
         # Anything else sent as `topic` is not copied into the line. This is not a topic path, and not a secret
         # the line would drop for another reason.
         mistaken = await ask(client, host, token, topic="Not A Topic!")
@@ -714,7 +731,8 @@ def test_a_post_or_a_call_that_lands_partway_through_a_call_leaves_one_start_and
     alias runs whole, each piece on its own connection. `stage["listed"]` runs when the outer call has listed its
     threads for the first time and has fixed no start yet. `stage["scanned"]` runs when it has read the threads it
     answers and has not yet saved. The work is posts and, in the third part, another whole read, whose save is
-    held and lands just after the outer call's, as it would for a call that was slower to write."""
+    held and lands just after the outer call's, as it would for a call that was slower to write. In the last part
+    the post is the alias's own, in a thread the call listed empty."""
     monkeypatch.setattr(for_you, "JOIN_POSTS", 2)
     host = switched_on(guest_host, enabled=False)
     held: dict = {}
@@ -796,8 +814,14 @@ def test_a_post_or_a_call_that_lands_partway_through_a_call_leaves_one_start_and
         # left it, and gave the alias no place, so asking again serves the lost answer whole, reply included, with
         # what came after. This comes out as the read first and then the post.
         thread, asked, reply, newest, line = await opened("reviews")
-        stage["scanned"] = [sends(thread, "worker", "Meanwhile."), sends(thread, "guest", "Thanks.", identity)]
+        saved: dict = {}
+        stage["scanned"] = [
+            lambda: saved.update(offers(host)),
+            sends(thread, "worker", "Meanwhile."),
+            sends(thread, "guest", "Thanks.", identity),
+        ]
         (lost,) = (await ask(client, host, token, topic="reviews"))["threads"]
+        assert saved == {(alias, thread): start(asked, posted=0)}, "the start a read fixed was not an offer of nothing"
         assert (lost["after_seq"], seqs(lost)) == (asked, [reply, newest])
         assert places(host) == {}, "a post gave the alias a place while its first answer was unconfirmed"
         retry = await ask(client, host, token, topic="reviews")
@@ -848,6 +872,34 @@ def test_a_post_or_a_call_that_lands_partway_through_a_call_leaves_one_start_and
         rest = await ask(client, host, token, topic="fresh", received=answer["receipt"])
         assert [(entry["conversation_id"], seqs(entry)) for entry in rest["threads"]] == [(empty, [1])]
         assert rest["threads"][0]["first_visit"] is True and "more" not in rest
+
+        # The same again, with the thread that turns up listed last and no room to spare. It has no row, so no
+        # post of the bound is held back for it: the thread before it has two posts, every page comes back cut to
+        # one, and the three posts that reading them asks for are all this call may ask for.
+        late, busy = await board(client, host, "queue"), await board(client, host, "queue")
+        both = [(await post(client, host, busy, f"Already here {n}."))[0] for n in range(2)]
+        stage["listed"] = [sends(late, "worker", "First post.")]
+        with monkeypatch.context() as patch:
+            patch.setattr(for_you, "MAX_SCAN", 3)
+            patch.setattr(for_you.message_limits, "MAX_PAGE_BYTES", 1)
+            answer = await ask(client, host, token, topic="queue")
+        assert [(entry["conversation_id"], seqs(entry)) for entry in answer["threads"]] == [(busy, both)]
+        assert answer.get("more") is True and (alias, late) not in offers(host), "a post was held for no row"
+
+        # The alias itself posts in a thread the call listed empty, between the call's two passes. One call may
+        # ask for two posts here. The first pass reaches the threads on either side of the empty one and fixes a
+        # start in each. By the second pass the post has fixed a start in the middle thread too, so the bound now
+        # reaches that thread and no longer the last. The two posts held back are still the ones for the threads
+        # this call gave a row: both are read, and the thread between them waits as its post left it.
+        below, between, above = [await board(client, host, "drafts") for _ in range(3)]
+        lone = {name: [(await post(client, host, name, "Only post."))[0]] for name in (above, below)}
+        stage["listed"] = [sends(between, "guest", "A post of my own.", identity)]
+        with monkeypatch.context() as patch:
+            patch.setattr(for_you, "MAX_SCAN", 2)
+            answer = await ask(client, host, token, topic="drafts")
+        assert {entry["conversation_id"]: seqs(entry) for entry in answer.get("threads", [])} == lone, answer
+        assert answer.get("more") is True and offers(host)[alias, between] == start(0)
+        assert (alias, between) not in places(host), "a thread the call had no room for was read"
 
     play(host, before)
     switched_on(host)
@@ -930,9 +982,9 @@ def test_a_first_visit_starts_a_window_back_from_the_head_and_one_call_looks_at_
         assert seqs(entry) == late[3:] and entry["after_seq"] == late[2] and "more" not in rest
         assert await feed(client, host, token) == {"new": 0}
 
-        # The bound is over every thread. Another alias meets three threads, the newest last. Its first call fixes
-        # a start in all three before it reads any, and has room to read three posts: the newest thread's two and
-        # one of the next thread's. The oldest thread is not reached and has only its start.
+        # The bound is over every thread. Another alias meets three threads, the newest last. Its first call may
+        # ask for three posts: the newest thread's two and one of the next thread's. It fixes a start in those two
+        # and reads them. The oldest thread is past the bound. It is not read, and the host keeps no row for it.
         notes, plans = await board(client, host, "notes"), await board(client, host, "plans")
         other = {
             name: [(await post(client, host, name, f"Other {n}."))[0] for n in range(2)] for name in (notes, plans)
@@ -945,18 +997,17 @@ def test_a_first_visit_starts_a_window_back_from_the_head_and_one_call_looks_at_
             (notes, other[notes][:1]),
         ], step
         assert step["more"] is True and all(entry["first_visit"] is True for entry in step["threads"])
-        assert offers(host)[alias, thread] == start(late[-1] - 2, posted=0) and (alias, thread) not in places(host)
-        # That thread moves on before the alias reads it. Its answer still starts where the first call fixed the
-        # start, not two posts back from the new head. Following `more` serves every post once, in order.
-        moved_on, _ = await post(client, host, thread, "After the start was fixed.")
+        assert {key[1] for key in offers(host) if key[0] == alias} == {plans, notes}, "an unread thread got a row"
+        assert not [key for key in places(host) if key[0] == alias]
+        # That thread moves on before a call reaches it. The call that does fixes its start then, two posts back
+        # from where the thread now stands, and reads it at once. What came before is history, not news.
+        moved_on, _ = await post(client, host, thread, "After the first call.")
         step = await feed(client, host, newcomer)
         assert [(entry["conversation_id"], entry["after_seq"], seqs(entry)) for entry in step["threads"]] == [
-            (thread, late[-1] - 2, late[-2:]),
+            (thread, late[-1] - 1, [late[-1], moved_on]),
             (notes, other[notes][0], other[notes][1:]),
         ], step
-        assert step["more"] is True and step["threads"][0]["first_visit"] is True
-        (entry,) = (await feed(client, host, newcomer))["threads"]
-        assert (entry["conversation_id"], seqs(entry)) == (thread, [moved_on]) and "first_visit" not in entry
+        assert "more" not in step and step["threads"][0]["first_visit"] is True
         assert await feed(client, host, newcomer) == {"new": 0}
 
     play(host, scenario)
@@ -1018,7 +1069,7 @@ def test_a_first_visit_never_asks_past_the_scan_bound_and_one_the_bound_stops_pa
         for name in (older, newer):
             posts[name] = [(await post(client, host, name, f"Post {n}."))[0] for n in range(4)]
         whole = {name: posts[name][1:] for name in (older, newer)}
-        lanes = [await claim(client, host, f"lane-{letter}") for letter in "abc"]
+        lanes = [await claim(client, host, f"lane-{letter}") for letter in "abcd"]
         monkeypatch.setattr(Thread, "read", counted)
 
         async def step(lane, bound, cut, lost=False):
@@ -1034,35 +1085,180 @@ def test_a_first_visit_never_asks_past_the_scan_bound_and_one_the_bound_stops_pa
                 answer = await feed(client, host, lane["binding_token"])
             return {entry["conversation_id"]: seqs(entry) for entry in answer.get("threads", [])}, answer
 
-        # Eleven posts may be asked for. The newest thread's first visit takes six of them. Five are left: the
-        # next thread is asked for three and then for the two that remain, never for more than is left. Its first
-        # visit stops one post short, and the answer goes that far and says there is more. The one-post thread
-        # is not reached: it has its start and nothing else.
+        # Eleven posts may be asked for, and the bound reaches all three threads, so the call fixes a start in each
+        # and holds one post back for each until it gets there, as it does for any thread it reaches in which the
+        # alias has no place. The newest thread's first visit takes six. Five are left and one of them is held
+        # for the last thread: the next thread is asked for three and then for the one that remains to it, never
+        # for more. Its first visit stops one post short, and the answer goes that far and says there is more.
+        # The last post goes to the one-post thread. Every thread with a row was read.
         alias = lanes[0]["alias_id"]
         served, answer = await step(lanes[0], 11, cut=True)
-        assert asked == [3, 2, 1, 3, 2], "a first visit read through cut pages asked past the bound, or not up to it"
-        assert served == {newer: whole[newer], older: whole[older][:2]} and answer["more"] is True, answer
-        assert offers(host)[alias, short] == start(0, posted=0)
+        assert asked == [3, 2, 1, 3, 1, 1], "a first visit read through cut pages asked past the bound, or not up to it"
+        partway = {newer: whole[newer], older: whole[older][:2]}
+        assert served == {**partway, short: posts[short]} and answer["more"] is True, answer
+        assert {key[1] for key in offers(host) if key[0] == alias} == set(served)
         assert not [key for key in places(host) if key[0] == alias], "a place moved with no receipt"
-        # That answer never arrives. Asked for again, it is the same answer, from the same starts.
+        # That answer never arrives. Asked for again, it is the same answer, from the same starts and by the same
+        # requests: the alias still has no place in any of the three, so a post is held back for each as before.
         again, answer = await step(lanes[0], 11, cut=True, lost=True)
-        assert (again, asked) == (served, [3, 2, 1, 3, 2]) and answer["more"] is True
-        # With its receipt the next call continues: the post the bound cut off, then the one-post thread. No post
-        # is passed over and none is served twice.
+        assert (again, asked) == (served, [3, 2, 1, 3, 1, 1]) and answer["more"] is True
+        # With its receipt the next call continues with the post the bound cut off. No post is passed over and
+        # none is served twice.
         served, answer = await step(lanes[0], 11, cut=True)
-        assert (served, asked) == ({older: whole[older][2:], short: posts[short]}, [1, 1]), (served, asked)
-        assert "more" not in answer
+        assert (served, asked) == ({older: whole[older][2:]}, [1]) and "more" not in answer, (served, asked)
 
-        # Twelve: after the first thread exactly six are left, which the second thread's first visit uses up.
-        # Twelve posts are asked for, all the call may, and the one-post thread waits for the next call.
+        # Twelve: the middle thread is asked for three and then two, and still stops one post short, because the
+        # last of the twelve is held for the one-post thread. Twelve posts are asked for, all the call may.
         served, answer = await step(lanes[1], 12, cut=True)
-        assert (served, asked) == (whole, [3, 2, 1, 3, 2, 1]) and answer["more"] is True, (served, asked, answer)
+        assert (served, asked) == ({**partway, short: posts[short]}, [3, 2, 1, 3, 2, 1]), (served, asked)
+        assert answer["more"] is True
         served, answer = await step(lanes[1], 12, cut=True)
-        assert (served, asked) == ({short: posts[short]}, [1]) and "more" not in answer, (served, asked, answer)
+        assert (served, asked) == ({older: whole[older][2:]}, [1]) and "more" not in answer, (served, asked, answer)
+
+        # Thirteen is enough for all three first visits through cut pages, and nothing is left over.
+        served, answer = await step(lanes[3], 13, cut=True)
+        assert (served, asked) == ({**whole, short: posts[short]}, [3, 2, 1, 3, 2, 1, 1]) and "more" not in answer
 
         # No page cut short: each first visit asks for its three posts once, and the one-post thread for its one.
         served, answer = await step(lanes[2], 12, cut=False)
         assert asked == [3, 3, 1] and served == {**whole, short: posts[short]} and "more" not in answer
+
+    play(host, scenario)
+
+
+def test_a_read_gives_a_row_only_to_a_thread_it_reads_and_the_rest_wait_for_a_later_call(host, monkeypatch):
+    monkeypatch.setattr(for_you, "JOIN_POSTS", 2)
+    monkeypatch.setattr(for_you, "MAX_SCAN", 5)
+
+    async def scenario(client):
+        # A thread with no post yet, then five threads of three posts each. The board lists the newest thread
+        # first, so the empty one is last. A first window is two posts, and one call may ask for five: it reaches
+        # three threads and leaves two.
+        quiet = await board(client, host, "plans")
+        made = [await board(client, host, topic) for topic in ("plans", "notes", "reviews", "fresh", "fresh")]
+        posts = {name: [(await post(client, host, name, f"Post {n}."))[0] for n in range(3)] for name in made}
+        window = {name: posts[name][1:] for name in made}
+        first, second, third, fourth, fifth = made[::-1]
+        lanes = [await claim(client, host, f"lane-{letter}") for letter in "ab"]
+
+        def kept(lane):
+            """The threads the host holds a row for, in either table, for this alias."""
+            return {key[1] for table in (offers(host), places(host)) for key in table if key[0] == lane["alias_id"]}
+
+        async def visit(lane, cut):
+            """Call until nothing is left, passing each receipt: what each call served. After every call the host
+            holds a row for exactly the threads a call has read so far, and a thread is marked as a first visit
+            in the call that first reads it."""
+            read: dict[str, list[int]] = {}
+            calls, answer = [], {"more": True}
+            with monkeypatch.context() as patch:
+                if cut:
+                    patch.setattr(for_you.message_limits, "MAX_PAGE_BYTES", 1)
+                while "more" in answer:
+                    answer = await feed(client, host, lane["binding_token"])
+                    served = {entry["conversation_id"]: seqs(entry) for entry in answer.get("threads", [])}
+                    met = [entry for entry in answer.get("threads", []) if entry["conversation_id"] not in read]
+                    assert all(entry.get("first_visit") is True for entry in met), answer
+                    for name, lines in served.items():
+                        read.setdefault(name, []).extend(lines)
+                    assert kept(lane) == set(read), "the host kept a row for a thread that no call had read"
+                    calls.append(served)
+            assert read == window, "a post of a first window was passed over or served twice"
+            return calls
+
+        # Whole pages. The first call reads two first windows and one post of a third, and gives those three
+        # threads a row. The two it did not reach have none. The next call reaches them: they were waiting, not
+        # passed over.
+        assert await visit(lanes[0], cut=False) == [
+            {first: window[first], second: window[second], third: window[third][:1]},
+            {third: window[third][1:], fourth: window[fourth], fifth: window[fifth]},
+        ]
+        # Every page cut to one post. The bound still reaches three threads, but the first takes three of the
+        # five posts to read its two. One post is held back for each of the other two, so each is read: no thread
+        # is given a row and then left unread because the threads before it cost more than they were counted for.
+        assert await visit(lanes[1], cut=True) == [
+            {first: window[first], second: window[second][:1], third: window[third][:1]},
+            {
+                second: window[second][1:],
+                third: window[third][1:],
+                fourth: window[fourth][:1],
+                fifth: window[fifth][:1],
+            },
+            {fourth: window[fourth][1:], fifth: window[fifth][1:]},
+        ]
+
+        # An alias that comes back is counted the same way, from where its receipt has just put its places. The
+        # empty thread gets its first post, and it is listed after a thread with five posts the alias has not
+        # read. Those five are all the call may ask for, so the thread the alias has not met is not reached: no
+        # row, and the answer says there is more.
+        opened, _ = await post(client, host, quiet, "A first post.")
+        backlog = [(await post(client, host, first, f"Later {n}."))[0] for n in range(5)]
+        answer = await feed(client, host, lanes[0]["binding_token"])
+        served = {entry["conversation_id"]: seqs(entry) for entry in answer.get("threads", [])}
+        assert served == {first: backlog} and answer.get("more") is True, answer
+        assert quiet not in kept(lanes[0]), "a thread the bound did not reach got a row"
+        # The next call passes the receipt, so the five posts no longer count, and the same call reaches that
+        # thread: it fixes the start and reads it.
+        answer = await feed(client, host, lanes[0]["binding_token"])
+        reached = [
+            (entry["conversation_id"], seqs(entry), entry.get("first_visit")) for entry in answer.get("threads", [])
+        ]
+        assert reached == [(quiet, [opened], True)] and "more" not in answer, answer
+        assert await feed(client, host, lanes[0]["binding_token"]) == {"new": 0}
+
+    play(host, scenario)
+
+
+def test_a_thread_the_bound_leaves_no_room_for_is_left_as_it_was_and_the_scan_goes_on_past_it(host, monkeypatch):
+    monkeypatch.setattr(for_you, "JOIN_POSTS", 2)
+    monkeypatch.setattr(for_you, "MAX_SCAN", 4)
+
+    def served(answer):
+        return {entry["conversation_id"]: seqs(entry) for entry in answer.get("threads", [])}
+
+    async def scenario(client):
+        # Three threads. The board lists the newest first, so the one with no post yet is last.
+        low, mid, top = [await board(client, host, topic) for topic in ("plans", "notes", "reviews")]
+        posts = {name: [(await post(client, host, name, f"Post {n}."))[0] for n in range(2)] for name in (mid, top)}
+        back, lane = [await claim(client, host, f"lane-{letter}") for letter in "ab"]
+        token, alias = lane["binding_token"], lane["alias_id"]
+
+        # One alias reads both first windows, and that answer never arrives. The newest thread then has four posts
+        # past the alias's start, which is all one call may ask for. The call that asks again reads those four and
+        # has no room for the other thread. It says there is more and leaves that thread as it was: the offer the
+        # lost answer made stands, and no place is kept for a thread the call did not read.
+        answer = await feed(client, host, token)
+        assert answer["new"] == 4 and "more" not in answer, answer
+        RECEIPTS.pop(token)
+        posts[top] += [(await post(client, host, top, f"Later {n}."))[0] for n in range(2)]
+        held = offers(host)[alias, mid]
+        answer = await feed(client, host, token)
+        assert served(answer) == {top: posts[top]} and answer.get("more") is True, answer
+        assert offers(host)[alias, mid] == held, "a thread the call had no room for had its offer replaced"
+        assert not [key for key in places(host) if key[0] == alias], "a thread the call did not read got a place"
+        # With that receipt the next call reads the thread that waited, from its start and still as a first visit.
+        answer = await feed(client, host, token)
+        assert served(answer) == {mid: posts[mid]} and "more" not in answer, answer
+        assert answer["threads"][0].get("first_visit") is True, answer
+        assert await feed(client, host, token) == {"new": 0}
+
+        # Another alias has a place in both threads. The newest then gets two more posts, the next gets one, and
+        # the last gets its first. Every page comes back cut to one post. The bound reaches the last thread, so
+        # the call fixes a start there and holds one post back for it. Reading the newest thread's two posts
+        # through cut pages takes three of the four. The one left is the one held back, so the middle thread has
+        # no room and waits, and the scan goes on to the thread it gave a row and reads it.
+        token = back["binding_token"]
+        assert (await feed(client, host, token))["new"] == 4 and await feed(client, host, token) == {"new": 0}
+        opened, _ = await post(client, host, low, "A first post.")
+        two = [(await post(client, host, top, f"More {n}."))[0] for n in range(2)]
+        one, _ = await post(client, host, mid, "One more.")
+        with monkeypatch.context() as patch:
+            patch.setattr(for_you.message_limits, "MAX_PAGE_BYTES", 1)
+            answer = await feed(client, host, token)
+        assert served(answer) == {top: two, low: [opened]} and answer.get("more") is True, answer
+        answer = await feed(client, host, token)
+        assert served(answer) == {mid: [one]} and "more" not in answer, answer
+        assert await feed(client, host, token) == {"new": 0}
 
     play(host, scenario)
 
