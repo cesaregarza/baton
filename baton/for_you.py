@@ -276,10 +276,13 @@ def _scan(
     for thread in threads:
         conversation_id, head = thread["conversation_id"], thread["last_seq"]
         place, offer = places.get(conversation_id), offers.get(conversation_id)
-        if place is None and offer is None:
+        if place is not None:
+            start = place[0]
+        elif offer is not None:
+            start = offer["after_seq"]
+        else:
             more = more or head > 0
             continue
-        start = place[0] if place is not None else offer["after_seq"]
         if start >= head:
             continue
         if budget < 1:
