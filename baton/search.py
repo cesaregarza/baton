@@ -1,4 +1,4 @@
-"""Finding messages: `get_message` by id, and keyword `search`, each limited to what the caller may read.
+"""Find readable messages by id, thread position, author or keyword.
 
 A board post is visible to a current participant who sent or received it,
 or to a role with `can_view_all_conversations`. Only the sender and recipient
@@ -70,15 +70,30 @@ def readable(config: Config, role: str) -> tuple[str, dict[str, Any]]:
 _POSITION = "COALESCE(m.conversation_seq, (SELECT seq FROM deliveries d WHERE d.post_id = m.id))"
 
 
-def get_message(conn: Connection, config: Config, role: str, message_id: str) -> dict[str, Any]:
+def get_message(
+    conn: Connection,
+    config: Config,
+    role: str,
+    message_id: str | None = None,
+    *,
+    conversation_id: str | None = None,
+    seq: int | None = None,
+) -> dict[str, Any]:
     """One message the caller may read. Missing and not permitted give the same refusal."""
     condition, values = readable(config, role)
-    row = conn.execute(
-        f"SELECT m.*, {_POSITION} AS seq FROM posts m WHERE m.id = :message_id AND {condition}",
-        {**values, "message_id": str(message_id)},
-    ).fetchone()
+    if message_id is not None and conversation_id is None and seq is None:
+        target = "m.id = :message_id"
+        values["message_id"] = message_id
+        label = message_id
+    elif message_id is None and conversation_id and type(seq) is int and 1 <= seq < 2**63:
+        target = "m.conversation_id = :conversation_id AND m.conversation_seq = :seq"
+        values.update(conversation_id=conversation_id, seq=seq)
+        label = f"{conversation_id}#{seq}"
+    else:
+        raise InvalidRequest("supply either message_id or both conversation_id and a positive integer seq")
+    row = conn.execute(f"SELECT m.*, {_POSITION} AS seq FROM posts m WHERE {target} AND {condition}", values).fetchone()
     if row is None:
-        raise UnknownMessage(f"there is no message {message_id} that you can read")
+        raise UnknownMessage(f"there is no message {label} that you can read")
     [shown] = messages.as_page_for(conn, role, [row], config=config)
     return shown
 

@@ -339,6 +339,8 @@ def test_the_index_commands_run_without_a_role(db, config, tmp_path, capsys) -> 
 
 def test_get_message_follows_read_history_visibility(db, config) -> None:
     conversation_id = start(db, config)
+    position = {"conversation_id": conversation_id, "seq": 1}
+    absent = refused("unknown_message", search.get_message, db, config, "outsider", **position)
     sent = say(db, config, "reviewer", conversation_id, "visible to members")
     direct = messages.send(db, sender="reviewer", recipient="assistant", text="just for you")
     assert search.get_message(db, config, "assistant", sent["message_id"])["text"] == "visible to members"
@@ -349,8 +351,23 @@ def test_get_message_follows_read_history_visibility(db, config) -> None:
     assert str(missing).replace(sent["message_id"], "X") == str(unknown).replace("msg_0000000000000000", "X")
     refused("unknown_message", search.get_message, db, config, "viewer", direct["message_id"])  # not a conv
     assert search.get_message(db, config, "assistant", direct["message_id"])["text"] == "just for you"
+    for reader in ("assistant", "reviewer", "viewer"):
+        assert search.get_message(db, config, reader, **position) == search.get_message(
+            db, config, reader, sent["message_id"]
+        )
+    denied = refused("unknown_message", search.get_message, db, config, "outsider", **position)
+    assert str(denied) == str(absent)
+    other = start(db, config, title="Another thread")
+    second = say(db, config, "assistant", other, "different first post")
+    assert search.get_message(db, config, "viewer", conversation_id=other, seq=1)["message_id"] == second["message_id"]
+    refused("unknown_message", search.get_message, db, config, "viewer", conversation_id=other, seq=2)
+    for invalid in ({}, {"conversation_id": other}, {"seq": 1}, {"message_id": sent["message_id"], **position}):
+        refused("invalid_request", search.get_message, db, config, "assistant", **invalid)
+    for seq in (True, 0, -1, 1.0, "1", 2**63):
+        refused("invalid_request", search.get_message, db, config, "assistant", conversation_id=other, seq=seq)
     conversations.remove(db, config, conversation_id, "assistant", actor="orchestrator")
     refused("unknown_message", search.get_message, db, config, "assistant", sent["message_id"])
+    refused("unknown_message", search.get_message, db, config, "assistant", **position)
 
 
 def test_read_history_reads_backwards_with_before_seq(db, config) -> None:
@@ -390,6 +407,7 @@ def test_history_reports_retention_gaps_not_page_limits(db, config) -> None:
     assert [item["seq"] for item in partial["messages"]] == [1, 3]
     assert partial["retention_gaps"] == [{"from_seq": 2, "to_seq": 2}]
     normal = conversations.history(db, "viewer", conversation_id, after_seq=3, limit=1, config=config)
+    refused("unknown_message", search.get_message, db, config, "viewer", conversation_id=conversation_id, seq=2)
     assert normal["retention_gaps"] == []
     limited = conversations.history(db, "viewer", conversation_id, limit=1, config=config)
     assert [item["seq"] for item in limited["messages"]] == [1]

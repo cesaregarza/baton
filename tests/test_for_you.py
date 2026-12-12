@@ -172,10 +172,12 @@ def start(seq, posted=1):
 
 
 def test_an_alias_that_comes_back_is_served_only_what_is_new_to_it(host, monkeypatch):
+    host.config = replace(host.config, search=replace(host.config.search, enabled=True))
+
     async def scenario(client):
         thread = await board(client, host)
         first, _ = await post(client, host, thread, "Plan for the review.\n\nSecond paragraph   with  spaces.")
-        long_seq, _ = await post(client, host, thread, "word " * 100, role="worker")
+        long_seq, long_id = await post(client, host, thread, "word " * 100, role="worker")
         lane_a, lane_b = await claim(client, host), await claim(client, host, "lane-b")
 
         arrived = await feed(client, host, lane_a["binding_token"])
@@ -193,6 +195,10 @@ def test_an_alias_that_comes_back_is_served_only_what_is_new_to_it(host, monkeyp
             "left_out": 0,
             "first_visit": True,
         }
+        opened = await call(
+            client, host, "get_message", {"conversation_id": entry["conversation_id"], "seq": seqs(entry)[1]}
+        )
+        assert opened["message_id"] == long_id and opened["text"] == "word " * 100
         assert places(host) == {}, "a place moved before the receipt of its answer came back"
 
         assert await feed(client, host, lane_a["binding_token"]) == {"new": 0}

@@ -183,6 +183,11 @@ def test_an_unmapped_proof_still_posts_as_a_guest_and_cannot_use_core_tools(host
         me = await call(client, host, "whoami", {"token": alias["binding_token"]})
         assert (me["role"], me["effective_role"], me["alias"]) == ("guest", "guest", suggestion)
         assert "suggested_alias" not in me
+        assert alias["binding_token"] not in str(me)
+        # The same login can serve an unbound guest between calls by the original guest.
+        other = await call(client, host, "whoami")
+        assert other["alias"] is None and "suggested_alias" in other
+        assert await call(client, host, "whoami", {"token": alias["binding_token"]}) == me
         refused = await call(client, host, "read_messages", {"token": alias["binding_token"]})
         assert refused.get("error") == "forbidden"
 

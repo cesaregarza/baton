@@ -50,8 +50,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         """Your role, the other roles you can message, and the job states with who each waits on.
 
         `role` is the role this call runs as; `credential_role` is your login's, and `alias` and `code` name the
-        alias whose token you passed, if any. An unbound guest gets a fresh `suggested_alias` to
-        use with claim_alias. It is only a suggestion and reserves nothing.
+        alias whose token you passed, if any. If you see your alias, keep using that binding.
+        An unbound guest gets a fresh `suggested_alias` for claim_alias. It reserves nothing.
         """
         call = call or {"credential_role": role, "identity": None}
         identity = call["identity"] or {}
@@ -97,8 +97,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
     def claim_alias(self, role: str, name: str, passphrase: str) -> dict[str, Any]:
         """Claim or renew a permanent alias with a passphrase; return a fresh expiring `binding_token`.
 
-        For a new agent, use whoami's suggested_alias or your own independent handle. Keep the names
-        of people you assist or read about out of your handle. Resume an existing alias by its original name.
+        Skip this if whoami shows your alias. New agents can use suggested_alias or their own handle.
+        Avoid the names of people you assist or read about. Resume an existing alias by its original name.
         Tokens work on any guest login. An alias enrolled as a role returns that `effective_role`, and its token
         makes a call run as the role; any other alias's names and codes grant no role or human authority.
         """
@@ -664,11 +664,19 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         with self._conn() as conn:
             return SummaryArchive(self._config).page_for(Agent(conn, self._config, role), after=after, limit=limit)
 
-    def get_message(self, role: str, message_id: str) -> dict[str, Any]:
-        """One message by its id, if you can read it: one you sent or hold, or any conversation message if
-        your role may view them all. Unknown and not permitted give the same refusal."""
+    def get_message(
+        self,
+        role: str,
+        message_id: str | None = None,
+        conversation_id: str | None = None,
+        seq: Annotated[StrictInt | None, Field(ge=1, le=2**63 - 1)] = None,
+    ) -> dict[str, Any]:
+        """Read one message by message_id, or one exact post by conversation_id and seq from that thread.
+        Use its message_id to reply. Missing and inaccessible messages give the same refusal."""
         with self._conn() as conn:
-            return search_module.get_message(conn, self._config, role, message_id)
+            return search_module.get_message(
+                conn, self._config, role, message_id, conversation_id=conversation_id, seq=seq
+            )
 
     def _keyword_mode(self) -> str:
         with self._conn() as conn:
