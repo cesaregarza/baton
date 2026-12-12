@@ -14,7 +14,8 @@ thread, comes back all the same.
 
 Nothing bounds a strand's summary when it is written, so a strand's card (its summary, open work and evidence)
 is sent whole only while it is at most half the cap. A larger one is pointed to and read in numbered parts
-through the `card` collection of `read_graph_strand`.
+through the `card` collection of `read_graph_strand`. Nothing bounds a title either, so those pages leave the
+title out: the read that an oversized strand is pointed to opens for any strand.
 """
 
 from __future__ import annotations
@@ -107,7 +108,8 @@ def read_graph_strand(
     """One strand with its member statements, the shared decisions that apply to it, or its card in parts.
 
     The first page of statements or decisions carries the card whole when it is small enough to leave room
-    for a row. Otherwise the strand says how large the card is and how to read it.
+    for a row. Otherwise the strand says how large the card is and how to read it. A page of the card names
+    the strand without its title, so the card opens whatever the title's size.
     """
     request = _Request("read_graph_strand", conversation_id, snapshot_id, collection, limit, cursor, target=strand_id)
     with conn.snapshot():
@@ -126,8 +128,13 @@ def read_graph_strand(
         else:
             rows = _card_parts(strand)
         response = _envelope(opened, request)
+        if collection == "card":
+            # A page of the card names its strand without the title. Nothing bounds a title when it is written,
+            # and a page that repeated one near the cap would have no room left for a part.
+            untitled = {key: strand[key] for key in STRAND_FIELDS if key != "title"}
+            return _page(response | {"strand": untitled}, rows, request, opened)
         named = {key: strand[key] for key in STRAND_FIELDS}
-        if collection == "card" or request.after is not None:
+        if request.after is not None:
             return _page(response | {"strand": named}, rows, request, opened)
         if not _card_apart(strand):
             try:
@@ -240,8 +247,9 @@ def read_graph_entries(
             skipped[wanted] = entries.why_missing(wanted)
 
     def too_large(wanted, found):
-        # A strand always has a read that returns it in parts. Anything else is first asked for again where
-        # it has the response to itself, and sent to its source only when it cannot fit even there.
+        # A strand always has a read that opens: its card in parts, on pages that leave the title out. Anything
+        # else is first asked for again where it has the response to itself, and sent to its source only when
+        # it cannot fit even there.
         alone = not _oversize(label | {"entries": [line for _, line in found]})
         if alone and wanted not in opened["snapshot"]["strands"]:
             return _oversized(found, "ask for it alone")

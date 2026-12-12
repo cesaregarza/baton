@@ -76,11 +76,11 @@ def graph(tmp_path):
 
 
 def card_parts(read) -> list[dict]:
-    """Every part of strand S2's card, paged to the end; each page names the strand and carries no card."""
+    """Every part of strand S2's card, paged to the end; each page names the strand without its title or card."""
     parts, cursor = [], None
     while True:
         page = read("card", limit=50, cursor=cursor)
-        assert set(page["strand"]) == IDENTITY
+        assert set(page["strand"]) == IDENTITY - {"title"}
         parts += page["items"]
         cursor = page["next_cursor"]
         if cursor is None:

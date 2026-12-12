@@ -14,7 +14,7 @@ import json
 import pytest
 from test_artifact_reads import reads_config
 from test_graph_reader import build_graph, thread
-from test_graph_strand_card import CAP, size
+from test_graph_strand_card import CAP, joined, size
 from test_index_writer import say
 
 from baton.agents import Agent
@@ -147,10 +147,12 @@ def test_an_entry_that_fits_only_a_response_of_its_own_is_asked_for_again_alone(
 
 def test_a_search_skips_a_line_too_large_for_it_and_serves_the_lines_after(level) -> None:
     answer, edit, _, post, _ = level
+    strand: dict = {}  # strand S1 as it is stored after the edit below
 
     def grow_title(more: str):
         def change(snapshot: dict) -> None:
             snapshot["strands"]["S1"]["title"] += more
+            strand.update(snapshot["strands"]["S1"])
 
         return change
 
@@ -172,3 +174,14 @@ def test_a_search_skips_a_line_too_large_for_it_and_serves_the_lines_after(level
             "no read returns its title in part"
         },
     }
+
+    # Asked by id, the strand does not fit either, and the read its reason names opens. A page of the card
+    # leaves the title out, so a title that takes the whole cap still leaves room for every part.
+    by_id = answer(reader.read_graph_entries, ["S1"])
+    assert by_id["entries"] == [] and by_id["tail"] == tail and list(by_id["skipped"]) == ["S1"]
+    assert by_id["skipped"]["S1"].endswith("read it in parts with read_graph_strand, collection card")
+    card = answer(reader.read_graph_strand, strand_id="S1", collection="card")
+    assert "refused" not in card, card
+    assert card["strand"] == {key: strand[key] for key in ("id", "state", "summary_through")}
+    assert joined(card["items"]) == (strand["summary"], strand["open_work"], strand["evidence"])
+    assert card["next_cursor"] is None

@@ -170,7 +170,10 @@ is not such a detail: nothing bounds a summary when it is written, so the card c
 page of `read_graph_strand`, and only when it is at most half the cap and leaves room for a row. Otherwise
 that first page's `strand.card` gives its size and the arguments that read it, and `collection="card"`
 pages it as numbered parts: the summary in parts of at most 4 KB that end at a paragraph, sentence or space
-where one exists and join to the exact summary, then each open-work item, then the evidence.
+where one exists and join to the exact summary, then each open-work item, then the evidence. Nothing bounds
+a title either, so a page of the card names its strand by `id`, `state` and `summary_through` and leaves the
+title out: the card opens whatever the title's size. The title is on the strand's outline line and on its
+statement and decision pages, and one too large for a response is returned by no read.
 `read_history(through_seq=...)` pages a fixed head: keep it while replacing `after_seq` with `next_seq`
 until `next_seq` reaches it, and read `retention_gaps` rather than treating a short page as the end. Graph
 text is interpretation, never authority.

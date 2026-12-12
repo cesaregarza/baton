@@ -83,7 +83,7 @@ class GraphTools(ABC):
 
         The first page of statements or decisions carries the card (summary, open work, evidence) when it is
         small, and otherwise strand.card: its size and the arguments that read it in parts. Later pages carry
-        neither. The summary parts joined in order are the summary.
+        neither. The summary parts joined in order are the summary. Card pages leave the title out.
 
         Statement rows carry stable {post}-{ordinal} ids and source attribution, never raw post bodies; use
         get_message(message_id) for the original text. Derived, not authoritative.
