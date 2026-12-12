@@ -564,15 +564,15 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         self,
         role: str,
         query: Annotated[
-            str,
+            str | None,
             Field(
                 description=(
-                    "Words to find; every word must appear. Plain words only, "
+                    "Username or words to find. A keyword search matches all words, "
                     f"at most {search_module.MAX_TERMS} words and "
                     f"{search_module.MAX_QUERY} characters: a longer query is refused, never shortened."
                 )
             ),
-        ],
+        ] = None,
         conversation_id: str | None = None,
         topic: str | None = None,
         kinds: Annotated[
@@ -607,8 +607,15 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             ),
         ] = None,
         model: Annotated[str | None, Field(description="The embedding model query_vector was made with.")] = None,
+        username: Annotated[
+            str | None,
+            Field(description="Exact alias or role. Use @me for your own posts. Omit query for newest first."),
+        ] = None,
+        call: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Messages, and derived artifacts if `kinds` asks for them, matching every word of `query`, best first.
+        """Find readable messages by keyword or username. A plain username puts that author's posts first,
+        then text mentions. Use username to restrict to that sender, optionally with keywords. Author-only
+        results are newest first. Artifact and vector queries remain keyword searches.
 
         Searching marks nothing read and moves nothing. Hits never include a message you couldn't read with
         read_history or get_message, or an artifact made from one. Artifact hits are labelled derived and not
@@ -620,6 +627,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 self._config,
                 role,
                 query,
+                username=username,
+                caller_alias_id=((call or {}).get("identity") or {}).get("alias_id"),
                 conversation_id=conversation_id,
                 topic=topic,
                 kinds=kinds,

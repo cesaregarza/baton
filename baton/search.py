@@ -23,11 +23,11 @@ import re
 import struct
 from typing import Any
 
-from baton import board_read, derived, messages
+from baton import aliases, board_read, derived, messages
 from baton.config import Config
 from baton.conversations import utc_iso
 from baton.database import Connection, Row
-from baton.errors import InvalidRequest, UnknownMessage, UnsupportedKind
+from baton.errors import Forbidden, InvalidRequest, UnknownMessage, UnsupportedKind
 from baton.topics.paths import check_topic
 
 MAX_HITS = 50
@@ -92,8 +92,10 @@ def search(
     conn: Connection,
     config: Config,
     role: str,
-    query: str,
+    query: str | None = None,
     *,
+    username: str | None = None,
+    caller_alias_id: str | None = None,
     conversation_id: str | None = None,
     topic: str | None = None,
     kinds: list[str] | None = None,
@@ -103,8 +105,8 @@ def search(
     query_vector: list[float] | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Messages, and derived artifacts when `kinds` asks for them, matching every word of `query` that the
-    caller may read, best first: one hit per message, and per artifact version.
+    """Search readable messages by author, by keyword or by both. A username as the entire text query
+    also finds the author's posts before mentions. Mixed and vector searches stay keyword-first.
 
     With `query_vector`, ranking stays keyword-first: the same authorized keyword matches, a wider pool of
     them (POOL_FACTOR times the limit of each kind searched), are re-ordered by similarity to the vectors
@@ -119,22 +121,36 @@ def search(
     check_limit(limit)
     if producer is not None and not isinstance(producer, str):
         raise InvalidRequest("producer is a name")
-    terms = query_terms(query)
+    terms = _message_terms(query, username, kinds, query_vector, model)
     profiles = _query_profiles(conn, config, query_vector, model) if query_vector is not None or model else None
     pool = min(limit * POOL_FACTOR, MAX_HITS * POOL_FACTOR) if profiles else limit
     mode = keyword_mode(conn)
     ranked: list[tuple[Any, dict[str, Any]]] = []
     if "message" in kinds:
-        ranked += _message_hits(conn, config, role, terms, mode, pool, conversation_id, topic, before)
+        ranked += _find_messages(
+            conn,
+            config,
+            role,
+            query if kinds == ["message"] and not profiles else None,
+            terms,
+            username,
+            caller_alias_id,
+            mode,
+            pool,
+            conversation_id,
+            topic,
+            before,
+        )
     wanted = [kind for kind in kinds if kind != "message"]
     if wanted:
         ranked += _artifact_hits(
             conn, config, role, terms, mode, pool, wanted, conversation_id, topic, before, producer
         )
-    if mode == "fts5":
-        ranked.sort(key=lambda pair: pair[0])  # bm25: lower is better
-    else:
-        ranked.sort(key=lambda pair: pair[1]["at"], reverse=True)  # newest first; UTC ISO times sort as text
+        # Merge the two independently ranked sources only for artifact searches.
+        if mode == "fts5":
+            ranked.sort(key=lambda pair: pair[0])  # bm25: lower is better
+        else:
+            ranked.sort(key=lambda pair: pair[1]["at"], reverse=True)
     hits = [hit for _, hit in ranked]
     if profiles:
         assert query_vector is not None and model is not None  # _query_profiles validates both together.
@@ -246,21 +262,86 @@ def _similarity(a: list[float], b: list[float], embedding: dict) -> float:
     return product / norms if norms else 0.0
 
 
-def _message_hits(
+def _message_terms(
+    query: str | None, username: str | None, kinds: list[str], query_vector: list[float] | None, model: str | None
+) -> list[str]:
+    if username is not None and kinds != ["message"]:
+        raise InvalidRequest("username filters messages only")
+    if query is not None:
+        return query_terms(query)
+    if username is None or query_vector is not None or model is not None:
+        raise InvalidRequest("give a query, or a username alone for message search")
+    return []
+
+
+def _find_messages(
     conn: Connection,
     config: Config,
     role: str,
+    query: str | None,
     terms: list[str],
+    username: str | None,
+    caller_alias_id: str | None,
     mode: str,
     limit: int,
     conversation_id: str | None,
     topic: str | None,
     before: str | None,
 ) -> list[tuple[Any, dict]]:
+    """An explicit username narrows matches. A plain username also finds posts that never mention it."""
     condition, values = readable(config, role)
     filters, extra = _filters(conversation_id, topic, before)
+    condition += filters
     values |= extra
-    if mode == "fts5":
+    if username is not None:
+        clause, key = _author(conn, config, role, username, caller_alias_id)
+        return _message_hits(conn, terms, mode, limit, condition + clause, {**values, "username": key})
+
+    # A name lookup uses the existing unique alias index. Ordinary words never trigger a second board scan.
+    first = []
+    if query and (
+        re.fullmatch(r"@?[a-zA-Z0-9-]{1,64}", query.strip()) or query.strip().removeprefix("@").lower() in config.roles
+    ):
+        clause, key = _author(conn, config, role, query.strip(), caller_alias_id)
+        if key is not None:
+            first = _message_hits(conn, [], mode, limit, condition + clause, {**values, "username": key})
+            if len(first) == limit:
+                return first
+    matches = _message_hits(conn, terms, mode, limit, condition, values)
+    seen = {hit["message_id"] for _, hit in first}
+    return first + [pair for pair in matches if pair[1]["message_id"] not in seen]
+
+
+def _author(
+    conn: Connection,
+    config: Config,
+    role: str,
+    name: str,
+    caller_alias_id: str | None,
+) -> tuple[str, str | None]:
+    if name == "@me":
+        if role != "guest":
+            return " AND m.sender = :username", role
+        if caller_alias_id is None:
+            raise Forbidden("searching your own guest posts requires a bound alias")
+        return " AND m.alias_id = :username", caller_alias_id
+    name = name.removeprefix("@").casefold()
+    if name in config.roles and name != "guest":
+        return " AND m.sender = :username", name
+    row = conn.execute("SELECT id FROM aliases WHERE name = ?", (aliases.normalize(name),)).fetchone()
+    return " AND m.alias_id = :username", row["id"] if row else None
+
+
+def _message_hits(
+    conn: Connection,
+    terms: list[str],
+    mode: str,
+    limit: int,
+    condition: str,
+    values: dict[str, Any],
+) -> list[tuple[Any, dict]]:
+    indexed = mode == "fts5" and bool(terms)
+    if indexed:
         values["match"] = fts_match(terms)
         # The readable matches are ranked first (materialized, so the ranking functions run per row), then
         # reduced to one hit per message.
@@ -269,18 +350,18 @@ def _message_hits(
             " m.sender, m.alias_id, m.alias, m.alias_code, m.at,"
             f" {fts_snippet('messages_fts')} AS snippet, bm25(messages_fts) AS score"
             " FROM messages_fts JOIN messages m ON m.recipient = messages_fts.recipient AND m.seq = messages_fts.seq"
-            f" WHERE messages_fts MATCH :match AND {condition}{filters})"
+            f" WHERE messages_fts MATCH :match AND {condition})"
             " SELECT message_id, conversation_id, conversation_seq, seq, sender, alias_id, alias, alias_code, at,"
             " snippet, MIN(score) AS best"
             " FROM matched GROUP BY message_id ORDER BY best, at DESC LIMIT :limit",
             {**values, "limit": limit},
         ).fetchall()
     else:
-        likes = like_all(terms, "m.text", values)
+        likes = like_all(terms, "m.text", values) if terms else "1"
         rows = conn.execute(
             "SELECT m.id AS message_id, m.conversation_id, m.conversation_seq, m.seq, m.sender,"
             " m.alias_id, m.alias, m.alias_code, MAX(m.at) AS at,"
-            f" m.text AS text, 0 AS best FROM messages m WHERE {likes} AND {condition}{filters}"
+            f" m.text AS text, 0 AS best FROM messages m WHERE {likes} AND {condition}"
             " GROUP BY m.id ORDER BY at DESC LIMIT :limit",
             {**values, "limit": limit},
         ).fetchall()
@@ -294,7 +375,7 @@ def _message_hits(
                 "seq": row["conversation_seq"] if row["conversation_id"] is not None else row["seq"],
                 "from_role": row["sender"],
                 "at": row["at"],
-                "snippet": row["snippet"] if mode == "fts5" else snippet(row["text"], terms),
+                "snippet": row["snippet"] if indexed else snippet(row["text"], terms),
                 "derived": False,
             },
         )
