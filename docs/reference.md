@@ -185,10 +185,16 @@ of a query are used. A search hit with more than 400 bytes of text is an excerpt
 `remaining` lists ids that did not fit, to ask for again. For a statement replaced in full the reason names
 the standing statements that replaced it, following a replacer that was itself replaced. When no standing
 replacement is recorded it says so and lists the references recorded as evidence for the change; they are
-evidence, not a replacement. A strand whose entry does not fit the response is skipped with its size and the
-read that returns its card in parts. When the graph is behind its thread, both reads carry the `tail` that
-`read_graph` returns; when it is current they carry none. Graph search needs SQLite FTS5 and answers
-`graph_unavailable` without it.
+evidence, not a replacement. An entry is never returned in part, and one that is too large never refuses the
+rest of a read. An entry that does not fit a response with no line in it yet is skipped with its size and
+what to do instead: ask for it alone when it would fit a response of its own, and otherwise read a strand's
+card in parts, a statement at its post, a decision at the posts it rests on, and a post's statements by id or
+at the post. A search skips a line the same way, under its entry's id, so `skipped` can appear there too.
+An entry read is `item_too_large` only when these notes alone exceed the cap. When the graph is behind its
+thread, both reads carry the `tail` that `read_graph` returns, beside anything skipped; when it is current
+they carry none. The tail takes room under the same cap, so an entry that fits while the graph is current
+can be skipped once the thread has moved on. Graph search needs SQLite FTS5 and answers `graph_unavailable`
+without it.
 
 A query may contain at most eight words and 200 characters; longer queries are refused. Every word must
 match. `before` is an ISO 8601 timestamp with a UTC offset. Baton uses SQLite FTS5 when available and a

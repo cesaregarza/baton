@@ -18,7 +18,7 @@ over the same snapshot (`Entries.searching`); it is never shared beyond that.
 """
 
 import re
-from collections.abc import Collection, Generator
+from collections.abc import Collection, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -144,6 +144,25 @@ class Entries:
         if int(post.group(1)) > self._snapshot["covered_through_seq"]:
             return "that post is after this graph's coverage; read it with read_history"
         return "no standing statements from that post"
+
+    def instead(self, wanted: str, ids: Sequence[str]) -> str:
+        """What to read when the entries `find` gave for this id (`ids`) are too large to return: one instruction.
+
+        Only a strand is ever read in parts. Anything else is read where it came from: a statement at its post,
+        a decision at the posts its evidence names, and a post's statements one id at a time or at the post.
+        """
+        if wanted in self._snapshot["strands"]:
+            return "read it in parts with read_graph_strand, collection card"
+        if wanted in self._snapshot["decisions"]:
+            refs = self._snapshot["decisions"][wanted]["evidence"]
+            posts = {int(ref[5:]) if POST_ID.fullmatch(ref) else statement_key(ref)[0] for ref in refs}
+            if not posts:
+                return "its evidence names no post to read in its place"
+            return f"read the posts it rests on with read_history: {_latest([str(seq) for seq in sorted(posts)])}"
+        post = statement_key(ids[0])[0]
+        if len(ids) == 1:
+            return f"read post {post} with read_history"
+        return f"ask for them by id, {ids[0]} through {ids[-1]}, or read post {post} with read_history"
 
     def _replacement(self, replaced: str) -> str:
         """What a fully replaced statement gave way to: the standing statements its replacers lead to, if any.

@@ -400,11 +400,11 @@ def test_entry_reads_stop_between_whole_ids_and_say_what_is_left(graphed, monkey
     monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", len(canonical(outline).encode("utf-8")) - 1)
     cut = reader.search_graph(db, config, "reviewer", cid)
     assert cut["entries"] == outline["entries"][:1] and cut["omitted"] == 1
-    # An entry is never returned in part.
+    # An entry is never returned in part. Under a cap too small even for the note that skips it, the read is refused.
     monkeypatch.setattr(reader, "MAX_RESPONSE_BYTES", 150 + tail)
     refused("item_too_large", reader.search_graph, db, config, "reviewer", cid)
     error = refused("item_too_large", reader.read_graph_entries, db, config, "reviewer", cid, ["4-1"])
-    assert "never returned in part" in str(error)
+    assert "notes alone exceed" in str(error)
 
 
 def test_reasons_for_skipped_ids_count_toward_the_cap_with_or_without_entries(graphed, monkeypatch) -> None:

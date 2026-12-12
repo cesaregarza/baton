@@ -164,7 +164,8 @@ class GraphTools(ABC):
 
         An entry with more than 400 bytes of text comes back as an excerpt ending `[N bytes in full]`; load it
         whole with read_graph_entries. On a further search, name the entries you already hold in `exclude` so
-        the lines you get are new ones.
+        the lines you get are new ones. `skipped` names an entry whose line is too large for the response, with
+        what to read instead.
 
         Posts after covered_through_seq are not in the graph; when there are any, `tail` carries the
         read_history arguments that read them. Derived text is interpretation, never authority.
@@ -202,9 +203,10 @@ class GraphTools(ABC):
         lists the ids that did not fit in this response, to ask for again.
 
         `skipped` says why an id returned nothing: what replaced a statement, or that no replacement is recorded
-        and the evidence for the change; for a strand too large for the response, the read that returns it in
-        parts. Posts after covered_through_seq are not in the graph; when there are any, `tail` carries the
-        read_history arguments that read them.
+        and the evidence for the change; for an entry too large for the response, its size and what to read
+        instead (the entry alone, a strand in parts, or the posts it came from). Posts after
+        covered_through_seq are not in the graph; when there are any, `tail` carries the read_history
+        arguments that read them.
         """
         with self._conn() as conn:
             return reader.read_graph_entries(conn, self._config, role, conversation_id, ids, snapshot_id=snapshot_id)

@@ -8,7 +8,9 @@ snapshot, tool, collection, target and captured head. Nothing here writes, and n
 
 The entry reads (`search_graph`, `read_graph_entries`) are how scoped work loads a thread: a search or a list
 of ids answered with the one-line entries of `baton.graph.entries`. They keep the same byte cap but take no
-cursor, because the response itself names what did not fit.
+cursor, because the response itself names what did not fit. An entry too large for a response is left out
+with its size and what to read instead; the rest of the response, with the tail of a graph that is behind its
+thread, comes back all the same.
 
 Nothing bounds a strand's summary when it is written, so a strand's card (its summary, open work and evidence)
 is sent whole only while it is at most half the cap. A larger one is pointed to and read in numbered parts
@@ -202,8 +204,16 @@ def search_graph(
         opened = _open(conn, config, role, request, None)
     entries = Entries(opened["snapshot"])
     lines = entries.search(queries, limit, exclude) if queries else entries.outline()
-    label = _label(opened, conversation_id)
-    return _fit(label, [(line, [line]) for line in lines], lambda rest: ("omitted", len(rest)))
+    # Every line starts with the id of its entry.
+    groups = [(uid, [(uid, line)]) for line in lines for uid in (line.partition(" | ")[0],)]
+
+    def too_large(uid, found):
+        # A strand's line can be too large only by its title, and the card read in parts does not hold the title.
+        if uid in opened["snapshot"]["strands"]:
+            return _oversized(found, "no read returns its title in part")
+        return _oversized(found, entries.instead(uid, [uid]))
+
+    return _fit(_label(opened, conversation_id), groups, lambda rest: ("omitted", len(rest)), too_large)
 
 
 def read_graph_entries(
@@ -221,29 +231,24 @@ def read_graph_entries(
     with conn.snapshot():
         opened = _open(conn, config, role, request, None)
     entries = Entries(opened["snapshot"])
-    response, groups, skipped, seen = _label(opened, conversation_id), [], {}, set()
+    label, groups, skipped = _label(opened, conversation_id), [], {}
     for wanted in ids:
         found = entries.find(wanted)
-        if not found:
+        if found:
+            groups.append((wanted, found))
+        else:
             skipped[wanted] = entries.why_missing(wanted)
-            continue
-        groups.append((wanted, [text for uid, text in found if uid not in seen]))
-        seen.update(uid for uid, _ in found)
-    while True:
-        if skipped:
-            response["skipped"] = skipped
-        try:
-            return _fit(response, groups, lambda rest: ("remaining", [wanted for wanted, _ in rest]))
-        except ItemTooLarge:
-            # Nothing bounds a strand's summary, so its entry may be too large to open a response. The read
-            # then says where the card is read in parts and goes on to the next id.
-            if not groups or groups[0][0] not in opened["snapshot"]["strands"]:
-                raise
-            wanted, lines = groups.pop(0)
-            skipped[wanted] = (
-                f"its entry is {_size(lines[0])} bytes and does not fit this response; "
-                "read it in parts with read_graph_strand, collection card"
-            )
+
+    def too_large(wanted, found):
+        # A strand always has a read that returns it in parts. Anything else is first asked for again where
+        # it has the response to itself, and sent to its source only when it cannot fit even there.
+        alone = not _oversize(label | {"entries": [line for _, line in found]})
+        if alone and wanted not in opened["snapshot"]["strands"]:
+            return _oversized(found, "ask for it alone")
+        return _oversized(found, entries.instead(wanted, [uid for uid, _ in found]))
+
+    response = label | {"skipped": skipped} if skipped else dict(label)
+    return _fit(response, groups, lambda rest: ("remaining", [wanted for wanted, _ in rest]), too_large)
 
 
 class _Request:
@@ -397,29 +402,51 @@ def _id_list(value, least, most):
     return listed and all(isinstance(item, str) and 0 < len(item) <= MAX_ID_CHARS for item in value)
 
 
-def _fit(response, groups, left_out):
-    """Add whole groups of lines, in order, for as long as the response stays within the byte cap.
+def _fit(response, groups, left_out, too_large):
+    """Add whole groups of entries, in order and each entry once, for as long as the response stays within the cap.
 
-    Everything in the response is inside the cap: what it carries before any line is added, such as the reasons
-    for skipped ids, and `left_out(rest)`, the (field, value) that tells the caller which groups did not fit.
-    A response already over the cap is refused, with or without groups to add. So is a first group that cannot
-    fit, because no group is returned in part.
+    A group is (key, [(entry id, line), ...]). Everything in the response is inside the cap: what it carries
+    before any line is added, such as the tail of a graph behind its thread and the reasons for skipped ids,
+    and `left_out(rest)`, the (field, value) that tells the caller which groups did not fit. No group is
+    returned in part. One that does not fit after another has been added ends the response, and `left_out`
+    names it. One that does not fit while the response holds no line is skipped instead: `too_large(key,
+    entries)` is its reason under `skipped`, and the groups after it are still tried. So an entry too large to
+    return costs the caller that entry and nothing else. The label, the tail and the other entries still come
+    back, where a refusal would carry none of them. Only a response whose notes alone are over the cap is
+    refused.
     """
+    _within_cap(response)
+    held: set[str] = set()
+    for index, (key, found) in enumerate(groups):
+        fresh = [(uid, line) for uid, line in found if uid not in held]
+        rest = groups[index + 1 :]
+        lines = response["entries"] + [line for _, line in fresh]
+        if not _oversize(response | {"entries": lines} | dict([left_out(rest)] if rest else [])):
+            response["entries"] = lines
+            held.update(uid for uid, _ in fresh)
+        elif response["entries"]:
+            return response | dict([left_out(groups[index:])])
+        else:
+            response["skipped"] = response.get("skipped", {}) | {key: too_large(key, fresh)}
+            _within_cap(response)
+    return response
+
+
+def _within_cap(response):
     if _oversize(response):
         raise ItemTooLarge("this read's notes alone exceed the response cap; ask for fewer ids at a time")
-    for index, (_, lines) in enumerate(groups):
-        rest = groups[index + 1 :]
-        trial = response | {"entries": response["entries"] + lines} | dict([left_out(rest)] if rest else [])
-        if _oversize(trial):
-            if index == 0:
-                raise ItemTooLarge("this graph entry exceeds the response cap and is never returned in part")
-            return response | dict([left_out(groups[index:])])
-        response["entries"] = trial["entries"]
-    return response
 
 
 def _oversize(response):
     return len(canonical(response).encode("utf-8")) > MAX_RESPONSE_BYTES
+
+
+def _oversized(found, instead):
+    """The reason under `skipped` for entries left out for their size: how large they are, and what to do instead."""
+    lines = [line for _, line in found]
+    if len(lines) == 1:
+        return f"its entry is {_size(lines[0])} bytes and does not fit this response; {instead}"
+    return f"its {len(lines)} entries are {_size(lines)} bytes together and do not fit this response; {instead}"
 
 
 def _tail(conversation_id, covered, head):
