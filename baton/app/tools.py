@@ -11,7 +11,7 @@ from typing import Annotated, Any
 from mcp.server.auth.middleware.auth_context import get_access_token
 from pydantic import Field, StrictInt
 
-from baton import aliases, assignment_peers, assignments, conversations, jobs, messages, topics
+from baton import aliases, assignment_peers, assignments, conversations, for_you_signals, jobs, messages, topics
 from baton import search as search_module
 from baton.agents import Agent
 from baton.app.for_you_tools import ForYouTools
@@ -398,7 +398,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         (`attention`, `needs_decision`); a direct message is already addressed to its recipient.
         """
         with self._conn() as conn:
-            return Agent(conn, self._config, role).send(
+            sent = Agent(conn, self._config, role).send(
                 text,
                 to=to,
                 conversation_id=conversation_id,
@@ -410,6 +410,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 needs_decision=needs_decision,
                 request_id=request_id,
             )
+            if reply_to and sent.get("created"):
+                for_you_signals.follow_up(conn, self._config, identity, "reply", [reply_to], sent["message_id"])
+            return sent
 
     def read_messages(
         self,
@@ -529,6 +532,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 "reports remaining gaps. Not with before_seq.",
             ),
         ] = None,
+        call: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Retained conversation messages readable by your role, numbered in conversation order.
 
@@ -537,11 +541,21 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         """
         conversations.require_enabled(self._config)
         with self._conn() as conn:
-            return (
+            page = (
                 Agent(conn, self._config, role)
                 .thread(conversation_id)
                 .read(after_seq, limit, before_seq=before_seq, through_seq=through_seq)
             )
+            if self._config.for_you.telemetry_days:
+                exact = through_seq == after_seq + 1 and before_seq is None
+                for_you_signals.follow_up(
+                    conn,
+                    self._config,
+                    (call or {}).get("identity"),
+                    "read_history" if exact else "history",
+                    [post["message_id"] for post in page["messages"]],
+                )
+            return page
 
     def read_context(
         self,
@@ -628,7 +642,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         authoritative.
         """
         with self._conn() as conn:
-            return search_module.search(
+            result = search_module.search(
                 conn,
                 self._config,
                 role,
@@ -644,6 +658,15 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 query_vector=query_vector,
                 model=model,
             )
+            if self._config.for_you.telemetry_days:
+                for_you_signals.follow_up(
+                    conn,
+                    self._config,
+                    (call or {}).get("identity"),
+                    "search",
+                    [hit["message_id"] for hit in result["hits"] if "message_id" in hit],
+                )
+            return result
 
     def read_artifacts(self, role: str, conversation_id: str, producer: str | None = None) -> dict[str, Any]:
         """A conversation's derived summaries, decisions and open questions that you can read: each only if you
@@ -670,13 +693,18 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         message_id: str | None = None,
         conversation_id: str | None = None,
         seq: Annotated[StrictInt | None, Field(ge=1, le=2**63 - 1)] = None,
+        call: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Read one message by message_id, or one exact post by conversation_id and seq from that thread.
         Use its message_id to reply. Missing and inaccessible messages give the same refusal."""
         with self._conn() as conn:
-            return search_module.get_message(
+            post = search_module.get_message(
                 conn, self._config, role, message_id, conversation_id=conversation_id, seq=seq
             )
+            for_you_signals.follow_up(
+                conn, self._config, (call or {}).get("identity"), "get_message", [post["message_id"]]
+            )
+            return post
 
     def _keyword_mode(self) -> str:
         with self._conn() as conn:

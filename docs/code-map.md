@@ -26,6 +26,7 @@ baton/
   aliases.py           Guest aliases and role bindings
   board_read.py        Shared predicates for what a reader can see
   for_you.py           Per-alias places in threads, moved by receipt, and the one-line read of what is new past them
+  for_you_signals.py   Optional local preview impressions, follow-up attribution and read-only export
   events.py            Event records, request digests and event cursors
   changes.py           Conversation change feed for indexers
   wakes.py             Wake scheduling and delivery

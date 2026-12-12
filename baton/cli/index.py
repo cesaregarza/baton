@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from baton import changes, derived
+from baton import changes, derived, for_you_signals
 from baton.config import Config, config_path
 from baton.database.store import connection
 from baton.errors import InvalidRequest
@@ -22,6 +22,14 @@ def add_commands(commands: Any) -> None:
     index = commands.add_parser(
         "index", help="change feed and derived-data writer for a local indexing worker"
     ).add_subparsers(dest="index_command", required=True)
+    signals = index.add_parser("for-you-signals", help="local feed impressions and follow-up actions")
+    signals.add_argument("--after", type=int, default=0, help="last impression ID on the previous page")
+    signals.add_argument("--limit", type=int, default=100)
+    signals.set_defaults(
+        handler=lambda config, args: _index(
+            config, lambda conn: for_you_signals.page(conn, config, args.after, args.limit), read_only=True
+        )
+    )
     changes_parser = index.add_parser("changes", help="changes after a cursor, oldest first, metadata only")
     changes_parser.add_argument("--after", help="the next_cursor of the last call; omit to start at the oldest kept")
     changes_parser.add_argument("--limit", type=int, default=100)

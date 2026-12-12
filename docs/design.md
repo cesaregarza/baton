@@ -291,6 +291,7 @@ the upgrade rather than being discarded.
 | Stored data | Purpose |
 |---|---|
 | Posts, deliveries, mailboxes, topics, conversations, participants | Authored content, inbox positions, topic metadata and conversation membership. |
+| For You impressions | Optional [ranking signals](reference.md#local-ranking-signals) for the host owner. The feed and mailbox state are independent of these observations. |
 | Jobs, job moves, events, cursors, wakes | Job state and history, event delivery, wake status, and retry records. |
 | Aliases, bindings, mappings, rekeys | Alias continuity, digests of live proofs in the order they were issued, enrolled-role mappings, and when each armed rekey replaced a verifier. Neither verifier is kept. |
 | Topic grants and their events | Owner grants on topics: their terms and digests, hashes of their keys, revocations, and a log. Keys are never stored. |

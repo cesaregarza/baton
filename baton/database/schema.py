@@ -652,3 +652,32 @@ FOR_YOU_TABLES = (
         PRIMARY KEY (alias_id, conversation_id)
     )""",
 )
+
+# Created only for hosts that opt in. Store positions and observed actions, never the preview or receipt.
+FOR_YOU_IMPRESSIONS = (
+    """CREATE TABLE IF NOT EXISTS for_you_impressions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        alias_id TEXT NOT NULL,
+        batch TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        position INTEGER NOT NULL,
+        policy TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        age_in_posts INTEGER NOT NULL,
+        first_visit INTEGER NOT NULL,
+        preview_bytes INTEGER NOT NULL,
+        shown_at REAL NOT NULL,
+        acknowledged_at REAL,
+        search_at REAL,
+        history_at REAL,
+        opened_at REAL,
+        open_via TEXT,
+        replied_at REAL,
+        reply_id TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS for_you_lookup ON for_you_impressions (alias_id, message_id)",
+    "CREATE INDEX IF NOT EXISTS for_you_batch ON for_you_impressions (batch, alias_id, conversation_id)",
+    "CREATE INDEX IF NOT EXISTS for_you_expiry ON for_you_impressions (shown_at)",
+)

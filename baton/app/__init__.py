@@ -83,7 +83,7 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
     if config.for_you.enabled:
         for_you_db = connect(config.db_path)
         try:
-            for_you.ensure_schema(for_you_db)
+            for_you.ensure_schema(for_you_db, telemetry_days=config.for_you.telemetry_days)
         finally:
             for_you_db.close()
     if integrations is None:

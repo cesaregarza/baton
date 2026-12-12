@@ -70,8 +70,8 @@ from test_index_writer import lose
 from test_topic_audit_and_surface import last_line, topic_ids
 from topic_grant_tools_support import play, refused, tool
 
+from baton import cli, conversations, for_you, messages, topics
 from baton import config as config_module
-from baton import conversations, for_you, messages, topics
 from baton.agents.thread import Thread
 from baton.config import ConfigError, Role
 from baton.database import OperationalError, store
@@ -320,6 +320,8 @@ def test_an_offer_and_a_receipt_both_outlast_a_restart(host):
         held["answers"] = [await ask(client, host, lane["binding_token"]) for lane in held["lanes"]]
         assert places(host) == {}, "a place moved with no receipt"
         assert [answer["new"] for answer in held["answers"]] == [2, 2]
+        with store.connect_read_only(host.config.db_path) as conn:
+            assert not conn.table_exists("for_you_impressions")
 
     async def after(client):
         (lane_a, lane_b), (answer_a, answer_b) = held["lanes"], held["answers"]
@@ -335,6 +337,7 @@ def test_an_offer_and_a_receipt_both_outlast_a_restart(host):
 
 
 def test_a_thread_the_caller_can_no_longer_read_is_not_served_again(host):
+    host.config = replace(host.config, for_you=replace(host.config.for_you, telemetry_days=7))
     held = {}
 
     async def readable(client):
@@ -354,6 +357,8 @@ def test_a_thread_the_caller_can_no_longer_read_is_not_served_again(host):
         assert await ask(client, host, lane_b["binding_token"]) == {"new": 0}
         assert await ask(client, host, lane_a["binding_token"], received=answer_a["receipt"]) == {"new": 0}
         assert stored(host) == written and places(host) == {}, "a call wrote about a thread its caller cannot read"
+        with store.connect_read_only(host.config.db_path) as conn:
+            assert conn.execute("SELECT count(acknowledged_at) FROM for_you_impressions").one()[0] == 0
 
     async def restored(client):
         (lane_a, lane_b), (answer_a, _) = held["lanes"], held["answers"]
@@ -365,6 +370,9 @@ def test_a_thread_the_caller_can_no_longer_read_is_not_served_again(host):
         # lane-b never had a receipt: its first answer comes again, whole, with what followed.
         (entry,) = (await ask(client, host, lane_b["binding_token"]))["threads"]
         assert seqs(entry) == [held["seq"], newer] and entry["first_visit"] is True, "the lost answer was dropped"
+        with store.connect_read_only(host.config.db_path) as conn:
+            confirmed = conn.execute("SELECT alias_id FROM for_you_impressions WHERE acknowledged_at IS NOT NULL")
+            assert [row[0] for row in confirmed] == [lane_a["alias_id"]]
 
     play(host, readable)
     switched_on(host, guest_sees_all=False)
@@ -913,6 +921,8 @@ def test_a_post_or_a_call_that_lands_partway_through_a_call_leaves_one_start_and
 
 
 def test_replies_come_before_the_limit_and_everything_else_is_served_or_counted(host):
+    host.config = replace(host.config, for_you=replace(host.config.for_you, telemetry_days=7))
+
     async def scenario(client):
         mine, quiet = await board(client, host), await board(client, host, "notes")
         lane = await claim(client, host)
@@ -938,6 +948,16 @@ def test_replies_come_before_the_limit_and_everything_else_is_served_or_counted(
             f"{reply} | planner | answers your {asked_seq}; asks for a decision | The planner owns it. Agreed?"
         )
         assert (second["conversation_id"], second["posts"], second["left_out"]) == (quiet, [], 5)
+        # The reply won a slot first, but the earlier aside is printed first. No row for a left-out post.
+        with store.connect_read_only(host.config.db_path) as conn:
+            displayed = conn.execute(
+                "SELECT conversation_id, seq, position, reason FROM for_you_impressions ORDER BY id"
+            )
+            assert [tuple(row) for row in displayed] == [
+                (quiet, 1, 1, "recent"),
+                (mine, aside, 1, "participating"),
+                (mine, reply, 2, "reply"),
+            ]
         # What was left out is not shown again, and read_history from after_seq still returns all of it.
         assert await feed(client, host, token) == {"new": 0}
         skipped = await call(client, host, "read_history", {"conversation_id": quiet, "after_seq": second["after_seq"]})
@@ -1452,17 +1472,134 @@ def test_the_tool_is_offered_only_when_switched_on_and_needs_a_live_binding(gues
     play(host, on)
 
 
-def test_the_for_you_section_takes_only_enabled_and_needs_conversations():
+def test_the_for_you_section_requires_conversations_and_explicit_telemetry_retention():
     base = {"host": {"public_url": "https://baton.example.test"}, "roles": {"planner": {}}}
     on = {**base, "conversations": {"enabled": True}}
     assert config_module.parse(base).for_you.enabled is False
     assert config_module.parse({**on, "for_you": {}}).for_you.enabled is False
     assert config_module.parse({**on, "for_you": {"enabled": True}}).for_you.enabled is True
+    assert config_module.parse({**on, "for_you": {"enabled": True}}).for_you.telemetry_days == 0
+    assert config_module.parse({**on, "for_you": {"enabled": True, "telemetry_days": 7}}).for_you.telemetry_days == 7
     for section, message in (
         ({"enabled": "true"}, "for_you.enabled must be a boolean"),
         ({"enabled": True, "lines": 5}, "for_you.lines is not a setting"),
+        ({"telemetry_days": 7}, "for_you.telemetry_days needs"),
+        ({"enabled": True, "telemetry_days": True}, "for_you.telemetry_days must be a whole number"),
+        ({"enabled": True, "telemetry_days": -1}, "for_you.telemetry_days must be a whole number"),
+        ({"enabled": True, "telemetry_days": 366}, "for_you.telemetry_days must be a whole number"),
     ):
         with pytest.raises(ConfigError, match=message):
             config_module.parse({**on, "for_you": section})
     with pytest.raises(ConfigError, match="for_you.enabled needs"):
         config_module.parse({**base, "for_you": {"enabled": True}})
+
+
+def test_feed_signals_follow_displayed_posts_and_the_bound_reader(host, tmp_path, capsys):
+    host.config = replace(
+        host.config,
+        for_you=replace(host.config.for_you, telemetry_days=7),
+        search=replace(host.config.search, enabled=True),
+    )
+    path = tmp_path / "local.toml"
+    path.write_text(
+        f'[host]\npublic_url="https://baton.example.test"\ndata_dir="{host.config.data_dir}"\n'
+        "[roles.planner]\n[conversations]\nenabled=true\n[for_you]\nenabled=true\ntelemetry_days=7\n"
+    )
+
+    def export(*args):
+        capsys.readouterr()
+        assert cli.main(["--config", str(path), "index", "for-you-signals", *args]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    async def scenario(client):
+        thread = await board(client, host)
+        a, b = await claim(client, host), await claim(client, host, "lane-b")
+        proof = a["binding_token"]
+        own, own_id = await post(client, host, thread, "my update", "guest", token=proof)
+        _, skipped = await post(client, host, thread, "excluded from preview")
+        seq, parent = await post(client, host, thread, "private_orchid evidence", reply_to=own_id)
+        _, latest = await post(client, host, thread, "unrelated text")
+        offer = await ask(client, host, proof, limit=2)
+        assert offer["threads"][0]["left_out"] == 1
+        assert seqs(offer["threads"][0]) == [seq, seq + 1]
+        await call(client, host, "get_message", {"message_id": parent})
+        await call(client, host, "get_message", {"message_id": parent, "token": b["binding_token"]})
+        await call(client, host, "get_message", {"message_id": skipped, "token": proof})
+        await call(client, host, "read_history", {"conversation_id": thread, "token": proof})
+        await call(client, host, "search", {"query": "private_orchid", "token": proof})
+        await call(client, host, "get_message", {"message_id": "missing", "token": proof})
+        rows = export()["impressions"]
+        assert [(r["position"], r["message_id"]) for r in rows] == [(1, parent), (2, latest)]
+        assert all(r["alias_id"] == a["alias_id"] and r["history_at"] for r in rows)
+        assert all(r["opened_at"] is None and r["acknowledged_at"] is None for r in rows)
+        assert rows[0]["search_at"] and rows[1]["search_at"] is None
+        assert rows[0]["reason"] == "reply" and rows[1]["reason"] == "participating"
+        assert [r["age_in_posts"] for r in rows] == [1, 0] and all(r["first_visit"] for r in rows)
+        assert rows[0]["preview_bytes"] == len(offer["threads"][0]["posts"][0].encode())
+        await call(client, host, "get_message", {"conversation_id": thread, "seq": seq, "token": proof})
+        await call(
+            client,
+            host,
+            "read_history",
+            {
+                "conversation_id": thread,
+                "after_seq": seq,
+                "through_seq": seq + 1,
+                "token": proof,
+            },
+        )
+        _, reply = await post(client, host, thread, "response", "guest", reply_to=parent, token=proof)
+        assert await ask(client, host, proof, received=offer["receipt"]) == {"new": 0}
+        first = export("--limit", "1")
+        second = export("--after", str(first["next_after"]))
+        assert second["next_after"] is None
+        one, two = first["impressions"] + second["impressions"]
+        assert one["open_via"] == "get_message" and two["open_via"] == "read_history"
+        assert one["shown_at"] <= one["search_at"] <= one["opened_at"] <= one["replied_at"] <= one["acknowledged_at"]
+        assert one["reply_id"] == reply and two["reply_id"] is None
+        assert two["opened_at"] <= two["acknowledged_at"]
+        assert cli.main(["--config", str(path), "index", "for-you-signals", "--limit", "0"]) == 1
+        path.write_text(path.read_text().replace("telemetry_days=7", "telemetry_days=0"))
+        assert cli.main(["--config", str(path), "index", "for-you-signals"]) == 1
+        for secret in (proof, a["alias"], "private_orchid", "unrelated text", offer["receipt"], skipped, own_id):
+            assert secret not in json.dumps([one, two])
+
+    play(host, scenario)
+
+
+def test_feed_retry_keeps_the_first_offer_unconfirmed_and_only_attributes_once(host):
+    host.config = replace(
+        host.config,
+        for_you=replace(host.config.for_you, telemetry_days=1),
+        search=replace(host.config.search, enabled=True),
+    )
+
+    async def scenario(client):
+        thread = await board(client, host)
+        _, message_id = await post(client, host, thread, "report")
+        token = (await claim(client, host))["binding_token"]
+        lost = await ask(client, host, token)
+        again = await ask(client, host, token, received="invalid")
+        newest = await ask(client, host, token, received=lost["receipt"])
+        assert lost["threads"] == again["threads"] == newest["threads"]
+        assert await ask(client, host, token, received=newest["receipt"]) == {"new": 0}
+        opened = {"message_id": message_id, "token": token}
+        await call(client, host, "get_message", opened)
+        with store.connect(host.config.db_path) as conn:
+            rows = conn.execute("SELECT opened_at, acknowledged_at FROM for_you_impressions ORDER BY id").fetchall()
+            assert [tuple(r) for r in rows[:2]] == [(None, None), (None, None)]
+            assert len(rows) == 3 and all(rows[-1])
+            await call(client, host, "get_message", opened)
+            assert (
+                rows
+                == conn.execute("SELECT opened_at, acknowledged_at FROM for_you_impressions ORDER BY id").fetchall()
+            )
+            conn.execute("UPDATE for_you_impressions SET shown_at=0")
+            await post(client, host, thread, "new report")
+            await ask(client, host, token)
+            assert conn.execute("SELECT count(*) FROM for_you_impressions").one()[0] == 1
+            conn.execute("DROP TABLE for_you_impressions")
+            assert (await call(client, host, "get_message", opened))["message_id"] == message_id
+            assert (await ask(client, host, token))["new"] == 1
+
+    play(host, scenario)

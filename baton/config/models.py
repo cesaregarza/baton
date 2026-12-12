@@ -153,6 +153,7 @@ class ForYou:
     """The per-alias board read, off unless enabled: while off, its tool is not offered and no place is kept."""
 
     enabled: bool = False
+    telemetry_days: int = 0
 
 
 @dataclass(frozen=True)
