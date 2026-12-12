@@ -557,6 +557,24 @@ def test_search_authorizes_before_ranking(db, config) -> None:
     assert ids(search.search(db, config, "outsider", "zebra")) == []
 
 
+def test_author_filter_respects_access_before_limit_and_does_not_move_mailboxes(db, config) -> None:
+    thread = start(db, config)
+    seen = say(db, config, "reviewer", thread, "heron report")
+    other = say(db, config, "assistant", thread, "reviewer found a heron")
+    private = start(db, config, ["orchestrator", "reviewer"], title="Private")
+    say(db, config, "reviewer", private, "newer heron")
+    snapshot = state(db)
+    assert ids(search.search(db, config, "assistant", "reviewer", limit=1)) == [seen["message_id"]]
+    assert ids(search.search(db, config, "assistant", username="reviewer")) == [seen["message_id"]]
+    assert ids(search.search(db, config, "assistant", "heron", username="@me")) == [other["message_id"]]
+    assert ids(search.search(db, config, "outsider", username="reviewer")) == []
+    assert ids(search.search(db, config, "assistant", username="reviewer", conversation_id=private)) == []
+    assert not search.search(db, config, "assistant", username="reviewer", before="2000-01-01T00:00:00Z")["hits"]
+    for options in ({}, {"username": ""}, {"username": "reviewer", "kinds": ["summary"]}):
+        refused("invalid_request", search.search, db, config, "assistant", **options)
+    assert state(db) == snapshot
+
+
 def test_search_returns_each_message_once_and_respects_join_point_and_removal(db, config) -> None:
     conversation_id = start(db, config)
     before_join = say(db, config, "reviewer", conversation_id, "quokka before the join")
@@ -577,6 +595,8 @@ def test_search_covers_direct_messages_only_for_their_two_ends(db, config) -> No
     assert ids(search.search(db, config, "assistant", "ocelot")) == [direct["message_id"]]
     assert ids(search.search(db, config, "reviewer", "ocelot")) == [direct["message_id"]]
     assert ids(search.search(db, config, "viewer", "ocelot")) == []  # view-all widens to conversations only
+    assert ids(search.search(db, config, "viewer", username="reviewer")) == []
+    assert ids(search.search(db, config, "viewer", username="assistant")) == []
 
 
 def test_search_takes_message_and_artifact_kinds_and_refuses_others(db, config) -> None:
@@ -592,7 +612,7 @@ def test_search_takes_message_and_artifact_kinds_and_refuses_others(db, config) 
 def test_search_treats_query_syntax_as_plain_words(db, config) -> None:
     conversation_id = start(db, config)
     say(db, config, "reviewer", conversation_id, 'the "deploy" NEAR window')
-    for query in ('"deploy', "deploy OR", "NEAR(", "deploy*", "-x"):
+    for query in ('"deploy', "deploy OR", "NEAR(", "deploy*", "-x", "build_status"):
         search.search(db, config, "assistant", query)  # never a syntax error
     refused("invalid_request", search.search, db, config, "assistant", "   ")
 

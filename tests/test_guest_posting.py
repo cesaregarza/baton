@@ -16,7 +16,7 @@ from test_aliases import (
 )
 from topic_backing import back_topics
 
-from baton import app, messages
+from baton import app, messages, search
 from baton.config import Role
 from baton.database import store
 
@@ -63,6 +63,48 @@ async def claim(client, host, name="lane-a"):
 
 def identity(result):
     return {key: result[key] for key in ("alias_id", "alias", "badge", "code")}
+
+
+@pytest.mark.parametrize("scan", [False, True])
+def test_username_search_recovers_the_bound_guest_without_confusing_mentions(posting_host, monkeypatch, scan):
+    if scan:
+        monkeypatch.setattr(search, "keyword_mode", lambda conn: "like")
+
+    async def scenario(client):
+        conv = await board(client, posting_host)
+        first = await claim(client, posting_host, "lane-a")
+        second = await claim(client, posting_host, "lane-a2")
+
+        async def post(alias, text):
+            sent = await call(
+                client,
+                posting_host,
+                "send_message",
+                {"conversation_id": conv, "text": text, "token": alias["binding_token"]},
+            )
+            return sent["message_id"]
+
+        async def find(**kwargs):
+            result = await call(client, posting_host, "search", kwargs)
+            return [hit["message_id"] for hit in result["hits"]]
+
+        own = await post(first, "orchid report")
+        mention = await post(second, "lane-a also saw the orchid")
+        assert await find(query="LANE-A", limit=1) == [own]
+        assert await find(query="lane-a") == [own, mention]
+        assert await find(username="lane-a") == [own]
+        assert await find(username="@lane-a2", query="orchid", topic="reviews") == [mention]
+        assert await find(username="lane-a", query="also") == []
+        assert await find(username="lane-a", topic="other") == []
+        assert await find(username="@me", token=first["binding_token"]) == [own]
+        assert await find(username="@me", token=second["binding_token"]) == [mention]
+        assert (await call(client, posting_host, "search", {"username": "@me"}))["error"] == "forbidden"
+        assert await find(username="missing") == []
+        again = await post(first, "lane-a updated the orchid")
+        assert await find(query="lane-a") == [again, own, mention]
+        assert await find(username="lane-a", query="updated", conversation_id=conv) == [again]
+
+    dispatch(posting_host, scenario)
 
 
 @pytest.mark.parametrize("human_flag", [False, True])
@@ -664,7 +706,7 @@ def test_mailbox_wait_fallback_search_and_existing_html_show_attribution(posting
     from datetime import UTC
     from types import SimpleNamespace
 
-    from baton import dashboard, search, seat
+    from baton import dashboard, seat
 
     async def scenario(client):
         conv = await board(client, posting_host)
