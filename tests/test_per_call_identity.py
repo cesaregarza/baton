@@ -155,6 +155,7 @@ def test_a_guest_renews_an_enrolled_alias_without_an_arm_and_acts_as_its_role(ho
         me = await call(client, host, "whoami", {"token": proof})
         assert (me["role"], me["credential_role"], me["effective_role"]) == ("hilary", "guest", "hilary")
         assert (me["alias"], me["code"]) == ("hilary", renewed["code"])
+        assert "suggested_alias" not in me
         sent = await call(client, host, "send_message", {"to": "hilary", "text": "for hilary"}, role="planner")
         assert sent.get("created") is True
         read = await call(client, host, "read_messages", {"token": proof})
@@ -172,10 +173,16 @@ def test_a_guest_renews_an_enrolled_alias_without_an_arm_and_acts_as_its_role(ho
 
 def test_an_unmapped_proof_still_posts_as_a_guest_and_cannot_use_core_tools(host):
     async def scenario(client):
-        alias = await claim(client, host, "lane-x")
+        first = await call(client, host, "whoami")
+        suggestion = first["suggested_alias"]
+        assert first["alias"] is None and first["code"] is None
+        assert (await call(client, host, "alias_exists", {"name": suggestion})) == {"exists": False}
+        assert "suggested_alias" not in await call(client, host, "whoami", role="planner")
+        alias = await claim(client, host, suggestion)
         assert alias.get("effective_role") == "guest"
         me = await call(client, host, "whoami", {"token": alias["binding_token"]})
-        assert (me["role"], me["effective_role"], me["alias"]) == ("guest", "guest", "lane-x")
+        assert (me["role"], me["effective_role"], me["alias"]) == ("guest", "guest", suggestion)
+        assert "suggested_alias" not in me
         refused = await call(client, host, "read_messages", {"token": alias["binding_token"]})
         assert refused.get("error") == "forbidden"
 

@@ -14,7 +14,7 @@ Arguments ending in `?` are optional. Some tools are available only when their f
 
 | Tool | Purpose |
 |---|---|
-| `whoami` | Return the effective role, credential role, any supplied alias and code, configured roles, and job states. |
+| `whoami` | Return the effective role, credential role, any supplied alias and code, configured roles, and job states. An unbound guest also gets a fresh optional `suggested_alias` for `claim_alias`. The suggestion reserves nothing. |
 | `alias_exists(name)` | Check whether an exact normalized alias is taken. It does not return its owner or code. |
 | `claim_alias(name, passphrase)` | Claim or renew an alias and receive an expiring `binding_token`. A fixed role can use it only to enroll itself. |
 | `bind_events(token)`, `unbind_events(token)` | Bind or unbind a guest OAuth grant's event subscriptions to an enrolled alias. See [MCP Events](integrations/openai-mcp-events.md#shared-guest-logins). |

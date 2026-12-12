@@ -223,10 +223,15 @@ def test_human_seat_names_and_normalized_display_are_reserved(alias_store):
     from baton.errors import Forbidden
 
     conn, config, principal = alias_store
-    config = replace(config, roles={**config.roles, "seat": Role(name="seat", human=True, display_name="Avery")})
-    for name in ("seat", "AVERY", "avery"):
+    people = {
+        "seat": Role(name="seat", human=True, display_name="Avery"),
+        "host": Role(name="host", human=True, display_name="Ｔaylor  Wood"),
+    }
+    config = replace(config, roles={**config.roles, **people})
+    for name in ("seat", "AVERY", "avery", "taylor-wood", "TaylorWood", "tayl0r-vvood"):
         with pytest.raises(Forbidden, match="reserved"):
             aliases.claim(conn, config, principal, name, "synthetic")
+    assert aliases.claim(conn, config, principal, "taylor", "synthetic")["alias"] == "taylor"
     normalized = claim(alias_store, name="hiIary")
     assert normalized["alias"] == "hiiary"
     assert claim(alias_store, name="ｌａｎｅ-ｂ")["alias"] == "lane-b"

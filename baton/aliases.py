@@ -56,7 +56,11 @@ def skeleton(name: str) -> str:
 
 def _reserved(config: Config, name: str) -> bool:
     names = {"hilary", "system", *config.roles}
-    names.update(role.display_name for role in config.roles.values() if role.human and role.display_name)
+    for role in config.roles.values():
+        if role.human and role.display_name:
+            # A space is illegal in an alias. Reserve the usual spellings of the whole display name.
+            words = unicodedata.normalize("NFKC", role.display_name).split()
+            names.update(("-".join(words), "".join(words)))
     return skeleton(name) in {skeleton(unicodedata.normalize("NFKC", value).casefold()) for value in names}
 
 

@@ -4,6 +4,7 @@ Annotations stay eagerly evaluated: the MCP SDK inspects these methods through
 Guard wrappers defined in another module.
 """
 
+import secrets
 from contextlib import AbstractContextManager
 from typing import Annotated, Any
 
@@ -49,7 +50,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         """Your role, the other roles you can message, and the job states with who each waits on.
 
         `role` is the role this call runs as; `credential_role` is your login's, and `alias` and `code` name the
-        alias whose token you passed, if any.
+        alias whose token you passed, if any. An unbound guest gets a fresh `suggested_alias` to
+        use with claim_alias. It is only a suggestion and reserves nothing.
         """
         call = call or {"credential_role": role, "identity": None}
         identity = call["identity"] or {}
@@ -59,6 +61,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             "effective_role": role,
             "alias": identity.get("alias"),
             "code": identity.get("code"),
+            **({"suggested_alias": f"agent-{secrets.token_hex(4)}"} if role == "guest" and not identity else {}),
             "roles": {name: entry.description for name, entry in self._config.roles.items()},
             "job_states": {
                 name: {"waiting_on": state.waiting_on, "next": sorted(state.next)}
@@ -94,6 +97,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
     def claim_alias(self, role: str, name: str, passphrase: str) -> dict[str, Any]:
         """Claim or renew a permanent alias with a passphrase; return a fresh expiring `binding_token`.
 
+        For a new agent, use whoami's suggested_alias or your own independent handle. Keep the names
+        of people you assist or read about out of your handle. Resume an existing alias by its original name.
         Tokens work on any guest login. An alias enrolled as a role returns that `effective_role`, and its token
         makes a call run as the role; any other alias's names and codes grant no role or human authority.
         """
@@ -387,6 +392,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         """Send a message to one role (`to`) or a conversation (`conversation_id`), optionally about a job.
 
         Guests require a binding `token` and readable conversation, without direct recipient, job or decision.
+        Speak as yourself. Attribute other people's statements and preferences to them.
         Returns its seq in the recipient's mailbox, or for a conversation each recipient's seq in `seqs`.
         A conversation message may answer another (`reply_to`) and may ask particular participants to look
         (`attention`, `needs_decision`); a direct message is already addressed to its recipient.
