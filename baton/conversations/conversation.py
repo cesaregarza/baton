@@ -364,6 +364,12 @@ class Conversation:
                     " VALUES (?, ?, ?, ?, ?)",
                     (request_id, digest, message_id, json.dumps(seqs), created_at.isoformat()),
                 )
+                if guest and identity is not None and config.for_you.enabled:
+                    from baton import for_you  # lazily: for_you imports this package
+
+                    # The fan-out gave the post the thread's next seq, and this transaction still holds it.
+                    posted_at = queries._load(conn, conversation_id)["last_seq"]
+                    for_you.start_before_own_post(conn, identity["alias_id"], conversation_id, posted_at)
         # Raised after the transaction commits, so the escalation it recorded stays.
         if limited:
             raise ConversationRateLimited(

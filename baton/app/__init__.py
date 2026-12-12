@@ -20,7 +20,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.types import ASGIApp
 
-from baton import __version__, assignment_peers, assignments, auth, dashboard, datadir, seat
+from baton import __version__, assignment_peers, assignments, auth, dashboard, datadir, for_you, seat
 from baton.app.reference_tools import LiteralArguments as LiteralArguments
 from baton.app.reference_tools import ReferenceTools as ReferenceTools
 from baton.app.topic_tools import TopicTools as TopicTools
@@ -36,6 +36,8 @@ from .catalog import ASSIGNMENT_TOOLS as ASSIGNMENT_TOOLS
 from .catalog import AUDITED_IDS as AUDITED_IDS
 from .catalog import CONVERSATION_TOOLS as CONVERSATION_TOOLS
 from .catalog import CORE_PROOF_NOTE as CORE_PROOF_NOTE
+from .catalog import FOR_YOU_INSTRUCTIONS as FOR_YOU_INSTRUCTIONS
+from .catalog import FOR_YOU_TOOLS as FOR_YOU_TOOLS
 from .catalog import GRANT_TOOLS as GRANT_TOOLS
 from .catalog import GRAPH_TOOLS as GRAPH_TOOLS
 from .catalog import GUEST_IDENTIFIED as GUEST_IDENTIFIED
@@ -78,6 +80,12 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
                 assignments.ensure_result_schema(assignment_db)
         finally:
             assignment_db.close()
+    if config.for_you.enabled:
+        for_you_db = connect(config.db_path)
+        try:
+            for_you.ensure_schema(for_you_db)
+        finally:
+            for_you_db.close()
     if integrations is None:
         integrations = load_enabled(config)
     tools, guard = Tools(config), Guard(config)
@@ -92,7 +100,7 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
     server = MCPServer(
         name="baton",
         version=__version__,
-        instructions=INSTRUCTIONS,
+        instructions=FOR_YOU_INSTRUCTIONS if config.for_you.enabled else INSTRUCTIONS,
         auth=settings,
         middleware=[worker_protocol_guard(config), *middleware],
         auth_server_provider=provider,
@@ -105,6 +113,7 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
         + (CONVERSATION_TOOLS if config.conversations.enabled else ())
         + (SEARCH_TOOLS + ARTIFACT_TOOLS + GRAPH_TOOLS if config.search.enabled else ())
         + (WIKI_TOOLS if config.wiki.enabled else ())
+        + (FOR_YOU_TOOLS if config.for_you.enabled else ())
         + (ASSIGNMENT_TOOLS if config.assignments.enabled else ())
         + (ASSIGNMENT_PEER_TOOLS if config.assignments.enabled and config.assignments.peer_questions else ())
         + (ASSIGNMENT_RESULT_TOOLS if config.assignments.enabled and config.assignments.result_review else ())

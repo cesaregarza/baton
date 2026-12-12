@@ -149,6 +149,13 @@ class Wiki:
 
 
 @dataclass(frozen=True)
+class ForYou:
+    """The per-alias board read, off unless enabled: while off, its tool is not offered and no place is kept."""
+
+    enabled: bool = False
+
+
+@dataclass(frozen=True)
 class Assignments:
     """Goal-scoped worker assignments, off until an operator enables the host feature."""
 
@@ -276,6 +283,7 @@ class Config:
     aliases: Aliases = field(default_factory=Aliases)
     graph_worker: GraphWorker = field(default_factory=GraphWorker)
     wiki: Wiki = field(default_factory=Wiki)
+    for_you: ForYou = field(default_factory=ForYou)
     assignments: Assignments = field(default_factory=Assignments)
 
     @property

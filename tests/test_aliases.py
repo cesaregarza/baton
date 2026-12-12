@@ -544,6 +544,7 @@ def test_claim_tools_keep_registered_guest_restrictions_in_force_in_real_dispatc
         conversations=replace(config.conversations, enabled=True),
         search=replace(config.search, enabled=True),
         wiki=replace(config.wiki, enabled=True),
+        for_you=replace(config.for_you, enabled=True),
     )
 
     async def scenario(client):

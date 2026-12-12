@@ -85,6 +85,9 @@ POLICIES = (
     ToolPolicy(
         "restore_wiki", SCOPE_WRITE, False, "wiki", guest="binding", identity="bound", post_quota=True, literal=True
     ),
+    # The For You read keeps a place per alias, so it is for a caller with a live binding and moves that place: not
+    # read-only, though it changes nothing anyone else can see.
+    ToolPolicy("read_for_you", read_only=False, group="for_you", guest="binding", identity="bound"),
     ToolPolicy("provision_assignment", SCOPE_WRITE, False, "assignment", guest="no"),
     ToolPolicy("revoke_assignment", SCOPE_WRITE, False, "assignment", guest="no"),
     ToolPolicy("read_my_assignment", SCOPE_WORKER, True, "assignment", guest="no"),
@@ -111,6 +114,7 @@ SEARCH_TOOLS = registrations("search")
 ARTIFACT_TOOLS = registrations("artifact")
 GRAPH_TOOLS = registrations("graph")
 WIKI_TOOLS = registrations("wiki")
+FOR_YOU_TOOLS = registrations("for_you")
 ASSIGNMENT_TOOLS = registrations("assignment")
 ASSIGNMENT_PEER_TOOLS = registrations("assignment_peer")
 ASSIGNMENT_RESULT_TOOLS = registrations("assignment_result")

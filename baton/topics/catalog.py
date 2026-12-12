@@ -198,7 +198,7 @@ def id_of(conn: Connection, path: str) -> str | None:
 PATH_TOOLS = frozenset({"create_topic", "update_topic", "rename_topic", "get_topic"})
 # The reference tools, whose line also names the reference, by its `name`.
 REFERENCE_AUDIT = frozenset({"edit_reference", "read_reference", "reference_history"})
-AUDIT_TOOLS = PATH_TOOLS | {"set_topic", "create_conversation", "list_conversations"} | REFERENCE_AUDIT
+AUDIT_TOOLS = PATH_TOOLS | {"set_topic", "create_conversation", "list_conversations", "read_for_you"} | REFERENCE_AUDIT
 
 
 def record_seen(seen: dict[str, Any] | None, path: str, row: Row | None = None, **more: str | int | None) -> None:
