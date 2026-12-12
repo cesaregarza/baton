@@ -104,7 +104,7 @@ def _check_reply_to(conn: Connection, config: Config, conversation_id: str, send
     seen = (
         isinstance(reply_to, str)
         and conn.execute(
-            f"SELECT 1 FROM messages m WHERE m.conversation_id = :conversation_id AND m.id = :reply_to "
+            f"SELECT 1 FROM posts m WHERE m.conversation_id = :conversation_id AND m.id = :reply_to "
             f"AND {condition} LIMIT 1",
             {**values, "conversation_id": conversation_id, "reply_to": reply_to},
         ).fetchone()

@@ -245,6 +245,30 @@ def test_archive_pages_past_hidden_rows_and_scan_budget_without_losing_visible_r
             board.close()
 
 
+def _trace_visible_message(monkeypatch):
+    from baton.agents.secretary.inbox import sources
+
+    statements = []
+    original = sources._visible_message
+
+    def trace_visible_message(conn, config, principal, message_id):
+        conn.set_trace_callback(statements.append)
+        try:
+            return original(conn, config, principal, message_id)
+        finally:
+            conn.set_trace_callback(None)
+
+    monkeypatch.setattr(sources, "_visible_message", trace_visible_message)
+    return statements
+
+
+def _assert_indexed_lookup(board, statements):
+    """Check the actual lookup plan, including both sides of the inbox view."""
+    query = next(sql for sql in statements if "WHERE m.id=" in sql)
+    plan = " ".join(row[3].upper() for row in board.execute("EXPLAIN QUERY PLAN " + query))
+    assert "SEARCH " in plan and "(ID=?)" in plan and "SCAN " not in plan, plan
+
+
 def test_archive_checks_only_limit_plus_one_sources_with_indexed_message_lookup(tmp_path, monkeypatch) -> None:
     with make_world(tmp_path) as world:
         from baton import conversations
@@ -289,21 +313,7 @@ def test_archive_checks_only_limit_plus_one_sources_with_indexed_message_lookup(
             assert [item["decision_id"] for item in page["items"]] == ["visible-00"]
             assert calls == 2
 
-            # Capture the SQL executed by the compatibility fallback itself, then explain that exact
-            # statement. This pins the index relied on by `_visible_message`, not a similar hand query.
-            from baton.agents.secretary.inbox import sources
-
-            statements = []
-            original_visible_message = sources._visible_message
-
-            def trace_visible_message(conn, config, principal, message_id):
-                conn.set_trace_callback(statements.append)
-                try:
-                    return original_visible_message(conn, config, principal, message_id)
-                finally:
-                    conn.set_trace_callback(None)
-
-            monkeypatch.setattr(sources, "_visible_message", trace_visible_message)
+            statements = _trace_visible_message(monkeypatch)
             fallback_summary = _result(
                 "planner",
                 "reply-context-fallback",
@@ -311,11 +321,7 @@ def test_archive_checks_only_limit_plus_one_sources_with_indexed_message_lookup(
             )
             with connect_read_only(world.config.db_path) as readonly, snapshot(readonly):
                 assert archive_module._references_visible(readonly, world.config, "planner", fallback_summary)
-            actual_query = next(sql for sql in statements if "FROM messages m WHERE m.id=" in sql)
-            plan = board.execute("EXPLAIN QUERY PLAN " + actual_query).fetchall()
-            plan_text = " ".join(str(row[3]).upper() for row in plan)
-            assert "MESSAGES_BY_ID" in plan_text
-            assert "SCAN M" not in plan_text
+            _assert_indexed_lookup(board, statements)
         finally:
             board.close()
 
@@ -367,7 +373,6 @@ def test_archive_rechecks_reply_parent_when_view_all_is_revoked(tmp_path, monkey
     from baton import conversations
     from baton.agents.secretary.attention.assessment import Assessment
     from baton.agents.secretary.attention.outcome import Outcome
-    from baton.agents.secretary.inbox import sources
     from baton.agents.secretary.inbox.window import InboxWindow
     from baton.config.secretary import load_policy
 
@@ -429,24 +434,10 @@ def test_archive_rechecks_reply_parent_when_view_all_is_revoked(tmp_path, monkey
             },
         )
         archive = SummaryArchive(world.config)
-        statements = []
-        original_visible_message = sources._visible_message
-
-        def trace_visible_message(conn, config, principal, message_id):
-            conn.set_trace_callback(statements.append)
-            try:
-                return original_visible_message(conn, config, principal, message_id)
-            finally:
-                conn.set_trace_callback(None)
-
-        monkeypatch.setattr(sources, "_visible_message", trace_visible_message)
+        statements = _trace_visible_message(monkeypatch)
         hidden_page = archive.page_for_host("reviewer")
         assert hidden_page["items"] == []
-        actual_query = next(sql for sql in statements if "FROM messages m WHERE m.id=" in sql)
-        plan = world.baton.execute("EXPLAIN QUERY PLAN " + actual_query).fetchall()
-        plan_text = " ".join(str(row[3]).upper() for row in plan)
-        assert "MESSAGES_BY_ID" in plan_text
-        assert "SCAN M" not in plan_text
+        _assert_indexed_lookup(world.baton, statements)
 
 
 def test_archive_citation_budget_stops_before_advancing_a_partial_row(tmp_path, monkeypatch) -> None:

@@ -60,9 +60,9 @@ def generation_create(
 def generation_activate(conn: Connection, config: Config, producer: str, generation: str) -> dict[str, Any]:
     """Switch `producer`'s readers to `generation`, whole, only if every counted pair is current in it.
 
-    A pair is counted for every kind of every conversation with a copy left, and current when its latest version
+    A pair is counted for every kind of every conversation with retained posts, and current when its latest version
     in the generation is valid and covers through the conversation's last seq (Delta r4.1). A pair that isn't
-    current is `generation_incomplete` if its conversation already owed it at the watermark (it had a copy
+    current is `generation_incomplete` if its conversation already owed it at the watermark (it had a post
     then) and the pair didn't meet that; otherwise, when only messages or expiries after the watermark are
     uncovered, or the obligation itself arose after it, `generation_behind`. Participant changes count for
     neither. When the log no longer holds every change after the watermark (pruned, or another epoch), the same
@@ -82,7 +82,7 @@ def generation_activate(conn: Connection, config: Config, producer: str, generat
             target["watermark_epoch"] != epoch or target["watermark_seq"] is None or target["watermark_seq"] < pruned
         )
         counted = conn.execute(
-            "SELECT id, last_seq FROM conversations WHERE EXISTS (SELECT 1 FROM messages m"
+            "SELECT id, last_seq FROM conversations WHERE EXISTS (SELECT 1 FROM posts m"
             " WHERE m.conversation_id = conversations.id) ORDER BY created_at, id"
         ).fetchall()
         bound, pairs = config.indexer.max_activation_reconcile, len(counted) * len(KINDS)
@@ -222,7 +222,7 @@ def _owed_at_watermark(conn: Connection, conversation: Row, added_after: int, wa
     if then < 1:
         return False
     if conn.execute(
-        "SELECT 1 FROM messages WHERE conversation_id = ? AND conversation_seq <= ? LIMIT 1", (conversation["id"], then)
+        "SELECT 1 FROM posts WHERE conversation_id = ? AND conversation_seq <= ? LIMIT 1", (conversation["id"], then)
     ).fetchone():
         return True
     return (

@@ -24,8 +24,8 @@ effective `allowed_actions` a worker sees. That includes a replayed checkpoint
 receipt. Stored grants, questions and answers are kept. Turning it back on
 restores them.
 
-The peer tables `worker_peer_questions` and `worker_peer_answers` are optional
-feature tables outside schema version 25. An enabled startup creates them. A
+The peer tables `worker_peer_questions` and `worker_peer_answers` are optional.
+An enabled startup creates them. A
 paired write also creates them inside its own transaction if they are missing.
 They never change the existing assignment tables.
 

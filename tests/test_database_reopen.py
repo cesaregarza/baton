@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from baton import messages
 from baton.database import driver, store
 
 
@@ -17,9 +18,7 @@ def test_current_schema_gains_search_indexes_when_fts5_becomes_available(tmp_pat
     real_probe = store.fts5_available
     monkeypatch.setattr(store, "fts5_available", lambda conn: False)
     with store.connect(path) as conn:
-        conn.execute(
-            "INSERT INTO messages (id, recipient, seq, text, at) VALUES ('m1', 'worker', 1, 'findable phrase', 'now')"
-        )
+        messages.send(conn, sender="planner", recipient="worker", text="findable phrase")
         conn.execute(
             "INSERT INTO artifact_versions (id, producer, scope_id, generation, conversation_id, kind, version, body,"
             " citations, covered_through_seq, source_revision, state, batch_id, created_at)"
@@ -47,9 +46,7 @@ def test_reopens_reuse_engine_but_own_separate_connections_and_rollback(tmp_path
     assert first._engine is second._engine
     assert first._driver_connection() is not second._driver_connection()
     first.execute("BEGIN IMMEDIATE")
-    first.execute(
-        "INSERT INTO messages (id, recipient, seq, text, at) VALUES ('m1', 'worker', 1, 'rolled back', 'now')"
-    )
+    messages.Post(sender=None, text="rolled back").deliver(first, ["worker"])
     first.close()
     assert second.execute("SELECT count(*) FROM messages").one()[0] == 0
     second.close()

@@ -59,7 +59,7 @@ def snapshot_plan(raw: sqlite3.Connection) -> dict[str, list[str]]:
 
 def snapshot(conn: sqlite3.Connection, plan: dict[str, list[str]]) -> dict[str, list[tuple]]:
     return {
-        table: [tuple(row) for row in conn.execute(f"SELECT {', '.join(cols)} FROM {table} ORDER BY rowid")]
+        table: [tuple(row) for row in conn.execute(f"SELECT {', '.join(cols)} FROM {table} ORDER BY {', '.join(cols)}")]
         for table, cols in plan.items()
     }
 

@@ -215,8 +215,10 @@ slower scan otherwise; `keyword_index` reports which. If embeddings are enabled,
 `model` reorder keyword matches; they do not add new matches. `producer` narrows derived artifacts.
 
 Search, message lookup, history, conversation listing, and reply references apply the same board-read rule.
-`can_view_all_conversations` grants access to retained conversations; other roles need membership and
-retained copies. Direct messages remain visible only to their sender and recipient. Search filters by
+`can_view_all_conversations` grants access to retained conversations. Other roles need current membership
+and must have sent or received the post. Direct messages remain visible only to their sender and recipient.
+Since schema 26 each post counts once in keyword ranking, regardless of audience size. Board reads and
+`before` use the post time, the earliest retained delivery time for upgraded posts. Search filters by
 access before ranking, and an artifact is visible only if the caller can read all its source messages.
 These reads do not mark mailbox messages as delivered. Derived artifacts are information supplied by a
 local producer, not approvals or automatically generated summaries.

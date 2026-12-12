@@ -543,7 +543,7 @@ def test_the_alert_wakes_its_recipient_as_an_ordinary_message(db, config):
     event = db.execute(
         "SELECT * FROM events WHERE audience = ? AND kind = 'message' ORDER BY seq DESC LIMIT 1", ("orchestrator",)
     ).fetchone()
-    assert event is not None, "store_copy must have appended a message event"
+    assert event is not None, "delivery must have appended a message event"
     assert event["kind"] == "message"
     assert messages.first_unread_seq(db, "orchestrator") is not None
     assert stored["seq"] >= 1
@@ -612,16 +612,8 @@ def test_a_full_alert_mailbox_stores_nothing_and_leaves_the_timestamp_unset(db, 
     """Nothing is stored, and because the timestamp stays unset the next refusal tries again."""
     fill_guest_cap(db, config)
     with db.transaction():
-        db.execute(
-            "INSERT INTO mailboxes (recipient, last_seq, read_seq) VALUES ('orchestrator', ?, 0)"
-            " ON CONFLICT (recipient) DO UPDATE SET last_seq = excluded.last_seq, read_seq = 0",
-            (messages.MAX_UNREAD,),
-        )
-        for seq in range(1, messages.MAX_UNREAD + 1):
-            db.execute(
-                "INSERT INTO messages (id, recipient, seq, text, at) VALUES (?, 'orchestrator', ?, 'x', ?)",
-                (f"msg_{seq:016x}", seq, "2026-11-01T00:00:00+00:00"),
-            )
+        for _ in range(messages.MAX_UNREAD):
+            messages.Post(sender="worker", text="x").deliver(db, ["orchestrator"])
     refused("limit_exceeded", guest_thread, db, config, identity=OTHER_ALIAS)
     assert alerts(db) == []
     assert db.execute("SELECT value FROM log_meta WHERE key = 'guest_thread_cap_alerted_at'").fetchone() is None

@@ -225,9 +225,11 @@ class Conversation:
                     conn,
                     conversation_id,
                     [*current, participant],
-                    sender=None,
-                    text=f"{actor} added {participant}",
-                    notice={"event": "participant_added", "participant": participant, "by": actor},
+                    messages.Post(
+                        sender=None,
+                        text=f"{actor} added {participant}",
+                        notice={"event": "participant_added", "participant": participant, "by": actor},
+                    ),
                 )
             participants = queries._participants(conn, conversation_id)
         return {"conversation_id": conversation_id, "participants": participants, "changed": participant not in current}
@@ -251,9 +253,11 @@ class Conversation:
                     conn,
                     conversation_id,
                     [role for role in current if role != participant],
-                    sender=None,
-                    text=f"{actor} removed {participant}",
-                    notice={"event": "participant_removed", "participant": participant, "by": actor},
+                    messages.Post(
+                        sender=None,
+                        text=f"{actor} removed {participant}",
+                        notice={"event": "participant_removed", "participant": participant, "by": actor},
+                    ),
                 )
             participants = queries._participants(conn, conversation_id)
         return {"conversation_id": conversation_id, "participants": participants, "changed": participant in current}
@@ -343,22 +347,19 @@ class Conversation:
             if limited and not guest:
                 delivery._escalate(conn, settings, conversation, sender)
             if not limited:
-                message_id = messages.new_message_id()
-                seqs = delivery._fan_out(
-                    conn,
-                    conversation_id,
-                    recipients,
+                post = messages.Post(
                     sender=sender,
                     text=text,
                     relayed=relayed,
                     job_id=job_id,
-                    message_id=message_id,
                     author_kind="agent" if guest else Permissions.for_role(config, sender).author_kind,
                     reply_to=reply_to,
                     attention=attention,
                     needs_decision=needs_decision,
                     identity=identity if guest else None,
                 )
+                seqs = delivery._fan_out(conn, conversation_id, recipients, post)
+                message_id = post.message_id
                 conn.execute(
                     "INSERT INTO message_requests (request_id, request_digest, message_id, seqs, created_at)"
                     " VALUES (?, ?, ?, ?, ?)",
@@ -395,7 +396,7 @@ class Conversation:
     ) -> dict[str, Any]:
         """A readable conversation page, oldest first, with retained gaps reported explicitly.
 
-        Non-view-all roles see retained copies while they are participants. A role with
+        Participants see retained posts they sent or received. A role with
         ``can_view_all_conversations`` sees retained history from before it joined. Reading
         marks nothing read and moves no cursor. ``before_seq`` reads backwards, oldest first.
         ``through_seq`` caps forward reads at a fixed inclusive head; it cannot be combined with backwards reads.
@@ -418,18 +419,8 @@ class Conversation:
                 "SELECT added_at FROM participants WHERE conversation_id = ? AND role = ?", (conversation_id, role)
             ).fetchone()
             view_all = config is not None and board_read.sees_all(config, role)
-            if config is None:
-                allowed = participant is not None
-                condition = (
-                    "(m.recipient = :reader OR m.sender = :reader) AND EXISTS "
-                    "(SELECT 1 FROM participants p WHERE p.conversation_id = m.conversation_id "
-                    "AND p.role = :reader)"
-                )
-                values = {"reader": role}
-            else:
-                allowed = view_all or participant is not None
-                condition, values = board_read.message_condition(config, role)
-            if not allowed:
+            condition, values = board_read.message_condition(config, role)
+            if not view_all and participant is None:
                 raise NotAParticipant(f"{role} is not in {conversation_id}")
             backwards = before_seq is not None
             upper_seq = min(conversation["last_seq"], before_seq - 1) if backwards else conversation["last_seq"]
@@ -439,9 +430,9 @@ class Conversation:
             access_start = retention._access_start_seq(conn, conversation_id, role, participant, conversation, view_all)
             known_lower = max(lower_seq, access_start) if access_start is not None else None
             rows = conn.execute(
-                f"SELECT m.* FROM messages m WHERE m.conversation_id = :conversation_id "
+                f"SELECT m.*, m.conversation_seq AS seq FROM posts m WHERE m.conversation_id = :conversation_id "
                 "AND m.conversation_seq > :after_seq AND m.conversation_seq < :before_seq "
-                f"AND {condition} GROUP BY m.conversation_seq "
+                f"AND {condition} "
                 f"ORDER BY m.conversation_seq {'DESC' if backwards else ''} LIMIT :limit",
                 {
                     **values,
@@ -451,7 +442,7 @@ class Conversation:
                     "limit": limit,
                 },
             ).fetchall()
-            page = messages.as_page_for(conn, role, rows, retention._history_entry, config=config)
+            page = messages.as_page_for(conn, role, rows, config=config)
             if backwards:
                 page.reverse()
             seqs = [item["seq"] for item in page]

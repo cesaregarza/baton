@@ -26,9 +26,8 @@ sudo systemctl restart baton.service
 
 The rollback sequence is `enabled = false` plus that restart; re-enable with
 `enabled = true` and the same restart. The database is intentionally retained
-through all three states. Assignment tables are optional feature tables kept
-outside schema version 25: an enabled startup or authorized provisioning
-creates them, while a disabled host does not probe them. Future assignment
+through all three states. An enabled startup or authorized provisioning
+creates the optional assignment tables. A disabled host leaves them alone. Future assignment
 table changes require a normal additive schema migration; this pilot does not
 silently rewrite existing tables.
 

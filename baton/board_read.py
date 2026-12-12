@@ -14,23 +14,30 @@ def sees_all(config: Config, role: str) -> bool:
     return Permissions.for_role(config, role).allows(Capability.VIEW_ALL_CONVERSATIONS)
 
 
-def message_condition(config: Config, role: str, alias: str = "m") -> tuple[str, dict[str, Any]]:
-    """SQL condition for a retained message copy readable by ``role``.
+def message_condition(config: Config | None, role: str, *, delivery: bool = False) -> tuple[str, dict[str, Any]]:
+    """Visibility for a post `m`, or for one specific inbox delivery of that post.
 
-    Direct messages remain sender/recipient only. Board access is controlled by
-    ``can_view_all_conversations``; otherwise a role must still be a participant
-    and hold a retained copy.
+    Direct messages always require sender or recipient. On the board a
+    restricted reader also needs current membership. A delivery check must
+    match the actual recipient, even if the reader has another delivery.
     """
-    member = (
-        f"({alias}.recipient = :reader OR {alias}.sender = :reader) AND EXISTS "
-        f"(SELECT 1 FROM participants p WHERE p.conversation_id = {alias}.conversation_id "
-        "AND p.role = :reader)"
+    received = (
+        "m.recipient = :reader"
+        if delivery
+        else "EXISTS (SELECT 1 FROM deliveries d WHERE d.post_id = m.id AND d.recipient = :reader)"
     )
-    conversation = "1" if sees_all(config, role) else member
+    involved = f"(m.sender = :reader OR {received})"
+    params = {"reader": role}
+    if config is None:
+        # Local history checks membership when opening the conversation.
+        # An inbox without config can still show an already delivered parent.
+        return involved, params
+    if sees_all(config, role):
+        return f"(m.conversation_id IS NOT NULL OR {involved})", params
     return (
-        f"(({alias}.conversation_id IS NULL AND ({alias}.recipient = :reader OR "
-        f"{alias}.sender = :reader)) OR ({alias}.conversation_id IS NOT NULL AND {conversation}))",
-        {"reader": role},
+        f"({involved} AND (m.conversation_id IS NULL OR EXISTS (SELECT 1 FROM participants p"
+        " WHERE p.conversation_id = m.conversation_id AND p.role = :reader)))",
+        params,
     )
 
 

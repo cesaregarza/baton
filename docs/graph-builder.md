@@ -282,13 +282,10 @@ baton --config /path/to/baton.toml conversation context CONVERSATION_ID --as rev
 baton --host https://baton.example/mcp conversation context CONVERSATION_ID --limit 50
 ```
 
-`graph-export --through-seq N` exports seqs 1 through N only. Export uses one database snapshot,
-deduplicates recipient copies by native seq and message ID, and refuses holes or copies with
-inconsistent identity, persisted author attribution, text or raw reply ID. Guest authors use the existing
-`guest · alias · code` label; a host notice uses `the host`. Copies naturally have different delivery
-timestamps, so the canonical `at` is the earliest retained copy's timestamp. If later retention changes
-that canonical timestamp, publication/export refuses the changed prefix rather than silently rewriting
-provenance. The export has explicit whole-prefix post and byte limits and never truncates implicitly.
+`graph-export --through-seq N` reads posts 1 through N in one snapshot and refuses gaps.
+Guest authors use the `guest · alias · code` label and a host notice uses `the host`. Upgraded posts
+keep the earliest retained delivery time used in previous exports. A changed prefix fails publication.
+The export has explicit whole-prefix post and byte limits and never truncates implicitly.
 Publication accepts at most 10000 source posts and 20000000 source bytes.
 
 An existing source path can only be extended with its entire earlier normalized prefix unchanged;

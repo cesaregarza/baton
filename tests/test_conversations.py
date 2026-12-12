@@ -173,7 +173,7 @@ def test_1_create_is_retry_safe_and_bounded_by_max_participants(tmp_path) -> Non
 # 2 -------------------------------------------------------------------------------------------------------
 
 
-def test_2_a_send_leaves_one_copy_per_other_participant_and_none_for_the_sender(db, config) -> None:
+def test_2_a_send_leaves_one_delivery_per_other_participant_and_none_for_the_sender(db, config) -> None:
     messages.send(db, sender="assistant", recipient="reviewer", text="a direct message first")
     conversation_id = start(db, config)
     woken(config)  # the direct message's wake, out of the way
@@ -197,6 +197,27 @@ def test_2_a_send_leaves_one_copy_per_other_participant_and_none_for_the_sender(
         ("orchestrator", conversation_id, "first"),
         ("orchestrator", conversation_id, "second"),
     ]
+
+
+def test_failure_on_the_last_delivery_rolls_back_the_whole_post_and_allows_a_retry(db, config) -> None:
+    cid = start(db, config)
+    request_id = rid("late-failure")
+    db.execute(
+        "CREATE TEMP TRIGGER fail_second AFTER INSERT ON deliveries"
+        " WHEN (SELECT COUNT(*) FROM deliveries WHERE post_id = NEW.post_id) = 2"
+        " BEGIN SELECT RAISE(ABORT, 'second delivery failed'); END"
+    )
+    tables = ("posts", "deliveries", "mailboxes", "events", "message_requests", "change_log", "wakes")
+    before = [count(db, table) for table in tables]
+    with pytest.raises(sqlite3.IntegrityError, match="second delivery failed"):
+        say(db, config, "orchestrator", cid, "retry me", request_id=request_id)
+    assert [count(db, table) for table in tables] == before
+    assert tuple(db.execute("SELECT last_seq, revision FROM conversations").fetchone()) == (0, 0)
+
+    db.execute("DROP TRIGGER fail_second")
+    sent = say(db, config, "orchestrator", cid, "retry me", request_id=request_id)
+    assert sent["seqs"] == {"assistant": 1, "reviewer": 1}
+    assert count(db, "posts") == 1
 
 
 def test_2_and_6_each_recipient_is_woken_once_per_unread_batch_and_the_sender_never(db, config) -> None:
@@ -265,6 +286,7 @@ def test_5_a_retry_replays_and_a_changed_retry_conflicts(db, config) -> None:
         request_id=request_id,
     )
     assert [len(mailbox(db, role)) for role in ("orchestrator", "assistant")] == [1, 1]
+    assert count(db, "posts") == 1 and count(db, "deliveries") == 2
 
 
 # 6 -------------------------------------------------------------------------------------------------------
@@ -532,7 +554,7 @@ def test_14_history_respects_missing_copies_and_page_limits(db, config) -> None:
         "invalid_request", conversations.history, db, "assistant", conversation_id, limit=messages.MAX_PAGE_MESSAGES + 1
     )
 
-    db.execute("DELETE FROM messages WHERE recipient = 'assistant' AND seq = 1")
+    db.execute("DELETE FROM deliveries WHERE recipient = 'assistant' AND seq = 1")
     assert [text for _, text in history(db, "assistant", conversation_id)] == ["m1", "m2", "m3", "m4"]
 
 

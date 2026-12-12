@@ -10,7 +10,6 @@ from baton import board_read
 from baton.database import Connection, Row
 
 from . import limits
-from .post import Post
 
 type Shape = Callable[[Row, dict[str, Any] | None], dict[str, Any]]
 
@@ -46,16 +45,13 @@ def reply_references(
     if not answered:
         return {}
     places = ", ".join(f":parent_{index}" for index in range(len(answered)))
-    if config is None:
-        condition, values = "(m.recipient = :reader OR m.sender = :reader)", {"reader": reader}
-    else:
-        condition, values = board_read.message_condition(config, reader)
+    condition, values = board_read.message_condition(config, reader)
     params = {**values, **{f"parent_{index}": parent for index, (_, parent) in enumerate(answered)}}
     visible = {
         (found["conversation_id"], found["id"]): found
         for found in conn.execute(
             f"SELECT m.id, m.conversation_id, m.conversation_seq, m.alias_id, m.alias, m.alias_code"
-            f" FROM messages m WHERE m.id IN ({places}) AND {condition}",
+            f" FROM posts m WHERE m.id IN ({places}) AND ({condition})",
             params,
         )
     }
@@ -77,7 +73,23 @@ def as_dict(row: Row, reply_to: dict[str, Any] | None = None) -> dict[str, Any]:
     `reply_to` is the reader's view of the message this one answers, from `reply_references`; None means
     this message answers nothing, or that it is being shaped for no particular reader.
     """
-    return Post.from_row(row).to_dict(reply_to)
+    return {
+        **attribution(row),
+        "seq": row["seq"],
+        "message_id": row["id"],
+        "sender": row["sender"],
+        "from_role": row["sender"],
+        "author_kind": row["author_kind"],
+        "conversation_id": row["conversation_id"],
+        "job_id": row["job_id"],
+        "text": row["text"],
+        "relayed": json.loads(row["relayed"]) if row["relayed"] else None,
+        "notice": json.loads(row["notice"]) if row["notice"] else None,
+        "reply_to": reply_to,
+        "attention": json.loads(row["attention"]) if row["attention"] else None,
+        "needs_decision": bool(row["needs_decision"]),
+        "at": row["at"],
+    }
 
 
 def as_page_for(

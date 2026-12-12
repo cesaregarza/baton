@@ -28,7 +28,7 @@ def checked_paths(config, *, protected_paths=(), **paths):
 
 
 def native_prefix(conn, conversation_id, through_seq=None, *, max_posts=MAX_POSTS, max_bytes=MAX_BYTES):
-    """Read all copies in one snapshot, requiring one complete and unambiguous prefix."""
+    """Read one complete prefix in a single snapshot. Post IDs and board positions are unique."""
     require(type(max_posts) is int and max_posts > 0, "max-posts must be positive")
     require(type(max_bytes) is int and max_bytes > 0, "max-bytes must be positive")
     with conn.snapshot():
@@ -37,11 +37,11 @@ def native_prefix(conn, conversation_id, through_seq=None, *, max_posts=MAX_POST
         end = head[0] if through_seq is None else through_seq
         require(type(end) is int and 1 <= end <= head[0], "through-seq must be within the nonempty native head")
         require(end <= max_posts, "native prefix exceeds max-posts; choose a smaller explicit through-seq")
-        posts, identities, size = {}, {}, 0
+        posts, size = [], 0
         for row in conn.execute(
             "SELECT id, conversation_id, conversation_seq, sender, at, text, reply_to, alias_id, alias, alias_code"
-            " FROM messages WHERE conversation_id = ? AND conversation_seq BETWEEN 1 AND ?"
-            " ORDER BY conversation_seq, at, recipient",
+            " FROM posts WHERE conversation_id = ? AND conversation_seq BETWEEN 1 AND ?"
+            " ORDER BY conversation_seq",
             (conversation_id, end),
         ):
             seq = row["conversation_seq"]
@@ -54,23 +54,11 @@ def native_prefix(conn, conversation_id, through_seq=None, *, max_posts=MAX_POST
                 "text": row["text"],
                 "reply_to": row["reply_to"],
             }
-            # Compare persisted attribution too: two guest identities must not collapse into one label.
-            identity = tuple(row[key] for key in ("sender", "alias_id", "alias", "alias_code"))
-            require(
-                seq not in posts
-                or (
-                    {k: v for k, v in posts[seq].items() if k != "at"} == {k: v for k, v in post.items() if k != "at"}
-                    and identities[seq] == identity
-                ),
-                f"inconsistent native copies at seq {seq}",
-            )
-            if seq not in posts:
-                posts[seq], identities[seq] = post, identity
-                size += len(canonical(post).encode())
-                require(size <= max_bytes, "native prefix exceeds max-bytes")
+            size += len(canonical(post).encode())
+            require(size <= max_bytes, "native prefix exceeds max-bytes")
+            posts.append(post)
         require(len(posts) == end, "native prefix has missing messages; gapped exports are unsupported")
-        source = {"conversation_id": conversation_id, "messages": list(posts.values())}
-        require(len({p["message_id"] for p in posts.values()}) == end, "native message ID repeats across seqs")
+        source = {"conversation_id": conversation_id, "messages": posts}
         require(len(canonical(source).encode()) + 1 <= max_bytes, "native prefix exceeds max-bytes")
         return source
 

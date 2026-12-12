@@ -113,9 +113,10 @@ WORD_LETTERS = 12
 RUN = re.compile(r"[A-Za-z0-9]+")
 WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+")
 NOT_A_WORD = re.compile(r"[^aeiouy]{4}|^[^aeiouy]{3,}$")  # matched case-folded: how random letters look
-# What a long text is cut between: a run of letters and digits, with the control character before it, whose escape
-# ends in a letter or digit and so joins the run as printed, or any one other character.
-ATOM = re.compile(r"[\x00-\x1f]?[A-Za-z0-9]+|[^A-Za-z0-9]")
+# Keep a control character with the word its printed escape joins. Adjacent symbols can be
+# measured together and split anywhere. Bound each run so cutting a page never remeasures
+# the entire remaining string of quotes or backslashes.
+ATOM = re.compile(r"[\x00-\x1f]?[A-Za-z0-9]+|(?P<symbols>[^\x00-\x1fA-Za-z0-9]{1,128})|[\x00-\x1f]")
 PLACEHOLDER = 10**6  # wider than any page or part number, so a page's size is fixed before the pages are counted
 TURN_OVER = "This turn is over. Stop work on it and go back to receive."
 BUSY = 75  # EX_TEMPFAIL: another turn is live
@@ -495,15 +496,14 @@ def _item_cost(contents: dict[str, list], field: str, value: dict, line: str | N
 
 def _shares(text: str, budget: float) -> list[str]:
     """`text` cut at whole characters into consecutive shares that each cost at most `budget` as a page prints them.
-    A share is whole atoms (`ATOM`), which print with a symbol on either side, so a share costs exactly what its
-    atoms cost; an atom too costly for a share of its own fills the share with its longest prefix that fits, measured
-    whole, since a cut changes the run it falls in."""
+    Keep a word intact when it can fit on a fresh page. For a longer word or a run of symbols,
+    fill the available space with a prefix measured exactly as it will print."""
     shares: list[str] = []
     start, spent = 0, 0.0
     for atom in ATOM.finditer(text):
         begin, end = atom.span()
         cost = _atom_cost(atom.group())
-        if spent + cost > budget and cost <= budget:  # the next share starts with it
+        if spent + cost > budget and cost <= budget and atom["symbols"] is None:
             shares.append(text[start:begin])
             start, spent = begin, 0.0
         while spent + cost > budget:

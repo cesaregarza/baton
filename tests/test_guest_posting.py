@@ -538,7 +538,7 @@ def test_guest_replies_require_retained_same_conversation_and_board_visibility(p
         ] == "invalid_request"
         conn = store.connect(posting_host.config.db_path)
         try:
-            conn.execute("DELETE FROM messages WHERE id = ?", (parent["message_id"],))
+            conn.execute("DELETE FROM posts WHERE id = ?", (parent["message_id"],))
         finally:
             conn.close()
         assert (

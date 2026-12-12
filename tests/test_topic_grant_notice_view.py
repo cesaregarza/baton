@@ -16,7 +16,7 @@ import secrets
 
 from seat_helpers import conversation, get, log_in, make_seat_host
 
-from baton import dashboard
+from baton import dashboard, messages
 from baton.conversations import delivery
 from baton.database.store import connect, transaction
 
@@ -41,7 +41,10 @@ def store_moved_notice(host, conversation_id: str) -> str:
     try:
         with transaction(conn):
             delivery._fan_out(
-                conn, conversation_id, ["orchestrator", "operator"], sender=None, text=text, notice=notice
+                conn,
+                conversation_id,
+                ["orchestrator", "operator"],
+                messages.Post(sender=None, text=text, notice=notice),
             )
     finally:
         conn.close()

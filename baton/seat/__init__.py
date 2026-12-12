@@ -16,7 +16,7 @@ dashboard unless `same_host_trust_accepted` records that every service there is 
 authority. Every POST needs the exact Origin and a CSRF token derived from the session; every request is parsed
 strictly, and a duplicated header or field, an unexpected field or ambiguous framing is refused.
 
-**Mailbox.** The seat is a participant, so it receives a copy of every message, and a role with 500 unread
+**Mailbox.** The seat receives posts from fellow participants. A role with 500 unread
 messages stops its conversations accepting more. Reading is neutral, as on the dashboard. The inbox shows the
 mailbox from its cursor, one page at a time, and a "mark these as seen" form carries a receipt for exactly the
 rendered page; acknowledging advances the cursor over that page only, if it still starts there. Messages from a
@@ -25,7 +25,7 @@ conversation the seat has left show as content-free placeholders, so they never 
 **Sending.** A message is sent as the seat role, so it is recorded `author_kind = human`: sent through the
 authenticated seat, bound to that credential. It is not proof against a compromised host, phone or token, and
 it moves no job and marks nothing answered or approved. Each form carries a request id bound to its session and
-conversation, so a resubmitted form stores one copy.
+conversation, so a resubmitted form stores one post.
 
 **Starting.** One host serves the seat over a database. A send holds its place in the hourly quota while it is in
 flight, so a crash can leave a place held, and startup frees it. Only the host holding `seat.lock` may: it is
@@ -586,7 +586,7 @@ def _conversation(
     # A page can end early on its byte budget, so whether more follow is asked of the store, not the page's length.
     readable_message, values = board_read.message_condition(config, session.role)
     more = conn.execute(
-        f"SELECT 1 FROM messages m WHERE m.conversation_id = :conversation_id "
+        f"SELECT 1 FROM posts m WHERE m.conversation_id = :conversation_id "
         f"AND m.conversation_seq > :next_seq AND {readable_message} LIMIT 1",
         {**values, "conversation_id": conversation_id, "next_seq": page["next_seq"]},
     ).fetchone()
@@ -717,7 +717,7 @@ def _store(config: Config, conn: Connection, session: _Session, conversation_id:
     # replayed message that it can no longer open.
     if result.get("created") is False and session.role not in _participants(conn, conversation_id):
         return _not_in(403, "You're no longer in this conversation.")
-    seq = conn.execute("SELECT conversation_seq FROM messages WHERE id = ? LIMIT 1", (result["message_id"],)).one()[
+    seq = conn.execute("SELECT conversation_seq FROM posts WHERE id = ?", (result["message_id"],)).one()[
         "conversation_seq"
     ]
     return _redirect(_link(conversation_id, seq))

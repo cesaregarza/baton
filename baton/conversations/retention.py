@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from baton import messages
 from baton.database import Connection, Row
 
 
@@ -40,7 +39,7 @@ def _has_readable_seq(
         return False
     return (
         conn.execute(
-            f"SELECT 1 FROM messages m WHERE m.conversation_id = :conversation_id "
+            f"SELECT 1 FROM posts m WHERE m.conversation_id = :conversation_id "
             "AND m.conversation_seq BETWEEN :start_seq AND :end_seq "
             f"AND {condition} LIMIT 1",
             {**values, "conversation_id": conversation_id, "start_seq": start, "end_seq": end},
@@ -86,8 +85,3 @@ def _retention_gaps(
     if upper_seq is not None and upper_seq >= start:
         gaps.append({"from_seq": start, "to_seq": upper_seq})
     return gaps
-
-
-def _history_entry(row: Row, reply_to: dict[str, Any] | None = None) -> dict[str, Any]:
-    """A message as history shows it: numbered in the conversation, not in any one mailbox."""
-    return {**messages.as_dict(row, reply_to), "seq": row["conversation_seq"]}

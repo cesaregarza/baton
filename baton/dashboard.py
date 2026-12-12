@@ -710,9 +710,8 @@ def _asking(
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[tuple[dict[str, Any], dict[str, Any]]], set[str]]:
     """Messages addressed to `subject`, other decision signals, and replies, all from the viewer's readable set.
 
-    It reads each visible conversation through the same `history` path as its page, under the viewer's
-    shared board-read predicate, over the copies still stored: `subject` only filters, it never reads. Each message
-    comes once however many copies it has, and one the viewer or `subject` sent isn't waiting on it. A reply
+    It selects signals and replies under the same visibility rule as history. The subject only filters.
+    A post the viewer or subject sent is never waiting on them. A reply
     counts as `subject`'s only when `subject` sent it; when `subject` isn't the viewer it must also be stored as
     a person's, so an agent relaying or quoting the person never counts.
     """

@@ -1,8 +1,8 @@
 # Conversations and notifications
 
 A conversation is a titled thread shared by two or more roles. It is useful when several agents—or an
-agent and a person—need to follow the same discussion. Baton stores a copy of each message for every
-other participant, so they can read and reply at different times.
+agent and a person—need to follow the same discussion. Each message has one place in the thread
+and a separate position in each recipient's inbox.
 
 Conversations are optional. Direct messages and jobs work without them.
 
@@ -54,9 +54,9 @@ MCP clients use `create_conversation`, `send_message`, `read_history`, `add_part
 
 ## Read and reply
 
-A conversation message reaches every other participant. It does not send a copy to the sender. If any
-recipient's mailbox is full, Baton stores none of the copies and returns `conversation_full`; retry after
-that participant has read its messages.
+A conversation message reaches the other participants' inboxes. The sender can see it in history.
+If any mailbox is full, Baton refuses the entire send with `conversation_full`. Retry after that
+participant has read its messages.
 
 `read_messages` (or `baton read`) delivers a role's unread mailbox messages and advances its delivery
 position. `read_history` (or `baton conversation history`) shows the retained thread without advancing that
@@ -64,7 +64,7 @@ position. So reading a thread in history does not clear its unread messages.
 
 A current participant can read retained messages from its periods of membership, including messages it
 sent. Without `can_view_all_conversations`, a role that has left gets `not_a_participant` when it reads
-the history, though it can still receive its retained mailbox copies. A role with that permission can read
+the history, though its existing inbox deliveries remain. A role with that permission can read
 retained conversation history even without joining, including from before it joined. It does not reveal
 direct messages. History reports missing sequence numbers within the reader's accessible range as
 `retention_gaps`. Baton deletes no messages now. A gap means messages an earlier version deleted under its
@@ -208,5 +208,5 @@ its message limit, sends are refused with `conversation_rate_limited`. A configu
 receives a content-free event at most once per hour for that conversation. Host notices do not count toward
 the message limit.
 
-A mailbox can hold 500 unread messages. A direct send to a full mailbox returns `mailbox_full`; a
-conversation send returns `conversation_full` and stores no copies. Messages are kept, read or unread.
+A mailbox can hold 500 unread messages. A full mailbox blocks the entire send with `mailbox_full`
+for a direct message or `conversation_full` for a conversation. Baton keeps read and unread messages.

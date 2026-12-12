@@ -1,86 +1,42 @@
-"""Persist recipient copies, sequence positions, and acknowledgments of delivery."""
+"""Persist delivery records, sequence positions, and acknowledgments of delivery."""
 
 from __future__ import annotations
 
 import json
-import uuid
-from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 from baton import events
 from baton.database import Connection
+
+if TYPE_CHECKING:
+    from .post import Post
 
 # Not a valid role name: no role can be mistaken for a host-authored notice.
 HOST_ACTOR = "@host"
 
 
-def store_copy(
-    conn: Connection,
-    *,
-    message_id: str,
-    sender: str | None,
-    recipient: str,
-    text: str,
-    job_id: str | None = None,
-    conversation_id: str | None = None,
-    conversation_seq: int | None = None,
-    relayed: list[dict] | None = None,
-    notice: Mapping[str, str | int | None] | None = None,
-    author_kind: str | None = None,
-    reply_to: str | None = None,
-    attention: list[str] | None = None,
-    needs_decision: bool = False,
-    identity: dict[str, str] | None = None,
-) -> int:
-    """Store one copy as the recipient's next seq, with its event; the caller holds the write lock and checked room."""
-    last_seq = positions(conn, recipient)[0]
-    seq = last_seq + 1
-    conn.execute(
-        "INSERT INTO mailboxes (recipient, last_seq, read_seq) VALUES (?, ?, 0)"
-        " ON CONFLICT (recipient) DO UPDATE SET last_seq = excluded.last_seq",
-        (recipient, seq),
-    )
-    conn.execute(
-        "INSERT INTO messages (id, job_id, conversation_id, conversation_seq, sender, author_kind,"
-        " recipient, seq, text, relayed, notice, reply_to, attention, needs_decision, at,"
-        " alias_id, alias, alias_code)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            message_id,
-            job_id,
-            conversation_id,
-            conversation_seq,
-            sender,
-            author_kind,
-            recipient,
-            seq,
-            text,
-            json.dumps(relayed) if relayed else None,
-            json.dumps(notice) if notice else None,
-            reply_to,
-            json.dumps(attention) if attention else None,
-            int(needs_decision),
-            events.now(),
-            (identity or {}).get("alias_id"),
-            (identity or {}).get("alias"),
-            (identity or {}).get("code"),
-        ),
-    )
-    # A job-less event uses the message's seq as its own.
+def deliver(conn: Connection, post: Post, recipient: str) -> int:
+    """Give a stored post its next position and event in one recipient's inbox."""
+    seq = conn.execute(
+        "INSERT INTO mailboxes (recipient, last_seq, read_seq) VALUES (?, 1, 0)"
+        " ON CONFLICT (recipient) DO UPDATE SET last_seq = last_seq + 1 RETURNING last_seq",
+        (recipient,),
+    ).one()[0]
+    conn.execute("INSERT INTO deliveries (post_id, recipient, seq) VALUES (?, ?, ?)", (post.message_id, recipient, seq))
+    data = {"message_id": post.message_id, "seq": seq}
+    if post.identity:
+        data["alias_id"] = post.identity["alias_id"]
     events.append(
         conn,
-        job_id=job_id,
-        seq=None if job_id else seq,
-        actor=sender or HOST_ACTOR,
+        job_id=post.job_id,
+        seq=None if post.job_id else seq,
+        actor=post.sender or HOST_ACTOR,
         audience=recipient,
         kind="message",
-        summary=f"message {seq} from {sender or 'the host'}",
-        data={"message_id": message_id, "seq": seq, **({"alias_id": identity["alias_id"]} if identity else {})},
+        summary=f"message {seq} from {post.sender or 'the host'}",
+        data=data,
     )
     return seq
-
-
-def new_message_id() -> str:
-    return f"msg_{uuid.uuid4().hex[:16]}"
 
 
 def unread(conn: Connection, recipient: str) -> int:
@@ -93,7 +49,7 @@ def addressed_to(conn: Connection, recipient: str, seq: int) -> bool:
 
     A direct message does, by definition. A conversation message does when it names the recipient for
     attention or asks for a decision; one that does neither still arrives, but singles nobody out. A
-    message with no copy left singles nobody out either: there is nothing left to look at.
+    missing delivery singles nobody out either.
     """
     row = conn.execute(
         "SELECT conversation_id, attention, needs_decision FROM messages WHERE recipient = ? AND seq = ?",

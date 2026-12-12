@@ -233,12 +233,12 @@ class Worker:
         if waiting >= self.settings.batch_size or max_wait == 0:
             return True
         oldest = conn.execute(
-            "SELECT MIN(at) FROM messages WHERE conversation_id = ? AND conversation_seq = ?",
+            "SELECT at FROM posts WHERE conversation_id = ? AND conversation_seq = ?",
             (conversation_id, accepted + 1),
-        ).fetchone()[0]
-        if oldest is None:  # no copy left to date it: due, so the export reports the gap as before
+        ).fetchone()
+        if oldest is None:  # The export reports the missing post.
             return True
-        return self.clock() - datetime.fromisoformat(oldest).timestamp() >= max_wait
+        return self.clock() - datetime.fromisoformat(oldest[0]).timestamp() >= max_wait
 
     def _next_phase(self, conversation_id: str, target_head: int, accepted: int, published: int) -> str:
         """After a batch or a publication: another due batch first, unless the summary is far behind.

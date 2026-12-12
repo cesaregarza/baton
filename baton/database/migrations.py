@@ -4,25 +4,21 @@ from __future__ import annotations
 
 import json
 import secrets
+import sqlite3
 from collections.abc import Callable
 
+from baton.config import ConfigError
+
 from .driver import Connection
-from .schema import _MESSAGES_RATE_WINDOW, _PENDING_WAKE_DEADLINE
 
-SCHEMA_VERSION = 25
-# The older versions `connect` upgrades in place, oldest first; any other is refused.
-MIGRATES_FROM = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24)
+SCHEMA_VERSION = 26
+MIGRATES_FROM = tuple(range(2, SCHEMA_VERSION))
 
-
-# The version-2 tables a migration rebuilds, with the columns they keep.
-_REBUILT = {
-    "messages": "id, job_id, sender, recipient, seq, text, at",
-    "message_requests": "request_id, request_digest, message_id, seq, created_at",
-}
-# What each version above 3 adds, by table, and the data each fixes up, keyed by the version that
-# introduced it. `_ensure_schema` applies every step above the database's own version, in order, so one
-# entry here is all a later version needs. SQLite adds columns in place, so no rebuild is involved.
+# Step 26 replaces the messages table. Keep the v2 uniqueness constraint
+# through the earlier backfills instead of rebuilding this table twice.
+_REBUILT = {"message_requests": "request_id, request_digest, message_id, seq, created_at"}
 _ADDED_COLUMNS = {
+    3: {"messages": ("conversation_id TEXT", "conversation_seq INTEGER", "relayed TEXT", "notice TEXT")},
     # A reply's parent, the roles a message singles out, and whether it asks for a decision.
     # No release ever created a version-4 database: the work that added these columns reached a release
     # already combined with version 5's. The step stays so that a data directory left by a build of that
@@ -85,10 +81,6 @@ _BACKFILL = {
         "UPDATE generations SET activated_at = created_at WHERE active = 1 AND activated_at IS NULL",
         "UPDATE generations SET last_write_at = created_at WHERE last_write_at IS NULL",
     ),
-    22: ("CREATE INDEX IF NOT EXISTS messages_by_id ON messages (id)",),
-    # _SCHEMA creates both indexes on fresh databases and on upgrades before the versioned steps run.
-    # These idempotent statements mark the indexes as part of schema 25.
-    25: (_MESSAGES_RATE_WINDOW, _PENDING_WAKE_DEADLINE),
 }
 # Tables a version adds whole. `_SCHEMA` creates them (IF NOT EXISTS) during initialization, so an upgrade needs no
 # statement of its own for them; naming them here makes the version a step, and the tests check each exists.
@@ -133,6 +125,7 @@ _ADDED_TABLES = {
     # The shared wiki's pages and every revision of them (`baton.wiki`). Its keyword index is not listed, for the same
     # reason as the messages'.
     24: ("wiki_pages", "wiki_revisions"),
+    26: ("posts", "deliveries"),
 }
 
 
@@ -206,10 +199,39 @@ def _number_bindings(conn: Connection) -> None:
     )
 
 
+def _split_messages(conn: Connection) -> None:
+    """Collapse only identical copies. The old graph exporter used the earliest timestamp.
+
+    Grouping by every shared field makes a disagreement produce two rows with
+    the same ID. The unique keys also reject conflicting board positions and
+    duplicate deliveries. Any failure rolls the entire schema change back.
+    """
+    fields = (
+        "id, job_id, conversation_id, conversation_seq, sender, author_kind, alias_id, alias, alias_code,"
+        " text, relayed, notice, reply_to, attention, needs_decision"
+    )
+    if conn.execute(
+        "SELECT 1 FROM messages WHERE conversation_id IS NULL GROUP BY id HAVING COUNT(*) > 1 LIMIT 1"
+    ).fetchone():
+        raise ConfigError("duplicate direct message ID, cannot upgrade Baton")
+    try:
+        conn.execute(f"INSERT INTO posts ({fields}, at) SELECT {fields}, MIN(at) FROM messages GROUP BY {fields}")
+        conn.execute(
+            "INSERT INTO deliveries (post_id, recipient, seq, delivered_at)"
+            " SELECT m.id, m.recipient, m.seq, NULLIF(m.at, p.at) FROM messages m JOIN posts p ON p.id = m.id"
+        )
+    except sqlite3.IntegrityError as exc:
+        raise ConfigError("inconsistent message copies or positions, cannot upgrade Baton") from exc
+    # Dropping the old table removes its triggers and per-copy indexes too.
+    conn.execute("DROP TABLE messages")
+    conn.execute("DROP TABLE IF EXISTS messages_fts")
+
+
 # Steps a plain statement cannot express, because they read the data and may refuse the upgrade.
 _PROCEDURES: dict[int, tuple[Callable[[Connection], None], ...]] = {
     15: (_discover_topics,),
     16: (_give_topic_ids,),
     20: (_number_bindings,),
+    26: (_split_messages,),
 }
 _STEPS = tuple(sorted(_ADDED_COLUMNS.keys() | _BACKFILL.keys() | _ADDED_TABLES.keys() | _PROCEDURES.keys()))

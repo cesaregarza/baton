@@ -385,7 +385,7 @@ def test_history_reports_retention_gaps_not_page_limits(db, config) -> None:
     assert conversations.history(db, "viewer", conversation_id, config=config)["retention_gaps"] == []
     for index in range(1, 5):
         say(db, config, "reviewer", conversation_id, f"m{index}")
-    db.execute("DELETE FROM messages WHERE conversation_id = ? AND conversation_seq = 2", (conversation_id,))
+    db.execute("DELETE FROM posts WHERE conversation_id = ? AND conversation_seq = 2", (conversation_id,))
     partial = conversations.history(db, "viewer", conversation_id, limit=2, config=config)
     assert [item["seq"] for item in partial["messages"]] == [1, 3]
     assert partial["retention_gaps"] == [{"from_seq": 2, "to_seq": 2}]
@@ -395,7 +395,7 @@ def test_history_reports_retention_gaps_not_page_limits(db, config) -> None:
     assert [item["seq"] for item in limited["messages"]] == [1]
     assert limited["retention_gaps"] == []
 
-    db.execute("DELETE FROM messages WHERE conversation_id = ? AND conversation_seq >= 3", (conversation_id,))
+    db.execute("DELETE FROM posts WHERE conversation_id = ? AND conversation_seq >= 3", (conversation_id,))
     short = conversations.history(db, "viewer", conversation_id, config=config)
     assert [item["seq"] for item in short["messages"]] == [1]
     assert short["retention_gaps"] == [{"from_seq": 2, "to_seq": 4}]
@@ -403,7 +403,7 @@ def test_history_reports_retention_gaps_not_page_limits(db, config) -> None:
     assert [item["seq"] for item in backwards_short["messages"]] == [1]
     assert backwards_short["retention_gaps"] == [{"from_seq": 2, "to_seq": 4}]
 
-    db.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+    db.execute("DELETE FROM posts WHERE conversation_id = ?", (conversation_id,))
     expired = conversations.history(db, "viewer", conversation_id, config=config)
     assert expired["messages"] == []
     assert expired["retention_gaps"] == [{"from_seq": 1, "to_seq": 4}]
@@ -417,7 +417,8 @@ def test_history_does_not_call_prejoin_messages_retention_gaps(db, config) -> No
     conversations.add(db, config, conversation_id, "outsider", actor="orchestrator")
     say(db, config, "assistant", conversation_id, "after the viewer joined")
     db.execute(
-        "DELETE FROM messages WHERE conversation_id = ? AND recipient = 'outsider' AND conversation_seq = 3",
+        "DELETE FROM deliveries WHERE recipient = 'outsider' AND post_id IN"
+        " (SELECT id FROM posts WHERE conversation_id = ? AND conversation_seq = 3)",
         (conversation_id,),
     )
 
@@ -425,7 +426,11 @@ def test_history_does_not_call_prejoin_messages_retention_gaps(db, config) -> No
     assert [item["seq"] for item in history["messages"]] == [2]
     assert history["retention_gaps"] == [{"from_seq": 3, "to_seq": 3}]
 
-    db.execute("DELETE FROM messages WHERE conversation_id = ? AND recipient = 'outsider'", (conversation_id,))
+    db.execute(
+        "DELETE FROM deliveries WHERE recipient = 'outsider' AND post_id IN"
+        " (SELECT id FROM posts WHERE conversation_id = ?)",
+        (conversation_id,),
+    )
     empty = conversations.history(db, "outsider", conversation_id, config=config)
     assert empty["messages"] == []
     assert empty["retention_gaps"] == []
@@ -436,7 +441,8 @@ def test_history_does_not_call_prejoin_messages_retention_gaps(db, config) -> No
     say(db, config, "reviewer", conversation_id, "after the deleted join marker")
     say(db, config, "assistant", conversation_id, "retained after the join")
     db.execute(
-        "DELETE FROM messages WHERE conversation_id = ? AND recipient = 'outsider' AND conversation_seq = 4",
+        "DELETE FROM deliveries WHERE recipient = 'outsider' AND post_id IN"
+        " (SELECT id FROM posts WHERE conversation_id = ? AND conversation_seq = 4)",
         (conversation_id,),
     )
     after_arbitrary_cursor = conversations.history(db, "outsider", conversation_id, after_seq=1, config=config)
@@ -452,7 +458,8 @@ def test_history_does_not_infer_gap_boundaries_from_pre_rejoin_copies(db, config
     conversations.add(db, config, conversation_id, "outsider", actor="orchestrator")
     say(db, config, "reviewer", conversation_id, "after outsider returned")
     db.execute(
-        "DELETE FROM messages WHERE conversation_id = ? AND recipient = 'outsider' AND conversation_seq = 4",
+        "DELETE FROM deliveries WHERE recipient = 'outsider' AND post_id IN"
+        " (SELECT id FROM posts WHERE conversation_id = ? AND conversation_seq = 4)",
         (conversation_id,),
     )
 
@@ -467,7 +474,11 @@ def test_empty_late_joiner_history_advances_to_listed_tip_without_inventing_gaps
     say(db, config, "assistant", conversation_id, "still before the viewer joined")
     conversations.add(db, config, conversation_id, "outsider", actor="orchestrator")
     listed = conversations.list_readable(db, config, "outsider")[0]
-    db.execute("DELETE FROM messages WHERE conversation_id = ? AND recipient = 'outsider'", (conversation_id,))
+    db.execute(
+        "DELETE FROM deliveries WHERE recipient = 'outsider' AND post_id IN"
+        " (SELECT id FROM posts WHERE conversation_id = ?)",
+        (conversation_id,),
+    )
 
     history = conversations.history(db, "outsider", conversation_id, config=config)
     assert listed["last_seq"] == 3
@@ -645,12 +656,17 @@ def test_the_keyword_fallback_is_reported_and_authorizes_the_same(tmp_path: Path
     db.close()
 
 
-def test_the_fts_index_follows_a_missing_copy(db, config) -> None:
+def test_fts_indexes_each_post_once_and_keeps_its_identity_across_vacuum(db, config) -> None:
     conversation_id = start(db, config)
     sent = say(db, config, "orchestrator", conversation_id, "platypus goodbye")
-    db.execute("DELETE FROM messages WHERE id = ?", (sent["message_id"],))
-    assert ids(search.search(db, config, "viewer", "platypus")) == []
-    assert db.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0] == 0
+    kept = say(db, config, "reviewer", conversation_id, "platypus stays")
+    matches = "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'platypus'"
+    assert db.execute(matches).fetchone()[0] == 2
+    db.execute("DELETE FROM posts WHERE id = ?", (sent["message_id"],))
+    db.execute("VACUUM")
+    assert db.execute(matches).fetchone()[0] == 1
+    assert ids(search.search(db, config, "viewer", "platypus")) == [kept["message_id"]]
+    assert ids(search.search(db, config, "outsider", "platypus")) == []
 
 
 # Not-consuming, as one end-to-end check (contract test 9) ----------------------------------------------------
@@ -790,7 +806,7 @@ def test_a_query_over_the_length_limit_is_refused_not_cut(any_mode) -> None:
 
 
 def placed(db, message_id: str, at: str) -> None:
-    db.execute("UPDATE messages SET at = ? WHERE id = ?", (at, message_id))
+    db.execute("UPDATE posts SET at = ? WHERE id = ?", (at, message_id))
 
 
 def test_before_compares_instants_not_strings(any_mode) -> None:

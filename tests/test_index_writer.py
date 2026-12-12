@@ -87,9 +87,9 @@ def lose(db, *message_ids: str, only: str | None = None) -> None:
     each message (or only `only`'s) is deleted from the table. Nothing follows: no log entry, no invalidation."""
     for message_id in message_ids:
         if only is None:
-            db.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+            db.execute("DELETE FROM posts WHERE id = ?", (message_id,))
         else:
-            db.execute("DELETE FROM messages WHERE id = ? AND recipient = ?", (message_id, only))
+            db.execute("DELETE FROM deliveries WHERE post_id = ? AND recipient = ?", (message_id, only))
 
 
 def begin(db, config, conversation_id: str, kinds=("summary",), producer: str = "alpha") -> dict[str, Any]:
@@ -380,7 +380,11 @@ def test_6_an_expiry_inside_the_window_supersedes_the_batch(db, config) -> None:
     conversation_id, sent = converse(db, config, 3)
     manifest = begin(db, config, conversation_id)
     read_all(db, config, manifest)
+    unread = begin(db, config, conversation_id)
     lose(db, sent[1])
+    error = refused("batch_superseded", read_all, db, config, unread)
+    assert sent[1] in str(error)
+    assert not db.execute("SELECT 1 FROM batch_pages WHERE batch_id = ?", (unread["batch_id"],)).fetchall()
     error = refused("batch_superseded", commit, db, config, manifest)
     assert sent[1] in str(error)
     assert versions(db, conversation_id) == []

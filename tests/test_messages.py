@@ -94,7 +94,7 @@ def test_a_message_missing_from_the_mailbox_reports_truncation(conn) -> None:
     messages.send(conn, sender="planner", recipient="worker", text="old")
     messages.send(conn, sender="planner", recipient="worker", text="new")
     messages.read(conn, "worker", limit=1)
-    conn.execute("DELETE FROM messages WHERE seq = 1")  # a copy missing for some reason other than expiry
+    conn.execute("DELETE FROM deliveries WHERE seq = 1")  # a copy missing for some reason other than expiry
 
     page = messages.read(conn, "worker", after_seq=0)
     assert [m["text"] for m in page["messages"]] == ["new"]
@@ -107,7 +107,7 @@ def test_truncated_does_not_flag_a_gap_between_kept_messages(conn) -> None:
     # The check sees only the message after the cursor being missing, so a hole between kept ones is not reported.
     for text in ("one", "two", "three"):
         messages.send(conn, sender="planner", recipient="worker", text=text)
-    conn.execute("DELETE FROM messages WHERE recipient = 'worker' AND seq = 2")  # removed outside Baton
+    conn.execute("DELETE FROM deliveries WHERE recipient = 'worker' AND seq = 2")  # removed outside Baton
 
     page = messages.read(conn, "worker", after_seq=0)
     assert [m["seq"] for m in page["messages"]] == [1, 3]

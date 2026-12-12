@@ -18,8 +18,8 @@ from baton.config import Config
 from baton.database import Connection, Row
 from baton.database.schema import WORKER_RESULT_TABLES, WORKER_TABLES
 from baton.errors import Forbidden, IdempotencyConflict, InvalidRequest, MailboxFull, StaleRevision
+from baton.messages import Post, mailbox
 from baton.messages import limits as message_limits
-from baton.messages import mailbox
 from baton.wiki import pages as wiki_pages
 
 MAX_ID = 128
@@ -547,11 +547,8 @@ def submit_result(
                 submitted_at,
             ),
         )
-        mailbox.store_copy(
-            conn,
-            message_id=mailbox.new_message_id(),
+        Post(
             sender=None,
-            recipient=reviewer,
             text="An assignment result is ready for review.",
             notice={
                 "event": "assignment.result_submitted",
@@ -559,7 +556,7 @@ def submit_result(
                 "submission_id": submission_id,
                 "submission_revision": next_revision,
             },
-        )
+        ).deliver(conn, [reviewer])
         stored = _submission(conn, submission_id)
         assert stored is not None
         result = _review_view(stored)
