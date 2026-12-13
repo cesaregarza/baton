@@ -268,14 +268,27 @@ def test_upgrade_preserves_distinct_delivery_times_and_one_searchable_post(tmp_p
         assert "SEARCH" in plan, plan
 
 
-def test_conflicting_legacy_copies_refuse_the_whole_upgrade(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("change", "bad_id"),
+    [
+        ("SET text='different' WHERE recipient='reviewer' AND id='msg_group'", "msg_group"),
+        ("SET conversation_seq=NULL WHERE id='msg_group'", "msg_group"),
+        ("SET conversation_seq=1 WHERE id='msg_notice'", "msg_group"),
+        ("SET id='msg_direct' WHERE id='msg_human'", "msg_direct"),
+        ("SET job_id='missing_job' WHERE id='msg_direct'", "msg_direct"),
+        ("SET recipient='reviewer', seq=8 WHERE id='msg_group' AND recipient='assistant'", "msg_group"),
+    ],
+)
+def test_conflicting_legacy_copies_refuse_the_whole_upgrade(tmp_path: Path, change: str, bad_id: str) -> None:
     config = group_config(tmp_path)
     old_database(config, 25, rid("conflict"))
     with sqlite3.connect(config.db_path) as raw:
-        raw.execute("UPDATE messages SET text='different' WHERE recipient='reviewer' AND id='msg_group'")
+        assert raw.execute(f"UPDATE messages {change}").rowcount > 0
         before = rows(raw)
-    with pytest.raises(ConfigError, match="inconsistent message"):
+    with pytest.raises(ConfigError, match="cannot upgrade Baton") as refused:
         connect(config.db_path)
+    assert bad_id in str(refused.value)
+    assert "different" not in str(refused.value)
     with sqlite3.connect(config.db_path) as raw:
         assert raw.execute("SELECT version FROM schema_version").fetchone() == (25,)
         assert rows(raw) == before

@@ -276,7 +276,8 @@ before using read-only clients. Older hosts require restoring the backup. That l
 so check the upgrade before resuming traffic. SQLite can reuse freed pages without shrinking the file.
 
 The upgrade groups old copies by message ID and shared fields. Conflicting content, duplicate direct
-messages or conflicting positions abort the upgrade. Each post takes the earliest retained timestamp,
+messages or conflicting positions abort the upgrade. The error identifies an affected message ID
+without printing its content. Each post takes the earliest retained timestamp,
 as graph exports already did. The read-only `messages` view preserves each inbox sequence and its
 original delivery time. Direct SQL writes to the former table are unsupported. With FTS5 the host
 rebuilds search once over `posts`. Its stable integer key survives compaction.

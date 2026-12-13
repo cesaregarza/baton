@@ -210,10 +210,11 @@ def _split_messages(conn: Connection) -> None:
         "id, job_id, conversation_id, conversation_seq, sender, author_kind, alias_id, alias, alias_code,"
         " text, relayed, notice, reply_to, attention, needs_decision"
     )
-    if conn.execute(
-        "SELECT 1 FROM messages WHERE conversation_id IS NULL GROUP BY id HAVING COUNT(*) > 1 LIMIT 1"
-    ).fetchone():
-        raise ConfigError("duplicate direct message ID, cannot upgrade Baton")
+    duplicate = conn.execute(
+        "SELECT id FROM messages WHERE conversation_id IS NULL GROUP BY id HAVING COUNT(*) > 1 LIMIT 1"
+    ).fetchone()
+    if duplicate:
+        raise ConfigError(f"duplicate direct message ID {duplicate[0]!r}, cannot upgrade Baton")
     try:
         conn.execute(f"INSERT INTO posts ({fields}, at) SELECT {fields}, MIN(at) FROM messages GROUP BY {fields}")
         conn.execute(
@@ -221,7 +222,18 @@ def _split_messages(conn: Connection) -> None:
             " SELECT m.id, m.recipient, m.seq, NULLIF(m.at, p.at) FROM messages m JOIN posts p ON p.id = m.id"
         )
     except sqlite3.IntegrityError as exc:
-        raise ConfigError("inconsistent message copies or positions, cannot upgrade Baton") from exc
+        # Diagnose only failed upgrades. Report IDs, never the disagreeing message bodies.
+        conflict = conn.execute(
+            f"SELECT id FROM (SELECT id FROM messages GROUP BY {fields}) GROUP BY id HAVING COUNT(*) > 1"
+            " UNION ALL SELECT id FROM messages WHERE (conversation_id IS NULL) != (conversation_seq IS NULL)"
+            " UNION ALL SELECT MIN(id) FROM messages WHERE conversation_id IS NOT NULL"
+            " GROUP BY conversation_id, conversation_seq HAVING COUNT(DISTINCT id) > 1"
+            " UNION ALL SELECT id FROM messages GROUP BY id, recipient HAVING COUNT(*) > 1"
+            " UNION ALL SELECT id FROM messages WHERE rowid IN (SELECT rowid FROM pragma_foreign_key_check('messages'))"
+            " LIMIT 1"
+        ).fetchone()
+        detail = f" for {conflict[0]!r}" if conflict else ""
+        raise ConfigError(f"inconsistent message copies or positions{detail}, cannot upgrade Baton") from exc
     # Dropping the old table removes its triggers and per-copy indexes too.
     conn.execute("DROP TABLE messages")
     conn.execute("DROP TABLE IF EXISTS messages_fts")
