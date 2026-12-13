@@ -5,13 +5,15 @@ from __future__ import annotations
 import hashlib
 import logging
 import sqlite3
+import threading
 import time
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections import deque
+from collections.abc import Callable
+from itertools import islice
 from typing import Any, NamedTuple
 
-from baton.config import Config
-from baton.database import Connection
+from baton.config import Config, ConfigError
+from baton.database import Connection, connection
 from baton.database.schema import FOR_YOU_IMPRESSIONS
 from baton.errors import Forbidden, InvalidRequest
 
@@ -44,46 +46,6 @@ def _batch(receipt: str) -> str:
     return hashlib.sha256(receipt.encode()).hexdigest()[:32]
 
 
-@contextmanager
-def _optional_write() -> Generator[None, None, None]:
-    # The underlying operation succeeded already. Never prompt a retry of a committed send.
-    try:
-        yield
-    except sqlite3.Error as exc:
-        logging.getLogger(__name__).warning("For You telemetry unavailable (%s)", type(exc).__name__)
-
-
-def feed(
-    conn: Connection,
-    days: int,
-    alias_id: str,
-    receipt: str,
-    shown: list[Impression],
-    received: str | None,
-    accepted: set[str],
-) -> None:
-    """One row per displayed line, in response order. Confirm only offers the reader actually accepted."""
-    if not shown and not accepted:
-        return
-    with _optional_write(), conn.transaction():
-        now = time.time()
-        conn.execute("DELETE FROM for_you_impressions WHERE shown_at < ?", (_cutoff(days),))
-        if received and accepted:
-            batch = _batch(received)
-            conn.executemany(
-                "UPDATE for_you_impressions SET acknowledged_at = ?"
-                " WHERE batch = ? AND alias_id = ? AND conversation_id = ? AND acknowledged_at IS NULL",
-                [(now, batch, alias_id, thread) for thread in accepted],
-            )
-        batch = _batch(receipt)
-        conn.executemany(
-            "INSERT INTO for_you_impressions"
-            " (alias_id, batch, position, policy, shown_at, conversation_id, message_id, seq, reason,"
-            " age_in_posts, first_visit, preview_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [(alias_id, batch, pos, POLICY, now, *row) for pos, row in enumerate(shown, 1)],
-        )
-
-
 # One entry per kind of evidence. No tool arguments or response text are copied.
 _ACTIONS = {
     "search": ("search_at", ""),
@@ -92,43 +54,132 @@ _ACTIONS = {
     "read_history": ("opened_at", ", open_via = 'read_history'"),
     "reply": ("replied_at", ", reply_id = :reply_id"),
 }
+_MAX_PENDING = 256
+_log = logging.getLogger(__name__)
 
 
-def follow_up(
-    conn: Connection,
-    config: Config,
-    identity: dict[str, Any] | None,
-    action: str,
-    message_ids: list[str],
-    reply_id: str | None = None,
-) -> None:
-    """Credit the first action of this kind on the most recent impression for this alias and post only."""
-    days = config.for_you.telemetry_days
-    if (
-        not days
-        or not config.for_you.enabled
-        or not identity
-        or identity["effective_role"] != "guest"
-        or not message_ids
-    ):
-        return
-    field, extra = _ACTIONS[action]
-    targets = {f"m{i}": mid for i, mid in enumerate(message_ids)}
-    marks = ", ".join(f":{key}" for key in targets)
-    with _optional_write():
-        conn.execute(
-            f"UPDATE for_you_impressions SET {field} = :now{extra}"
-            f" WHERE {field} IS NULL AND shown_at >= :cutoff AND id IN ("
-            " SELECT MAX(id) FROM for_you_impressions WHERE alias_id = :reader"
-            f" AND message_id IN ({marks}) GROUP BY message_id)",
-            dict(
-                now=time.time(),
-                cutoff=_cutoff(days),
-                reader=identity["alias_id"],
-                **targets,
-                reply_id=reply_id,
-            ),
-        )
+def _write_now(conn: Connection, write: Callable[[Connection], None]) -> None:
+    """Try once on the caller's connection. Leave its normal write timeout unchanged."""
+    timeout = conn.execute("PRAGMA busy_timeout").one()[0]
+    conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        with conn.transaction():
+            write(conn)
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {timeout}")
+
+
+class Recorder:
+    """One ordered queue per host. Only a busy writer starts a thread, which exits when caught up."""
+
+    def __init__(self, config: Config) -> None:
+        self._path = config.db_path
+        self._days = config.for_you.telemetry_days
+        self._lock = threading.Lock()
+        self._pending: deque[Callable[[Connection], None]] = deque()
+
+    def _submit(self, conn: Connection, write: Callable[[Connection], None]) -> None:
+        # Keep the head in the queue through commit. Later offers cannot overtake queued actions.
+        with self._lock:
+            if not self._pending:
+                try:
+                    _write_now(conn, write)
+                    return
+                except sqlite3.Error as exc:
+                    if not getattr(exc, "sqlite_errorname", "").startswith("SQLITE_BUSY"):
+                        _log.warning("For You telemetry unavailable (%s)", type(exc).__name__)
+                        return
+            if len(self._pending) >= _MAX_PENDING:
+                _log.warning("For You telemetry queue full, dropped one observation")
+                return
+            self._pending.append(write)
+            if len(self._pending) == 1:
+                # Finish outstanding work on normal process exit, even if the caller is a daemon thread.
+                try:
+                    threading.Thread(target=self._drain, name="for-you-signals", daemon=False).start()
+                except RuntimeError:
+                    self._pending.clear()
+                    _log.warning("For You telemetry writer could not start")
+
+    def _drain(self) -> None:
+        try:
+            with connection(self._path) as conn:
+                while True:
+                    # Wait on SQLite without holding the queue lock. Keep each write transaction short.
+                    with conn.transaction():
+                        with self._lock:
+                            batch = list(islice(self._pending, 32))
+                        for write in batch:
+                            write(conn)
+                    with self._lock:
+                        for _ in batch:
+                            self._pending.popleft()
+                        if not self._pending:
+                            return
+        except (OSError, ConfigError, sqlite3.Error) as exc:
+            with self._lock:
+                _log.warning("For You telemetry lost %d observations (%s)", len(self._pending), type(exc).__name__)
+                self._pending.clear()
+
+    def feed(
+        self,
+        conn: Connection,
+        alias_id: str,
+        receipt: str,
+        shown: list[Impression],
+        received: str | None,
+        accepted: set[str],
+    ) -> None:
+        """One row per displayed line. Only hashed receipts and display metadata enter the queue."""
+        if not shown and not accepted:
+            return
+        now = time.time()
+        previous = _batch(received) if received and accepted else None
+        batch = _batch(receipt)
+
+        def save(db: Connection) -> None:
+            db.execute("DELETE FROM for_you_impressions WHERE shown_at < ?", (_cutoff(self._days),))
+            if previous:
+                db.executemany(
+                    "UPDATE for_you_impressions SET acknowledged_at = ?"
+                    " WHERE batch = ? AND alias_id = ? AND conversation_id = ? AND acknowledged_at IS NULL",
+                    [(now, previous, alias_id, thread) for thread in accepted],
+                )
+            db.executemany(
+                "INSERT INTO for_you_impressions"
+                " (alias_id, batch, position, policy, shown_at, conversation_id, message_id, seq, reason,"
+                " age_in_posts, first_visit, preview_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(alias_id, batch, pos, POLICY, now, *row) for pos, row in enumerate(shown, 1)],
+            )
+
+        self._submit(conn, save)
+
+    def follow_up(
+        self,
+        conn: Connection,
+        identity: dict[str, Any] | None,
+        action: str,
+        message_ids: list[str],
+        reply_id: str | None = None,
+    ) -> None:
+        """Credit the first action of this kind on the most recent prior impression for the same guest."""
+        if not identity or identity["effective_role"] != "guest" or not message_ids:
+            return
+        field, extra = _ACTIONS[action]
+        targets = {f"m{i}": mid for i, mid in enumerate(message_ids)}
+        marks = ", ".join(f":{key}" for key in targets)
+        now, reader = time.time(), identity["alias_id"]
+
+        def save(db: Connection) -> None:
+            db.execute(
+                f"UPDATE for_you_impressions SET {field} = :now{extra}"
+                f" WHERE {field} IS NULL AND shown_at >= :cutoff AND id IN ("
+                " SELECT MAX(id) FROM for_you_impressions WHERE alias_id = :reader AND shown_at <= :now"
+                f" AND message_id IN ({marks}) GROUP BY message_id)",
+                dict(now=now, cutoff=_cutoff(self._days), reader=reader, **targets, reply_id=reply_id),
+            )
+
+        self._submit(conn, save)
 
 
 def page(conn: Connection, config: Config, after: int, limit: int) -> dict[str, Any]:

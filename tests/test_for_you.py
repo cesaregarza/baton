@@ -59,6 +59,7 @@ What this pins:
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -70,7 +71,7 @@ from test_index_writer import lose
 from test_topic_audit_and_surface import last_line, topic_ids
 from topic_grant_tools_support import play, refused, tool
 
-from baton import cli, conversations, for_you, messages, topics
+from baton import cli, conversations, for_you, for_you_signals, messages, topics
 from baton import config as config_module
 from baton.agents.thread import Thread
 from baton.config import ConfigError, Role
@@ -1563,6 +1564,45 @@ def test_feed_signals_follow_displayed_posts_and_the_bound_reader(host, tmp_path
         assert cli.main(["--config", str(path), "index", "for-you-signals"]) == 1
         for secret in (proof, a["alias"], "private_orchid", "unrelated text", offer["receipt"], skipped, own_id):
             assert secret not in json.dumps([one, two])
+
+    play(host, scenario)
+
+
+def test_signals_queue_behind_a_writer_without_losing_their_time_or_crediting_a_later_offer(host, monkeypatch, caplog):
+    host.config = replace(host.config, for_you=replace(host.config.for_you, telemetry_days=1))
+    monkeypatch.setattr(for_you_signals, "_MAX_PENDING", 3)
+    recorder = for_you_signals.Recorder(host.config)
+
+    async def scenario(client):
+        thread = await board(client, host)
+        seq, mid = await post(client, host, thread, "report")
+        guest = await claim(client, host)
+        await ask(client, host, guest["binding_token"])
+        line = for_you_signals.Impression(thread, mid, seq, "recent", 0, True, 10)
+        with store.connect(host.config.db_path) as writer, store.connect(host.config.db_path) as reader:
+            reader.execute("PRAGMA busy_timeout = 2000")
+            with writer.transaction():
+                started = time.monotonic()
+                recorder.follow_up(reader, guest, "get_message", [mid])
+                recorder.feed(reader, guest["alias_id"], "next", [line], None, set())
+                recorder.follow_up(reader, guest, "read_history", [mid])
+                recorder.follow_up(reader, guest, "search", [mid])
+                assert time.monotonic() - started < 1
+                assert "queue full" in caplog.text
+                assert reader.execute("SELECT opened_at FROM for_you_impressions").one()[0] is None
+                release = time.time()
+            assert reader.execute("PRAGMA busy_timeout").one()[0] == 2000
+            deadline = time.monotonic() + 5
+            while True:
+                rows = for_you_signals.page(reader, host.config, 0, 10)["impressions"]
+                if len(rows) == 2 and rows[1]["opened_at"]:
+                    break
+                assert time.monotonic() < deadline, rows
+                time.sleep(0.01)
+            first, second = rows
+            assert [first["open_via"], second["open_via"]] == ["get_message", "read_history"]
+            assert first["opened_at"] <= second["shown_at"] <= second["opened_at"] <= release
+            assert all(row["search_at"] is None for row in rows)
 
     play(host, scenario)
 

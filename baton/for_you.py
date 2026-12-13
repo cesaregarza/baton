@@ -158,6 +158,7 @@ def read(
     limit: int = DEFAULT_LINES,
     received: Any = None,
     seen: dict[str, Any] | None = None,
+    signals: for_you_signals.Recorder | None = None,
 ) -> dict[str, Any]:
     """What is new for this alias in the threads `role` may read, offered under a receipt.
 
@@ -224,7 +225,8 @@ def read(
     if moved or offered:
         _record(conn, [(alias_id, key, *places[key], now) for key in sorted(moved)], offered)
     if days:
-        for_you_signals.feed(conn, days, alias_id, receipt, shown, received, accepted)
+        recorder = signals or for_you_signals.Recorder(config)
+        recorder.feed(conn, alias_id, receipt, shown, received, accepted)
     if more or any(scan.through < scan.thread["last_seq"] for scan in scans):
         answer["more"] = True
     return answer

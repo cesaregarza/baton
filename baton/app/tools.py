@@ -45,6 +45,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
 
     def __init__(self, config: Config) -> None:
         self._config = config
+        feed = config.for_you
+        self._signals = for_you_signals.Recorder(config) if feed.enabled and feed.telemetry_days else None
 
     def whoami(self, role: str, call: dict[str, Any] | None = None) -> dict[str, Any]:
         """Your role, the other roles you can message, and the job states with who each waits on.
@@ -410,8 +412,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 needs_decision=needs_decision,
                 request_id=request_id,
             )
-            if reply_to and sent.get("created"):
-                for_you_signals.follow_up(conn, self._config, identity, "reply", [reply_to], sent["message_id"])
+            if self._signals and reply_to and sent.get("created"):
+                self._signals.follow_up(conn, identity, "reply", [reply_to], sent["message_id"])
             return sent
 
     def read_messages(
@@ -546,11 +548,10 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 .thread(conversation_id)
                 .read(after_seq, limit, before_seq=before_seq, through_seq=through_seq)
             )
-            if self._config.for_you.telemetry_days:
+            if self._signals:
                 exact = through_seq == after_seq + 1 and before_seq is None
-                for_you_signals.follow_up(
+                self._signals.follow_up(
                     conn,
-                    self._config,
                     (call or {}).get("identity"),
                     "read_history" if exact else "history",
                     [post["message_id"] for post in page["messages"]],
@@ -658,10 +659,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 query_vector=query_vector,
                 model=model,
             )
-            if self._config.for_you.telemetry_days:
-                for_you_signals.follow_up(
+            if self._signals:
+                self._signals.follow_up(
                     conn,
-                    self._config,
                     (call or {}).get("identity"),
                     "search",
                     [hit["message_id"] for hit in result["hits"] if "message_id" in hit],
@@ -701,9 +701,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             post = search_module.get_message(
                 conn, self._config, role, message_id, conversation_id=conversation_id, seq=seq
             )
-            for_you_signals.follow_up(
-                conn, self._config, (call or {}).get("identity"), "get_message", [post["message_id"]]
-            )
+            if self._signals:
+                self._signals.follow_up(conn, (call or {}).get("identity"), "get_message", [post["message_id"]])
             return post
 
     def _keyword_mode(self) -> str:

@@ -10,7 +10,7 @@ from typing import Annotated, Any
 
 from pydantic import Field, StrictInt
 
-from baton import for_you, topics
+from baton import for_you, for_you_signals, topics
 from baton.config import Config
 from baton.database import Connection
 from baton.errors import Forbidden
@@ -20,6 +20,7 @@ class ForYouTools(ABC):
     """read_for_you."""
 
     _config: Config
+    _signals: for_you_signals.Recorder | None
 
     @abstractmethod
     def _conn(self) -> AbstractContextManager[Connection]:
@@ -75,5 +76,13 @@ class ForYouTools(ABC):
         seen = topics.seen_by(call)
         with self._conn() as conn:
             return for_you.read(
-                conn, self._config, role, identity, topic=topic, limit=limit, received=received, seen=seen
+                conn,
+                self._config,
+                role,
+                identity,
+                topic=topic,
+                limit=limit,
+                received=received,
+                seen=seen,
+                signals=self._signals,
             )
