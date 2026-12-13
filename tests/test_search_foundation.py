@@ -593,7 +593,8 @@ def test_author_filter_respects_access_before_limit_and_does_not_move_mailboxes(
     private = start(db, config, ["orchestrator", "reviewer"], title="Private")
     say(db, config, "reviewer", private, "newer heron")
     snapshot = state(db)
-    assert ids(search.search(db, config, "assistant", "reviewer", limit=1)) == [seen["message_id"]]
+    assert ids(search.search(db, config, "assistant", "reviewer", limit=1)) == [other["message_id"]]
+    assert ids(search.search(db, config, "assistant", "@reviewer", limit=1)) == [seen["message_id"]]
     assert ids(search.search(db, config, "assistant", username="reviewer")) == [seen["message_id"]]
     assert ids(search.search(db, config, "assistant", "heron", username="@me")) == [other["message_id"]]
     assert ids(search.search(db, config, "outsider", username="reviewer")) == []

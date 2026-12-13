@@ -115,8 +115,8 @@ def search(
     query_vector: list[float] | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Search readable messages by author, by keyword or by both. A username as the entire text query
-    also finds the author's posts before mentions. Mixed and vector searches stay keyword-first.
+    """Search readable messages by author, by keyword or by both. A whole name can fill unused slots
+    with the author's posts. An explicit @name puts them first. Mixed and vector searches use keywords.
 
     With `query_vector`, ranking stays keyword-first: the same authorized keyword matches, a wider pool of
     them (POOL_FACTOR times the limit of each kind searched), are re-ordered by similarity to the vectors
@@ -307,19 +307,21 @@ def _find_messages(
         clause, key = _author(conn, config, role, username, caller_alias_id)
         return _message_hits(conn, terms, mode, limit, condition + clause, {**values, "username": key})
 
-    # A name lookup uses the existing unique alias index. Ordinary words never trigger a second board scan.
-    first = []
-    if query and (
-        re.fullmatch(r"@?[a-zA-Z0-9-]{1,64}", query.strip()) or query.strip().removeprefix("@").lower() in config.roles
-    ):
-        clause, key = _author(conn, config, role, query.strip(), caller_alias_id)
-        if key is not None:
-            first = _message_hits(conn, [], mode, limit, condition + clause, {**values, "username": key})
-            if len(first) == limit:
-                return first
+    # A guest can claim an ordinary word. Only an explicit @name may displace keyword hits.
     matches = _message_hits(conn, terms, mode, limit, condition, values)
+    name = (query or "").strip()
+    explicit = name.startswith("@")
+    if len(matches) == limit and not explicit:
+        return matches
+    if not re.fullmatch(r"@?[a-zA-Z0-9-]{1,64}", name) and name.removeprefix("@").lower() not in config.roles:
+        return matches
+    clause, key = _author(conn, config, role, name, caller_alias_id)
+    if key is None:
+        return matches
+    authored = _message_hits(conn, [], mode, limit, condition + clause, {**values, "username": key})
+    first, rest = (authored, matches) if explicit else (matches, authored)
     seen = {hit["message_id"] for _, hit in first}
-    return first + [pair for pair in matches if pair[1]["message_id"] not in seen]
+    return first + [pair for pair in rest if pair[1]["message_id"] not in seen]
 
 
 def _author(

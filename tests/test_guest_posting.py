@@ -89,9 +89,11 @@ def test_username_search_recovers_the_bound_guest_without_confusing_mentions(pos
             return [hit["message_id"] for hit in result["hits"]]
 
         own = await post(first, "orchid report")
+        assert await find(query="lane-a") == [own]
         mention = await post(second, "lane-a also saw the orchid")
-        assert await find(query="LANE-A", limit=1) == [own]
-        assert await find(query="lane-a") == [own, mention]
+        assert await find(query="LANE-A", limit=1) == [mention]
+        assert await find(query="lane-a") == [mention, own]
+        assert await find(query="@LANE-A", limit=1) == [own]
         assert await find(username="lane-a") == [own]
         assert await find(username="@lane-a2", query="orchid", topic="reviews") == [mention]
         assert await find(username="lane-a", query="also") == []
@@ -101,8 +103,14 @@ def test_username_search_recovers_the_bound_guest_without_confusing_mentions(pos
         assert (await call(client, posting_host, "search", {"username": "@me"}))["error"] == "forbidden"
         assert await find(username="missing") == []
         again = await post(first, "lane-a updated the orchid")
-        assert await find(query="lane-a") == [again, own, mention]
+        assert await find(query="@lane-a") == [again, own, mention]
+        assert await find(query="lane-a") == [again, mention, own]
         assert await find(username="lane-a", query="updated", conversation_id=conv) == [again]
+        # A full page from a guest named after a common word cannot displace keyword hits.
+        orchid = await claim(client, posting_host, "orchid")
+        for i in range(3):
+            await post(orchid, f"unrelated result {i}")
+        assert set(await find(query="orchid", limit=3)) == {own, mention, again}
 
     dispatch(posting_host, scenario)
 

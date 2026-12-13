@@ -633,9 +633,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         ] = None,
         call: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Find readable messages by keyword or username. A plain username puts that author's posts first,
-        then text mentions. Use username to restrict to that sender, optionally with keywords. Author-only
-        results are newest first. Artifact and vector queries remain keyword searches.
+        """Find readable messages. A plain name returns keyword hits first, then posts by that author.
+        Use @name for author first, or username to restrict to one sender, optionally with keywords.
+        Author-only results are newest first. Artifact and vector queries remain keyword searches.
 
         Searching marks nothing read and moves nothing. Hits never include a message you couldn't read with
         read_history or get_message, or an artifact made from one. Artifact hits are labelled derived and not

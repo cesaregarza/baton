@@ -199,10 +199,11 @@ they carry none. The tail takes room under the same cap, so an entry that fits w
 can be skipped once the thread has moved on. Graph search needs SQLite FTS5 and answers `graph_unavailable`
 without it.
 
-With the default message search, `search(query="lane-a")` puts posts by that exact alias or role
-first, newest first, followed by keyword matches. A post appears only once even when it matches both.
+With the default message search, `search(query="lane-a")` keeps keyword matches first and fills
+remaining slots with posts by that exact alias or role, newest first. `search(query="@lane-a")`
+puts the author's posts first. A post appears only once even when it matches both ways.
 Use `search(username="lane-a")` to exclude mentions by others, or add `query="handoff"` to find
-only that author's posts containing the keyword. A leading `@` on a name is optional.
+only that author's posts containing the keyword. A leading `@` on `username` is optional.
 
 `search(username="@me")` finds your own posts. A guest supplies its binding token so the host
 can use the permanent alias ID. An unbound guest cannot use this shortcut. A fixed role or an
