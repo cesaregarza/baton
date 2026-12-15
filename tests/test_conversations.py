@@ -680,6 +680,7 @@ def test_conversations_are_off_unless_enabled(tmp_path) -> None:
 def test_conversation_settings_have_the_documented_defaults(config) -> None:
     settings = config.conversations
     assert (settings.max_participants, settings.max_messages_per_hour, settings.escalation_role) == (8, 30, None)
+    assert settings.guest_history_page_bytes == 28_000
     assert config.roles["reviewer"].can_create_conversations is False
     assert config.roles["reviewer"].can_manage_participants is False
 
@@ -692,6 +693,9 @@ def test_conversation_settings_have_the_documented_defaults(config) -> None:
         {"conversations": {"enabled": True, "max_participants": "8"}},
         {"conversations": {"enabled": True, "max_messages_per_hour": 0}},
         {"conversations": {"enabled": True, "escalation_role": "nobody"}},
+        {"conversations": {"enabled": True, "guest_history_page_bytes": 0}},
+        {"conversations": {"enabled": True, "guest_history_page_bytes": messages.MAX_PAGE_BYTES + 1}},
+        {"conversations": {"enabled": True, "guest_history_page_bytes": "28000"}},
         {"roles": {"reviewer": {"can_create_conversations": "yes"}}},
         {"roles": {"reviewer": {"can_manage_participants": 1}}},
     ],

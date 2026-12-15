@@ -89,6 +89,8 @@ description = "Picks up jobs and reports back"
 # max_participants = 8                        # per conversation, at least 2
 # max_messages_per_hour = 30                  # per conversation; past it, sends are refused
 # escalation_role = "planner"                 # woken at most once an hour while a conversation is over its limit
+# guest_history_page_bytes = 28000            # where a history page served to a guest ends, counted as both copies
+#                                             # MCP carries; a client may cut a longer answer mid-page. 1–524288
 
 # Optional: a read-only web view of conversations, served by the host on loopback only. Off unless enabled.
 # It has no login: anyone or any process on this machine that can reach the port can read it.

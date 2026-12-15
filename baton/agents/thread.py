@@ -18,19 +18,33 @@ class Thread:
     id: str
 
     def read(
-        self, after_seq: int = 0, limit: int = 50, *, before_seq: int | None = None, through_seq: int | None = None
+        self,
+        after_seq: int = 0,
+        limit: int = 50,
+        *,
+        before_seq: int | None = None,
+        through_seq: int | None = None,
+        page_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Read retained history visible to this agent without advancing its inbox.
 
         `through_seq` fixes an inclusive forward head, so a client can page the raw tail a graph or summary
         leaves uncovered without a later post moving the target. History authorizes first; only then is a
         ceiling above the current head refused, so a forged ceiling reveals nothing about a private thread.
+
+        `page_bytes` is for the caller that serves this page to a client that holds less than a full page.
+        Readers inside the host leave it unset and take full pages.
         """
         require_enabled(self.agent.config)
         conversation = Conversation(self.agent.connection, self.id)
         if through_seq is None:
             return conversation.history(
-                self.agent.role, after_seq, limit, before_seq=before_seq, config=self.agent.config
+                self.agent.role,
+                after_seq,
+                limit,
+                before_seq=before_seq,
+                config=self.agent.config,
+                page_bytes=page_bytes,
             )
         with self.agent.connection.snapshot():
             page = conversation.history(
@@ -40,6 +54,7 @@ class Thread:
                 before_seq=before_seq,
                 config=self.agent.config,
                 through_seq=through_seq,
+                page_bytes=page_bytes,
             )
             head = queries._load(self.agent.connection, self.id)["last_seq"]
         if through_seq > head:

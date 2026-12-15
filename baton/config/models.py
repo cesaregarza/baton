@@ -109,6 +109,9 @@ class Conversations:
     max_messages_per_hour: int = 30
     # Woken once an hour at most while a conversation is over its limit.
     escalation_role: str | None = None
+    # Where a history page served to a guest ends, counted as every page is: the two copies MCP carries. A
+    # guest's client may cut the middle out of a longer answer before its model reads it.
+    guest_history_page_bytes: int = 28_000
 
 
 @dataclass(frozen=True)

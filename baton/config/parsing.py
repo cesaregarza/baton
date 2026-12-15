@@ -447,6 +447,17 @@ def _conversations(table: Mapping[str, Any], roles: dict[str, Role]) -> Conversa
             table, "max_messages_per_hour", 30, "conversations.max_messages_per_hour", 1, 100_000, integer=True
         ),
         escalation_role=escalation_role,
+        # The ceiling every page has is 512 KiB, so a higher value would change nothing. The number is repeated
+        # here because the package that owns it imports this one.
+        guest_history_page_bytes=_number(
+            table,
+            "guest_history_page_bytes",
+            Conversations.guest_history_page_bytes,
+            "conversations.guest_history_page_bytes",
+            1,
+            512 * 1024,
+            integer=True,
+        ),
     )
 
 

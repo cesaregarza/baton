@@ -256,6 +256,69 @@ def test_two_sessions_fresh_joiner_and_reconnect_demo(posting_host, monkeypatch)
         conn.close()
 
 
+def test_a_guest_history_page_ends_at_the_configured_bound_and_paging_returns_every_post_once(posting_host):
+    """A guest's client may hold less than a full page, so a guest's history page ends at the host's bound.
+
+    Following next_seq, or prev_seq backwards, still returns every post once and in order. A post larger than
+    the bound arrives alone. The bound changes no other role's history page and no mailbox page.
+    """
+    bound = 4_000
+    config = posting_host.config
+    posting_host.config = replace(config, conversations=replace(config.conversations, guest_history_page_bytes=bound))
+    short = [f"note {number} " + "x" * 300 for number in range(1, 6)]
+    long = "long note " + "x" * 3_000
+    texts = [*short, long, "note 7 " + "x" * 300]
+
+    def weight(page):
+        # A page is sized as the two copies MCP carries: twice the JSON of its messages.
+        return sum(2 * len(json.dumps(message)) for message in page["messages"])
+
+    async def read(client, conv, role="guest", **place):
+        return await call(client, posting_host, "read_history", {"conversation_id": conv, **place}, role)
+
+    async def forwards(client, conv, **head):
+        pages, after = [], 0
+        while (page := await read(client, conv, after_seq=after, **head))["messages"]:
+            pages.append(page)
+            after = page["next_seq"]
+        return pages
+
+    async def backwards(client, conv):
+        pages, before = [], len(texts) + 1
+        while (page := await read(client, conv, before_seq=before))["messages"]:
+            pages.insert(0, page)
+            before = page["prev_seq"]
+        return pages
+
+    async def scenario(client):
+        conv = await board(client, posting_host)
+        for text in texts:
+            # Each post names the worker, so the worker's mailbox holds them all for the last check.
+            post = {"conversation_id": conv, "text": text, "attention": ["worker"]}
+            sent = await call(client, posting_host, "send_message", post, "planner")
+            assert sent.get("created") is True, sent
+
+        to_the_end = await forwards(client, conv)
+        to_a_fixed_head = await forwards(client, conv, through_seq=len(texts))
+        # A guest that reads under a claimed alias is still a guest, so its page ends at the same bound.
+        alias = await claim(client, posting_host)
+        under_an_alias = await forwards(client, conv, token=alias["binding_token"])
+        for pages in (to_the_end, to_a_fixed_head, under_an_alias, await backwards(client, conv)):
+            assert [post["text"] for page in pages for post in page["messages"]] == texts, "every post once, in order"
+            assert all(weight(page) <= bound or len(page["messages"]) == 1 for page in pages), "a page over the bound"
+            assert max(len(page["messages"]) for page in pages) > 1, "the bound should still fit several short posts"
+            [holding_long] = [page for page in pages if long in [post["text"] for post in page["messages"]]]
+            assert len(holding_long["messages"]) == 1, "a post over the bound should arrive alone"
+            assert weight(holding_long) > bound, "the long post should be over the bound for this to mean anything"
+
+        whole = await read(client, conv, "planner")
+        assert [post["text"] for post in whole["messages"]] == texts, "a core role's history page is not bounded"
+        inbox = await call(client, posting_host, "read_messages", role="worker")
+        assert [post["text"] for post in inbox["messages"]] == texts, "a mailbox page is not bounded"
+
+    dispatch(posting_host, scenario)
+
+
 def test_invalid_proofs_are_safe_before_replay_and_never_fallback(posting_host, monkeypatch, caplog):
     from baton import events
 
