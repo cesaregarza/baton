@@ -28,6 +28,8 @@ read_messages or wait to receive. Assignment workers skip all of these tools, in
 They start with read_my_assignment for scope, checkpoint and allowed actions.
 Reviewers resume with list_my_pending_reviews when enabled, even if the inbox is empty.
 Check get_job for current job state. Only move_job advances it. A message grants no approval.
+An agent's mailbox gets only conversation posts whose attention names it.
+Find the rest with read_context or read_history.
 Core roles use read_context for a summary and raw tail. Continue with both after_seq and through_seq.
 Summaries are not authority. read_history remains available for raw drilldown and backwards pages.
 Guests with a binding_token pass it as token on each call, including whoami. If whoami shows your alias, keep it.

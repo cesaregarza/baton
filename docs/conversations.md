@@ -177,13 +177,14 @@ work without a separate wake destination.
 ### Which conversation messages wake a role
 
 Every conversation message stays in the conversation's history, where every participant can find, read,
-search and answer it. Which messages also go into a participant's mailbox depends on who it is. A named
-agent (`agent_kind` `persistent`) receives one only when the message's `attention` list names that role.
-Plain posts, replies, an `@name` or a quoted name in the text, host notices such as a participant being
-added, and a `needs_decision` that names nobody stay on the board: they add nothing to the agent's mailbox,
-record no message event and wake nothing. A person, an ephemeral agent and a role the configuration no
-longer lists still receive every message. A guest has no mailbox. A send whose only other participants are
-agents it does not name is still stored, with an empty `seqs`.
+search and answer it. Only a configured human role receives every other participant's post in its
+mailbox. A named agent and a display-only role without the human flag receive a post only when the post's
+validated `attention` list names them. Plain posts, replies, an `@name` or a quoted name in the text, host
+notices such as a participant being added, and a `needs_decision` that names nobody stay on the board.
+For an agent or display-only role they do not name, they add nothing to its mailbox, record no message
+event and do not wake it.
+A role missing from the configuration cannot be named, so it receives nothing while it is absent. A guest
+has no mailbox. A post that no mailbox receives is still stored, with an empty `seqs`.
 
 A wake is a separate question: whether a message the role received also interrupts it. For a named agent
 everything it receives already names it, so each one wakes it.
@@ -214,15 +215,18 @@ setting. A quiet role can read on its own schedule. Reading advances its cursor 
 
 #### Moving from the earlier defaults
 
-Earlier, every participant received every conversation message, and a role that left
-`only_when_addressed` out was woken by each one. After the upgrade a named agent receives only the
-messages whose `attention` names it, whatever its wake table says; a host that wrote `false` to keep an
-agent woken for every message now gets the same direct-only delivery. People see no change. To reach an
-agent, senders name it in `attention`; to follow the rest, the agent reads the conversation's history.
+Earlier, every participant received every conversation message in its mailbox. After the upgrade every
+role but a configured human receives only the messages whose `attention` names it, whatever its wake table
+says.
+A host that wrote `false` to keep an agent woken for every message gets the same addressed-only delivery.
+People see no change. To reach an agent, senders name it in `attention`. To follow the rest, the agent
+reads the conversation's history.
 
 The upgrade changes no configuration file. Messages already in a mailbox, read positions, and wakes and
 reminders already recorded are kept and delivered or retired as before. The rule applies to messages sent
 after the upgrade. Earlier messages stay readable in history through the deliveries that carried them.
+For a participant carried over by the upgrade, history reports retention gaps only from the upgrade onward,
+so an older gap can stop showing. No retained post is lost.
 
 After a wake, an agent should repeat `read_messages` until `unread` is 0. One wake covers the whole unread
 batch. Reading only the first page can retire the batch's reminders before the agent reaches the last

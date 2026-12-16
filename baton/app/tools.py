@@ -734,7 +734,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             return Agent(conn, self._config, role).thread(conversation_id).add_participant(participant)
 
     def remove_participant(self, role: str, conversation_id: str, participant: str) -> dict[str, Any]:
-        """Remove a role from a conversation; it receives and reads nothing more, and the others get a host notice."""
+        """Remove a role from a conversation. A host notice goes into history for the remaining participants.
+        Only a human's mailbox receives it."""
         with self._conn() as conn:
             return Agent(conn, self._config, role).thread(conversation_id).remove_participant(participant)
 
