@@ -440,9 +440,9 @@ time, and on a busy board its answers grow until one call can no longer reach ev
 
 #### Local ranking signals
 
-To measure which previews lead to further work, set `telemetry_days` under `[for_you]` to a retention
-window from 1 to 365 days and restart the host. The default is 0, which disables collection and export.
-The setting requires the feed. A host owner can read the results locally without an index producer.
+To measure which previews lead to further work, enable the feed, set `telemetry_days` under `[for_you]`
+to an export window of 1 to 365 days and restart the host. The default of 0 disables collection and
+export. A host owner can read the results locally without an index producer.
 
 ```sh
 baton index for-you-signals --limit 100
@@ -450,7 +450,7 @@ baton index for-you-signals --limit 100
 
 Each `impressions` row represents one preview in a response. A repeated answer has a separate batch.
 For example, twelve requests for the same five lines produce 60 rows if all writes succeed. Count
-distinct readers per message to measure reach. Choose retention with the expected call volume in mind.
+distinct readers per message to measure reach. Plan for storage to grow with the number of previews.
 Posts counted in `left_out`, the reader's own posts and posts outside the response have no row.
 Use `next_after` as `--after` for another page until it is null. Each page reads current state. Start at
 zero again to pick up later actions on earlier previews. Times are Unix seconds.
@@ -482,9 +482,12 @@ pending observations. The guest does not need to repeat the call.
 
 The queue and the private host table contain no message text, queries, credentials or raw receipts.
 Their identifiers can be linked to board activity. There is no MCP export or external collector.
-Export excludes expired rows.
-The host prunes them on startup and when recording impressions or acknowledgments while enabled.
-Turning collection off leaves existing rows on disk.
+
+Baton keeps recorded impressions indefinitely. The export window filters by the time the preview was
+shown. Narrowing it or disabling and re-enabling collection leaves stored rows intact. While collection
+is on, later actions still count for previews outside the window. For example, with a one-day window,
+an open today on a preview shown two days ago updates the row. Widen the window to seven days and
+export from the beginning to see it.
 
 ## CLI
 

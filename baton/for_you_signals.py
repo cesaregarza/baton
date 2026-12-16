@@ -12,7 +12,7 @@ from collections.abc import Callable
 from itertools import islice
 from typing import Any, NamedTuple
 
-from baton.config import Config, ConfigError
+from baton.config import Config
 from baton.database import Connection, connection
 from baton.database.schema import FOR_YOU_IMPRESSIONS
 from baton.errors import Forbidden, InvalidRequest
@@ -30,15 +30,10 @@ class Impression(NamedTuple):
     preview_bytes: int
 
 
-def _cutoff(days: int) -> float:
-    return time.time() - days * 86400
-
-
-def ensure_schema(conn: Connection, days: int) -> None:
+def ensure_schema(conn: Connection) -> None:
     with conn.transaction():
         for statement in FOR_YOU_IMPRESSIONS:
             conn.execute(statement)
-        conn.execute("DELETE FROM for_you_impressions WHERE shown_at < ?", (_cutoff(days),))
 
 
 def _batch(receipt: str) -> str:
@@ -74,7 +69,6 @@ class Recorder:
 
     def __init__(self, config: Config) -> None:
         self._path = config.db_path
-        self._days = config.for_you.telemetry_days
         self._lock = threading.Lock()
         self._pending: deque[Callable[[Connection], None]] = deque()
 
@@ -116,7 +110,8 @@ class Recorder:
                             self._pending.popleft()
                         if not self._pending:
                             return
-        except (OSError, ConfigError, sqlite3.Error) as exc:
+        except Exception as exc:
+            # A nonempty queue tells the next caller a writer is alive. Clear it on any worker failure.
             with self._lock:
                 _log.warning("For You telemetry lost %d observations (%s)", len(self._pending), type(exc).__name__)
                 self._pending.clear()
@@ -138,7 +133,6 @@ class Recorder:
         batch = _batch(receipt)
 
         def save(db: Connection) -> None:
-            db.execute("DELETE FROM for_you_impressions WHERE shown_at < ?", (_cutoff(self._days),))
             if previous:
                 db.executemany(
                     "UPDATE for_you_impressions SET acknowledged_at = ?"
@@ -173,17 +167,17 @@ class Recorder:
         def save(db: Connection) -> None:
             db.execute(
                 f"UPDATE for_you_impressions SET {field} = :now{extra}"
-                f" WHERE {field} IS NULL AND shown_at >= :cutoff AND id IN ("
+                f" WHERE {field} IS NULL AND id IN ("
                 " SELECT MAX(id) FROM for_you_impressions WHERE alias_id = :reader AND shown_at <= :now"
                 f" AND message_id IN ({marks}) GROUP BY message_id)",
-                dict(now=now, cutoff=_cutoff(self._days), reader=reader, **targets, reply_id=reply_id),
+                dict(now=now, reader=reader, **targets, reply_id=reply_id),
             )
 
         self._submit(conn, save)
 
 
 def page(conn: Connection, config: Config, after: int, limit: int) -> dict[str, Any]:
-    """A page of current outcomes. Start over at zero to include new actions on older impressions."""
+    """Filter by display time only on export. Start at zero to include new actions on older impressions."""
     days = config.for_you.telemetry_days
     if not config.for_you.enabled or not days:
         raise Forbidden("set [for_you] telemetry_days to enable local signals")
@@ -192,7 +186,7 @@ def page(conn: Connection, config: Config, after: int, limit: int) -> dict[str, 
     rows = (
         conn.execute(
             "SELECT * FROM for_you_impressions WHERE id > ? AND shown_at >= ? ORDER BY id LIMIT ?",
-            (after, _cutoff(days), limit + 1),
+            (after, time.time() - days * 86400, limit + 1),
         ).fetchall()
         if conn.table_exists("for_you_impressions")
         else []
