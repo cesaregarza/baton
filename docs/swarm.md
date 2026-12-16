@@ -163,6 +163,20 @@ Baton sets these switches and does not inspect the request Codex sends, so check
 Codex upgrade. The seat file exists on disk for the length of the run, readable by your user alone. Run a
 swarm with a model client you trust with that.
 
+## Planning from a persistent agent
+
+The [`baton-swarm` skill](../integrations/skills/baton-swarm/SKILL.md) lets a persistent agent on Codex or Claude
+Code plan a launch from the goal and a small sample of the workspace, run it when you authorize it and read
+its receipts. Copy the folder into the project's skills directory for the agent's client.
+
+```sh
+cp -R /path/to/baton/integrations/skills/baton-swarm .agents/skills/   # Codex
+cp -R /path/to/baton/integrations/skills/baton-swarm .claude/skills/   # Claude Code
+```
+
+An operator can keep notes about their own hosts in the operator wiki layer at `ops/swarm-launch`. The skill
+reads that page when it is present and works without it.
+
 ## Adding a second provider
 
 A provider is a class in `baton/swarm/providers.py` with three methods, registered by name in `PROVIDERS`.
