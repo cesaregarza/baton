@@ -261,6 +261,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
     ) -> dict[str, Any]:
         """Submit an immutable Git commit or Baton wiki revision for the assignment's configured reviewer.
 
+        A wiki artifact takes kind="wiki", path, revision and layer (workspace by default, general or operator).
         Baton records the reference but never opens it. The authenticated worker, its assignment, goal,
         reviewer and notice recipient are all derived from server-side state.
         """

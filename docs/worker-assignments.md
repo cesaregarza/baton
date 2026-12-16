@@ -135,8 +135,13 @@ immutable artifact reference:
 or:
 
 ```json
-{"kind":"wiki","path":"deliverables/measurement","revision":3}
+{"kind":"wiki","layer":"general","path":"deliverables/measurement","revision":3}
 ```
+
+Use the same layer, path and revision when calling `read_wiki`. The assignment's
+host supplies the workspace. An omitted `layer` always means the local `workspace`
+page, including on older submissions. A named workspace also accepts `general` and
+`operator`. A reference grants no additional access.
 
 Baton stores but never opens the reference. It does not read a private
 repository, read the wiki page, or fetch a URL on the reviewer's behalf. The

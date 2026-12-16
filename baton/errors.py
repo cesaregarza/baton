@@ -86,6 +86,12 @@ class UnknownWikiPage(BatonError):
     code = "unknown_wiki_page"
 
 
+class WikiUnavailable(BatonError):
+    """A shared store failed the host's directory or schema checks."""
+
+    code = "wiki_unavailable"
+
+
 class NotAParticipant(BatonError):
     code = "not_a_participant"
 
