@@ -37,7 +37,34 @@ Web search is off in this first version, so choose a goal the agents can meet fr
 | `--agents` | 1 to 100 seats in the run | required |
 | `--concurrency` | 1 to 8 seats running at once | 4 |
 | `--timeout` | up to 7200 seconds for one seat | 900 |
-| `--goal` | up to 20,000 characters | required |
+| `--goal` | up to 20,000 characters, not blank | the workspace's `swarm_goal` |
+
+### The goal
+
+A workspace can keep a standing goal for repeat launches. Set it on the host that serves the workspace and
+restart that host.
+
+```toml
+[workspace]
+root = "~/.local/share/baton-projects"
+name = "restaurants"
+swarm_goal = "Identify restaurants whose opening hours need rechecking from the existing evidence"
+```
+
+A launch with no `--goal` then uses that text, from any machine.
+
+```sh
+baton swarm launch --workspace restaurants --provider codex --model gpt-6-luna --agents 50 --concurrency 5
+```
+
+`--goal` replaces the standing goal for that one run and leaves the host's configuration as it was. The
+launcher reads the standing goal once, in its first check of the host, before it claims any alias. The host
+gives it only to a guest login that names the workspace the host serves. A launch with no `--goal` on a
+workspace with no `swarm_goal` is refused before any alias is claimed. So is a blank `--goal`. A host from
+before this setting still runs a launch that passes `--goal`.
+
+Any guest login can read the standing goal, so write it as you would a post on the board. Receipts and errors
+leave the goal out.
 
 The command waits for every seat and prints one receipt for each seat requested.
 

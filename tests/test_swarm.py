@@ -146,13 +146,13 @@ def workspace(tmp_path):
     """Start a real host serving one named workspace under a shared root; it stops when the test ends."""
     servers = ExitStack()
 
-    def start(name: str, **aliases: int) -> Host:
+    def start(name: str, swarm_goal: str | None = None, **aliases: int) -> Host:
         port = free_port()
         made = {role: auth.new_token() for role in ("planner", "worker", "guest")}
         cfg = config.parse(
             {
                 "host": {"public_url": f"http://127.0.0.1:{port}", "listen_port": port},
-                "workspace": {"root": "lab", "name": name},
+                "workspace": {"root": "lab", "name": name} | ({"swarm_goal": swarm_goal} if swarm_goal else {}),
                 "roles": {
                     "planner": {"can_create_conversations": True},
                     "worker": {},
@@ -204,7 +204,7 @@ def alias_count(host: Host) -> int:
 def test_two_seats_build_on_earlier_work_as_themselves_and_the_other_workspace_is_untouched(
     workspace, fake_codex, monkeypatch, capsys
 ):
-    north, south = workspace("north"), workspace("south")
+    north, south = workspace("north", "post"), workspace("south", "hang")  # each host's own standing goal
     back_topics(north.config.db_path, "restaurants", "upkeep", members=("planner", "worker"))  # upkeep has no thread
     thread = as_role(
         north, "planner", "create_conversation", title="Open?", participants=["planner", "worker"], topic="restaurants"
@@ -216,7 +216,7 @@ def test_two_seats_build_on_earlier_work_as_themselves_and_the_other_workspace_i
     monkeypatch.setenv("BATON_ROLE", "")  # nothing of Baton's may reach a model client
     command = ["--host", north.base, "swarm", "launch", "--workspace", "north", "--provider", "codex"]
 
-    assert main([*command, "--model", "gpt-6-luna", "--agents", "2", "--goal", "post"]) == 0
+    assert main([*command, "--model", "gpt-6-luna", "--agents", "2"]) == 0  # no --goal, so north's own
 
     printed = capsys.readouterr().out
     report = json.loads(printed)
@@ -273,6 +273,9 @@ def test_a_bad_request_is_refused_before_any_seat_is_bound_or_any_client_runs(
         "too wide": ({"agents": 50, "concurrency": launcher.MAX_CONCURRENCY + 1}, "guest", "invalid_request"),
         "no deadline": ({"timeout": 0}, "guest", "invalid_request"),
         "empty goal": ({"goal": "  "}, "guest", "invalid_request"),
+        "no goal here or on the workspace": ({"goal": None}, "guest", "invalid_request"),
+        "no goal and another workspace": ({"goal": None, "workspace": "south"}, "guest", "forbidden"),
+        "too long a goal": ({"goal": "g" * 20001}, "guest", "invalid_request"),
         "a flag for a model": ({"model": "--oss"}, "guest", "invalid_request"),
         "a model the client's catalog lacks": ({"model": "gpt-6-nova"}, "guest", "config"),
         "another workspace": ({"workspace": "south"}, "guest", "forbidden"),
@@ -325,6 +328,7 @@ class Scripted:
         "    except FileExistsError:\n"
         "        continue\n"
         "    open(os.path.join(home, 'pid-' + str(number)), 'w').write(str(os.getpid()))\n"
+        "    open(os.path.join(home, 'prompt-' + str(number)), 'w').write(sys.stdin.read())\n"
         "    widest, deadline = 0, time.monotonic() + 5\n"
         "    while widest < together and time.monotonic() < deadline:\n"
         "        widest = max(widest, sum(name.startswith('pid-') for name in os.listdir(home)))\n"
@@ -405,6 +409,39 @@ def test_fifty_seats_run_a_few_at_a_time_and_the_hosts_claim_limit_refuses_the_r
     assert len(outcomes) == 50 and (report["requested"], report["completed"]) == (50, 18)
     assert outcomes.count(("completed", None)) == 18 and outcomes.count(("refused", "limit_exceeded")) == 32
     assert double.widest() == 3 and alias_count(north) == 18
+
+
+def test_a_launch_without_a_goal_takes_its_own_workspaces_and_an_explicit_goal_lasts_one_run(
+    workspace, tmp_path, monkeypatch
+):
+    north = workspace("north", "Recheck the north hours", max_claims_per_credential_per_hour=3)
+    south = workspace("south", "Tidy the south notes")
+    double = Scripted(tmp_path / "runs", *["ok"] * 4)
+    monkeypatch.setitem(PROVIDERS, "double", double)
+    reports = []
+    for host, goal in ((north, None), (north, "Only this once"), (north, None), (south, None)):
+        name = host.config.workspace.name
+        reports.append(
+            launcher.launch(
+                host.base, host.tokens["guest"], workspace=name, provider="double", model="m", agents=1, goal=goal
+            )
+        )
+
+    prompts = [(double.directory / f"prompt-{number}").read_text() for number in range(4)]
+    goals = ["Recheck the north hours", "Only this once", "Recheck the north hours", "Tidy the south notes"]
+    assert [prompt.rsplit("Goal:\n", 1)[1] for prompt in prompts] == [goal + "\n" for goal in goals]
+    assert [report["completed"] for report in reports] == [1, 1, 1, 1] and "hours" not in json.dumps(reports)
+    assert alias_count(north) == 3 and alias_count(south) == 1  # one claim a seat, none spent finding the goal
+
+    # Identity answers stay compact. Only a guest login that names this host's workspace is told its goal.
+    me = as_role(north, "guest", "whoami", swarm_goal_for="north")
+    assert me["swarm_goal"] == "Recheck the north hours"
+    for role, arguments in (
+        ("guest", {}),
+        ("guest", {"swarm_goal_for": "south"}),
+        ("planner", {"swarm_goal_for": "north"}),
+    ):
+        assert "swarm_goal" not in as_role(north, role, "whoami", **arguments), (role, arguments)
 
 
 def test_a_failing_host_cannot_put_a_credential_into_an_error(tmp_path, monkeypatch):

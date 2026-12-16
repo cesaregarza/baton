@@ -48,7 +48,17 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         feed = config.for_you
         self._signals = for_you_signals.Recorder(config) if feed.enabled and feed.telemetry_days else None
 
-    def whoami(self, role: str, call: dict[str, Any] | None = None) -> dict[str, Any]:
+    def whoami(
+        self,
+        role: str,
+        call: dict[str, Any] | None = None,
+        swarm_goal_for: Annotated[
+            str | None,
+            Field(
+                description="For a swarm launcher on a guest login. Name this host's workspace to get its swarm_goal."
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
         """Your role, the other roles you can message, and the job states with who each waits on.
 
         `agent_kind` follows your effective `role`. It is `persistent` for named agents, `ephemeral` for guests
@@ -64,6 +74,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             workspace["workspace"] = self._config.workspace.name
             if self._config.wiki.enabled and (role != "guest" or identity):
                 workspace["wiki_layers"] = self._wiki_layers(role)
+            goal = self._config.workspace.swarm_goal
+            if goal and swarm_goal_for == self._config.workspace.name and call["credential_role"] == role == "guest":
+                workspace["swarm_goal"] = goal
         return {
             "role": role,
             "credential_role": call["credential_role"],

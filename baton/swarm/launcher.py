@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from baton import remote
+from baton.config.models import MAX_SWARM_GOAL, usable_swarm_goal
 from baton.errors import BatonError, Forbidden, InvalidRequest
 from baton.graph.failure import TransportError
 from baton.graph.native import run_process
@@ -31,7 +32,6 @@ MAX_CONCURRENCY = 8
 DEFAULT_CONCURRENCY = 4
 DEFAULT_TIMEOUT = 900.0
 MAX_TIMEOUT = 7200.0
-MAX_GOAL = 20000
 MAX_OUTPUT = 16 * 1024 * 1024
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
 CATEGORY = re.compile(r"[a-z][a-z_]{0,39}")
@@ -52,7 +52,7 @@ def launch(
     provider: str,
     model: str,
     agents: int,
-    goal: str,
+    goal: str | None = None,
     concurrency: int | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     stop: threading.Event | None = None,
@@ -69,16 +69,15 @@ def launch(
         raise InvalidRequest(f"--timeout must be more than 0 and at most {MAX_TIMEOUT:g} seconds")
     if not MODEL.fullmatch(model):
         raise InvalidRequest("--model must be a model name of letters, digits and . _ : / -")
-    if not workspace or not goal.strip() or len(goal) > MAX_GOAL:
-        raise InvalidRequest(f"name a workspace and give a goal of 1 to {MAX_GOAL} characters")
+    if not workspace or not (goal is None or usable_swarm_goal(goal)):
+        raise InvalidRequest(f"name a workspace, and give --goal 1 to {MAX_SWARM_GOAL} characters that are not blank")
     client = PROVIDERS[provider]
     run = secrets.token_hex(4)
     stop = stop or threading.Event()
-    prompt = PROMPT.format(agents=agents, workspace=workspace, goal=goal.strip())
     seen: set[str] = set()
     lock = threading.Lock()
 
-    def seat(number: int, directory: Path, prepared: Any) -> dict[str, Any]:
+    def seat(number: int, directory: Path, prepared: Any, prompt: str) -> dict[str, Any]:
         receipt: dict[str, Any] = {"seat": number, "run": run, "workspace": workspace, "alias": None, "code": None}
         if stop.is_set():
             return {**receipt, "outcome": "not_started"}
@@ -101,9 +100,9 @@ def launch(
 
     with tempfile.TemporaryDirectory(prefix="baton-swarm-") as made:
         prepared = client.prepare(model, Path(made))
-        require_guest_seat(_ask(host, bearer, "whoami", {}), workspace)
+        prompt = PROMPT.format(agents=agents, workspace=workspace, goal=_preflight(host, bearer, workspace, goal))
         with ThreadPoolExecutor(concurrency) as pool:
-            futures = [pool.submit(seat, number, Path(made), prepared) for number in range(1, agents + 1)]
+            futures = [pool.submit(seat, number, Path(made), prepared, prompt) for number in range(1, agents + 1)]
             seats = [future.result() for future in futures]
     return {
         "run": run,
@@ -122,6 +121,22 @@ def require_guest_seat(me: dict[str, Any], workspace: str) -> None:
         raise Forbidden("a swarm seat is an ephemeral guest; this login or alias acts as a configured role")
     if me.get("workspace") != workspace:
         raise Forbidden(f"this host does not serve the workspace {workspace!r}")
+
+
+def _preflight(host: str, bearer: str, workspace: str, goal: str | None) -> str:
+    """Check the login and workspace once, before any seat is bound, and settle the run's goal.
+
+    A launch with no goal of its own asks this same call for the workspace's standing goal.
+    """
+    me = _ask(host, bearer, "whoami", {} if goal is not None else {"swarm_goal_for": workspace})
+    require_guest_seat(me, workspace)
+    goal = goal if goal is not None else me.get("swarm_goal")
+    if not usable_swarm_goal(goal):
+        raise InvalidRequest(
+            f"the host gave no usable swarm_goal for the workspace {workspace!r}; set it under [workspace] "
+            "on the host, or pass --goal"
+        )
+    return goal.strip()
 
 
 def _ask(host: str, bearer: str, tool: str, arguments: dict[str, Any]) -> Any:

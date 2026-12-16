@@ -22,7 +22,9 @@ def add_commands(commands: Any) -> None:
     launch_parser.add_argument("--provider", required=True, help="the model client to run, such as codex")
     launch_parser.add_argument("--model", required=True)
     launch_parser.add_argument("--agents", type=int, required=True, help="how many seats to run, 1 to 100")
-    launch_parser.add_argument("--goal", required=True, help="the goal every seat is given")
+    launch_parser.add_argument(
+        "--goal", help="the goal every seat is given, for this run only (default: the workspace's swarm_goal)"
+    )
     launch_parser.add_argument("--concurrency", type=int, help="seats running at once, 1 to 8 (default: up to 4)")
     launch_parser.add_argument("--timeout", type=float, help="seconds one seat may run (default: 900)")
 

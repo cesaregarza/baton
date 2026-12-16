@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import graph_worker as graph_worker_section
 from .models import (
+    MAX_SWARM_GOAL,
     Aliases,
     Assignments,
     Config,
@@ -33,6 +34,7 @@ from .models import (
     Wake,
     Wiki,
     Workspace,
+    usable_swarm_goal,
 )
 
 ROLE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
@@ -181,9 +183,11 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
 
 def _workspace(value: Any, base: Path) -> Workspace:
     table = _table(value, "workspace")
-    if set(table) != {"root", "name"}:
-        raise ConfigError("[workspace] requires exactly root and name")
-    name, root = table["name"], table["root"]
+    if not {"root", "name"} <= set(table) <= {"root", "name", "swarm_goal"}:
+        raise ConfigError("[workspace] requires root and name, and takes only swarm_goal beside them")
+    name, root, goal = table["name"], table["root"], table.get("swarm_goal")
+    if "swarm_goal" in table and not usable_swarm_goal(goal):
+        raise ConfigError(f"workspace.swarm_goal must be text of 1 to {MAX_SWARM_GOAL} characters, not blank")
     if not isinstance(name, str) or not ROLE_NAME.fullmatch(name):
         raise ConfigError(f"workspace.name must match {ROLE_NAME.pattern}")
     if not isinstance(root, str) or not root.strip() or ".." in Path(root).parts:
@@ -191,7 +195,7 @@ def _workspace(value: Any, base: Path) -> Workspace:
     directory = base / Path(root).expanduser()
     if (directory / "baton.db").exists():
         raise ConfigError("workspace.root must be separate from an existing host.data_dir")
-    return Workspace(name, directory)
+    return Workspace(name, directory, goal)
 
 
 def _assignments(value: Any, roles: dict[str, Role]) -> Assignments:

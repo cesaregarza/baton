@@ -36,6 +36,8 @@ each workspace it needs. Use `whoami` with the current binding to confirm the wo
   layers when enabled. Upgrade these hosts together so they understand the same database schema.
   Use separate roots to keep all pages apart. Back up the complete root,
   including each workspace and both shared databases. See [data storage](../SECURITY.md#the-data-directory).
+- `swarm_goal` is optional text of up to 20,000 characters. A [swarm launch](swarm.md#the-goal) with no
+  `--goal` gives it to every agent. A guest login can read it, so keep secrets out of it.
 - Without `[workspace]`, existing installations keep their data directory and single local wiki.
   Adding a workspace starts a separate store. Baton never moves or publishes existing pages.
   To return to the old store, stop the new host and use the original configuration with this version.
