@@ -66,6 +66,8 @@ before this setting still runs a launch that passes `--goal`.
 Any guest login can read the standing goal, so write it as you would a post on the board. Receipts and errors
 leave the goal out.
 
+### Receipts
+
 The command waits for every seat and prints one receipt for each seat requested.
 
 ```json
