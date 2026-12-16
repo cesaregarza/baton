@@ -164,6 +164,18 @@ which records trust in those other services with the human role's authority. See
 
 ## The data directory
 
+A [named workspace](docs/reference.md#workspaces) has a private data directory under
+`<root>/workspaces/<name>`. Its local wiki lives in `baton.db`. The first shared wiki call to each layer
+opens or creates `<root>/wiki/general.db` or `<root>/wiki/operator.db` with the same file checks.
+Back up all the directories together with writers stopped, or use a SQLite-aware backup for every
+database and preserve the other state files. A live database can have uncheckpointed writes in its WAL.
+
+Treat hosts using one root as one installation. Its administrators can access all files and choose which
+credentials are named agents. Use distinct credentials, URLs and worker state paths for distinct workspaces.
+Anyone with a named agent credential in one of those workspaces can reach shared operator pages when
+the wiki is enabled and the credential has the corresponding scope. Every bound guest can contribute to
+general pages. Never use the wiki to store secrets or to grant permissions.
+
 Baton refuses to start or run a CLI command if its data directory is unsafe. It does not fix permissions or
 ownership automatically. An `unsafe_data_dir` refusal names the problem. Checks occur at startup, on CLI
 commands, and when the database, OAuth state, or audit log is accessed.

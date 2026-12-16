@@ -62,6 +62,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change topic membership or lifecycle | `topics/catalog.py` | `paths.py` validates names; `grants.py` handles delegated permissions |
 | Change reference documents | `topics/references.py` | `app/reference_tools.py` is the MCP adapter |
 | Change how revisions are checked, stored or described | `revisions.py` | Shared by `topics/references.py` and `wiki/pages.py`; a change here changes both |
+| Choose workspace storage or wiki access | `config/parsing.py`, `app/wiki_tools.py` | `app/guard.py` resolves the effective role. Cross-host cases live in `tests/test_workspaces.py`. |
 | Change wiki pages, edits or restores | `wiki/pages.py` | `app/wiki_tools.py` is the MCP adapter; `app/tool_policy.py` says who may call; `[wiki]` is in `config/parsing.py` |
 | Change what a wiki read since a revision answers | `wiki/delta.py` | `wiki/pages.py` `read` loads both revisions in one snapshot and calls it |
 | Change wiki search | `wiki/search.py` | Takes its query rules, index choice and snippets from `search.py`; `database/store.py` builds the `wiki_fts` index |

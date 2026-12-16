@@ -32,6 +32,7 @@ from .models import (
     StaticToken,
     Wake,
     Wiki,
+    Workspace,
 )
 
 ROLE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
@@ -99,7 +100,16 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
     if not re.fullmatch(r"https?://[^\s/?#]+(/[^\s?#]*)?", public_url):
         raise ConfigError("host.public_url must be the http(s) URL clients reach the host at, without /mcp")
     _require_canonical(public_url)
-    data_dir = Path(str(host.get("data_dir", "~/.local/share/baton"))).expanduser()
+    workspace = None
+    if "workspace" in raw:
+        if "data_dir" in host:
+            raise ConfigError("choose [workspace] or host.data_dir, not both")
+        workspace = _workspace(raw["workspace"], base)
+        data_dir = workspace.data_dir
+    else:
+        data_dir = Path(str(host.get("data_dir", "~/.local/share/baton"))).expanduser()
+        if not data_dir.is_absolute():
+            data_dir = base / data_dir
     roles = {name: _role(name, table) for name, table in _table(raw.get("roles", {}), "roles").items()}
     if not roles:
         raise ConfigError("define at least one role under [roles.<name>]")
@@ -142,14 +152,14 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
         raise ConfigError(
             "search.rolling_window_messages must be at most indexer.max_manifest_items: a recent window is one batch"
         )
-    resolved_data_dir = data_dir if data_dir.is_absolute() else base / data_dir
-    graph_worker = graph_worker_section.parse(raw.get("graph_worker", {}), indexer, resolved_data_dir, base=base)
+    graph_worker = graph_worker_section.parse(raw.get("graph_worker", {}), indexer, data_dir, base=base)
     assignments = _assignments(raw.get("assignments", {}), roles)
     return Config(
         public_url=public_url,
         listen_host=str(host.get("listen_host", "127.0.0.1")),
         listen_port=_number(host, "listen_port", 8765, "host.listen_port", 1, 65535, integer=True),
-        data_dir=data_dir if data_dir.is_absolute() else base / data_dir,
+        data_dir=data_dir,
+        workspace=workspace,
         roles=roles,
         tokens=tokens,
         oauth=_oauth(auth.get("oauth", {}), roles),
@@ -167,6 +177,21 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
         for_you=_for_you(raw.get("for_you", {}), conversations),
         assignments=assignments,
     )
+
+
+def _workspace(value: Any, base: Path) -> Workspace:
+    table = _table(value, "workspace")
+    if set(table) != {"root", "name"}:
+        raise ConfigError("[workspace] requires exactly root and name")
+    name, root = table["name"], table["root"]
+    if not isinstance(name, str) or not ROLE_NAME.fullmatch(name):
+        raise ConfigError(f"workspace.name must match {ROLE_NAME.pattern}")
+    if not isinstance(root, str) or not root.strip() or ".." in Path(root).parts:
+        raise ConfigError("workspace.root must be a path without '..'")
+    directory = base / Path(root).expanduser()
+    if (directory / "baton.db").exists():
+        raise ConfigError("workspace.root must be separate from an existing host.data_dir")
+    return Workspace(name, directory)
 
 
 def _assignments(value: Any, roles: dict[str, Role]) -> Assignments:

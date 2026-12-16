@@ -1,0 +1,178 @@
+"""Separate host state and shared wiki layers through the actual MCP tools."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+import wiki_support as wiki
+from conftest import Host
+from test_aliases import dispatch
+from test_guest_posting import board, call, claim
+from test_wiki_access import PAGE, every_call
+from topic_grant_tools_support import refused, succeeded
+from wiki_support import Caller, bound
+
+from baton import aliases, auth, config, messages, search
+from baton.database import connection
+
+
+def workspace_host(tmp_path, name):
+    made = {role: auth.new_token() for role in ("planner", "worker", "guest")}
+    cfg = config.parse(
+        {
+            "host": {"public_url": f"https://{name}.example.test"},
+            "workspace": {"root": "lab", "name": name},
+            "roles": {
+                "planner": {"can_create_conversations": True},
+                "worker": {},
+                "guest": {"can_view_all_conversations": True},
+            },
+            "auth": {"tokens": [{"role": role, "sha256": entry[1]} for role, entry in made.items()]},
+            "conversations": {"enabled": True},
+            "search": {"enabled": True},
+            "wiki": {"enabled": True},
+            "for_you": {"enabled": True},
+        },
+        base=tmp_path,
+    )
+    assert cfg.data_dir == tmp_path / "lab" / "workspaces" / name
+    return Host(cfg, {role: entry[0] for role, entry in made.items()})
+
+
+def test_workspace_identity_messages_and_bindings_survive_restart_without_crossing_hosts(tmp_path):
+    first, second = (workspace_host(tmp_path, name) for name in ("north", "south"))
+    stored = {}
+
+    async def post(client):
+        cid = await board(client, first)
+        guest = await claim(client, first)
+        stored.update(token=guest["binding_token"], cid=cid)
+        with connection(first.config.db_path) as db, db.transaction():
+            for n in range(500):
+                messages.Post(sender="planner", text=str(n)).deliver(db, ["worker"])
+        request = {
+            "token": stored["token"],
+            "conversation_id": cid,
+            "text": "northern canary",
+            "request_id": messages.new_request_id(),
+        }
+        result = await call(client, first, "send_message", request)
+        assert result["created"]
+        stored["request"] = request
+        stored["message"] = result["message_id"]
+        other = await claim(client, first, "reader")
+        feed = await call(client, first, "read_for_you", {"token": other["binding_token"]})
+        assert feed["new"] == 1 and "northern canary" in feed["threads"][0]["posts"][0]
+        assert (await call(client, first, "whoami", {"token": stored["token"]}))["workspace"] == "north"
+
+    async def isolated(client):
+        guest = await claim(client, second)
+        assert guest["effective_role"] == "guest"
+        assert (await call(client, second, "whoami", {"token": stored["token"]}))["error"] == "forbidden"
+        feed = await call(client, second, "read_for_you", {"token": guest["binding_token"]})
+        assert feed == {"new": 0}
+        assert not (await call(client, second, "search", {"query": "canary"}))["hits"]
+        assert not (await call(client, second, "list_conversations"))["conversations"]
+        assert not (await call(client, second, "read_messages", role="worker"))["messages"]
+        assert "error" in await call(client, second, "read_history", {"conversation_id": stored["cid"]})
+
+    async def resume(client):
+        history = await call(
+            client, first, "read_history", {"conversation_id": stored["cid"], "token": stored["token"]}
+        )
+        assert [m["message_id"] for m in history["messages"]] == [stored["message"]]
+        retry = await call(client, first, "send_message", stored["request"])
+        assert not retry["created"] and retry["message_id"] == stored["message"]
+        for remaining in (401, 301, 201, 101, 1, 0):
+            page = await call(client, first, "read_messages", {"limit": 100}, role="worker")
+            assert page["unread"] == remaining
+        assert [m["message_id"] for m in page["messages"]] == [stored["message"]]
+        assert (await call(client, first, "read_messages", role="planner"))["messages"][0]["text"] == "northern canary"
+
+    dispatch(first, post)
+    dispatch(second, isolated)
+    dispatch(first, resume)
+    dispatch(second, isolated)
+    assert not first.config.db_path.samefile(second.config.db_path)
+
+
+@pytest.mark.parametrize("scan", [False, True])
+def test_shared_wikis_and_local_pages_with_the_same_path_keep_independent_revisions(tmp_path, monkeypatch, scan):
+    if scan:
+        monkeypatch.setattr(search, "keyword_mode", lambda *_: "like")
+    north, south = (workspace_host(tmp_path, name) for name in ("north", "south"))
+    request = wiki.request_id()
+
+    async def write(client):
+        planner, guest = Caller(north), await bound(client, north)
+        assert (await planner.call(client, "whoami"))["wiki_layers"] == ["workspace", "general", "operator"]
+        assert (await guest.call(client, "whoami"))["wiki_layers"] == ["workspace", "general"]
+        succeeded(await planner.edit(client, PAGE, "North only", 0, request_id=request))
+        edit = succeeded(await guest.edit(client, PAGE, "Shared notes", 0, layer="general", request_id=request))
+        assert edit["author"] == guest.author
+        assert not (await guest.edit(client, PAGE, "Shared notes", 0, layer="general", request_id=request))["created"]
+        succeeded(await planner.edit(client, PAGE, "Operator canary", 0, layer="operator", request_id=request))
+        succeeded(await planner.edit(client, "decisions", "Second canary", 0, layer="operator"))
+        log = north.config.audit_path.read_text()
+        assert "canary" not in log
+        assert json.loads(log.splitlines()[-1])["layer"] == "operator"
+
+    async def compare(client):
+        planner, guest = Caller(south), await bound(client, south)
+        refused(await guest.call(client, "read_wiki", path=PAGE), "unknown_wiki_page")
+        succeeded(await guest.edit(client, PAGE, "South only", 0))
+        assert (await guest.call(client, "read_wiki", path=PAGE, layer="general"))["body"] == "Shared notes"
+        assert (await planner.call(client, "read_wiki", path=PAGE, layer="operator"))["body"] == "Operator canary"
+        for layer in ("workspace", "general"):
+            pages = await guest.call(client, "list_wiki", layer=layer)
+            assert [p["path"] for p in pages["pages"]] == [PAGE]
+            assert not (await guest.call(client, "search_wiki", query="canary", layer=layer))["hits"]
+        private = await planner.call(client, "search_wiki", query="canary", layer="operator")
+        assert {hit["path"] for hit in private["hits"]} == {PAGE, "decisions"}
+        assert private["keyword_index"] == ("like" if scan else "fts5")
+        assert (await guest.call(client, "search_wiki", query="shared", layer="general"))["hits"]
+        succeeded(await guest.edit(client, PAGE, "New notes", 1, layer="general"))
+        refused(await planner.edit(client, PAGE, "Stale", 1, layer="general"), "stale_revision")
+        succeeded(await guest.restore(client, PAGE, 1, 2, layer="general"))
+        # The same refusal for a real page, a missing page and a known request id.
+        for path in (PAGE, "missing"):
+            for tool, args in every_call(path):
+                if tool in wiki.WRITES:
+                    args["request_id"] = request
+                denial = refused(await guest.call(client, tool, layer="operator", **args), "forbidden")
+                assert set(denial) == {"error", "detail"}
+        refused(await guest.call(client, "read_wiki", path=PAGE, since_revision=1, layer="operator"), "forbidden")
+        refused(await guest.call(client, "list_wiki", after="a", layer="operator"), "forbidden")
+
+    async def revisit(client):
+        planner = Caller(north)
+        assert (await planner.call(client, "read_wiki", path=PAGE))["body"] == "North only"
+        for layer, current in (("workspace", 1), ("general", 3), ("operator", 1)):
+            history = await planner.call(client, "wiki_history", path=PAGE, layer=layer)
+            assert history["current_revision"] == current
+        delta = await planner.call(client, "read_wiki", path=PAGE, layer="general", since_revision=1)
+        assert delta["delta"] == "unchanged" and delta["restored_from"] == 1
+
+    dispatch(north, write)
+    dispatch(south, compare)
+    dispatch(north, revisit)
+
+
+def test_operator_access_follows_the_current_mapping_even_when_the_alias_keeps_its_name(tmp_path):
+    host = workspace_host(tmp_path, "north")
+    with connection(host.config.db_path) as db:
+        aliases.arm_enrol(db, host.config, "planner")
+
+    async def scenario(client):
+        enrolled = await Caller(host).call(client, "claim_alias", name="planner", passphrase=wiki.PASSPHRASE)
+        mapped = Caller(host, "guest", enrolled["binding_token"])
+        succeeded(await mapped.edit(client, PAGE, "Decision", 0, layer="operator"))
+        with connection(host.config.db_path) as db:
+            aliases.unmap_alias(db, "planner")
+        refused(await mapped.call(client, "read_wiki", path=PAGE, layer="operator"), "forbidden")
+        same_name = await bound(client, host, alias="planner")
+        refused(await same_name.call(client, "read_wiki", path=PAGE, layer="operator"), "forbidden")
+        succeeded(await same_name.edit(client, PAGE, "Now a guest", 0, layer="general"))
+
+    dispatch(host, scenario)

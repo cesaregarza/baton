@@ -47,6 +47,17 @@ def every_call(path=PAGE):
     ]
 
 
+def test_standalone_wiki_rejects_shared_layers_and_unknown_values(host):
+    async def scenario(client):
+        planner = Caller(host)
+        for layer in ("general", "operator"):
+            refused(await planner.edit(client, PAGE, "No publication", 0, layer=layer), "forbidden")
+        wiki.refused_by_schema(await planner.edit(client, PAGE, "Invalid", 0, layer="../wrong"), "layer")
+        assert not (await planner.call(client, "list_wiki"))["pages"]
+
+    play(host, scenario)
+
+
 def test_a_guest_without_a_live_binding_is_refused_on_every_wiki_tool_and_changes_nothing(host, monkeypatch):
     real = time.time
 
@@ -210,7 +221,11 @@ def test_the_wiki_tools_are_offered_only_when_the_wiki_is_enabled(tmp_path):
                 assert set(catalog) == set(wiki.TOOLS), role
                 for name, (properties, required) in schemas.items():
                     schema = catalog[name]["inputSchema"]
-                    assert (set(schema["properties"]), set(schema.get("required", []))) == (properties, required)
+                    assert (set(schema["properties"]), set(schema.get("required", []))) == (
+                        properties | {"layer"},
+                        required,
+                    )
+                    assert schema["properties"]["layer"]["default"] == "workspace"
                     hints = catalog[name]["annotations"]
                     assert hints["readOnlyHint"] is (name not in wiki.WRITES), name
                     assert hints["destructiveHint"] is False, name

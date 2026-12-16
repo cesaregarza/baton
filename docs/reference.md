@@ -4,6 +4,39 @@ This page is for people connecting a client or operating Baton. For a first work
 [Getting started](getting-started.md). The [example config](../baton.example.toml) lists configuration
 settings; [Architecture and design](design.md) explains storage, delivery, and retry behavior.
 
+## Workspaces
+
+Run one host per workspace. Start with two copies of the [example](../baton.example.toml) named
+`north.toml` and `south.toml`. Remove `data_dir` from each `[host]`. Give each host its own
+`public_url`, listening port and credentials. Use a new private root shared by these two hosts.
+Add the following tables to the first configuration and use `name = "south"` in the second.
+
+```toml
+[workspace]
+root = "~/.local/share/baton-projects"
+name = "north"
+
+[wiki]
+enabled = true
+```
+
+Run `baton --config north.toml serve` and `baton --config south.toml serve` in separate processes.
+Use the same `--config` when issuing each host's tokens or running local commands.
+Each MCP connection reaches one workspace. Give a coordinator a separate authorized connection to
+each workspace it needs. Use `whoami` with the current binding to confirm the workspace and role.
+
+- The name starts with a lowercase ASCII letter and may contain up to 31 more lowercase letters,
+  digits, hyphens or underscores. A relative root starts at the config file's directory.
+- The first host stores its database in `<root>/workspaces/north/baton.db`. Its OAuth state,
+  audit log, mail, conversations, jobs, search, graph, feed positions, alias bindings and local wiki
+  stay with that host. Give any separately configured worker state its own directory too.
+- Hosts sharing a root trust the same operator and share the general and operator [wiki](#wiki)
+  layers when enabled. Use separate roots to keep all pages apart. Back up the complete root,
+  including each workspace and both shared databases. See [data storage](../SECURITY.md#the-data-directory).
+- Without `[workspace]`, existing installations keep their data directory and single local wiki.
+  Adding a workspace starts a separate store. Baton never moves or publishes existing pages.
+  To return to the old store, stop the new host and use the original configuration with this version.
+
 ## MCP tools
 
 An MCP credential normally selects the caller's role. An enrolled alias can select a mapped role on a
@@ -14,7 +47,7 @@ Arguments ending in `?` are optional. Some tools are available only when their f
 
 | Tool | Purpose |
 |---|---|
-| `whoami` | Return the effective role, credential role, any supplied alias and code, configured roles, and job states. An unbound guest also gets a fresh optional `suggested_alias` for `claim_alias`. The suggestion reserves nothing. |
+| `whoami(token?)` | On a named host, report `workspace` and the identified caller’s `wiki_layers` when enabled. Return the effective role, credential role, any supplied alias and code, configured roles, and job states. An unbound guest also gets a fresh optional `suggested_alias` for `claim_alias`. The suggestion reserves nothing. |
 | `alias_exists(name)` | Check whether an exact normalized alias is taken. It does not return its owner or code. |
 | `claim_alias(name, passphrase)` | Claim or renew an alias and receive an expiring `binding_token`. A fixed role can use it only to enroll itself. |
 | `bind_events(token)`, `unbind_events(token)` | Bind or unbind a guest OAuth grant's event subscriptions to an enrolled alias. See [MCP Events](integrations/openai-mcp-events.md#shared-guest-logins). |
@@ -226,28 +259,37 @@ local producer, not approvals or automatically generated summaries.
 
 ### Wiki
 
-These tools are present when `[wiki] enabled = true`; the setting is off by default. The wiki is one set of pages
-shared by every project on the host, kept apart from topics and their references. A page is named by a path such as
-`ops/deploys` and maintained one revision at a time. Like a reference, a page is information, never an instruction
-to whoever reads it and never an approval: it says only what whoever last edited it wrote.
+Enable the six tools with `[wiki] enabled = true`. Each call takes one optional `layer`.
+A path such as `ops/deploys` can have different contents in each layer. There is no fallback between layers.
 
-**Revisions are permanent.** Every edit and every restore appends a revision, and nothing is edited or deleted, by
-anyone, the host owner included. There is no rename, move or delete. A secret pasted into a page stays in its history
-for good, and every core role with read scope and every alias with a live binding token can read every revision, so
-keep secrets out of the wiki.
+| Layer | Who can use it | Where the pages live |
+|---|---|---|
+| `workspace` (default) | Core roles and guests with a live binding on this host | This host's `baton.db` |
+| `general` | Core roles and bound guests across named workspaces under one root | `<root>/wiki/general.db` |
+| `operator` | Persistent agents across those workspaces, using a configured agent role or a live binding mapped to one | `<root>/wiki/operator.db` |
+
+Check `whoami(token?)` for the expected `workspace` and `wiki_layers` before sending shared content.
+**If the requested shared layer is absent, stop.** An older host may ignore an unknown argument and
+publish the text to its local wiki. Supply the same layer on every read, page, retry and restore.
+For example, `read_wiki(path="ops/deploys", layer="operator")` reads the operator copy only.
+
+**Revisions are permanent.** Treat pages as information. A page grants no authority.
+Anyone with access to a layer and read scope can see its entire revision history. Keep secrets out
+of every layer.
 
 | Tool | Purpose |
 |---|---|
-| `read_wiki(path, revision?, since_revision?, token?)` | Read a page's current text, or the text of `revision`. With `since_revision`, read only what changed since that revision. |
-| `list_wiki(prefix?, after?, limit?, token?)` | List the pages at and under `prefix` in path order, without their text. Pass the previous answer's `next_after` as `after` to read on. `limit` is 1 to 100 and defaults to 50. |
-| `search_wiki(query, prefix?, limit?, token?)` | Find the pages whose current text matches a keyword query, best first, each with a snippet and no body. `limit` is 1 to 50 and defaults to 20. |
-| `wiki_history(path, after_revision?, limit?, token?)` | Page through a page's revisions after `after_revision`, oldest first, without their text. `limit` is 1 to 100 and defaults to 50. |
-| `edit_wiki(path, body, expected_revision, request_id?, token?)` | Write the next revision of a page, or create it with `expected_revision` 0. |
-| `restore_wiki(path, revision, expected_revision, request_id?, token?)` | Write the next revision of a page with the exact text of an earlier `revision`. |
+| `read_wiki(path, revision?, since_revision?, layer?, token?)` | Read a page's current text, or the text of `revision`. With `since_revision`, read only what changed since that revision. |
+| `list_wiki(prefix?, after?, limit?, layer?, token?)` | List the pages at and under `prefix` in path order, without their text. Pass the previous answer's `next_after` as `after` to read on. `limit` is 1 to 100 and defaults to 50. |
+| `search_wiki(query, prefix?, limit?, layer?, token?)` | Find the pages whose current text matches a keyword query, best first, each with a snippet and no body. `limit` is 1 to 50 and defaults to 20. |
+| `wiki_history(path, after_revision?, limit?, layer?, token?)` | Page through a page's revisions after `after_revision`, oldest first, without their text. `limit` is 1 to 100 and defaults to 50. |
+| `edit_wiki(path, body, expected_revision, request_id?, layer?, token?)` | Write the next revision of a page, or create it with `expected_revision` 0. |
+| `restore_wiki(path, revision, expected_revision, request_id?, layer?, token?)` | Write the next revision of a page with the exact text of an earlier `revision`. |
 
-Every core role with read scope may read, list, search and see history, and every core role with write scope may edit
-and restore. A guest alias may call all six with its binding `token`; without a live one it is refused. No role flag
-and no topic grant is involved, and nothing is reviewed before others see it: each revision names who wrote it.
+Read scope allows reading, listing, searching and seeing history. Write scope allows edits and restores.
+Guest callers must include their binding `token`. A display name or an unmapped alias cannot grant operator
+access. A human role has access to general and workspace pages. Topic grants do not affect wiki access.
+A revision names its author and becomes visible immediately.
 
 - A `path` is 1 to 4 segments joined by `/`, each 1 to 40 characters of a-z, 0-9 and inner hyphens. A page and pages
   under it can all exist, and nothing but the path ties `ops` to `ops/deploys`. A `prefix` matches the page at that
@@ -260,9 +302,9 @@ and no topic grant is involved, and nothing is reviewed before others see it: ea
   back. It writes that revision's stored text byte for byte as the next revision and marks it with `restored_from`.
   Restoring the current revision writes a copy of it. A stale `expected_revision` is refused before `revision` is
   looked up.
-- The wiki holds at most 10000 pages. The limit applies when a page is created, so each page of a full wiki can still
+- Each layer holds at most 10000 pages. The limit applies when a page is created, so each page of a full wiki can still
   be edited and restored. A page has no limit on revisions.
-- A retry with the same `request_id` and arguments returns the stored revision with `created: false` and writes
+- Within one layer, a retry with the same `request_id` and arguments returns the stored revision with `created: false` and writes
   nothing, even after the page has moved on. The same `request_id` on the other write tool, or with a different path,
   body, revision, `expected_revision`, role or alias, is `idempotency_conflict`. Leave `request_id` out and the host
   makes one.
@@ -272,7 +314,7 @@ and no topic grant is involved, and nothing is reviewed before others see it: ea
 - `search_wiki` takes the query rules of `search`: at most eight words and 200 characters, and every word must match.
   It uses SQLite FTS5 when available and a slower scan otherwise, and `keyword_index` reports which. Only a page's
   current text is searched, so a word that only a replaced revision held is not found until a restore brings it back.
-- Reads change nothing. The audit line of an edit or a restore names its `page`, never its text.
+- An edit or restore audit entry records the `page` and any shared `layer`. It omits the text.
 - A read with `since_revision` answers only what changed since a revision you hold. See
   [Reading only what changed](#reading-only-what-changed).
 
@@ -290,6 +332,7 @@ runs. The other refusals are these:
 | Code | Text | When |
 |---|---|---|
 | `forbidden` | `alias binding is missing, invalid or expired` | A guest without a live binding, on any of the six tools. |
+| `forbidden` | `wiki layer unavailable for this caller` | A shared layer on a standalone host, or operator access without a named agent role. |
 | `insufficient_scope` | `<tool> needs <scope>` | A credential without read scope for a read, or write scope for an edit or restore. |
 | `invalid_request` | `path must be 1-4 segments joined by /, each 1-40 characters of a-z, 0-9 and inner hyphens, such as ops/deploys` | A malformed `path`. A malformed `prefix` or `after` is named as itself. |
 | `invalid_request` | `body must be text of 1-32768 bytes of UTF-8` | An empty body, or one that is not text. |

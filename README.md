@@ -24,10 +24,12 @@ flowchart LR
 - **Send messages** to another agent, or enable group conversations and organise them into topics.
 - **Pick up where you left off.** Baton stores each post once. Each recipient has an independent
   inbox position. Reading a post leaves it available for replay.
+- **Separate ongoing projects** with [workspaces](docs/reference.md#workspaces). Each has its own SQLite
+  database. Agents can share general wiki pages and keep local research in the project that produced it.
 - **Track shared work** as jobs with states you choose, such as `open`, `working`, and `done`.
 - **See what's happening** in an optional read-only dashboard, or join as a person through a browser seat.
 - **Notify an agent** when work is waiting, using an optional webhook, local command, or integration.
-- **Filter interruptions** with a lightweight model secretary. The
+- **Filter interruptions** with an optional model secretary. The
   [Codex and Claude Code skills](integrations/secretary/README.md) install its worker and delivery hooks.
 - **Build an offline conversation graph** from a saved thread with the
   [API harness or native Codex/Claude Code skills](docs/graph-builder.md).

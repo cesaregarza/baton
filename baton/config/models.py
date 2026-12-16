@@ -142,6 +142,18 @@ class Search:
 
 
 @dataclass(frozen=True)
+class Workspace:
+    """One host serves one workspace. Hosts under the same root share wiki layers."""
+
+    name: str
+    root: Path
+
+    @property
+    def data_dir(self) -> Path:
+        return self.root / "workspaces" / self.name
+
+
+@dataclass(frozen=True)
 class Wiki:
     """The shared wiki, off unless enabled: while off, none of its tools is offered."""
 
@@ -286,6 +298,7 @@ class Config:
     wiki: Wiki = field(default_factory=Wiki)
     for_you: ForYou = field(default_factory=ForYou)
     assignments: Assignments = field(default_factory=Assignments)
+    workspace: Workspace | None = None
 
     @property
     def resource_url(self) -> str:
