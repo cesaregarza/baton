@@ -5,9 +5,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from baton import messages
-from baton.errors import BatonError, IdempotencyConflict, InvalidRequest, MailboxFull, RequestTooOld
+from baton.errors import BatonError, IdempotencyConflict, InvalidRequest, RequestTooOld
 from baton.messages import inbox
-from baton.messages import limits as message_limits
 
 
 def rid(suffix: str, at: datetime | None = None) -> str:
@@ -80,14 +79,16 @@ def test_oversized_messages_are_refused(conn) -> None:
         messages.send(conn, sender="planner", recipient="worker", text="é" * (messages.MAX_MESSAGE_BYTES // 6 + 1))
 
 
-def test_a_full_mailbox_pushes_back_until_read(conn, monkeypatch) -> None:
-    monkeypatch.setattr(message_limits, "MAX_UNREAD", 2)
-    messages.send(conn, sender="planner", recipient="worker", text="a")
-    messages.send(conn, sender="planner", recipient="worker", text="b")
-    with pytest.raises(MailboxFull):
-        messages.send(conn, sender="planner", recipient="worker", text="c")
-    messages.read(conn, "worker")
-    assert messages.send(conn, sender="planner", recipient="worker", text="c")["seq"] == 3
+def test_a_backlog_does_not_block_a_dm_or_advance_delivery(conn) -> None:
+    with conn.transaction():
+        for i in range(500):
+            messages.Post(sender="planner", text=str(i)).deliver(conn, ["worker"])
+    sent = messages.send(conn, sender="planner", recipient="worker", text="latest")
+    assert sent["seq"] == messages.unread(conn, "worker") == 501
+    for remaining in (401, 301, 201, 101, 1, 0):
+        page = messages.read(conn, "worker", limit=100)
+        assert page["unread"] == remaining
+    assert [m["message_id"] for m in page["messages"]] == [sent["message_id"]]
 
 
 def test_a_message_missing_from_the_mailbox_reports_truncation(conn) -> None:

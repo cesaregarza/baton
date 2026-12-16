@@ -16,10 +16,9 @@ dashboard unless `same_host_trust_accepted` records that every service there is 
 authority. Every POST needs the exact Origin and a CSRF token derived from the session; every request is parsed
 strictly, and a duplicated header or field, an unexpected field or ambiguous framing is refused.
 
-**Mailbox.** The seat receives posts from fellow participants. A role with 500 unread
-messages stops its conversations accepting more. Reading is neutral, as on the dashboard. The inbox shows the
-mailbox from its cursor, one page at a time, and a "mark these as seen" form carries a receipt for exactly the
-rendered page; acknowledging advances the cursor over that page only, if it still starts there. Messages from a
+**Mailbox.** The seat receives posts from fellow participants. Reading is neutral, as on the dashboard.
+The inbox shows one page at a time from the mailbox cursor. The "mark these as seen" form carries a receipt
+for that page. Acknowledging it advances the cursor over the page only if it still starts there. Messages from a
 conversation the seat has left show as content-free placeholders, so they never stall it. Seen is not approved.
 
 **Sending.** A message is sent as the seat role, so it is recorded `author_kind = human`: sent through the
@@ -61,10 +60,8 @@ from baton.database import Connection, Row
 from baton.database.store import connect
 from baton.errors import (
     BatonError,
-    ConversationFull,
     ConversationRateLimited,
     IdempotencyConflict,
-    MailboxFull,
     NotAParticipant,
 )
 
@@ -84,8 +81,6 @@ from .parsing import _form as _form
 from .parsing import _parse as _parse
 from .rendering import HEADERS as HEADERS
 from .rendering import STYLE as STYLE
-from .rendering import WARN_UNREAD as WARN_UNREAD
-from .rendering import _banner as _banner
 from .rendering import _csrf as _csrf
 from .rendering import _e as _e
 from .rendering import _gap_notice as _gap_notice
@@ -399,7 +394,7 @@ def _home(config: Config, conn: Connection, session: _Session, before: tuple[str
     inbox = f"{unread} unread" if unread else "Nothing unread"
     heading = "Readable conversations" if board_read.sees_all(config, session.role) else "Your conversations"
     body = (
-        f"{_nav(session)}<h1>{_e(config.roles[session.role].label)}</h1>{_banner(unread)}"
+        f"{_nav(session)}<h1>{_e(config.roles[session.role].label)}</h1>"
         f'<p><a href="/seat/inbox">Inbox</a> <span class="muted">{inbox}</span></p>'
         f"<h2>{heading}</h2><ul>{items or empty}</ul>{pager}"
     )
@@ -509,7 +504,7 @@ def _inbox(config: Config, conn: Connection, session: _Session) -> Response:
     )
     more = f" Showing the oldest {len(page)}." if unread > len(page) else ""
     body = (
-        f"{_nav(session)}<h1>Inbox</h1>{_banner(unread)}"
+        f"{_nav(session)}<h1>Inbox</h1>"
         f'<p class="muted">{unread} unread, oldest first.{more} Reading here marks nothing.</p>'
         f"<ul>{items or '<li class=muted>Nothing unread.</li>'}</ul>{ack}"
     )
@@ -696,7 +691,7 @@ def _store(config: Config, conn: Connection, session: _Session, conversation_id:
             notice='<p class="notice-box">That form was already used for another message. Your '
             "text is below in a fresh form.</p>",
         )
-    except (ConversationRateLimited, ConversationFull, MailboxFull):
+    except ConversationRateLimited:
         return _retry(
             config,
             conn,

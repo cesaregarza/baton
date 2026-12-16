@@ -17,9 +17,8 @@ from baton import events
 from baton.config import Config
 from baton.database import Connection, Row
 from baton.database.schema import WORKER_RESULT_TABLES, WORKER_TABLES
-from baton.errors import Forbidden, IdempotencyConflict, InvalidRequest, MailboxFull, StaleRevision
-from baton.messages import Post, mailbox
-from baton.messages import limits as message_limits
+from baton.errors import Forbidden, IdempotencyConflict, InvalidRequest, StaleRevision
+from baton.messages import Post
 from baton.wiki import pages as wiki_pages
 
 MAX_ID = 128
@@ -527,8 +526,6 @@ def submit_result(
                 f"assignment result is at revision {current_revision}, expected {expected_submission_revision}"
             )
         reviewer = assignment["reviewer"]
-        if mailbox.unread(conn, reviewer) >= message_limits.MAX_UNREAD:
-            raise MailboxFull(f"{reviewer} has {message_limits.MAX_UNREAD} unread messages; retry after it reads")
         submission_id = f"submission_{uuid.uuid4().hex[:16]}"
         next_revision = current_revision + 1
         submitted_at = events.now()

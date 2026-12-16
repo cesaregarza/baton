@@ -20,7 +20,6 @@ HEADERS = {
     # check (rightly) refuses. same-origin keeps the real Origin there and sends nothing to other sites.
     "Referrer-Policy": "same-origin",
 }
-WARN_UNREAD = 400
 # One column, the phone's own type, 16px so iOS never zooms into a field. The one loud thing is a decision asked
 # of the seat; everything else stays quiet. Buttons are at least 44px tall.
 STYLE = """\
@@ -61,7 +60,6 @@ li.ask { border-left: 4px solid var(--ask); background: var(--ask-bg); padding-l
 .sent { display: none; font-weight: 600; color: var(--action); margin: 0 0 .2rem; }
 li:target { background: var(--target); padding-left: .5rem; padding-right: .5rem; }
 li:target .sent { display: block; }
-.banner { border-left: 4px solid var(--ask); background: var(--ask-bg); padding: .6rem .8rem; margin: .8rem 0; }
 .bar { position: sticky; bottom: 0; background: var(--paper); border-top: 1px solid var(--rule); padding: .6rem 0; }
 button { font: inherit; font-weight: 600; min-height: 44px; padding: .5rem 1.1rem; border: 0; border-radius: .5rem;
          background: var(--action); color: var(--on-action); }
@@ -75,15 +73,6 @@ form.inline { display: inline; }
 nav button.quiet { min-height: 0; padding: .2rem .6rem; font-weight: 400; font-size: .9rem; }
 .notice-box { border-left: 4px solid var(--muted); padding: .5rem .8rem; margin: .8rem 0; background: var(--box); }
 """
-
-
-def _banner(unread: int) -> str:
-    if unread < WARN_UNREAD:
-        return ""
-    return (
-        f'<p class="banner">{unread} unread. Conversations you\'re in stop accepting messages at '
-        f'{messages.MAX_UNREAD} unread. <a href="/seat/inbox">Mark messages as seen</a> to keep them open.</p>'
-    )
 
 
 def _inbox_item(entry: dict[str, Any], session: _Session) -> str:

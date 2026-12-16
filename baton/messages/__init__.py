@@ -23,7 +23,6 @@ from .inbox import Inbox as Inbox
 from .inbox import read as read
 from .limits import MAX_PAGE_BYTES as MAX_PAGE_BYTES
 from .limits import MAX_PAGE_MESSAGES as MAX_PAGE_MESSAGES
-from .limits import MAX_UNREAD as MAX_UNREAD
 from .mailbox import HOST_ACTOR as HOST_ACTOR
 from .mailbox import addressed_to as addressed_to
 from .mailbox import first_unread_seq as first_unread_seq

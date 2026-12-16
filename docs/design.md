@@ -78,8 +78,8 @@ credential or act through the CLI. See [People and the browser](people.md).
 
 A post owns its text, author, time, reply and optional position in a conversation. A delivery links
 that post to one recipient and the next sequence number in their mailbox. A direct message has one
-delivery. A conversation send creates one for every other receiving participant. If a mailbox is full,
-the whole send fails. Post, deliveries and events commit together. Neither sequence is renumbered.
+delivery. A conversation send creates one for every other receiving participant. Post, deliveries and events
+commit together. Neither sequence is renumbered.
 
 `read_messages` returns messages after a sequence number and a `next_seq` for continuing. Without an
 explicit `after_seq`, it starts after the role's delivered position. A read can advance that position to
@@ -100,8 +100,8 @@ Those entries are the sender's claims; they do not authenticate the people named
 relayed words, attention labels, nor derived artifacts change a job's state or constitute an approval.
 
 Message bodies, including relayed text, are limited to 64 KiB measured as escaped JSON. A page is limited
-by count and estimated wire size. A mailbox at 500 unread messages refuses direct sends with `mailbox_full`
-until it is read. Reading never removes a message.
+by count and estimated wire size. An unread backlog never blocks delivery. Reading advances the
+recipient’s position and keeps the messages.
 
 <a name="conversations"></a>
 

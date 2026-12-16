@@ -608,15 +608,14 @@ def test_the_dedup_survives_a_restart(db, config):
         fresh.close()
 
 
-def test_a_full_alert_mailbox_stores_nothing_and_leaves_the_timestamp_unset(db, config):
-    """Nothing is stored, and because the timestamp stays unset the next refusal tries again."""
+def test_guest_thread_cap_still_alerts_a_busy_recipient_once(db, config):
     fill_guest_cap(db, config)
     with db.transaction():
-        for _ in range(messages.MAX_UNREAD):
+        for _ in range(500):
             messages.Post(sender="worker", text="x").deliver(db, ["orchestrator"])
-    refused("limit_exceeded", guest_thread, db, config, identity=OTHER_ALIAS)
-    assert alerts(db) == []
-    assert db.execute("SELECT value FROM log_meta WHERE key = 'guest_thread_cap_alerted_at'").fetchone() is None
+    for _ in range(2):
+        refused("limit_exceeded", guest_thread, db, config, identity=OTHER_ALIAS)
+    assert len(alerts(db)) == 1
 
 
 def test_no_alert_role_means_no_alert(tmp_path):

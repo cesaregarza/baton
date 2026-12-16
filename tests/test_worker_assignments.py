@@ -1296,7 +1296,7 @@ def test_interrupted_reviewer_lists_only_its_latest_pending_results(tmp_path):
     dispatch(host, scenario)
 
 
-def test_full_reviewer_mailbox_rolls_back_submission_and_retry_notice(tmp_path):
+def test_reviewer_backlog_allows_one_submission_and_one_notice(tmp_path):
     host = enabled_host(tmp_path, result_review=True)
 
     async def scenario(client):
@@ -1320,15 +1320,6 @@ def test_full_reviewer_mailbox_rolls_back_submission_and_retry_notice(tmp_path):
             "expected_submission_revision": 0,
             "request_id": "capacity-submit",
         }
-        refused = await worker_call(client, host, proof, "submit_assignment_result", arguments)
-        assert refused["error"] == "mailbox_full"
-        conn = connect(host.config.db_path)
-        try:
-            assert conn.execute("SELECT COUNT(*) FROM worker_result_submissions").one()[0] == 0
-            with conn.transaction():
-                mailbox.mark_read(conn, "worker", 500)
-        finally:
-            conn.close()
         saved = await worker_call(client, host, proof, "submit_assignment_result", arguments)
         assert "error" not in saved, saved
         replay = await worker_call(client, host, proof, "submit_assignment_result", arguments)
@@ -1336,6 +1327,7 @@ def test_full_reviewer_mailbox_rolls_back_submission_and_retry_notice(tmp_path):
         conn = connect(host.config.db_path)
         try:
             assert conn.execute("SELECT COUNT(*) FROM worker_result_submissions").one()[0] == 1
+            assert mailbox.positions(conn, "worker") == (501, 0)
             notices = conn.execute(
                 "SELECT COUNT(*) FROM messages WHERE recipient = 'worker' AND notice IS NOT NULL"
             ).one()[0]

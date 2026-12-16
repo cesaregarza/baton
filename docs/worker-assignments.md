@@ -176,5 +176,5 @@ mapped to the role cannot call it.
 The server derives the worker, member, assignment, goal, reviewer, and notice
 recipient from authenticated and stored state. Calls cannot redirect a result
 or notice. Submission, notice delivery, and retry receipt commit in one
-transaction. A full reviewer mailbox rejects the submission without creating
-either a result or a duplicate notice; retry after the reviewer reads.
+transaction. The reviewer can catch up later. Retrying an accepted submission with its original
+request ID returns the same result without a second notice.

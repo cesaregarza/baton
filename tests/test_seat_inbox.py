@@ -10,7 +10,6 @@ from seat_helpers import agent_says, conversation, get, hidden, log_in, mailbox,
 
 from baton import conversations
 from baton.database.store import connect
-from baton.errors import ConversationFull
 
 try:
     from baton import seat
@@ -140,39 +139,22 @@ def test_messages_from_a_conversation_the_seat_left_are_content_free_and_acknowl
     assert read == last  # the placeholder doesn't stall the mailbox
 
 
-def test_warning_and_full_mailbox_boundary_acknowledge_one_slot(inbox_host, monkeypatch) -> None:
-    host, room, cookies = inbox_host
+def test_acknowledging_one_page_with_a_large_backlog(inbox_host, monkeypatch) -> None:
     from baton import messages
 
+    host, room, cookies = inbox_host
     monkeypatch.setattr(seat, "INBOX_PAGE", 1)
-    conn = connect(host.config.db_path)
-    try:
-        for n in range(seat.WARN_UNREAD - 1):
-            conversations.send(conn, host.config, sender="orchestrator", conversation_id=room, text=f"filler {n}")
-        assert b"unread. Conversations" not in get(host.config, "/seat/", cookies=cookies).body
-        conversations.send(conn, host.config, sender="orchestrator", conversation_id=room, text="at warning threshold")
-        warning = get(host.config, "/seat/", cookies=cookies).body
-        assert b"400 unread" in warning and b"stop accepting messages at 500 unread" in warning
-        for n in range(seat.WARN_UNREAD + 1, messages.MAX_UNREAD):
-            conversations.send(conn, host.config, sender="orchestrator", conversation_id=room, text=f"filler {n}")
-        assert b"499 unread" in get(host.config, "/seat/", cookies=cookies).body
-        conversations.send(conn, host.config, sender="orchestrator", conversation_id=room, text="at capacity")
-    finally:
-        conn.close()
-
-    assert mailbox(host) == (messages.MAX_UNREAD, 0)
-    with pytest.raises(ConversationFull):
-        agent_says(host, room, "one too many")
+    with connect(host.config.db_path) as conn, conn.transaction():
+        for n in range(500):
+            messages.Post(sender="orchestrator", text=f"filler {n}").deliver(conn, ["operator"])
+    agent_says(host, room, "latest")
+    assert mailbox(host) == (501, 0)
+    home = get(host.config, "/seat/", cookies=cookies).body
+    assert b"501 unread" in home and b"stop accepting" not in home
     page = get(host.config, "/seat/inbox", cookies=cookies)
     assert b"filler 0" in page.body and b"filler 1" not in page.body
     assert _ack(host, cookies, page).status == 303
-    assert mailbox(host) == (messages.MAX_UNREAD, 1)
-
-    agent_says(host, room, "accepted again")  # the acknowledgment freed one real slot
-    assert mailbox(host) == (messages.MAX_UNREAD + 1, 1)
-    with pytest.raises(ConversationFull):
-        agent_says(host, room, "full again")
-    assert mailbox(host) == (messages.MAX_UNREAD + 1, 1)
+    assert mailbox(host) == (501, 1)
 
 
 def test_acknowledging_approves_nothing(inbox_host) -> None:

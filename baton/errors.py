@@ -52,12 +52,6 @@ class StaleReference(StaleRevision):
         self.extra = {"current_revision": current_revision}
 
 
-class MailboxFull(BatonError):
-    """The recipient has too many unread messages: backpressure, not loss. Retry after it reads."""
-
-    code = "mailbox_full"
-
-
 class RequestTooOld(BatonError):
     code = "request_too_old"
 
@@ -94,12 +88,6 @@ class UnknownWikiPage(BatonError):
 
 class NotAParticipant(BatonError):
     code = "not_a_participant"
-
-
-class ConversationFull(BatonError):
-    """A recipient's mailbox is full, so no participant got the message. Retry after that role reads."""
-
-    code = "conversation_full"
 
 
 class ConversationRateLimited(BatonError):

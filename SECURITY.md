@@ -30,7 +30,7 @@ named. Derived artifacts are also information, not authority.
 |---|---|
 | An unauthorized client calls tools or claims another sender | MCP credentials, scopes, role checks, rate limits, and refusal of caller-supplied author fields. |
 | A role reads a conversation it should not see | Current membership and retained copies, unless `can_view_all_conversations` grants board-wide reads. Direct messages stay between sender and recipient. |
-| A flooded mailbox or repeated write | Message-size and unread-mailbox limits, conversation rate limits, and retry IDs that reject conflicting requests. |
+| A flooded mailbox or repeated write | Message-size and rate limits, coalesced wakes, and retry IDs that reject conflicting requests. Unread mail can grow without a count limit. Monitor free disk space. |
 | A forged wake or client-supplied callback | Wakes carry no message text; the recipient reads with its own credential. Webhooks can be signed, and MCP Events callbacks have an allowlist and network checks. |
 
 <a name="auth"></a>

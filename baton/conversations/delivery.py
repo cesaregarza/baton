@@ -8,8 +8,7 @@ from baton import changes, events, messages
 from baton.config import Config, Conversations
 from baton.conversations import queries
 from baton.database import Connection, Row
-from baton.errors import ConversationFull, LimitExceeded
-from baton.messages import limits as message_limits
+from baton.errors import LimitExceeded
 
 RATE_WINDOW = timedelta(hours=1)
 
@@ -82,8 +81,7 @@ def _alert_guest_cap(conn: Connection, config: Config) -> None:
     """Tell the alert role the guest-wide cap filled, at most once an hour.
 
     The timestamp is persisted in the same transaction as the refusal, so a restart cannot turn one
-    alert into a flood, and a full mailbox leaves it unset so the next refusal tries again rather than
-    the hour passing in silence. Nothing is stored when no alert role is configured.
+    alert into a flood. Nothing is stored when no alert role is configured.
     """
     role = config.aliases.guest_cap_alert_role
     if role is None:
@@ -92,8 +90,6 @@ def _alert_guest_cap(conn: Connection, config: Config) -> None:
     row = conn.execute("SELECT value FROM log_meta WHERE key = 'guest_thread_cap_alerted_at'").fetchone()
     if row is not None and row["value"] > (now - RATE_WINDOW).isoformat():
         return
-    if messages.unread(conn, role) >= message_limits.MAX_UNREAD:
-        return  # Storing would raise MailboxFull and lose the refusal; the timestamp stays unset.
     limit = config.aliases.max_threads_per_guest_per_hour
     conn.execute(
         "INSERT INTO log_meta (key, value) VALUES ('guest_thread_cap_alerted_at', ?)"
@@ -109,14 +105,8 @@ def _alert_guest_cap(conn: Connection, config: Config) -> None:
 
 
 def _fan_out(conn: Connection, conversation_id: str, recipients: list[str], post: messages.Post) -> dict[str, int]:
-    """Admit the entire audience before allocating the post's board position."""
+    """Allocate the board position and every delivery in the same transaction."""
     recipients = [role for role in recipients if role != "guest"]
-    full = [role for role in recipients if messages.unread(conn, role) >= message_limits.MAX_UNREAD]
-    if full:
-        raise ConversationFull(
-            f"{', '.join(full)} has {message_limits.MAX_UNREAD} unread messages, so no participant "
-            "got this; retry after it reads"
-        )
     conversation_seq = conn.execute(
         "UPDATE conversations SET last_seq = last_seq + 1, last_activity_at = ? WHERE id = ? RETURNING last_seq",
         (events.now(), conversation_id),
