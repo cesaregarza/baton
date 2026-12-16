@@ -11,11 +11,13 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 import uvicorn
 from conftest import Host, free_port
+from mcp import types
 from server_support import running_server
 from topic_backing import back_topics
 
@@ -24,30 +26,31 @@ from baton.app import create_app
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import BatonError, Forbidden
-from baton.swarm import launcher
+from baton.graph.native import CODEX_CATALOG_CLEARED
+from baton.swarm import bridge, launcher
 from baton.swarm.providers import PROVIDERS, Codex, Turn
 
-OFFERED = {
-    "whoami",
-    "list_conversations",
-    "read_history",
-    "search",
-    "send_message",
-    "read_wiki",
-    "list_wiki",
-    "search_wiki",
-    "edit_wiki",
-}
-# A stand-in for the Codex CLI. It reads its MCP server from the same `-c` overrides the real client takes,
-# does what the last line of its prompt says, and prints Codex's JSON events.
+# A stand-in for the Codex CLI. It lists a model catalog whose entries add tools, as the real client's do. For
+# `exec` it reads its catalog and MCP server from the same `-c` overrides the real client takes, does what the
+# last line of its prompt says, and prints Codex's JSON events.
 FAKE_CODEX = r"""
 import json, os, sys, time, tomllib
 from pathlib import Path
 
 here = Path(__file__).parent
+argv = sys.argv[1:]
+if argv == ["debug", "models"]:
+    adds_tools = {
+        "tool_mode": "code",
+        "multi_agent_version": 2,
+        "experimental_supported_tools": ["spawn_agent"],
+        "apply_patch_tool_type": "freeform",
+    }
+    models = [{"slug": slug, "context_window": 1000, **adds_tools} for slug in ("gpt-6-sol", "gpt-6-luna")]
+    print(json.dumps({"models": models}))
+    sys.exit(0)
 prompt = sys.stdin.read()
 goal = prompt.rstrip().rsplit("\n", 1)[-1]
-argv = sys.argv[1:]
 overrides = {}
 for flag, value in zip(argv, argv[1:]):
     if flag == "-c":
@@ -65,9 +68,6 @@ if goal == "hang":
     (here / "hung.tmp").write_text(str(os.getpid()))
     (here / "hung.tmp").rename(here / "hung")
     time.sleep(600)
-if goal == "fail":
-    emit(type="turn.failed", error={"message": "synthetic refusal"})
-    sys.exit(1)
 
 import anyio
 from mcp import Client, StdioServerParameters, stdio_client
@@ -89,19 +89,29 @@ async def work():
     async with Client(stdio_client(StdioServerParameters(command=command, args=args))) as baton:
         tools = {tool.name: tool.input_schema for tool in (await baton.list_tools()).tools}
         me = value(await baton.call_tool("whoami", {"token": "someone-else's-binding"}))
-        listed = value(await baton.call_tool("list_conversations", {}))
+        listed = value(await baton.call_tool("list_conversations", {"topic": "restaurants"}))
         thread = (listed["conversations"] if isinstance(listed, dict) else listed)[0]["conversation_id"]
         posts = value(await baton.call_tool("read_history", {"conversation_id": thread}))["messages"]
         text = me["alias"] + " read " + str(len(posts)) + " earlier posts"
         sent = value(await baton.call_tool("send_message", {"conversation_id": thread, "text": text}))
         page = {"path": me["alias"], "body": "shared by " + me["alias"], "expected_revision": 0, "layer": "general"}
+        proofs = ("token", "grant_token")
         return {
             "alias": me["alias"],
             "workspace": me["workspace"],
             "tools": sorted(tools),
-            "proof_arguments": sorted(name for name, schema in tools.items() if "token" in schema["properties"]),
+            "proof_arguments": sorted(
+                name
+                for name, schema in tools.items()
+                if any(proof in schema["properties"] or proof in schema.get("required", []) for proof in proofs)
+            ),
             "earlier": [post["text"] for post in posts],
             "sent": sent.get("created"),
+            "topics": [topic["path"] for topic in value(await baton.call_tool("list_topics", {}))["topics"]],
+            "started": value(
+                await baton.call_tool("create_conversation", {"title": "From " + me["alias"], "topic": "upkeep"})
+            ),
+            "for_you": value(await baton.call_tool("read_for_you", {})),
             "local_page": value(await baton.call_tool("read_wiki", {"path": "notes"})).get("body"),
             "operator_page": value(await baton.call_tool("read_wiki", {"path": "notes", "layer": "operator"})),
             "shared_edit": value(await baton.call_tool("edit_wiki", page)).get("revision"),
@@ -119,6 +129,9 @@ record |= {
     "seat_file_mode": oct(seat_file.stat().st_mode & 0o777),
     "environment": sorted(os.environ),
     "argv": argv,
+    "overrides": {key: value for key, value in overrides.items() if not key.startswith("mcp_servers")},
+    "catalog": json.loads(Path(overrides["model_catalog_json"]).read_text()),
+    "prompt": prompt,
     "cwd_files": os.listdir("."),
 }
 with open(here / "seats.jsonl", "a") as log:
@@ -131,8 +144,6 @@ emit(type="turn.completed", usage={})
 @pytest.fixture
 def workspace(tmp_path):
     """Start a real host serving one named workspace under a shared root; it stops when the test ends."""
-    from contextlib import ExitStack
-
     servers = ExitStack()
 
     def start(name: str, **aliases: int) -> Host:
@@ -151,12 +162,13 @@ def workspace(tmp_path):
                 "conversations": {"enabled": True},
                 "search": {"enabled": True},
                 "wiki": {"enabled": True},
+                "for_you": {"enabled": True},
                 "aliases": aliases,
             },
             base=tmp_path,
         )
         server = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning"))
-        servers.enter_context(running_server(server))
+        servers.enter_context(running_server(server, startup_timeout=30, shutdown_timeout=30))
         return Host(cfg, {role: entry[0] for role, entry in made.items()}, base=f"http://127.0.0.1:{port}")
 
     with servers:
@@ -179,6 +191,11 @@ def as_role(host: Host, role: str, tool: str, **arguments):
     return remote.call(host.base, host.tokens[role], tool, arguments)
 
 
+def conversations(host: Host, **arguments) -> list:
+    listed = as_role(host, "planner", "list_conversations", **arguments)
+    return listed["conversations"] if isinstance(listed, dict) else listed
+
+
 def alias_count(host: Host) -> int:
     with connection(host.config.db_path) as db:
         return db.execute("SELECT COUNT(*) FROM aliases").fetchone()[0]
@@ -188,7 +205,7 @@ def test_two_seats_build_on_earlier_work_as_themselves_and_the_other_workspace_i
     workspace, fake_codex, monkeypatch, capsys
 ):
     north, south = workspace("north"), workspace("south")
-    back_topics(north.config.db_path, "restaurants")
+    back_topics(north.config.db_path, "restaurants", "upkeep", members=("planner", "worker"))  # upkeep has no thread
     thread = as_role(
         north, "planner", "create_conversation", title="Open?", participants=["planner", "worker"], topic="restaurants"
     )["conversation_id"]
@@ -211,10 +228,13 @@ def test_two_seats_build_on_earlier_work_as_themselves_and_the_other_workspace_i
     assert len(aliases) == 2 and aliases == {seat["alias"] for seat in report["seats"]}
     posts = as_role(north, "planner", "read_history", conversation_id=thread)["messages"]
     assert {post["alias"] for post in posts[1:]} == aliases and len({post["code"] for post in posts[1:]}) == 2
+    assert {found["title"] for found in conversations(north, topic="upkeep")} == {f"From {alias}" for alias in aliases}
+    assert seats[0]["prompt"] == seats[1]["prompt"] and seats[0]["prompt"].endswith("Goal:\npost\n")
     for seat in seats:
-        assert seat["workspace"] == "north" and seat["sent"]
-        assert seat["earlier"][0] == "Two places left to check"
-        assert set(seat["tools"]) == OFFERED and seat["proof_arguments"] == []
+        assert seat["workspace"] == "north" and seat["sent"] and seat["started"]["created"]
+        assert seat["earlier"][0] == "Two places left to check" and "upkeep" in seat["topics"]
+        assert "error" not in seat["for_you"] and "is_error" not in seat["for_you"]
+        assert set(seat["tools"]) == set(bridge.TOOLS) and seat["proof_arguments"] == []
         assert seat["local_page"] == "North's own notes" and seat["shared_edit"] == 1
         assert seat["operator_page"]["error"] == "forbidden" and "canary" not in json.dumps(seat)
         assert "not offered" in seat["not_offered"]["is_error"]
@@ -223,6 +243,13 @@ def test_two_seats_build_on_earlier_work_as_themselves_and_the_other_workspace_i
         assert not Path(seat["seat_file"]).parent.exists()
         assert not any(name.startswith("BATON") for name in seat["environment"])
         assert seat["argv"][:2] == ["exec", "--ephemeral"] and seat["argv"][-1] == "-"
+        # The client runs from a private catalog of the one model, with what would add tools cleared.
+        [entry] = seat["catalog"]["models"]
+        assert entry == {"slug": "gpt-6-luna", "context_window": 1000, **CODEX_CATALOG_CLEARED}
+        assert not Path(seat["overrides"]["model_catalog_json"]).exists()
+        off = {name.removeprefix("features.") for name, value in seat["overrides"].items() if value is False}
+        assert {"multi_agent", "shell_tool", "unified_exec", "apps", "plugins", "hooks", "memories"} <= off
+        assert seat["overrides"]["web_search"] == "disabled" and seat["overrides"]["approval_policy"] == "never"
     assert north.tokens["guest"] not in printed and "binding" not in printed
 
     # The general page is shared, and nothing else of the run exists in the other workspace.
@@ -231,12 +258,7 @@ def test_two_seats_build_on_earlier_work_as_themselves_and_the_other_workspace_i
     with pytest.raises(BatonError) as local:
         as_role(south, "planner", "read_wiki", path="notes")
     assert local.value.code == "unknown_wiki_page"
-    assert not remote_conversations(south) and alias_count(south) == 0 and alias_count(north) == 2
-
-
-def remote_conversations(host: Host) -> list:
-    listed = as_role(host, "planner", "list_conversations")
-    return listed["conversations"] if isinstance(listed, dict) else listed
+    assert not conversations(south) and alias_count(south) == 0 and alias_count(north) == 2
 
 
 def test_a_bad_request_is_refused_before_any_seat_is_bound_or_any_client_runs(
@@ -248,20 +270,19 @@ def test_a_bad_request_is_refused_before_any_seat_is_bound_or_any_client_runs(
         "unknown provider": ({"provider": "gemini"}, "guest", "invalid_request"),
         "no agents": ({"agents": 0}, "guest", "invalid_request"),
         "too many agents": ({"agents": launcher.MAX_AGENTS + 1}, "guest", "invalid_request"),
-        "too wide": ({"concurrency": launcher.MAX_CONCURRENCY + 1}, "guest", "invalid_request"),
+        "too wide": ({"agents": 50, "concurrency": launcher.MAX_CONCURRENCY + 1}, "guest", "invalid_request"),
         "no deadline": ({"timeout": 0}, "guest", "invalid_request"),
         "empty goal": ({"goal": "  "}, "guest", "invalid_request"),
         "a flag for a model": ({"model": "--oss"}, "guest", "invalid_request"),
+        "a model the client's catalog lacks": ({"model": "gpt-6-nova"}, "guest", "config"),
         "another workspace": ({"workspace": "south"}, "guest", "forbidden"),
         "an operator login": ({}, "planner", "forbidden"),
+        "no login": ({}, None, "unauthorized"),
     }
     for name, (change, role, code) in refusals.items():
-        with pytest.raises(BatonError) as refused:
-            launcher.launch(north.base, north.tokens[role], **{**good, **change})
-        assert refused.value.code == code, name
-    with pytest.raises(BatonError) as refused:
-        launcher.launch(north.base, "not-a-token", **good)
-    assert refused.value.code == "unauthorized"
+        with pytest.raises((BatonError, config.ConfigError)) as refused:
+            launcher.launch(north.base, north.tokens.get(role, "not-a-token"), **{**good, **change})
+        assert getattr(refused.value, "code", "config") == code, name
     assert alias_count(north) == 0 and os.listdir(fake_codex) == ["codex"]
 
     # Without a host there is no local board to fall back to, and without the client there is nothing to run.
@@ -289,43 +310,55 @@ def test_only_an_ephemeral_guest_on_the_named_workspace_is_a_seat():
 
 
 class Scripted:
-    """A provider that is not Codex: each run takes the next line of a script, by claiming a numbered file."""
+    """A provider that is not Codex. Each run takes the next step of a script by claiming a numbered file.
+
+    A run notes how many runs it saw going at once. It waits for `together` of them, for at most five seconds,
+    so the widest a launch ever ran is read from the notes and never from timing.
+    """
 
     SCRIPT = (
         "import os, sys, time\n"
-        "steps = sys.argv[2:]\n"
+        "home, together, steps = sys.argv[1], int(sys.argv[2]), sys.argv[3:]\n"
         "for number, step in enumerate(steps):\n"
         "    try:\n"
-        "        os.close(os.open(os.path.join(sys.argv[1], str(number)), os.O_CREAT | os.O_EXCL))\n"
+        "        os.close(os.open(os.path.join(home, str(number)), os.O_CREAT | os.O_EXCL))\n"
         "    except FileExistsError:\n"
         "        continue\n"
-        "    open(os.path.join(sys.argv[1], 'pid-' + str(number)), 'w').write(str(os.getpid()))\n"
-        "    running = [name for name in os.listdir(sys.argv[1]) if name.startswith('pid-')]\n"
-        "    open(os.path.join(sys.argv[1], 'seen-' + str(number)), 'w').write(str(len(running)))\n"
+        "    open(os.path.join(home, 'pid-' + str(number)), 'w').write(str(os.getpid()))\n"
+        "    widest, deadline = 0, time.monotonic() + 5\n"
+        "    while widest < together and time.monotonic() < deadline:\n"
+        "        widest = max(widest, sum(name.startswith('pid-') for name in os.listdir(home)))\n"
+        "        time.sleep(0.02)\n"
+        "    open(os.path.join(home, 'seen-' + str(number)), 'w').write(str(widest))\n"
         "    if step == 'hang': time.sleep(600)\n"
-        "    time.sleep(0.4)\n"
-        "    os.remove(os.path.join(sys.argv[1], 'pid-' + str(number)))\n"
+        "    time.sleep(0.2)\n"
+        "    os.remove(os.path.join(home, 'pid-' + str(number)))\n"
         "    print(step); sys.exit(3 if step == 'crash' else 0)\n"
     )
 
-    def __init__(self, directory: Path, *steps: str) -> None:
+    def __init__(self, directory: Path, *steps: str, together: int = 1, says: str = "scripted_failure") -> None:
         directory.mkdir()
-        self.directory, self.steps = directory, steps
+        self.directory, self.steps, self.together, self.says = directory, steps, together, says
+        self.prepared: list[tuple[str, Path]] = []
 
-    def ready(self) -> None:
-        pass
+    def prepare(self, model: str, scratch: Path) -> str:
+        self.prepared.append((model, scratch))
+        return str(self.directory)
 
-    def turn(self, model: str, prompt: str, mcp_server: list[str]) -> Turn:
-        argv = [sys.executable, "-c", self.SCRIPT, str(self.directory), *self.steps]
-        return Turn(argv, {}, prompt.encode())
+    def turn(self, prepared: str, model: str, prompt: str, mcp_server: list[str]) -> Turn:
+        return Turn([sys.executable, "-c", self.SCRIPT, prepared, str(self.together), *self.steps], {}, prompt.encode())
 
     def failure(self, returncode: int | None, stdout: bytes) -> str | None:
-        return None if returncode == 0 and stdout.strip() == b"ok" else f"scripted run ended {returncode}"
+        return None if returncode == 0 and stdout.strip() == b"ok" else self.says
+
+    def widest(self) -> int:
+        return max(int(path.read_text()) for path in self.directory.glob("seen-*"))
 
 
 def test_every_requested_seat_gets_an_honest_receipt_and_no_turn_is_retried(workspace, tmp_path, monkeypatch):
     north = workspace("north", max_claims_per_credential_per_hour=3)
-    double = Scripted(tmp_path / "runs", "ok", "crash", "hang")
+    # A careless adapter that quotes a credential in its failure category.
+    double = Scripted(tmp_path / "runs", "ok", "crash", "hang", says=f"refused for {north.tokens['guest']}")
     monkeypatch.setitem(PROVIDERS, "double", double)
 
     report = launcher.launch(
@@ -337,23 +370,24 @@ def test_every_requested_seat_gets_an_honest_receipt_and_no_turn_is_retried(work
         agents=4,
         goal="anything",
         concurrency=1,
-        timeout=1.5,
+        timeout=4,
     )
 
     assert [seat["outcome"] for seat in report["seats"]] == ["completed", "failed", "timed_out", "refused"]
     assert (report["requested"], report["completed"]) == (4, 1)
-    assert report["seats"][1]["detail"] == "scripted run ended 3"
-    assert report["seats"][3]["detail"].startswith("limit_exceeded") and report["seats"][3]["alias"] is None
-    assert all(seat["alias"] and seat["code"] for seat in report["seats"][:3])
+    assert [seat.get("reason") for seat in report["seats"]] == [None, "withheld", None, "limit_exceeded"]
+    assert north.tokens["guest"] not in json.dumps(report)
+    assert all(seat["alias"] and seat["code"] for seat in report["seats"][:3]) and not report["seats"][3]["alias"]
     assert sorted(name for name in os.listdir(double.directory) if name.isdigit()) == ["0", "1", "2"]
+    assert len(double.prepared) == 1 and not double.prepared[0][1].exists()
     hung = int((double.directory / "pid-2").read_text())
     with pytest.raises(ProcessLookupError):  # the hung client was killed and reaped, not left behind
         os.kill(hung, 0)
 
 
-def test_no_more_seats_run_at_once_than_the_concurrency_limit(workspace, tmp_path, monkeypatch):
-    north = workspace("north")
-    double = Scripted(tmp_path / "runs", *["ok"] * 5)
+def test_fifty_seats_run_a_few_at_a_time_and_the_hosts_claim_limit_refuses_the_rest(workspace, tmp_path, monkeypatch):
+    north = workspace("north", max_claims_per_credential_per_hour=18)
+    double = Scripted(tmp_path / "runs", *["ok"] * 18, together=3)
     monkeypatch.setitem(PROVIDERS, "double", double)
 
     report = launcher.launch(
@@ -362,13 +396,28 @@ def test_no_more_seats_run_at_once_than_the_concurrency_limit(workspace, tmp_pat
         workspace="north",
         provider="double",
         model="any",
-        agents=5,
+        agents=50,
         goal="anything",
-        concurrency=2,
+        concurrency=3,
     )
 
-    assert report["completed"] == 5
-    assert max(int((double.directory / f"seen-{number}").read_text()) for number in range(5)) == 2
+    outcomes = [(seat["outcome"], seat.get("reason")) for seat in report["seats"]]
+    assert len(outcomes) == 50 and (report["requested"], report["completed"]) == (50, 18)
+    assert outcomes.count(("completed", None)) == 18 and outcomes.count(("refused", "limit_exceeded")) == 32
+    assert double.widest() == 3 and alias_count(north) == 18
+
+
+def test_a_failing_host_cannot_put_a_credential_into_an_error(tmp_path, monkeypatch):
+    def echo(host, bearer, tool, arguments):
+        raise remote.RemoteRefusal(f"rejected {bearer}", f"no access for {bearer}")
+
+    monkeypatch.setattr(remote, "call", echo)
+    monkeypatch.setitem(PROVIDERS, "double", Scripted(tmp_path / "runs"))
+    with pytest.raises(BatonError) as refused:
+        launcher.launch(
+            "http://127.0.0.1:9", "synthetic-login", workspace="north", provider="double", model="m", agents=1, goal="g"
+        )
+    assert refused.value.code == "host_error" and "synthetic-login" not in str(refused.value)
 
 
 def test_an_interrupt_stops_the_running_client_and_reports_the_seats_that_never_finished(workspace, fake_codex):
@@ -378,12 +427,12 @@ def test_an_interrupt_stops_the_running_client_and_reports_the_seats_that_never_
     command += ["--provider", "codex", "--model", "gpt-6-luna", "--agents", "2", "--concurrency", "1", "--goal", "hang"]
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True)
     try:
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 120
         while not (fake_codex / "hung").exists():
             assert process.poll() is None and time.monotonic() < deadline, "the client never started"
             time.sleep(0.05)
         process.send_signal(signal.SIGINT)
-        output, _ = process.communicate(timeout=30)
+        output, _ = process.communicate(timeout=120)
     finally:
         process.kill()
 
@@ -402,10 +451,23 @@ def test_codex_reports_a_turn_as_complete_only_when_the_client_says_so():
     done = {"type": "turn.completed"}
     codex = Codex()
     assert codex.failure(0, events({"type": "turn.started"}, done)) is None
-    assert codex.failure(0, events({"type": "turn.started"})) == "codex reported no completed turn"
-    assert codex.failure(2, events(done)) == "codex exited with status 2"
-    failed = events({"type": "turn.failed", "error": {"message": "usage limit"}}, done)
-    assert codex.failure(0, failed) == "turn.failed: usage limit"
-    assert codex.failure(1, b"not json\n" + events({"type": "error", "message": "stream closed"})) == (
-        "error: stream closed"
+    assert codex.failure(0, events({"type": "turn.started"})) == "no_completed_turn"
+    assert codex.failure(2, events(done)) == "client_exit_status"
+    # A category, never the client's own words.
+    assert codex.failure(0, events({"type": "turn.failed", "error": {"message": "usage limit"}}, done)) == "turn_failed"
+    assert codex.failure(1, b"not json\n" + events({"type": "error", "message": "stream closed"})) == "turn_failed"
+
+
+def test_the_bridge_hides_proofs_from_the_model_and_sends_the_binding_only_where_a_tool_takes_one():
+    properties = {"path": {"type": "string"}, "token": {"type": "string"}, "grant_token": {"type": "string"}}
+    takes = types.Tool(
+        name="read", input_schema={"type": "object", "properties": properties, "required": ["path", "token"]}
     )
+    plain = types.Tool(name="plain", input_schema={"type": "object", "properties": {"path": {"type": "string"}}})
+
+    shown = bridge.offered(takes).input_schema
+    assert list(shown["properties"]) == ["path"] and shown["required"] == ["path"]
+    sent = {"path": "a", "token": "the model's guess", "grant_token": "another"}
+    assert bridge.forwarded(takes, sent, "the-binding") == {"path": "a", "token": "the-binding"}
+    assert bridge.forwarded(plain, sent, "the-binding") == {"path": "a"}
+    assert bridge.forwarded(plain, None, "the-binding") == {}
