@@ -234,9 +234,10 @@ class Guard:
             call["identity"] = aliases.resolve_binding(conn, proof)
         finally:
             conn.close()
-        if call["identity"]["effective_role"] not in self._config.roles:
-            raise Forbidden("this alias is mapped to a role the host no longer has")
-        call["role"] = call["identity"]["effective_role"]
+        role = call["identity"]["effective_role"]
+        if self._config.agent_kind(role) is None:
+            raise Forbidden("this alias is no longer mapped to a configured agent")
+        call["role"] = role
 
     def _capability(self, name: str, call: dict[str, Any], kwargs: dict[str, Any]) -> str | None:
         """Why the role this call runs as may not make it, or None."""

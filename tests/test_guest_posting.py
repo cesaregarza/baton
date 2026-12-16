@@ -132,6 +132,8 @@ def test_guest_post_uses_bound_alias_on_all_message_read_results(posting_host, h
             {"conversation_id": conv, "text": "synthetic review", "token": alias["binding_token"]},
         )
         assert sent.get("created") is True, f"a valid bound guest post must succeed: {sent}"
+        me = await call(client, posting_host, "whoami", {"token": alias["binding_token"]})
+        assert me["agent_kind"] == "ephemeral"
         history = await call(client, posting_host, "read_history", {"conversation_id": conv})
         assert identity(history["messages"][0]) == identity(alias)
         found = await call(client, posting_host, "get_message", {"message_id": sent["message_id"]})

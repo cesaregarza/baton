@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 
@@ -323,6 +323,16 @@ class Config:
     @property
     def human_roles(self) -> frozenset[str]:
         return frozenset(name for name, role in self.roles.items() if role.human)
+
+    def agent_kind(self, role: str) -> Literal["persistent", "ephemeral"] | None:
+        """Classify the effective role on this call. Alias names and task assignments never enter into it."""
+        entry = self.roles.get(role)
+        if entry is None or entry.display_only:
+            return None
+        # The shared guest login always posts as an agent, even on hosts with a legacy human flag.
+        if role == "guest":
+            return "ephemeral"
+        return None if entry.human else "persistent"
 
     def author_kind(self, role: str) -> str:
         """What a message from `role` is recorded as when sent: `human` for a human role, otherwise `agent`."""

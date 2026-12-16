@@ -212,6 +212,8 @@ def _reset(conn: Connection, config: Config, name: str, passphrase: str, arm: st
 def _bind(conn: Connection, config: Config, row: Row, now: float) -> dict:
     """Issue a fresh proof; a mapped alias's lasts the mapped lifetime, a guest's the guest one."""
     mapped = conn.execute("SELECT role FROM alias_roles WHERE alias_id = ?", (row["id"],)).fetchone()
+    if mapped and config.agent_kind(mapped["role"]) != "persistent":
+        raise Forbidden("this alias is no longer mapped to a configured agent")
     identity = _identity(row, mapped["role"] if mapped else None)
     lifetime = (
         config.aliases.binding_ttl_seconds
@@ -257,8 +259,7 @@ def _take_arm(conn: Connection, kind: str, target: str, now: float) -> bool:
 
 def arm_enrol(conn: Connection, config: Config, role: str) -> dict:
     """Owner: let `role`'s own credential enrol it, once, within ARM_SECONDS."""
-    entry = config.roles.get(role)
-    if entry is None or role == "guest" or entry.human or entry.display_only or role != normalize(role):
+    if config.agent_kind(role) != "persistent" or role != normalize(role):
         raise Forbidden(f"{role!r} is not an agent role that can be mapped")
     with conn.transaction():
         if conn.execute("SELECT 1 FROM core_enrolment WHERE role = ?", (role,)).fetchone():

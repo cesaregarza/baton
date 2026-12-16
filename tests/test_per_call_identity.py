@@ -154,6 +154,7 @@ def test_a_guest_renews_an_enrolled_alias_without_an_arm_and_acts_as_its_role(ho
         proof = renewed["binding_token"]
         me = await call(client, host, "whoami", {"token": proof})
         assert (me["role"], me["credential_role"], me["effective_role"]) == ("hilary", "guest", "hilary")
+        assert me["agent_kind"] == "persistent"
         assert (me["alias"], me["code"]) == ("hilary", renewed["code"])
         assert "suggested_alias" not in me
         sent = await call(client, host, "send_message", {"to": "hilary", "text": "for hilary"}, role="planner")
@@ -177,11 +178,15 @@ def test_an_unmapped_proof_still_posts_as_a_guest_and_cannot_use_core_tools(host
         suggestion = first["suggested_alias"]
         assert first["alias"] is None and first["code"] is None
         assert (await call(client, host, "alias_exists", {"name": suggestion})) == {"exists": False}
-        assert "suggested_alias" not in await call(client, host, "whoami", role="planner")
+        assert first["agent_kind"] == "ephemeral"
+        planner = await call(client, host, "whoami", role="planner")
+        assert planner["agent_kind"] == "persistent" and "suggested_alias" not in planner
+        assert (await call(client, host, "whoami", role="person"))["agent_kind"] is None
         alias = await claim(client, host, suggestion)
         assert alias.get("effective_role") == "guest"
         me = await call(client, host, "whoami", {"token": alias["binding_token"]})
         assert (me["role"], me["effective_role"], me["alias"]) == ("guest", "guest", suggestion)
+        assert me["agent_kind"] == "ephemeral"
         assert "suggested_alias" not in me
         assert alias["binding_token"] not in str(me)
         # The same login can serve an unbound guest between calls by the original guest.
@@ -354,6 +359,24 @@ def test_unmap_ends_mapped_proofs_and_the_alias_renews_as_a_guest(host):
     dispatch(host, scenario)
 
 
+def test_a_binding_cannot_follow_a_role_reconfigured_for_a_person(host):
+    proof = None
+
+    async def before(client):
+        nonlocal proof
+        proof = (await enrol(client, host))["binding_token"]
+
+    async def resume(client):
+        assert (await call(client, host, "whoami", {"token": proof}))["error"] == "forbidden"
+        assert (await claim(client, host))["error"] == "forbidden"
+        assert (await call(client, host, "whoami", role="hilary"))["agent_kind"] is None
+
+    dispatch(host, before)
+    human = replace(host.config.roles["hilary"], human=True)
+    host.config = replace(host.config, roles={**host.config.roles, "hilary": human})
+    dispatch(host, resume)
+
+
 def test_map_restores_an_enrolled_role_and_remapping_ends_every_affected_proof(host):
     async def scenario(client):
         await enrol(client, host)
@@ -368,8 +391,11 @@ def test_map_restores_an_enrolled_role_and_remapping_ends_every_affected_proof(h
         assert owner(host, "alias", "map", "lane-m", "hilary") == 0
         for stale in (mapped, other["binding_token"]):
             assert (await call(client, host, "whoami", {"token": stale})).get("error") == "forbidden"
-        assert (await claim(client, host, "lane-m"))["effective_role"] == "hilary"
-        assert (await claim(client, host))["effective_role"] == "guest", "a role maps to one alias at a time"
+        for name, role, kind in (("lane-m", "hilary", "persistent"), ("hilary", "guest", "ephemeral")):
+            renewed = await claim(client, host, name)
+            assert renewed["effective_role"] == role
+            me = await call(client, host, "whoami", {"token": renewed["binding_token"]})
+            assert (me["alias"], me["effective_role"], me["agent_kind"]) == (name, role, kind)
 
     dispatch(host, scenario)
 

@@ -51,8 +51,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
     def whoami(self, role: str, call: dict[str, Any] | None = None) -> dict[str, Any]:
         """Your role, the other roles you can message, and the job states with who each waits on.
 
-        `role` is the role this call runs as; `credential_role` is your login's, and `alias` and `code` name the
-        alias whose token you passed, if any. If you see your alias, keep using that binding.
+        `agent_kind` follows your effective `role`. It is `persistent` for named agents, `ephemeral` for guests
+        and null for people.
+        `credential_role` is your login's role. If `alias` and `code` identify you, keep using that binding.
         On a named host, check `workspace` and your available `wiki_layers` before publishing a page.
         An unbound guest gets a fresh `suggested_alias` for claim_alias. It reserves nothing.
         """
@@ -67,6 +68,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             "role": role,
             "credential_role": call["credential_role"],
             "effective_role": role,
+            "agent_kind": self._config.agent_kind(role),
             **workspace,
             "alias": identity.get("alias"),
             "code": identity.get("code"),

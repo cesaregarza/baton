@@ -234,8 +234,8 @@ def test_a_run_of_core_calls_with_no_reference_in_it_answers_and_audits_as_befor
     assert lines == GOLDEN_AUDIT
 
 
-def test_no_existing_tools_response_gained_a_field_and_a_stale_job_move_has_no_current_revision(build_scene):
-    """GUARD. The key sets of the other tools' answers are what they were. The stale refusal of `move_job` is still just
+def test_response_fields_and_a_stale_job_move_has_no_current_revision(build_scene):
+    """GUARD. Only reference tools expose reference fields. The stale refusal of `move_job` is still just
     its code and its words: `current_revision` is a field of the stale reference refusal alone, though the one is a
     subclass of the other."""
     scene = build_scene()
@@ -257,6 +257,7 @@ def test_no_existing_tools_response_gained_a_field_and_a_stale_job_move_has_no_c
         "get_job": {"body", "created_at", "created_by", "id", "revision", "state", "title", "updated_at", "waiting_on"},
         "read_history": {"messages", "next_seq", "prev_seq", "retention_gaps"},
         "whoami": {
+            "agent_kind",
             "alias",
             "code",
             "credential_role",
