@@ -62,7 +62,7 @@ def _epoch(baton: Connection) -> str:
 
 
 def _visible_message(baton: Connection, config: Config, principal: str, message_id: str) -> Row | None:
-    condition, params = board_read.message_condition(config, principal)
+    condition, params = board_read.message_condition(config, principal, delivery=True)
     return baton.execute(
         f"SELECT m.* FROM messages m WHERE m.id=:message_id AND {condition}"
         " ORDER BY (m.recipient = :reader) DESC, m.seq LIMIT 1",
@@ -73,7 +73,7 @@ def _visible_message(baton: Connection, config: Config, principal: str, message_
 def _event_message(
     baton: Connection, config: Config, principal: str, message_id: str, seq: int, recipient: str
 ) -> Row | None:
-    condition, params = board_read.message_condition(config, principal)
+    condition, params = board_read.message_condition(config, principal, delivery=True)
     return baton.execute(
         f"SELECT m.* FROM messages m WHERE m.id=:message_id AND m.seq=:seq AND m.recipient=:recipient AND {condition}",
         {**params, "message_id": message_id, "seq": seq, "recipient": recipient},

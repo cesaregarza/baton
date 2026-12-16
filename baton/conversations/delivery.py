@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
 from baton import changes, events, messages
@@ -38,7 +37,12 @@ def _tell_of_move(
         f"alias {identity['alias']} ({identity['code']}) moved this thread from {before} to {after} "
         f"under topic grant {grant['id']}"
     )
-    _fan_out(conn, conversation_id, queries._participants(conn, conversation_id), sender=None, text=text, notice=notice)
+    _fan_out(
+        conn,
+        conversation_id,
+        queries._participants(conn, conversation_id),
+        messages.Post(sender=None, text=text, notice=notice),
+    )
 
 
 def _thread_cap_refusal(conn: Connection, config: Config, identity: dict[str, str]) -> LimitExceeded | None:
@@ -96,35 +100,16 @@ def _alert_guest_cap(conn: Connection, config: Config) -> None:
         " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         (now.isoformat(),),
     )
-    messages.store_copy(
-        conn,
-        message_id=messages.new_message_id(),
+    messages.Post(
         sender=None,
-        recipient=role,
         text=f"Guest threads reached their hourly limit of {limit} across all guests. "
         "Further guest threads are refused until the window moves.",
         notice={"event": "guest_threads.cap_reached", "limit": limit, "window": "1h"},
-    )
+    ).deliver(conn, [role])
 
 
-def _fan_out(
-    conn: Connection,
-    conversation_id: str,
-    recipients: list[str],
-    *,
-    sender: str | None,
-    text: str,
-    relayed: list[dict] | None = None,
-    notice: Mapping[str, str | int | None] | None = None,
-    job_id: str | None = None,
-    message_id: str | None = None,
-    author_kind: str | None = None,
-    reply_to: str | None = None,
-    attention: list[str] | None = None,
-    needs_decision: bool = False,
-    identity: dict[str, str] | None = None,
-) -> dict[str, int]:
-    """Store one copy for each recipient under one message_id, or refuse before storing any."""
+def _fan_out(conn: Connection, conversation_id: str, recipients: list[str], post: messages.Post) -> dict[str, int]:
+    """Admit the entire audience before allocating the post's board position."""
     recipients = [role for role in recipients if role != "guest"]
     full = [role for role in recipients if messages.unread(conn, role) >= message_limits.MAX_UNREAD]
     if full:
@@ -132,40 +117,19 @@ def _fan_out(
             f"{', '.join(full)} has {message_limits.MAX_UNREAD} unread messages, so no participant "
             "got this; retry after it reads"
         )
-    message_id = message_id or messages.new_message_id()
-    conn.execute(
-        "UPDATE conversations SET last_seq = last_seq + 1, last_activity_at = ? WHERE id = ?",
+    conversation_seq = conn.execute(
+        "UPDATE conversations SET last_seq = last_seq + 1, last_activity_at = ? WHERE id = ? RETURNING last_seq",
         (events.now(), conversation_id),
-    )
-    conversation_seq = queries._load(conn, conversation_id)["last_seq"]
-    changes.record(conn, conversation_id, "message_added", message_id=message_id)
-    return {
-        role: messages.store_copy(
-            conn,
-            message_id=message_id,
-            sender=sender,
-            recipient=role,
-            text=text,
-            job_id=job_id,
-            conversation_id=conversation_id,
-            conversation_seq=conversation_seq,
-            relayed=relayed,
-            notice=notice,
-            author_kind=author_kind,
-            reply_to=reply_to,
-            attention=attention,
-            needs_decision=needs_decision,
-            identity=identity,
-        )
-        for role in recipients
-    }
+    ).one()[0]
+    changes.record(conn, conversation_id, "message_added", message_id=post.message_id)
+    return post.deliver(conn, recipients, conversation_id=conversation_id, conversation_seq=conversation_seq)
 
 
 def _sent_within_window(conn: Connection, conversation_id: str) -> int:
     """Messages participants sent to the conversation in the last hour; host notices don't count."""
     since = (datetime.now(UTC) - RATE_WINDOW).isoformat()
     return conn.execute(
-        "SELECT COUNT(DISTINCT id) FROM messages WHERE conversation_id = ? AND sender IS NOT NULL AND at > ?",
+        "SELECT COUNT(*) FROM posts WHERE conversation_id = ? AND sender IS NOT NULL AND at > ?",
         (conversation_id, since),
     ).one()[0]
 

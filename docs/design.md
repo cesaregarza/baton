@@ -76,10 +76,10 @@ credential or act through the CLI. See [People and the browser](people.md).
 
 ## Messages and reads
 
-A direct message is stored in the recipient's mailbox with a monotonically increasing sequence number.
-Sequence numbers are never renumbered. A conversation send writes a copy for each other
-participant in one transaction. If one recipient's mailbox is full, Baton stores no copies of that send.
-The sender does not receive its own copy.
+A post owns its text, author, time, reply and optional position in a conversation. A delivery links
+that post to one recipient and the next sequence number in their mailbox. A direct message has one
+delivery. A conversation send creates one for every other receiving participant. If a mailbox is full,
+the whole send fails. Post, deliveries and events commit together. Neither sequence is renumbered.
 
 `read_messages` returns messages after a sequence number and a `next_seq` for continuing. Without an
 explicit `after_seq`, it starts after the role's delivered position. A read can advance that position to
@@ -101,8 +101,7 @@ relayed words, attention labels, nor derived artifacts change a job's state or c
 
 Message bodies, including relayed text, are limited to 64 KiB measured as escaped JSON. A page is limited
 by count and estimated wire size. A mailbox at 500 unread messages refuses direct sends with `mailbox_full`
-until it is read.
-Read copies are kept too, so reading never removes a message.
+until it is read. Reading never removes a message.
 
 <a name="conversations"></a>
 
@@ -270,14 +269,18 @@ can also send replies.
 ## Storage
 
 The host uses one SQLite database in WAL mode. Writes use `BEGIN IMMEDIATE` transactions to serialize
-dependent updates across the server, CLI, and dispatcher. This revision uses schema 25 and upgrades
-schemas 2 through 24 in place in a transaction. Unknown versions are refused. Back up before an upgrade.
-Schema 23 adds `graph_snapshots`, a summary version's optional canonical graph; existing rows have none.
-Schema 24 adds the wiki's `wiki_pages` and `wiki_revisions`, empty after an upgrade, and with SQLite FTS5 a
-`wiki_fts` index of each page's current text, rebuilt from the stored revisions whenever it is missing.
-Schema 25 installs two partial indexes on a writable upgrade. The hourly conversation send count uses
-`messages_rate_window`, and the dispatcher's pending-wake poll uses `pending_wake_deadline`. Start the host
-once to upgrade a schema 24 database before opening it read-only.
+dependent updates across the server, CLI, and dispatcher. Schema 26 upgrades versions 2 through 25 in
+one transaction. Stop old writers, take a consistent backup including any outstanding WAL data, and
+allow temporary space for both layouts and the search index. Open once with the new writable host
+before using read-only clients. Older hosts require restoring the backup. That loses later writes,
+so check the upgrade before resuming traffic. SQLite can reuse freed pages without shrinking the file.
+
+The upgrade groups old copies by message ID and shared fields. Conflicting content, duplicate direct
+messages or conflicting positions abort the upgrade. The error identifies an affected message ID
+without printing its content. Each post takes the earliest retained timestamp,
+as graph exports already did. The read-only `messages` view preserves each inbox sequence and its
+original delivery time. Direct SQL writes to the former table are unsupported. With FTS5 the host
+rebuilds search once over `posts`. Its stable integer key survives compaction.
 
 The upgrade creates topic records for existing conversation topic paths and any missing parents. It derives
 each topic's members from participants in conversations filed directly there, excluding `guest`. A topic
@@ -288,7 +291,8 @@ the upgrade rather than being discarded.
 
 | Stored data | Purpose |
 |---|---|
-| Messages, mailboxes, topics, conversations, participants | Retained copies, delivery positions, topic metadata, and conversation membership. |
+| Posts, deliveries, mailboxes, topics, conversations, participants | Authored content, inbox positions, topic metadata and conversation membership. |
+| For You impressions | Optional [ranking signals](reference.md#local-ranking-signals) for the host owner. The feed and mailbox state are independent of these observations. |
 | Jobs, job moves, events, cursors, wakes | Job state and history, event delivery, wake status, and retry records. |
 | Aliases, bindings, mappings, rekeys | Alias continuity, digests of live proofs in the order they were issued, enrolled-role mappings, and when each armed rekey replaced a verifier. Neither verifier is kept. |
 | Topic grants and their events | Owner grants on topics: their terms and digests, hashes of their keys, revocations, and a log. Keys are never stored. |

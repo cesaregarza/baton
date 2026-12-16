@@ -11,7 +11,8 @@ from baton.errors import MailboxFull
 
 from . import limits
 from .content import check, new_request_id, only_in_a_conversation, request_time
-from .mailbox import new_message_id, store_copy, unread
+from .mailbox import unread
+from .post import Post
 
 
 @dataclass(frozen=True)
@@ -63,17 +64,15 @@ class DirectMessage:
                 jobs.require_exists(conn, self.job_id)
             if unread(conn, self.recipient) >= limits.MAX_UNREAD:
                 raise MailboxFull(f"{self.recipient} has {limits.MAX_UNREAD} unread messages; retry after it reads")
-            message_id = new_message_id()
-            seq = store_copy(
-                conn,
-                message_id=message_id,
+            post = Post(
                 sender=self.sender,
-                recipient=self.recipient,
                 text=self.text,
                 job_id=self.job_id,
                 relayed=relayed,
                 author_kind=self.author_kind,
             )
+            seq = post.deliver(conn, [self.recipient])[self.recipient]
+            message_id = post.message_id
             conn.execute(
                 "INSERT INTO message_requests (request_id, request_digest, message_id, seq, created_at)"
                 " VALUES (?, ?, ?, ?, ?)",

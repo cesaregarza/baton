@@ -329,7 +329,7 @@ def test_needs_drops_a_message_once_the_viewers_copy_is_gone(tmp_path) -> None:
         mine = made(conn, config, "Old asks", MINE)
         conversations.send(conn, config, sender="reviewer", conversation_id=mine, text="old ask", needs_decision=True)
         conversations.send(conn, config, sender="reviewer", conversation_id=mine, text="new ask", needs_decision=True)
-        conn.execute("DELETE FROM messages WHERE recipient = 'operator' AND seq = 1")
+        conn.execute("DELETE FROM deliveries WHERE recipient = 'operator' AND seq = 1")
     finally:
         conn.close()
     assert needs_items(text(get(config, "/needs"))) == ["new ask"]

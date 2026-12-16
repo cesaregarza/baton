@@ -162,8 +162,7 @@ def _reference_visible(conn: Connection, config: Config, principal: str, ref: ob
     pos = ref.get("pos")
     message_id = ref.get("message_id")
     if pos is None:
-        # Reply-context references predate an event-position link. `_visible_message` is backed by
-        # messages_by_id, so this compatibility path remains indexed while rechecking revocation.
+        # Older reply references lack an event position. Recheck access by the unique post ID.
         return isinstance(message_id, str) and sources._visible_message(conn, config, principal, message_id) is not None
     if type(pos) is not int or pos < 1:
         return False

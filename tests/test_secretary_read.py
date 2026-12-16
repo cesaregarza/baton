@@ -167,15 +167,9 @@ def test_visibility_matches_the_principals_visible_messages_and_others_never_app
             say(world, room, "reviewer", "In a shared room"),
         ]
         with transaction(world.baton):
-            notice = messages.new_message_id()
-            messages.store_copy(
-                world.baton,
-                message_id=notice,
-                sender=None,
-                recipient="planner",
-                text="Host notice",
-                notice={"kind": "limit"},
-            )
+            post = messages.Post(sender=None, text="Host notice", notice={"kind": "limit"})
+            post.deliver(world.baton, ["planner"])
+            notice = post.message_id
         hidden = [
             messages.send(world.baton, sender="worker", recipient="reviewer", text=f"Between them: {SECRET}"),
             say(world, left, "worker", f"Before it left: {SECRET}"),

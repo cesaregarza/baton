@@ -4,13 +4,14 @@ Annotations stay eagerly evaluated: the MCP SDK inspects these methods through
 Guard wrappers defined in another module.
 """
 
+import secrets
 from contextlib import AbstractContextManager
 from typing import Annotated, Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from pydantic import Field, StrictInt
 
-from baton import aliases, assignment_peers, assignments, conversations, jobs, messages, topics
+from baton import aliases, assignment_peers, assignments, conversations, for_you_signals, jobs, messages, topics
 from baton import search as search_module
 from baton.agents import Agent
 from baton.app.for_you_tools import ForYouTools
@@ -44,12 +45,15 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
 
     def __init__(self, config: Config) -> None:
         self._config = config
+        feed = config.for_you
+        self._signals = for_you_signals.Recorder(config) if feed.enabled and feed.telemetry_days else None
 
     def whoami(self, role: str, call: dict[str, Any] | None = None) -> dict[str, Any]:
         """Your role, the other roles you can message, and the job states with who each waits on.
 
         `role` is the role this call runs as; `credential_role` is your login's, and `alias` and `code` name the
-        alias whose token you passed, if any.
+        alias whose token you passed, if any. If you see your alias, keep using that binding.
+        An unbound guest gets a fresh `suggested_alias` for claim_alias. It reserves nothing.
         """
         call = call or {"credential_role": role, "identity": None}
         identity = call["identity"] or {}
@@ -59,6 +63,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             "effective_role": role,
             "alias": identity.get("alias"),
             "code": identity.get("code"),
+            **({"suggested_alias": f"agent-{secrets.token_hex(4)}"} if role == "guest" and not identity else {}),
             "roles": {name: entry.description for name, entry in self._config.roles.items()},
             "job_states": {
                 name: {"waiting_on": state.waiting_on, "next": sorted(state.next)}
@@ -94,6 +99,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
     def claim_alias(self, role: str, name: str, passphrase: str) -> dict[str, Any]:
         """Claim or renew a permanent alias with a passphrase; return a fresh expiring `binding_token`.
 
+        Skip this if whoami shows your alias. New agents can use suggested_alias or their own handle.
+        Avoid the names of people you assist or read about. Resume an existing alias by its original name.
         Tokens work on any guest login. An alias enrolled as a role returns that `effective_role`, and its token
         makes a call run as the role; any other alias's names and codes grant no role or human authority.
         """
@@ -387,12 +394,13 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         """Send a message to one role (`to`) or a conversation (`conversation_id`), optionally about a job.
 
         Guests require a binding `token` and readable conversation, without direct recipient, job or decision.
+        Speak as yourself. Attribute other people's statements and preferences to them.
         Returns its seq in the recipient's mailbox, or for a conversation each recipient's seq in `seqs`.
         A conversation message may answer another (`reply_to`) and may ask particular participants to look
         (`attention`, `needs_decision`); a direct message is already addressed to its recipient.
         """
         with self._conn() as conn:
-            return Agent(conn, self._config, role).send(
+            sent = Agent(conn, self._config, role).send(
                 text,
                 to=to,
                 conversation_id=conversation_id,
@@ -404,6 +412,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 needs_decision=needs_decision,
                 request_id=request_id,
             )
+            if self._signals and reply_to and sent.get("created"):
+                self._signals.follow_up(conn, identity, "reply", [reply_to], sent["message_id"])
+            return sent
 
     def read_messages(
         self,
@@ -523,6 +534,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 "reports remaining gaps. Not with before_seq.",
             ),
         ] = None,
+        call: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Retained conversation messages readable by your role, numbered in conversation order.
 
@@ -531,11 +543,20 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         """
         conversations.require_enabled(self._config)
         with self._conn() as conn:
-            return (
+            page = (
                 Agent(conn, self._config, role)
                 .thread(conversation_id)
                 .read(after_seq, limit, before_seq=before_seq, through_seq=through_seq)
             )
+            if self._signals:
+                exact = through_seq == after_seq + 1 and before_seq is None
+                self._signals.follow_up(
+                    conn,
+                    (call or {}).get("identity"),
+                    "read_history" if exact else "history",
+                    [post["message_id"] for post in page["messages"]],
+                )
+            return page
 
     def read_context(
         self,
@@ -564,15 +585,15 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         self,
         role: str,
         query: Annotated[
-            str,
+            str | None,
             Field(
                 description=(
-                    "Words to find; every word must appear. Plain words only, "
+                    "Username or words to find. A keyword search matches all words, "
                     f"at most {search_module.MAX_TERMS} words and "
                     f"{search_module.MAX_QUERY} characters: a longer query is refused, never shortened."
                 )
             ),
-        ],
+        ] = None,
         conversation_id: str | None = None,
         topic: str | None = None,
         kinds: Annotated[
@@ -607,19 +628,28 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             ),
         ] = None,
         model: Annotated[str | None, Field(description="The embedding model query_vector was made with.")] = None,
+        username: Annotated[
+            str | None,
+            Field(description="Exact alias or role. Use @me for your own posts. Omit query for newest first."),
+        ] = None,
+        call: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Messages, and derived artifacts if `kinds` asks for them, matching every word of `query`, best first.
+        """Find readable messages. A plain name returns keyword hits first, then posts by that author.
+        Use @name for author first, or username to restrict to one sender, optionally with keywords.
+        Author-only results are newest first. Artifact and vector queries remain keyword searches.
 
         Searching marks nothing read and moves nothing. Hits never include a message you couldn't read with
         read_history or get_message, or an artifact made from one. Artifact hits are labelled derived and not
         authoritative.
         """
         with self._conn() as conn:
-            return search_module.search(
+            result = search_module.search(
                 conn,
                 self._config,
                 role,
                 query,
+                username=username,
+                caller_alias_id=((call or {}).get("identity") or {}).get("alias_id"),
                 conversation_id=conversation_id,
                 topic=topic,
                 kinds=kinds,
@@ -629,6 +659,14 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 query_vector=query_vector,
                 model=model,
             )
+            if self._signals:
+                self._signals.follow_up(
+                    conn,
+                    (call or {}).get("identity"),
+                    "search",
+                    [hit["message_id"] for hit in result["hits"] if "message_id" in hit],
+                )
+            return result
 
     def read_artifacts(self, role: str, conversation_id: str, producer: str | None = None) -> dict[str, Any]:
         """A conversation's derived summaries, decisions and open questions that you can read: each only if you
@@ -649,11 +687,23 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         with self._conn() as conn:
             return SummaryArchive(self._config).page_for(Agent(conn, self._config, role), after=after, limit=limit)
 
-    def get_message(self, role: str, message_id: str) -> dict[str, Any]:
-        """One message by its id, if you can read it: one you sent or hold, or any conversation message if
-        your role may view them all. Unknown and not permitted give the same refusal."""
+    def get_message(
+        self,
+        role: str,
+        message_id: str | None = None,
+        conversation_id: str | None = None,
+        seq: Annotated[StrictInt | None, Field(ge=1, le=2**63 - 1)] = None,
+        call: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read one message by message_id, or one exact post by conversation_id and seq from that thread.
+        Use its message_id to reply. Missing and inaccessible messages give the same refusal."""
         with self._conn() as conn:
-            return search_module.get_message(conn, self._config, role, message_id)
+            post = search_module.get_message(
+                conn, self._config, role, message_id, conversation_id=conversation_id, seq=seq
+            )
+            if self._signals:
+                self._signals.follow_up(conn, (call or {}).get("identity"), "get_message", [post["message_id"]])
+            return post
 
     def _keyword_mode(self) -> str:
         with self._conn() as conn:

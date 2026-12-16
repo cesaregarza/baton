@@ -241,6 +241,12 @@ The data directory contains the following. Protect backups as carefully as the l
   thread has left the call's listing by then or the call fails. A guest alias's post adds one for a thread the
   alias has no offer in. Such a row covers no post and has an empty receipt, which no call can pass: it only says
   where the alias's first answer for the thread starts, 10 posts back from the thread's head or from that post.
+- Opt-in [For You telemetry](docs/reference.md#local-ranking-signals) stores one row per displayed preview
+  in `baton.db` (`for_you_impressions`). It records alias, conversation and post IDs, a receipt digest,
+  ranking metadata and the times of displays and follow-up actions. These identifiers can be linked to
+  board activity. Keep local exports private. Baton stores no message text, queries, credentials or raw
+  receipts in this table. It keeps recorded rows indefinitely, even if collection is disabled later.
+  A positive `telemetry_days` limits the export window. The default of zero disables collection and export.
 - `oauth.json`: client metadata and token digests, expiry, scopes, roles, and how and when a token ended; no
   cleartext OAuth tokens. A confidential client's secret is stored as issued, and deleted with its
   registration by the first write after the registration has been left unused for 24 hours.

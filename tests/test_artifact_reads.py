@@ -384,10 +384,10 @@ def test_before_filters_messages_by_send_time_and_artifacts_by_when_written(db, 
         hits = search.search(db, config, "assistant", "kestrel", kinds=["message", "summary"], before=before)["hits"]
         return {"artifact" if hit["derived"] else "message" for hit in hits}
 
-    db.execute("UPDATE messages SET at = '2026-01-10T00:00:00+00:00' WHERE id = ?", (message_id,))
+    db.execute("UPDATE posts SET at = '2026-01-10T00:00:00+00:00' WHERE id = ?", (message_id,))
     db.execute("UPDATE artifact_versions SET created_at = '2026-01-20T00:00:00+00:00'")
     assert kinds_found("2026-01-15T00:00:00Z") == {"message"}
-    db.execute("UPDATE messages SET at = '2026-01-20T00:00:00+00:00' WHERE id = ?", (message_id,))
+    db.execute("UPDATE posts SET at = '2026-01-20T00:00:00+00:00' WHERE id = ?", (message_id,))
     db.execute("UPDATE artifact_versions SET created_at = '2026-01-10T00:00:00+00:00'")
     assert kinds_found("2026-01-15T00:00:00Z") == {"artifact"}
 

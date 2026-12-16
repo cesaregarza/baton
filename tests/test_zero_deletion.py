@@ -58,7 +58,7 @@ def expire(db, *message_ids: str) -> None:
     """Reads every role, ages each message 40 days, then reads again: the second read is what used to expire it."""
     read_everywhere(db)
     for message_id in message_ids:
-        db.execute("UPDATE messages SET at = ? WHERE id = ?", (ago(), message_id))
+        db.execute("UPDATE posts SET at = ? WHERE id = ?", (ago(), message_id))
     read_everywhere(db)
 
 
@@ -68,7 +68,7 @@ def expire(db, *message_ids: str) -> None:
 def test_an_old_read_direct_message_survives_a_later_read(conn) -> None:
     messages.send(conn, sender="planner", recipient="worker", text="old")
     messages.read(conn, "worker")
-    conn.execute("UPDATE messages SET at = ?", (ago(),))
+    conn.execute("UPDATE posts SET at = ?", (ago(),))
 
     messages.read(conn, "worker")  # the read that used to delete it
 
@@ -81,7 +81,7 @@ def test_an_old_read_direct_message_survives_a_later_read(conn) -> None:
 def test_an_old_read_thread_message_survives_a_later_read(db, config) -> None:
     conversation_id, sent = converse_in(db, config, 2)
     read_everywhere(db)
-    db.execute("UPDATE messages SET at = ?", (ago(),))
+    db.execute("UPDATE posts SET at = ?", (ago(),))
 
     read_everywhere(db)  # the reads that used to delete it
 
@@ -96,7 +96,7 @@ def test_a_later_read_logs_no_expiry_for_a_message_it_keeps(db, config) -> None:
     # `message_expired` in the change log would tell a watcher a copy is gone when it is not.
     converse_in(db, config, 2)
     read_everywhere(db)
-    db.execute("UPDATE messages SET at = ?", (ago(),))
+    db.execute("UPDATE posts SET at = ?", (ago(),))
 
     read_everywhere(db)
 
@@ -106,7 +106,7 @@ def test_a_later_read_logs_no_expiry_for_a_message_it_keeps(db, config) -> None:
 def test_the_wake_events_of_old_read_messages_are_kept(conn) -> None:
     messages.send(conn, sender="planner", recipient="worker", text="old")
     messages.read(conn, "worker")
-    conn.execute("UPDATE messages SET at = ?", (ago(),))
+    conn.execute("UPDATE posts SET at = ?", (ago(),))
     conn.execute("UPDATE events SET at = ? WHERE job_id IS NULL", (ago(),))
 
     messages.read(conn, "worker")

@@ -205,16 +205,18 @@ def _wiki(value: Any) -> Wiki:
 
 
 def _for_you(value: Any, conversations: Conversations) -> ForYou:
-    """The `[for_you]` section, whose one setting is `enabled`. Any other key is refused, as in `[wiki]`, and so is
-    switching it on without conversations, which are all it reads."""
+    """The feed and its independently opt-in, local observation window."""
     table = _table(value, "for_you")
-    unknown = sorted(str(key) for key in table if key != "enabled")
+    unknown = sorted(str(key) for key in table if key not in {"enabled", "telemetry_days"})
     if unknown:
-        raise ConfigError(f"for_you.{unknown[0]} is not a setting: [for_you] takes only enabled")
+        raise ConfigError(f"for_you.{unknown[0]} is not a setting")
     enabled = _boolean(table, "enabled", False, "for_you.enabled")
     if enabled and not conversations.enabled:
         raise ConfigError("for_you.enabled needs [conversations] enabled = true: it reads only conversations")
-    return ForYou(enabled=enabled)
+    days = _number(table, "telemetry_days", 0, "for_you.telemetry_days", 0, 365, integer=True)
+    if days and not enabled:
+        raise ConfigError("for_you.telemetry_days needs [for_you] enabled = true")
+    return ForYou(enabled=enabled, telemetry_days=days)
 
 
 def _aliases(table: dict[str, Any], roles: dict[str, Role]) -> Aliases:

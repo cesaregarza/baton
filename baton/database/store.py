@@ -25,9 +25,8 @@ from . import migrations as _migrations
 from .driver import Connection, OperationalError
 from .driver import snapshot as snapshot
 from .driver import transaction as transaction
-from .schema import _BINDINGS_BY_ISSUE, _SCHEMA
+from .schema import _BINDINGS_BY_ISSUE, _MESSAGES, _SCHEMA
 from .schema import _MESSAGE_REQUESTS as _MESSAGE_REQUESTS
-from .schema import _MESSAGES as _MESSAGES
 
 # Keep the historical store-level names used by existing callers and tests.
 SCHEMA_VERSION = _migrations.SCHEMA_VERSION
@@ -106,6 +105,7 @@ def _ensure_schema(conn: Connection) -> None:
     """Create the schema, or upgrade an older database, in one transaction: a crash leaves the old one intact."""
     with transaction(conn):
         version = _create_or_upgrade_tables(conn)
+        conn.execute(_MESSAGES)
         conn.execute(_BINDINGS_BY_ISSUE)
         # A random epoch no client can already hold, written once: at creation, or at the upgrade adding the log.
         conn.execute(
@@ -154,7 +154,7 @@ def _update_schema_version(conn: Connection, version: int | None) -> None:
 
 
 def _create_schema_tables(conn: Connection, rebuilding: bool) -> None:
-    # Version 3 needs two message tables rebuilt because SQLite cannot change their identity constraints in place.
+    # Version 3 changed the identity constraint on message_requests.
     if rebuilding:
         for table in _REBUILT:
             conn.execute(f"ALTER TABLE {table} RENAME TO {table}_v2")
@@ -198,31 +198,21 @@ def fts5_available(conn: Connection) -> bool:
 
 
 def _ensure_search_index(conn: Connection) -> None:
-    """The keyword index over message text: created once, filled from what is already stored, kept by triggers.
-
-    It holds its own copy of each text with the copy's real key, (recipient, seq), and search joins on that
-    key, never on rowid: `messages` has no INTEGER PRIMARY KEY, so a VACUUM may renumber rowids, and a
-    rowid join could then pair one copy's text with another copy's reader. The delete trigger matches the key
-    too, so a renumbered rowid can only leave an orphan row, which never joins.
-    """
+    """FTS indexes the canonical text in place. The integer key survives VACUUM."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'messages_fts'").fetchone() or not fts5_available(conn):
         return
     conn.execute(
-        "CREATE VIRTUAL TABLE messages_fts USING fts5(text, recipient UNINDEXED, seq UNINDEXED,"
+        "CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='posts', content_rowid='post_key',"
         " tokenize = 'unicode61 remove_diacritics 2')"
     )
+    conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
     conn.execute(
-        "INSERT INTO messages_fts (rowid, text, recipient, seq) SELECT rowid, text, recipient, seq FROM messages"
+        "CREATE TRIGGER messages_fts_insert AFTER INSERT ON posts BEGIN"
+        " INSERT INTO messages_fts (rowid, text) VALUES (new.post_key, new.text); END"
     )
     conn.execute(
-        "CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages BEGIN"
-        " INSERT INTO messages_fts (rowid, text, recipient, seq) VALUES (new.rowid, new.text, new.recipient,"
-        " new.seq); END"
-    )
-    conn.execute(
-        "CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN"
-        " DELETE FROM messages_fts WHERE rowid = old.rowid AND recipient = old.recipient AND seq = old.seq;"
-        " END"
+        "CREATE TRIGGER messages_fts_delete AFTER DELETE ON posts BEGIN"
+        " INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.post_key, old.text); END"
     )
 
 

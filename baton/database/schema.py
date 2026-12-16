@@ -15,12 +15,11 @@ _MESSAGE_REQUESTS = """CREATE TABLE IF NOT EXISTS message_requests (
         created_at TEXT NOT NULL
     )"""
 
-# One row per copy: `seq` numbers each recipient's messages without gaps, and
-# a conversation message's copies share its `id` and its `conversation_seq`,
-# the conversation's own gap-free order. A host notice has no sender. `author_kind` (`human` or
-# `agent`, NULL for a host notice) is fixed when the message is sent, from the sender role's config.
-_MESSAGES = """CREATE TABLE IF NOT EXISTS messages (
-        id TEXT NOT NULL,
+# One body and one stable FTS row per post. Board order belongs to the post,
+# inbox order to the delivery. A direct message has no board position.
+_POSTS = """CREATE TABLE IF NOT EXISTS posts (
+        post_key INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
         job_id TEXT REFERENCES jobs(id),
         conversation_id TEXT REFERENCES conversations(id),
         conversation_seq INTEGER,
@@ -29,8 +28,6 @@ _MESSAGES = """CREATE TABLE IF NOT EXISTS messages (
         alias_id TEXT REFERENCES aliases(id),
         alias TEXT,
         alias_code TEXT,
-        recipient TEXT NOT NULL,
-        seq INTEGER NOT NULL,
         text TEXT NOT NULL,
         relayed TEXT,
         notice TEXT,
@@ -38,14 +35,27 @@ _MESSAGES = """CREATE TABLE IF NOT EXISTS messages (
         attention TEXT,
         needs_decision INTEGER NOT NULL DEFAULT 0,
         at TEXT NOT NULL,
-        PRIMARY KEY (recipient, seq)
+        CHECK ((conversation_id IS NULL) = (conversation_seq IS NULL)),
+        UNIQUE (conversation_id, conversation_seq)
     )"""
 
-# Step 25's partial indexes. The hourly rate count (`conversations.delivery`) reads only participants' posts in the
-# window, and the dispatcher (`baton.wakes`) polls only pending wakes, oldest lease first; finished rows are kept.
-_MESSAGES_RATE_WINDOW = (
-    "CREATE INDEX IF NOT EXISTS messages_rate_window ON messages (conversation_id, at, id) WHERE sender IS NOT NULL"
-)
+_DELIVERIES = """CREATE TABLE IF NOT EXISTS deliveries (
+        post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+        recipient TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        delivered_at TEXT,
+        PRIMARY KEY (recipient, seq),
+        UNIQUE (post_id, recipient)
+    ) WITHOUT ROWID"""
+
+# Inbox and event readers need the recipient's sequence and the original delivery
+# time. Older hosts timestamped each copy separately. New sends use the post time.
+_MESSAGES = """CREATE VIEW IF NOT EXISTS messages AS
+    SELECT p.id, p.job_id, p.conversation_id, p.conversation_seq, p.sender, p.author_kind,
+           p.alias_id, p.alias, p.alias_code, d.recipient, d.seq, p.text, p.relayed, p.notice,
+           p.reply_to, p.attention, p.needs_decision, COALESCE(d.delivered_at, p.at) AS at
+      FROM deliveries d JOIN posts p ON p.id = d.post_id"""
+
 _PENDING_WAKE_DEADLINE = (
     "CREATE INDEX IF NOT EXISTS pending_wake_deadline ON wakes (lease_until) WHERE status = 'pending'"
 )
@@ -129,10 +139,9 @@ _SCHEMA = (
         at REAL NOT NULL
     )""",
     _MESSAGE_REQUESTS,
-    _MESSAGES,
-    "CREATE INDEX IF NOT EXISTS messages_by_conversation ON messages (conversation_id, conversation_seq)",
-    "CREATE INDEX IF NOT EXISTS messages_by_id ON messages (id)",
-    _MESSAGES_RATE_WINDOW,
+    _POSTS,
+    _DELIVERIES,
+    "CREATE INDEX IF NOT EXISTS posts_rate_window ON posts (conversation_id, at) WHERE sender IS NOT NULL",
     # Delivered secretary summaries live in the shared Baton database, outside each secretary's private
     # working state. Rows are append-only; the cursor is stable for principal-scoped paging.
     """CREATE TABLE IF NOT EXISTS secretary_summaries (
@@ -520,7 +529,7 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS seat_requests_by_session ON seat_requests (session)",
 )
 
-# These tables are optional feature state deliberately kept outside schema version 25. They are initialized only
+# These tables are optional feature state deliberately kept outside the versioned schema. They are initialized only
 # when the assignment feature is enabled or an authorized provisioning operation needs them, so a disabled host
 # does not probe or mutate old databases during rollback. The assignment pilot may add these tables to a v25
 # database, but future column or constraint changes must use a normal versioned additive migration; never infer a
@@ -642,4 +651,33 @@ FOR_YOU_TABLES = (
         offered_at REAL NOT NULL,
         PRIMARY KEY (alias_id, conversation_id)
     )""",
+)
+
+# Created only for hosts that opt in. Store positions and observed actions, never the preview or receipt.
+FOR_YOU_IMPRESSIONS = (
+    """CREATE TABLE IF NOT EXISTS for_you_impressions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        alias_id TEXT NOT NULL,
+        batch TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        position INTEGER NOT NULL,
+        policy TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        age_in_posts INTEGER NOT NULL,
+        first_visit INTEGER NOT NULL,
+        preview_bytes INTEGER NOT NULL,
+        shown_at REAL NOT NULL,
+        acknowledged_at REAL,
+        search_at REAL,
+        history_at REAL,
+        opened_at REAL,
+        open_via TEXT,
+        replied_at REAL,
+        reply_id TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS for_you_lookup ON for_you_impressions (alias_id, message_id)",
+    "CREATE INDEX IF NOT EXISTS for_you_batch ON for_you_impressions (batch, alias_id, conversation_id)",
+    "CREATE INDEX IF NOT EXISTS for_you_expiry ON for_you_impressions (shown_at)",
 )

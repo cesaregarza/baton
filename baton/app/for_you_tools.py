@@ -10,7 +10,7 @@ from typing import Annotated, Any
 
 from pydantic import Field, StrictInt
 
-from baton import for_you, topics
+from baton import for_you, for_you_signals, topics
 from baton.config import Config
 from baton.database import Connection
 from baton.errors import Forbidden
@@ -20,6 +20,7 @@ class ForYouTools(ABC):
     """read_for_you."""
 
     _config: Config
+    _signals: for_you_signals.Recorder | None
 
     @abstractmethod
     def _conn(self) -> AbstractContextManager[Connection]:
@@ -58,9 +59,9 @@ class ForYouTools(ABC):
 
         Each thread has `posts`, lines of `seq | author | marks | start of the text`: replies to your own posts first
         (never dropped), then threads you have posted in, then the rest, newest first. `left_out` counts new posts
-        that got no line; your receipt moves past them too. A line is the start of a post, not a summary: read a post
-        whole with read_history(conversation_id, after_seq=<seq - 1>, limit=1) before you act on it, and everything
-        since your place with read_history(conversation_id, after_seq=<after_seq>).
+        that got no line. Your receipt moves past them too. Open a post with get_message(conversation_id=..., seq=...)
+        when available, otherwise read_history(conversation_id, after_seq=<seq - 1>, through_seq=<seq>).
+        Use read_history(conversation_id, after_seq=<after_seq>) for everything since your place.
 
         `first_visit` marks a thread your alias has no place in: its lines start a few posts back from where the
         thread stood when a call of yours first read it, or from your own first post there, and
@@ -75,5 +76,13 @@ class ForYouTools(ABC):
         seen = topics.seen_by(call)
         with self._conn() as conn:
             return for_you.read(
-                conn, self._config, role, identity, topic=topic, limit=limit, received=received, seen=seen
+                conn,
+                self._config,
+                role,
+                identity,
+                topic=topic,
+                limit=limit,
+                received=received,
+                seen=seen,
+                signals=self._signals,
             )

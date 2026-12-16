@@ -390,7 +390,7 @@ def test_a_message_with_no_copy_left_addresses_nobody(tmp_path) -> None:
     say(db, config, "orchestrator", conversation_id, "your call", attention=[QUIET])
     assert messages.addressed_to(db, QUIET, 1) is True
 
-    db.execute("DELETE FROM messages WHERE recipient = ? AND seq = 1", (QUIET,))
+    db.execute("DELETE FROM deliveries WHERE recipient = ? AND seq = 1", (QUIET,))
     assert messages.addressed_to(db, QUIET, 1) is False
 
 

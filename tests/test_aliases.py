@@ -223,10 +223,34 @@ def test_human_seat_names_and_normalized_display_are_reserved(alias_store):
     from baton.errors import Forbidden
 
     conn, config, principal = alias_store
-    config = replace(config, roles={**config.roles, "seat": Role(name="seat", human=True, display_name="Avery")})
-    for name in ("seat", "AVERY", "avery"):
+    people = {
+        "seat": Role(name="seat", human=True, display_name="Avery"),
+        "host": Role(name="host", human=True, display_name="Ｔaylor  Wood"),
+        "editor": Role(name="editor", human=True, display_name="Zoë O’Neill"),
+        "lead": Role(name="lead", human=True, display_name="Anne-Marie"),
+        "owner": Role(name="owner", human=True, display_name="Lee Van Dyke"),
+    }
+    config = replace(config, roles={**config.roles, **people})
+    for name in (
+        "seat",
+        "AVERY",
+        "avery",
+        "taylor-wood",
+        "TaylorWood",
+        "tayl0r-vvood",
+        "-taylor-wood",
+        "taylor-wood-",
+        "taylor--wood",
+        "tayl0r-v-vood",
+        "zoe-oneill",
+        "zoeoneill",
+        "annemarie",
+        "leevan-dyke",
+        "lee-vandyke",
+    ):
         with pytest.raises(Forbidden, match="reserved"):
             aliases.claim(conn, config, principal, name, "synthetic")
+    assert aliases.claim(conn, config, principal, "taylor", "synthetic")["alias"] == "taylor"
     normalized = claim(alias_store, name="hiIary")
     assert normalized["alias"] == "hiiary"
     assert claim(alias_store, name="ｌａｎｅ-ｂ")["alias"] == "lane-b"

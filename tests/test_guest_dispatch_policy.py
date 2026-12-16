@@ -393,15 +393,10 @@ def seed_legacy_guest_copy(config, message_id: str) -> None:
         with transaction(conn):
             row = conn.execute("SELECT * FROM messages WHERE id = ? LIMIT 1", (message_id,)).fetchone()
             assert row is not None
-            messages_module.store_copy(
-                conn,
-                message_id=row["id"],
-                sender=row["sender"],
-                recipient="guest",
-                text=row["text"],
-                conversation_id=row["conversation_id"],
-                conversation_seq=row["conversation_seq"],
-                author_kind=row["author_kind"],
+            from baton.messages import mailbox
+
+            mailbox.deliver(
+                conn, messages_module.Post(message_id=message_id, sender=row["sender"], text=row["text"]), "guest"
             )
     finally:
         conn.close()

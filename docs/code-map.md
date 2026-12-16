@@ -26,6 +26,7 @@ baton/
   aliases.py           Guest aliases and role bindings
   board_read.py        Shared predicates for what a reader can see
   for_you.py           Per-alias places in threads, moved by receipt, and the one-line read of what is new past them
+  for_you_signals.py   Optional local impressions, follow-up attribution, queued writes and read-only export
   events.py            Event records, request digests and event cursors
   changes.py           Conversation change feed for indexers
   wakes.py             Wake scheduling and delivery
@@ -52,9 +53,9 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change configured capabilities or guest restrictions | `agents/permissions.py` | `Permissions` owns capability checks; the MCP guard supplies authenticated context |
 | Change an agent's thread access | `agents/thread.py` | Binds read, send and membership operations to the agent's role |
 | Change who a message is sent as | `agents/agent.py` | Authentication resolves the role before constructing an agent |
-| Change direct send/retry behavior | `messages/direct.py` | `content.py` validates content; `mailbox.py` stores recipient copies |
+| Change direct send/retry behavior | `messages/direct.py` | `content.py` validates content and `post.py` stores the post |
 | Change inbox delivery or acknowledgment | `messages/inbox.py` | `mailbox.py` owns sequence positions and retiring answered wakes |
-| Change the message response shape | `messages/post.py` | `rendering.py` resolves visible reply parents and bounds pages |
+| Change the message response shape | `messages/rendering.py` | Resolves visible reply parents and bounds pages |
 | Change conversation behavior | `conversations/conversation.py` | `access.py` checks permissions; `delivery.py` handles fanout and limits |
 | Change conversation listing | `conversations/queries.py` | The same module loads thread summaries and participant rows |
 | Change retained history | `Conversation.history()` | `conversations/retention.py` computes visibility boundaries and gaps |
@@ -66,6 +67,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change wiki search | `wiki/search.py` | Takes its query rules, index choice and snippets from `search.py`; `database/store.py` builds the `wiki_fts` index |
 | Change what the For You read serves, counts or remembers | `for_you.py` | Reads threads only through `conversations.list_readable` and the thread history read, and checks a receipt's thread with `board_read.may_read_conversation`; `conversations/conversation.py` calls `start_before_own_post` when a guest alias posts; `app/for_you_tools.py` is the MCP adapter; its two tables are in `database/schema.py`, created by `app/__init__.py` only while `[for_you]` is on |
 | Change assignment peer questions | `assignment_peers.py` | `assignments.py` owns memberships and grants. `app/tools.py` is the MCP adapter. `WORKER_PEER_TABLES` is in `database/schema.py` |
+| Change worker scope, checkpoints, submissions or review | `assignments.py` | Pending reviews come from current submissions and verdicts. |
 | Change job transitions | `jobs.py` | `Job.move()` owns revision checks, retries and atomic event recording |
 | Change connection mechanics | `database/driver.py` | `files.py` checks private database files |
 | Change the authoritative schema | `database/schema.py`, `database/migrations.py` | `database/store.py` opens and initializes the database |
@@ -106,17 +108,18 @@ flowchart TD
     Agent --> Direct[messages/direct.py]
     Agent --> Conversation[conversations/conversation.py]
     Conversation --> Delivery[conversations/delivery.py]
-    Direct --> Mailbox[messages/mailbox.py]
-    Delivery --> Mailbox
+    Direct --> Post[messages/post.py]
+    Delivery --> Post
+    Post --> Mailbox[messages/mailbox.py]
     Mailbox --> Database[database/driver.py]
 ```
 
 For `baton message --to worker`, `cli/messages.py` parses and normalizes arguments. `Agent.send()`
 checks the destination and derives authorship from the acting role. `DirectMessage.send()` owns validation,
-retry identity, mailbox admission and the transaction. `mailbox.store_copy()` assigns the recipient's next
-sequence and records its event through the shared connection. `Inbox.read()` later reads that mailbox and
-advances its cursor atomically. A conversation send follows the same mailbox path for every recipient in
-one transaction.
+retry identity, mailbox admission and the transaction. Both send paths call `Post.deliver()` once.
+It inserts the authored content, then `mailbox.deliver()` allocates each inbox position and records
+its event. `Inbox.read()` reads the `messages` view and advances the recipient's cursor atomically.
+History, search and graph export read `posts` directly.
 
 ## Domain API
 

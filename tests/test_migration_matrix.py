@@ -25,7 +25,7 @@ from test_wiki_search import schema_of
 from topic_backing import back_topics
 
 from baton import conversations, events, messages, wakes
-from baton.config import Config
+from baton.config import Config, ConfigError
 from baton.conversations import delivery
 from baton.database import store
 from baton.database.store import MIGRATES_FROM, SCHEMA_VERSION, SchemaMismatch, connect
@@ -133,7 +133,7 @@ def test_every_older_schema_there_is_a_fixture_for_reaches_the_current_one_whole
     request_id = rid(f"from-v{version}")
     old_database(config, version, request_id)
     before = sqlite3.connect(config.db_path)
-    carried = rows(before) if version >= SCHEMA_VERSION else None
+    carried = rows(before) if version >= 5 else None
     before.close()
 
     db = connect(config.db_path)
@@ -248,49 +248,51 @@ def test_the_upgrade_steps_cover_every_version_there_is_a_fixture_for() -> None:
     assert {step: set(names) for step, names in store._ADDED_TABLES.items()} == WHOLE_TABLES
 
 
-def test_schema_22_adds_message_identity_index_to_old_and_fresh_databases(tmp_path: Path) -> None:
-    """The v21 upgrade retains messages and gains the lookup index; fresh databases declare it too."""
-    old = tmp_path / "old"
-    old.mkdir(mode=0o700)
-    config = group_config(old)
-    config.data_dir.mkdir(mode=0o700)
-    raw = sqlite3.connect(config.db_path)
-    raw.executescript((FIXTURES / "schema_v21.sql").read_text())
-    raw.execute(
-        "INSERT INTO messages (id,sender,recipient,seq,text,at) VALUES (?,?,?,?,?,?)",
-        ("msg_v21", "reviewer", "assistant", 1, "saved before v22", "2026-11-05T12:00:00+00:00"),
-    )
-    raw.commit()
-    raw.close()
-    config.db_path.chmod(0o600)
-
-    db = connect(config.db_path)
-    try:
-        assert db.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION >= 22
-        assert tuple(db.execute("SELECT id, recipient, seq, text FROM messages").fetchone()) == (
-            "msg_v21",
-            "assistant",
-            1,
-            "saved before v22",
+def test_upgrade_preserves_distinct_delivery_times_and_one_searchable_post(tmp_path: Path) -> None:
+    config = group_config(tmp_path)
+    old_database(config, 25, rid("different-times"))
+    later = "2099-01-01T00:00:00+00:00"
+    with sqlite3.connect(config.db_path) as raw:
+        raw.execute("UPDATE messages SET at = ? WHERE id = 'msg_group' AND recipient = 'reviewer'", (later,))
+        before = raw.execute("SELECT id, recipient, seq, at FROM messages ORDER BY recipient, seq").fetchall()
+    with connect(config.db_path) as db:
+        assert [
+            tuple(r) for r in db.execute("SELECT id, recipient, seq, at FROM messages ORDER BY recipient, seq")
+        ] == before
+        assert db.execute("SELECT at FROM posts WHERE id='msg_group'").one()[0] == min(
+            r[3] for r in before if r[0] == "msg_group"
         )
-        index_names = {row[1] for row in db.execute("PRAGMA index_list(messages)")}
-        assert "messages_by_id" in index_names, "schema v22 migration omitted messages_by_id"
-        assert db.execute("PRAGMA index_info(messages_by_id)").fetchone()[2] == "id"
-    finally:
-        db.close()
+        assert db.execute("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'group'").one()[0] == 1
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        plan = db.execute("EXPLAIN QUERY PLAN SELECT text FROM posts WHERE id = 'msg_group'").one()[3]
+        assert "SEARCH" in plan, plan
 
-    fresh_root = tmp_path / "fresh"
-    fresh_root.mkdir(mode=0o700)
-    fresh = group_config(fresh_root)
-    fresh.data_dir.mkdir(mode=0o700)
-    db = connect(fresh.db_path)
-    try:
-        assert db.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
-        index_names = {row[1] for row in db.execute("PRAGMA index_list(messages)")}
-        assert "messages_by_id" in index_names, "fresh schema omitted messages_by_id"
-        assert db.execute("PRAGMA index_info(messages_by_id)").fetchone()[2] == "id"
-    finally:
-        db.close()
+
+@pytest.mark.parametrize(
+    ("change", "bad_id"),
+    [
+        ("SET text='different' WHERE recipient='reviewer' AND id='msg_group'", "msg_group"),
+        ("SET conversation_seq=NULL WHERE id='msg_group'", "msg_group"),
+        ("SET conversation_seq=1 WHERE id='msg_notice'", "msg_group"),
+        ("SET id='msg_direct' WHERE id='msg_human'", "msg_direct"),
+        ("SET job_id='missing_job' WHERE id='msg_direct'", "msg_direct"),
+        ("SET recipient='reviewer', seq=8 WHERE id='msg_group' AND recipient='assistant'", "msg_group"),
+    ],
+)
+def test_conflicting_legacy_copies_refuse_the_whole_upgrade(tmp_path: Path, change: str, bad_id: str) -> None:
+    config = group_config(tmp_path)
+    old_database(config, 25, rid("conflict"))
+    with sqlite3.connect(config.db_path) as raw:
+        assert raw.execute(f"UPDATE messages {change}").rowcount > 0
+        before = rows(raw)
+    with pytest.raises(ConfigError, match="cannot upgrade Baton") as refused:
+        connect(config.db_path)
+    assert bad_id in str(refused.value)
+    assert "different" not in str(refused.value)
+    with sqlite3.connect(config.db_path) as raw:
+        assert raw.execute("SELECT version FROM schema_version").fetchone() == (25,)
+        assert rows(raw) == before
+        assert not raw.execute("SELECT 1 FROM sqlite_master WHERE name IN ('posts','deliveries')").fetchone()
 
 
 def traced_connect(statements: list[str], path: Path) -> Any:
@@ -325,11 +327,11 @@ def test_schema_25_lets_the_hourly_rate_count_and_pending_wake_poll_seek(
         try:
             assert db.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION >= 25
             assert delivery._sent_within_window(db, CONVERSATION) == 0
-            for table, index in (("messages", "messages_rate_window"), ("wakes", "pending_wake_deadline")):
+            for table, index in (("posts", "posts_rate_window"), ("wakes", "pending_wake_deadline")):
                 is_partial = {row["name"]: row["partial"] for row in db.execute(f"PRAGMA index_list({table})")}
                 assert is_partial.get(index) == 1, f"{name} database has no partial {index}"
             for prefix, index in (
-                ("SELECT COUNT(DISTINCT id) FROM messages", "messages_rate_window"),
+                ("SELECT COUNT(*) FROM posts", "posts_rate_window"),
                 ("SELECT role, key FROM wakes WHERE status = 'pending'", "pending_wake_deadline"),
             ):
                 [sql] = [statement for statement in statements if statement.startswith(prefix)]
@@ -365,4 +367,5 @@ WHOLE_TABLES = {
     21: {"secretary_summaries"},  # shared secretary summary archive
     23: {"graph_snapshots"},  # a summary version's optional canonical graph snapshot
     24: {"wiki_pages", "wiki_revisions"},  # the shared wiki's pages and their revisions
-}  # records kept instead of overwritten or expired
+    26: {"posts", "deliveries"},
+}

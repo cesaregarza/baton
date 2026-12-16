@@ -33,7 +33,7 @@ What a caller can rely on:
   reply, the answer for that thread stops just before the first one left behind, so the next call starts there.
 * Every other new post is served as a line or counted in its thread's `left_out`, and the receipt moves the place
   past it. `after_seq` is where the answer started, so `read_history(conversation_id, after_seq=after_seq)`
-  returns all of it in full, and one post whole is `read_history(conversation_id, after_seq=seq - 1, limit=1)`.
+  returns all of it in full. Use `get_message(conversation_id=..., seq=...)` for one exact post when available.
 * Lines go first to replies, oldest first in each thread. After them come the other posts, those in threads the
   alias has posted in before the rest, newest first in each.
 * The alias's own posts are never served to it. A thread with nothing else past its place, or past its start, has
@@ -71,7 +71,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from baton import board_read, conversations
+from baton import board_read, conversations, for_you_signals
 from baton.agents import Agent
 from baton.config import Config
 from baton.database import Connection, OperationalError
@@ -95,12 +95,14 @@ _FIX_START = (
 )
 
 
-def ensure_schema(conn: Connection) -> None:
+def ensure_schema(conn: Connection, *, telemetry_days: int = 0) -> None:
     """Create the places and offers tables on a host that has the read switched on."""
     if not (conn.table_exists("for_you_places") and conn.table_exists("for_you_offers")):
         with conn.transaction():
             for statement in FOR_YOU_TABLES:
                 conn.execute(statement)
+    if telemetry_days:
+        for_you_signals.ensure_schema(conn)
 
 
 def require_enabled(config: Config) -> None:
@@ -156,6 +158,7 @@ def read(
     limit: int = DEFAULT_LINES,
     received: Any = None,
     seen: dict[str, Any] | None = None,
+    signals: for_you_signals.Recorder | None = None,
 ) -> dict[str, Any]:
     """What is new for this alias in the threads `role` may read, offered under a receipt.
 
@@ -186,7 +189,7 @@ def read(
             # therefore cannot undo it. One that replaces them between the two passes ends the receipt, and the
             # posts are served again. It is honoured in both passes, so the first counts each thread from where
             # the second reads.
-            moved = {
+            accepted = {
                 conversation_id
                 for conversation_id, offer in offers.items()
                 if offer["receipt"] == received
@@ -203,27 +206,27 @@ def read(
         fixed = [thread["conversation_id"] for thread in unmet]
     served = _choose(scans, alias_id, limit)
     receipt = secrets.token_urlsafe(9)
+    # Later moves over an alias's own posts require no receipt and acknowledge no impression.
+    moved = accepted.copy()
     threads, offered = [], []
     for scan in scans:
         conversation_id = scan.thread["conversation_id"]
-        lines = [_line(post, alias_id) for post in scan.posts if (conversation_id, post["seq"]) in served]
-        left_out = sum(1 for post in scan.posts if post["seq"] <= scan.through) - len(lines)
-        if lines or left_out:
-            threads.append((scan, lines, left_out))
+        selected = [post for post in scan.posts if (conversation_id, post["seq"]) in served]
+        left_out = sum(1 for post in scan.posts if post["seq"] <= scan.through) - len(selected)
+        if selected or left_out:
+            threads.append((scan, selected, left_out))
             offered.append((alias_id, conversation_id, receipt, scan.after, scan.through, int(scan.posted), now))
         elif _advance(places, conversation_id, scan.through, int(scan.posted)):
             # Nothing by anyone else lies in this range, so nothing is offered and nothing can fail to arrive. Every
             # answer for the thread starts where this one did, so no other answer holds a post behind this place.
             moved.add(conversation_id)
+    days = config.for_you.telemetry_days
+    answer, shown = _render(threads, served, alias_id, receipt, bool(days))
     if moved or offered:
         _record(conn, [(alias_id, key, *places[key], now) for key in sorted(moved)], offered)
-    answer: dict[str, Any] = {"new": sum(len(lines) + left_out for _, lines, left_out in threads)}
-    if threads:
-        # Stable sorts, least important key first: activity, then threads posted in, then threads with a reply.
-        threads.sort(key=lambda item: item[0].thread["last_activity_at"], reverse=True)
-        threads.sort(key=lambda item: (not item[0].answered, not item[0].posted))
-        answer["threads"] = [_thread(scan, lines, left_out) for scan, lines, left_out in threads]
-        answer["receipt"] = receipt
+    if days:
+        recorder = signals or for_you_signals.Recorder(config)
+        recorder.feed(conn, alias_id, receipt, shown, received, accepted)
     if more or any(scan.through < scan.thread["last_seq"] for scan in scans):
         answer["more"] = True
     return answer
@@ -398,10 +401,10 @@ def _fix_starts(conn: Connection, alias_id: str, threads: list[dict[str, Any]], 
             conn.execute(_FIX_START, (alias_id, thread["conversation_id"], NO_RECEIPT, start, start, 0, now))
 
 
-def _choose(scans: list[_Scan], alias_id: str, limit: int) -> set[tuple[str, int]]:
-    """The posts that become lines, as (conversation_id, seq). A thread that cannot have every reply to the
+def _choose(scans: list[_Scan], alias_id: str, limit: int) -> dict[tuple[str, int], str]:
+    """The reason each (conversation_id, seq) becomes a line. A thread that cannot have every reply to the
     alias served is cut back to just before the first one left behind."""
-    served: set[tuple[str, int]] = set()
+    served: dict[tuple[str, int], str] = {}
     rest: list[tuple[_Scan, dict[str, Any]]] = []
     for scan in scans:
         conversation_id = scan.thread["conversation_id"]
@@ -409,7 +412,7 @@ def _choose(scans: list[_Scan], alias_id: str, limit: int) -> set[tuple[str, int
             if (post.get("reply_to") or {}).get("alias_id") != alias_id:
                 rest.append((scan, post))
             elif len(served) < limit:
-                served.add((conversation_id, post["seq"]))
+                served[conversation_id, post["seq"]] = "reply"
                 scan.answered = True
             else:
                 scan.through = min(scan.through, post["seq"] - 1)
@@ -420,8 +423,48 @@ def _choose(scans: list[_Scan], alias_id: str, limit: int) -> set[tuple[str, int
         if len(served) >= limit:
             break
         if post["seq"] <= scan.through:
-            served.add((scan.thread["conversation_id"], post["seq"]))
+            served[scan.thread["conversation_id"], post["seq"]] = "participating" if scan.posted else "recent"
     return served
+
+
+def _render(
+    threads: list[tuple[_Scan, list[dict[str, Any]], int]],
+    served: dict[tuple[str, int], str],
+    alias_id: str,
+    receipt: str,
+    observe: bool,
+) -> tuple[dict[str, Any], list[for_you_signals.Impression]]:
+    """Record positions in the order seen by the reader, which can differ from selection order."""
+    answer: dict[str, Any] = {"new": sum(len(posts) + left_out for _, posts, left_out in threads)}
+    shown = []
+    if not threads:
+        return answer, shown
+    # Stable sorts, least important key first: activity, then threads posted in, then threads with a reply.
+    threads.sort(key=lambda item: item[0].thread["last_activity_at"], reverse=True)
+    threads.sort(key=lambda item: (not item[0].answered, not item[0].posted))
+    answer["threads"] = []
+    answer["receipt"] = receipt
+    for scan, posts, left_out in threads:
+        thread = scan.thread["conversation_id"]
+        lines = []
+        for post in posts:
+            line = _line(post, alias_id)
+            lines.append(line)
+            if observe:
+                seq = post["seq"]
+                shown.append(
+                    for_you_signals.Impression(
+                        thread,
+                        post["message_id"],
+                        seq,
+                        served[thread, seq],
+                        scan.thread["last_seq"] - seq,
+                        scan.first_visit,
+                        len(line.encode()),
+                    )
+                )
+        answer["threads"].append(_thread(scan, lines, left_out))
+    return answer, shown
 
 
 def _line(post: dict[str, Any], alias_id: str) -> str:

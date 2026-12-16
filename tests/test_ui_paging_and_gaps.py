@@ -122,7 +122,7 @@ def test_the_seat_says_where_messages_are_no_longer_kept(tmp_path: Path) -> None
     for word in ("first note", "second note", "third note", "fourth note", "fifth note"):
         agent_says(host, cid, word)
     conn = connect(host.config.db_path)
-    conn.execute("DELETE FROM messages WHERE conversation_id = ? AND conversation_seq IN (2, 3)", (cid,))
+    conn.execute("DELETE FROM posts WHERE conversation_id = ? AND conversation_seq IN (2, 3)", (cid,))
     conn.close()
     _, cookies = log_in(host.config, host.seat_token)
     body = seat_get(host.config, f"/seat/c/{cid}", cookies=cookies).body.decode()
@@ -137,7 +137,7 @@ def _replies_with_a_gap(conn, config, cid: str) -> None:
         conversations.send(
             conn, config, sender="reviewer", conversation_id=cid, text=word, reply_to=parent["message_id"]
         )
-    conn.execute("DELETE FROM messages WHERE conversation_id = ? AND conversation_seq = 3", (cid,))
+    conn.execute("DELETE FROM posts WHERE conversation_id = ? AND conversation_seq = 3", (cid,))
 
 
 def _thread_with(config, steps: list[tuple[str, int | None]], missing: set[int]) -> str:
@@ -152,7 +152,7 @@ def _thread_with(config, steps: list[tuple[str, int | None]], missing: set[int])
         )
         ids[seq] = sent["message_id"]
     for seq in missing:
-        conn.execute("DELETE FROM messages WHERE conversation_id = ? AND conversation_seq = ?", (cid, seq))
+        conn.execute("DELETE FROM posts WHERE conversation_id = ? AND conversation_seq = ?", (cid, seq))
     conn.close()
     return dashboard_get(config, f"/c/{cid}").body.decode()
 

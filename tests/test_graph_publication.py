@@ -148,13 +148,13 @@ def test_prefix_conflicts_and_exact_manifest_limits_never_publish(tmp_path):
         with pytest.raises(GraphError):
             publish_graph(db, config, "alpha", source, state)
         state.write_bytes(original_state)
-        db.execute("UPDATE messages SET text = 'corrupt copy' WHERE id = ? AND recipient = 'reviewer'", (mids[0],))
-        with pytest.raises(GraphError, match="inconsistent native copies"):
-            export_source(db, config, cid, tmp_path / "bad.json")
+        db.execute("UPDATE posts SET text = 'corrupt post' WHERE id = ?", (mids[0],))
+        with pytest.raises(GraphError, match="prefix"):
+            export_source(db, config, cid, source)
         with pytest.raises(GraphError):
             publish_graph(db, config, "alpha", source, state)
         assert db.execute("SELECT COUNT(*) FROM artifact_versions").one()[0] == 0
-        db.execute("DELETE FROM messages WHERE id = ?", (mids[1],))
+        db.execute("DELETE FROM posts WHERE id = ?", (mids[1],))
         with pytest.raises(GraphError):
             export_source(db, config, cid, tmp_path / "gap.json")
 

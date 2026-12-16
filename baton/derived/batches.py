@@ -19,7 +19,6 @@ from baton.errors import (
     BatchClosed,
     BatchExpired,
     BatchIncomplete,
-    BatchSuperseded,
     CheckpointGap,
     Forbidden,
     IdempotencyConflict,
@@ -55,14 +54,16 @@ def begin_batch(
         if generation is not None:  # after retiring, so a generation it just retired fails closed
             generation = generations._owned_generation(conn, producer, generation)["id"]
         conversation = conn.execute(
-            "SELECT last_seq, revision FROM conversations WHERE id = ?", (str(conversation_id),)
+            "SELECT last_seq, revision, EXISTS (SELECT 1 FROM posts WHERE conversation_id = conversations.id)"
+            " AS has_posts FROM conversations WHERE id = ?",
+            (str(conversation_id),),
         ).fetchone()
         if conversation is None:
             raise UnknownConversation(f"there is no conversation {conversation_id}")
         if through_seq is not None and through_seq > conversation["last_seq"]:
             raise InvalidRequest("through_seq exceeds the conversation head")
-        if not _has_copies(conn, conversation_id):  # a summary of nothing is never required, so never made
-            raise NothingToIndex(f"no message in {conversation_id} has a copy left")
+        if not conversation["has_posts"]:
+            raise NothingToIndex(f"no posts remain in {conversation_id}")
         open_batches = conn.execute(
             "SELECT COUNT(*) FROM batches WHERE producer = ? AND state = 'open' AND expires_at > ?",
             (producer, time.time()),
@@ -148,26 +149,7 @@ def read_batch(conn: Connection, config: Config, producer: str, batch_id: str, p
         manifest = json.loads(batch["manifest"])
         if isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= manifest["pages"]:
             raise InvalidRequest(f"page is 1 to {manifest['pages']} for this batch")
-        size = manifest["page_items"]
-        items = [item for segment in manifest["segments"] for item in segment["items"]][(page - 1) * size : page * size]
-        served = []
-        for item in items:
-            copy = conn.execute(
-                "SELECT sender, at, text FROM messages WHERE id = ? AND conversation_id = ?"
-                " AND conversation_seq = ? LIMIT 1",
-                (item["message_id"], manifest["conversation_id"], item["seq"]),
-            ).fetchone()
-            if copy is None:
-                raise BatchSuperseded(f"message {item['message_id']} at seq {item['seq']} has no copy left")
-            served.append(
-                {
-                    "seq": item["seq"],
-                    "message_id": item["message_id"],
-                    "from_role": copy["sender"],
-                    "at": copy["at"],
-                    "text": copy["text"],
-                }
-            )
+        served = [dict(row) for row in provenance._checked_posts(conn, manifest, page)]
         conn.execute(
             "INSERT OR IGNORE INTO batch_pages (batch_id, page, delivered_at) VALUES (?, ?, ?)",
             (batch_id, page, storage._now()),
@@ -309,7 +291,7 @@ def _validate_artifact_inputs(
     kind = artifact["kind"]
     for message_id in artifact["citations"]:
         cited = conn.execute(
-            "SELECT conversation_seq FROM messages WHERE id = ? AND conversation_id = ? LIMIT 1",
+            "SELECT conversation_seq FROM posts WHERE id = ? AND conversation_id = ?",
             (message_id, manifest["conversation_id"]),
         ).fetchone()
         if cited is None or not provenance._within(cited[0], merged):
@@ -385,12 +367,12 @@ def dirty(conn: Connection, config: Config, producer: str, generation: str | Non
 
     `producer` only chooses whose set to compute, and `generation` which of its generations (the active one by
     default); neither is checked, and an unknown one simply has nothing yet. This never creates a generation,
-    and a conversation with no copy left needs nothing, so it isn't listed.
+    and a conversation with no posts needs nothing, so it isn't listed.
     """
     generation = generation if generation is not None else generations._generation(conn, producer)
     pairs = []
     for conversation in conn.execute(
-        "SELECT id, last_seq FROM conversations WHERE EXISTS (SELECT 1 FROM messages m"
+        "SELECT id, last_seq FROM conversations WHERE EXISTS (SELECT 1 FROM posts m"
         " WHERE m.conversation_id = conversations.id) ORDER BY created_at, id"
     ).fetchall():
         for kind in KINDS:
@@ -415,13 +397,6 @@ def dirty(conn: Connection, config: Config, producer: str, generation: str | Non
                 }
             )
     return {"producer": producer, "pairs": pairs}
-
-
-def _has_copies(conn: Connection, conversation_id: str) -> bool:
-    return (
-        conn.execute("SELECT 1 FROM messages WHERE conversation_id = ? LIMIT 1", (conversation_id,)).fetchone()
-        is not None
-    )
 
 
 def _commit_request(payload: Any) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:

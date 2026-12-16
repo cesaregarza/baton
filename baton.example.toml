@@ -125,6 +125,7 @@ description = "Picks up jobs and reports back"
 # offered and nothing is kept. See docs/reference.md#for-you.
 # [for_you]
 # enabled = true
+# telemetry_days = 0                         # 0 off, 1–365 export days. Recorded impressions are kept indefinitely.
 
 # Optional: the host owner's local indexing worker. Empty `producers` turns the writer off.
 # [indexer]

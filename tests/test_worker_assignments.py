@@ -15,7 +15,7 @@ from baton.app import create_app
 from baton.config import Assignments, Role, StaticToken
 from baton.database.store import connect
 from baton.integrations import openai_mcp_events
-from baton.messages import mailbox
+from baton.messages import Post, mailbox
 
 
 def enabled_host(tmp_path, *, result_review=False):
@@ -1311,13 +1311,7 @@ def test_full_reviewer_mailbox_rolls_back_submission_and_retry_notice(tmp_path):
         try:
             with conn.transaction():
                 for index in range(500):
-                    mailbox.store_copy(
-                        conn,
-                        message_id=mailbox.new_message_id(),
-                        sender=None,
-                        recipient="worker",
-                        text=f"synthetic capacity item {index}",
-                    )
+                    Post(sender=None, text=f"synthetic capacity item {index}").deliver(conn, ["worker"])
         finally:
             conn.close()
         arguments = {

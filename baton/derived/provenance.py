@@ -55,7 +55,7 @@ def _recent_plan(
 ) -> dict[str, Any]:
     """A recent window builds on nothing and always reaches the newest message.
 
-    It is chosen from the newest message backwards: as many of the latest messages that still have a copy as
+    It is chosen from the newest message backwards: as many retained posts as
     the window size and every bound allow. Built forwards from the oldest of them instead, a fragmented
     history would truncate the window short of the newest and commit the same old prefix every time.
     """
@@ -67,8 +67,7 @@ def _recent_plan(
     ranges_allowed = min(limits.max_manifest_segments, limits.max_input_segments)
     start, ranges, previous = last_seq + 1, 0, None
     for (seq,) in conn.execute(
-        "SELECT conversation_seq FROM messages WHERE conversation_id = ? GROUP BY"
-        " conversation_seq ORDER BY conversation_seq DESC LIMIT ?",
+        "SELECT conversation_seq FROM posts WHERE conversation_id = ? ORDER BY conversation_seq DESC LIMIT ?",
         (conversation_id, most),
     ):
         joins = previous is not None and seq == previous - 1  # continues the range the newer message began
@@ -91,7 +90,7 @@ def _window(
 ) -> dict[str, Any]:
     """The seqs this batch covers, from the lowest checkpoint asked for, as far as the bounds allow.
 
-    A seq with no copy left is an absent hole: covered, never served, never an input. A run of them is one
+    A missing seq is an absent hole: covered, never served, never an input. A run of them is one
     absent range, so there are never more ranges than segments plus one, and at most `max_manifest_items` + 1
     rows are read, however long the history. The window stops before the item that would break a bound; the
     provenance bound is checked for each kind that can commit from here, and if not even one item fits,
@@ -164,34 +163,49 @@ def _window(
 
 
 def _present(conn: Connection, conversation_id: str, from_seq: int, to_seq: int, limit: int) -> list[tuple[int, str]]:
-    """The first `limit` seqs in range that still have a copy, in order, each with its message id."""
+    """The first `limit` retained seqs in range, in order, each with its message id."""
     return [
         (row[0], row[1])
         for row in conn.execute(
-            "SELECT conversation_seq, MIN(id) FROM messages WHERE conversation_id = ? AND conversation_seq BETWEEN ?"
-            " AND ? GROUP BY conversation_seq ORDER BY conversation_seq LIMIT ?",
+            "SELECT conversation_seq, id FROM posts WHERE conversation_id = ? AND conversation_seq BETWEEN ?"
+            " AND ? ORDER BY conversation_seq LIMIT ?",
             (conversation_id, from_seq, to_seq, limit),
         )
     ]
 
 
+def _checked_posts(conn: Connection, manifest: dict[str, Any], page: int | None = None) -> list[Row]:
+    """Check one page on delivery, or the whole window (including holes) on commit.
+
+    The board position uniquely identifies a post. One bounded range scan
+    detects a missing or replaced post and any formerly empty position.
+    Only page reads need the bodies.
+    """
+    items = [item for segment in manifest["segments"] for item in segment["items"]]
+    start, end = manifest["window"]["from_seq"], manifest["window"]["to_seq"]
+    fields = "conversation_seq AS seq, id AS message_id"
+    if page is not None:
+        size = manifest["page_items"]
+        items = items[(page - 1) * size : page * size]
+        start, end = items[0]["seq"], items[-1]["seq"]
+        fields += ", sender AS from_role, at, text"
+    rows = conn.execute(
+        f"SELECT {fields} FROM posts WHERE conversation_id = ? AND conversation_seq BETWEEN ? AND ?"
+        " ORDER BY conversation_seq LIMIT ?",
+        (manifest["conversation_id"], start, end, len(items) + 1),
+    ).fetchall()
+    for index, item in enumerate(items):
+        row = rows[index] if index < len(rows) else None
+        if row is None or row["seq"] != item["seq"] or row["message_id"] != item["message_id"]:
+            raise BatchSuperseded(f"expected message {item['message_id']} at seq {item['seq']}")
+    if len(rows) != len(items):
+        raise BatchSuperseded(f"posts in range {start}-{end} changed since the batch began")
+    return rows
+
+
 def _revalidate(conn: Connection, manifest: dict[str, Any], kinds: list[str]) -> None:
-    """Everything the batch rests on still holds, or the batch is superseded, naming the first thing that failed."""
-    for segment in manifest["segments"]:
-        for item in segment["items"]:
-            if (
-                conn.execute(
-                    "SELECT 1 FROM messages WHERE id = ? AND conversation_id = ? AND conversation_seq = ? LIMIT 1",
-                    (item["message_id"], manifest["conversation_id"], item["seq"]),
-                ).fetchone()
-                is None
-            ):
-                raise BatchSuperseded(f"message {item['message_id']} at seq {item['seq']} has no copy left")
-    for hole in manifest["absent"]:
-        if _present(conn, manifest["conversation_id"], hole["from_seq"], hole["to_seq"], 1):
-            raise BatchSuperseded(
-                f"seqs {hole['from_seq']}-{hole['to_seq']}, absent when the batch began, now have a message"
-            )
+    """Check the current posts and every prior version this batch builds on."""
+    _checked_posts(conn, manifest)
     for kind in kinds:
         prior_id = manifest["kinds"][kind]["prior_version_id"]
         if prior_id is not None:
@@ -212,7 +226,7 @@ def _cannot_advance(conn: Connection, config: Config, conversation_id: str, curr
     prior = storage._inputs(conn, current["id"]) if current is not None else []
     start = current["covered_through_seq"] + 1 if current is not None else 1
     row = conn.execute(
-        "SELECT MIN(conversation_seq) FROM messages WHERE conversation_id = ? AND conversation_seq >= ?",
+        "SELECT MIN(conversation_seq) FROM posts WHERE conversation_id = ? AND conversation_seq >= ?",
         (conversation_id, start),
     ).one()
     return row[0] is not None and len(_merge(prior + [[row[0], row[0]]])) > config.indexer.max_input_segments

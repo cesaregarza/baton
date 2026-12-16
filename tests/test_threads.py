@@ -136,7 +136,7 @@ def test_2_a_reply_to_a_message_from_before_the_sender_joined_is_refused(db, con
 def test_2_a_reply_to_a_parent_with_no_copy_left_is_refused(db, config) -> None:
     conversation_id = start(db, config)
     parent = say(db, config, "orchestrator", conversation_id, HIDDEN)
-    db.execute("DELETE FROM messages WHERE recipient = 'assistant' AND seq = 1")
+    db.execute("DELETE FROM deliveries WHERE recipient = 'assistant' AND seq = 1")
 
     refused(
         "invalid_request", say, db, config, "assistant", conversation_id, "answering", reply_to=parent["message_id"]
@@ -226,7 +226,7 @@ def test_9_a_parent_with_no_copy_left_reads_the_same_as_one_never_seen(db, confi
     say(db, config, "reviewer", conversation_id, "answering", reply_to=parent["message_id"])
     assert answers(one(conversations.history(db, "assistant", conversation_id), "answering"))["seq"] == 1
 
-    db.execute("DELETE FROM messages WHERE recipient = 'assistant' AND seq = 1")
+    db.execute("DELETE FROM deliveries WHERE recipient = 'assistant' AND seq = 1")
 
     page = conversations.history(db, "assistant", conversation_id)
     assert [m["text"] for m in page["messages"]] == ["answering"]
@@ -262,7 +262,7 @@ def test_a_parent_named_from_another_conversation_reads_as_unavailable(db, confi
     parent = say(db, config, "orchestrator", elsewhere, HIDDEN)
     say(db, config, "orchestrator", conversation_id, "answering")
     db.execute(
-        "UPDATE messages SET reply_to = ? WHERE conversation_id = ? AND text = 'answering'",
+        "UPDATE posts SET reply_to = ? WHERE conversation_id = ? AND text = 'answering'",
         (parent["message_id"], conversation_id),
     )
 

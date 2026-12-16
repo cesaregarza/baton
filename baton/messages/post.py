@@ -1,78 +1,73 @@
-"""The stable message shape read from Baton's persisted message rows."""
+"""One authored post, independent of the mailboxes that receive it."""
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
-from typing import Any
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
-from baton.database import Row
+from baton import events
+from baton.database import Connection
+
+from . import mailbox
 
 
-@dataclass(frozen=True)
+def new_message_id() -> str:
+    return f"msg_{uuid.uuid4().hex[:16]}"
+
+
+@dataclass(frozen=True, kw_only=True)
 class Post:
-    """A stored message, including the optional persisted guest attribution."""
+    """The shared content of a direct message, conversation post or host notice."""
 
-    seq: int
-    message_id: str
     sender: str | None
-    author_kind: str | None
-    conversation_id: str | None
-    job_id: str | None
     text: str
-    relayed: list[dict[str, str]] | None
-    notice: dict[str, str] | None
-    stored_reply_to: str | None
-    attention: list[str] | None
-    needs_decision: bool
-    at: str
-    alias_id: str | None = None
-    alias: str | None = None
-    alias_code: str | None = None
+    message_id: str = field(default_factory=new_message_id)
+    job_id: str | None = None
+    author_kind: str | None = None
+    identity: dict[str, str] | None = None
+    relayed: list[dict[str, str]] | None = None
+    notice: Mapping[str, str | int | None] | None = None
+    reply_to: str | None = None
+    attention: list[str] | None = None
+    needs_decision: bool = False
 
-    @classmethod
-    def from_row(cls, row: Row) -> Post:
-        """Decode the persisted columns used by the message read model."""
-        return cls(
-            seq=row["seq"],
-            message_id=row["id"],
-            sender=row["sender"],
-            author_kind=row["author_kind"],
-            conversation_id=row["conversation_id"],
-            job_id=row["job_id"],
-            text=row["text"],
-            relayed=json.loads(row["relayed"]) if row["relayed"] else None,
-            notice=json.loads(row["notice"]) if row["notice"] else None,
-            stored_reply_to=row["reply_to"],
-            attention=json.loads(row["attention"]) if row["attention"] else None,
-            needs_decision=bool(row["needs_decision"]),
-            at=row["at"],
-            alias_id=row["alias_id"],
-            alias=row["alias"],
-            alias_code=row["alias_code"],
+    def deliver(
+        self,
+        conn: Connection,
+        recipients: list[str],
+        *,
+        conversation_id: str | None = None,
+        conversation_seq: int | None = None,
+    ) -> dict[str, int]:
+        """Persist once, then allocate inbox positions within the caller's admitted write transaction."""
+        if not conn.in_transaction:
+            raise RuntimeError("delivery requires an open write transaction")
+        if not recipients or (conversation_id is None and len(recipients) != 1):
+            raise ValueError("a post needs recipients and a direct message needs exactly one")
+        identity = self.identity or {}
+        conn.execute(
+            "INSERT INTO posts (id, job_id, conversation_id, conversation_seq, sender, author_kind,"
+            " text, relayed, notice, reply_to, attention, needs_decision, at, alias_id, alias, alias_code)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.message_id,
+                self.job_id,
+                conversation_id,
+                conversation_seq,
+                self.sender,
+                self.author_kind,
+                self.text,
+                json.dumps(self.relayed) if self.relayed else None,
+                json.dumps(self.notice) if self.notice else None,
+                self.reply_to,
+                json.dumps(self.attention) if self.attention else None,
+                int(self.needs_decision),
+                events.now(),
+                identity.get("alias_id"),
+                identity.get("alias"),
+                identity.get("code"),
+            ),
         )
-
-    def to_dict(self, reply_to: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Render the established wire payload, with the caller's reader-specific reply view."""
-        attribution = (
-            {"alias_id": self.alias_id, "alias": self.alias, "badge": "guest", "code": self.alias_code}
-            if self.alias_id
-            else {}
-        )
-        return {
-            **attribution,
-            "seq": self.seq,
-            "message_id": self.message_id,
-            "sender": self.sender,
-            "from_role": self.sender,
-            "author_kind": self.author_kind,
-            "conversation_id": self.conversation_id,
-            "job_id": self.job_id,
-            "text": self.text,
-            "relayed": self.relayed,
-            "notice": self.notice,
-            "reply_to": reply_to,
-            "attention": self.attention,
-            "needs_decision": self.needs_decision,
-            "at": self.at,
-        }
+        return {role: mailbox.deliver(conn, self, role) for role in recipients}

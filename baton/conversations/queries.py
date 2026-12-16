@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from itertools import batched
 from typing import Any
 
-from baton import board_read, topics
+from baton import board_read, messages, topics
 from baton.config import Config
 from baton.database import Connection, Row
 from baton.errors import InvalidRequest, UnknownConversation
-from baton.messages import limits as message_limits
 from baton.topics.paths import check_topic
 
 MAX_TITLE = 200
@@ -236,40 +236,32 @@ def attention_signals(
     `subject` filters signals but never grants access. A projected role's replies can be limited to
     person-authored messages; a human seat always requests that restriction for its own replies.
     """
-    found: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    replied: set[str] = set()
-    before = None
-    while True:
-        listed = list_readable(conn, config, viewer, topic, before=before)
-        for conversation in listed:
-            after = 0
-            while True:
-                from baton.conversations.conversation import Conversation
-
-                page = Conversation(conn, conversation["conversation_id"]).history(
-                    viewer, after_seq=after, limit=message_limits.MAX_PAGE_MESSAGES, config=config
-                )
-                entries = page["messages"]
-                found.extend(
-                    (conversation, item)
-                    for item in entries
-                    if item["from_role"] not in (None, viewer, subject)
-                    and (item.get("needs_decision") or subject in (item.get("attention") or []))
-                )
-                replied.update(
-                    item["reply_to"]["message_id"]
-                    for item in entries
-                    if item["from_role"] == subject
-                    and item.get("reply_to")
-                    and (not human_replies_only or item.get("author_kind") == "human")
-                )
-                if not entries:
-                    break
-                after = page["next_seq"]
-        if len(listed) < MAX_LISTED:
-            break
-        before = page_cursor(listed[-1])
-    found.sort(key=lambda pair: (pair[1]["at"], pair[1]["seq"]), reverse=True)
-    mine = [pair for pair in found if subject in (pair[1].get("attention") or [])]
-    others = [pair for pair in found if subject not in (pair[1].get("attention") or [])]
+    visible, params = board_read.message_condition(config, viewer)
+    params.update(subject=subject, topic=check_topic(topic))
+    mine, others, replied = [], [], set()
+    summaries = {}
+    with conn.snapshot():
+        rows = conn.execute(
+            "SELECT m.*, m.conversation_seq AS seq FROM posts m JOIN conversations c ON c.id = m.conversation_id"
+            " WHERE (:topic IS NULL OR c.topic = :topic OR c.topic LIKE :topic || '/%')"
+            " AND ((m.sender = :subject AND m.reply_to IS NOT NULL)"
+            " OR (m.sender NOT IN (:reader, :subject) AND (m.needs_decision OR m.attention IS NOT NULL)))"
+            f" AND {visible} ORDER BY m.at DESC, m.conversation_seq DESC",
+            params,
+        )
+        for batch in batched(rows, messages.MAX_PAGE_MESSAGES):
+            refs = messages.reply_references(conn, viewer, list(batch), config)
+            for row in batch:
+                if row["sender"] == subject:
+                    if not human_replies_only or row["author_kind"] == "human":
+                        replied.add(row["reply_to"])
+                    continue
+                cid = row["conversation_id"]
+                item = messages.as_dict(row, refs.get((cid, row["reply_to"])))
+                addressed = subject in (item["attention"] or [])
+                if not addressed and not item["needs_decision"]:
+                    continue
+                if cid not in summaries:
+                    summaries[cid] = _summary(conn, _load(conn, cid))
+                (mine if addressed else others).append((summaries[cid], item))
     return mine, others, replied

@@ -253,9 +253,11 @@ def test_a_topic_move_notice_has_the_same_words_in_the_page_and_copy(tmp_path) -
                 conn,
                 cid,
                 MINE,
-                sender=None,
-                text=words,
-                notice={"event": "topic_moved", "from": "alpha", "to": "beta", "by": "orchestrator"},
+                messages.Post(
+                    sender=None,
+                    text=words,
+                    notice={"event": "topic_moved", "from": "alpha", "to": "beta", "by": "orchestrator"},
+                ),
             )
     finally:
         conn.close()
@@ -305,7 +307,7 @@ def test_messages_no_longer_kept_are_named_where_they_were_and_once(tmp_path) ->
         say(config, cid, "orchestrator", words)
     conn = connect(config.db_path)
     try:
-        conn.execute("DELETE FROM messages WHERE conversation_id = ? AND conversation_seq IN (2, 3, 5)", (cid,))
+        conn.execute("DELETE FROM posts WHERE conversation_id = ? AND conversation_seq IN (2, 3, 5)", (cid,))
     finally:
         conn.close()
     page = text(get(config, f"/c/{cid}"))
@@ -324,7 +326,7 @@ def test_a_copy_keeps_the_gap_when_no_messages_remain(tmp_path) -> None:
     say(config, cid, "orchestrator", "an expired message")
     conn = connect(config.db_path)
     try:
-        conn.execute("DELETE FROM messages WHERE conversation_id = ?", (cid,))
+        conn.execute("DELETE FROM posts WHERE conversation_id = ?", (cid,))
     finally:
         conn.close()
     assert copy_of(config, cid) == (HEADER.format(title="Expired thread", cid=cid) + "Message #1 is no longer kept.\n")

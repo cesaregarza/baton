@@ -28,11 +28,10 @@ from .mailbox import HOST_ACTOR as HOST_ACTOR
 from .mailbox import addressed_to as addressed_to
 from .mailbox import first_unread_seq as first_unread_seq
 from .mailbox import mark_read as mark_read
-from .mailbox import new_message_id as new_message_id
 from .mailbox import read_seq as read_seq
-from .mailbox import store_copy as store_copy
 from .mailbox import unread as unread
 from .post import Post as Post
+from .post import new_message_id as new_message_id
 from .rendering import Shape as Shape
 from .rendering import as_dict as as_dict
 from .rendering import as_page as as_page

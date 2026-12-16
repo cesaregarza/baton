@@ -46,7 +46,7 @@ def _require_one_signature(conn: Connection, producer: str, target: Row) -> None
 
 
 def _unvectored(conn: Connection, producer: str, generation: str, counted: list) -> list[dict]:
-    """Served versions and messages with a copy, in counted conversations, holding no vector or skip."""
+    """Served versions and retained posts, in counted conversations, holding no vector or skip."""
     missing = []
     for conversation in counted:
         for kind in KINDS:
@@ -54,7 +54,7 @@ def _unvectored(conn: Connection, producer: str, generation: str, counted: list)
             if version is not None and _held(conn, generation, "artifact", version["id"]) is None:
                 missing.append({"conversation_id": conversation["id"], "item": f"artifact {version['id']}"})
         for (message_id,) in conn.execute(
-            "SELECT DISTINCT id FROM messages WHERE conversation_id = ?", (conversation["id"],)
+            "SELECT id FROM posts WHERE conversation_id = ?", (conversation["id"],)
         ).fetchall():
             if _held(conn, generation, "message", message_id) is None:
                 missing.append({"conversation_id": conversation["id"], "item": f"message {message_id}"})
@@ -179,11 +179,7 @@ def _validate_given_vectors(conn: Connection, given: dict, bodies: dict, served:
 
 
 def _validate_empty_skip(conn: Connection, field: str, value: str, entry: dict, bodies: dict) -> None:
-    text = (
-        bodies[value]
-        if field == "kind"
-        else conn.execute("SELECT text FROM messages WHERE id = ? LIMIT 1", (value,)).one()[0]
-    )
+    text = bodies[value] if field == "kind" else conn.execute("SELECT text FROM posts WHERE id = ?", (value,)).one()[0]
     if text.strip():
         raise InvalidRequest(f"{_item_name(entry['item'])} isn't empty, so it can't be skipped as empty_text")
 
