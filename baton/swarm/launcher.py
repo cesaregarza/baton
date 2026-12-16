@@ -60,17 +60,7 @@ def launch(
     """Refuse a bad request before anything is bound, then run the seats and return one receipt for each."""
     if provider not in PROVIDERS:
         raise InvalidRequest(f"unknown provider {provider!r}; this Baton has {', '.join(sorted(PROVIDERS))}")
-    if type(agents) is not int or not 1 <= agents <= MAX_AGENTS:
-        raise InvalidRequest(f"--agents must be a whole number from 1 to {MAX_AGENTS}")
-    concurrency = min(agents, DEFAULT_CONCURRENCY) if concurrency is None else concurrency
-    if type(concurrency) is not int or not 1 <= concurrency <= MAX_CONCURRENCY:
-        raise InvalidRequest(f"--concurrency must be a whole number from 1 to {MAX_CONCURRENCY}")
-    if not 0 < timeout <= MAX_TIMEOUT:
-        raise InvalidRequest(f"--timeout must be more than 0 and at most {MAX_TIMEOUT:g} seconds")
-    if not MODEL.fullmatch(model):
-        raise InvalidRequest("--model must be a model name of letters, digits and . _ : / -")
-    if not workspace or not (goal is None or usable_swarm_goal(goal)):
-        raise InvalidRequest(f"name a workspace, and give --goal 1 to {MAX_SWARM_GOAL} characters that are not blank")
+    concurrency = _require_bounds(workspace, model, agents, goal, concurrency, timeout)
     client = PROVIDERS[provider]
     run = secrets.token_hex(4)
     stop = stop or threading.Event()
@@ -90,9 +80,12 @@ def launch(
         except BatonError as error:
             return {**receipt, "outcome": "refused", "reason": error.code}
         receipt |= {"alias": bound["alias"], "code": bound["code"]}
-        credentials = directory / f"seat-{number}.json"
-        with os.fdopen(os.open(credentials, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
-            json.dump({"url": remote.mcp_url(host), "bearer": bearer, "binding": bound["binding_token"]}, file)
+        if stop.is_set():  # the stop arrived while the host was binding, so the alias exists and gets no turn
+            return {**receipt, "outcome": "not_started"}
+        seat_file = {"url": remote.mcp_url(host), "bearer": bearer, "binding": bound["binding_token"]}
+        credentials = _seat_files(directory / f"seat-{number}.json", seat_file)
+        if credentials is None:
+            return {**receipt, "outcome": "failed", "reason": "local_setup"}
         receipt |= _turn(client, prepared, model, prompt, credentials, timeout, stop)
         if any(secret in json.dumps(receipt) for secret in (bearer, bound["binding_token"])):
             receipt["reason"] = "withheld"  # an adapter's category quoted a credential
@@ -113,6 +106,27 @@ def launch(
         "completed": sum(seat["outcome"] == "completed" for seat in seats),
         "seats": seats,
     }
+
+
+def _require_bounds(
+    workspace: str, model: str, agents: int, goal: str | None, concurrency: int | None, timeout: float
+) -> int:
+    """Refuse a request outside the launcher's own ceilings, and return how many seats run at once.
+
+    `docs/swarm.md` says what each ceiling protects.
+    """
+    if type(agents) is not int or not 1 <= agents <= MAX_AGENTS:
+        raise InvalidRequest(f"--agents must be a whole number from 1 to {MAX_AGENTS}")
+    concurrency = min(agents, DEFAULT_CONCURRENCY) if concurrency is None else concurrency
+    if type(concurrency) is not int or not 1 <= concurrency <= MAX_CONCURRENCY:
+        raise InvalidRequest(f"--concurrency must be a whole number from 1 to {MAX_CONCURRENCY}")
+    if not 0 < timeout <= MAX_TIMEOUT:
+        raise InvalidRequest(f"--timeout must be more than 0 and at most {MAX_TIMEOUT:g} seconds")
+    if not MODEL.fullmatch(model):
+        raise InvalidRequest("--model must be a model name of letters, digits and . _ : / -")
+    if not workspace or not (goal is None or usable_swarm_goal(goal)):
+        raise InvalidRequest(f"name a workspace, and give --goal 1 to {MAX_SWARM_GOAL} characters that are not blank")
+    return concurrency
 
 
 def require_guest_seat(me: dict[str, Any], workspace: str) -> None:
@@ -163,25 +177,39 @@ def _bind(host: str, bearer: str, workspace: str, name: str) -> dict[str, Any]:
     return bound
 
 
+def _seat_files(credentials: Path, seat_file: dict[str, str]) -> Path | None:
+    """Write the seat's private credentials file and make its empty working directory; None when either fails."""
+    try:
+        with os.fdopen(os.open(credentials, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+            json.dump(seat_file, file)
+        credentials.with_suffix("").mkdir()
+    except OSError:
+        return None
+    return credentials
+
+
 def _turn(
     client: Provider, prepared: Any, model: str, prompt: str, credentials: Path, timeout: float, stop: threading.Event
 ) -> dict[str, Any]:
-    """Run the seat's one turn in an empty directory of its own, and say how it ended."""
+    """Run the seat's one turn in the empty directory made beside its credentials, and say how it ended.
+
+    `run_process` checks `stop` once more right before it would start the client.
+    """
     turn = client.turn(prepared, model, prompt, [sys.executable, "-m", "baton.swarm.bridge", str(credentials)])
-    workdir = credentials.with_suffix("")
-    workdir.mkdir()
     try:
         result = run_process(
             turn.argv,
             stdin=turn.stdin,
             env=turn.env,
-            cwd=str(workdir),
+            cwd=str(credentials.with_suffix("")),
             timeout=timeout,
             max_stdout=MAX_OUTPUT,
             stop=stop,
         )
     except TransportError:
         return {"outcome": "failed", "reason": "client_not_started"}
+    if result.cancelled and result.returncode is None:  # stopped before the client was started
+        return {"outcome": "not_started"}
     seconds = {"seconds": round(result.elapsed, 1)}
     if result.cancelled:
         return {"outcome": "interrupted", **seconds}

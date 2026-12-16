@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -26,6 +27,7 @@ from baton.app import create_app
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import BatonError, Forbidden
+from baton.graph import native
 from baton.graph.native import CODEX_CATALOG_CLEARED
 from baton.swarm import bridge, launcher
 from baton.swarm.providers import PROVIDERS, Codex, Turn
@@ -344,12 +346,17 @@ class Scripted:
         directory.mkdir()
         self.directory, self.steps, self.together, self.says = directory, steps, together, says
         self.prepared: list[tuple[str, Path]] = []
+        self.in_the_way: tuple[str, ...] = ()  # names made in the launch's directory before any seat uses it
+        self.before_turn = lambda: None
 
     def prepare(self, model: str, scratch: Path) -> str:
         self.prepared.append((model, scratch))
+        for name in self.in_the_way:
+            (scratch / name).touch()
         return str(self.directory)
 
     def turn(self, prepared: str, model: str, prompt: str, mcp_server: list[str]) -> Turn:
+        self.before_turn()
         return Turn([sys.executable, "-c", self.SCRIPT, prepared, str(self.together), *self.steps], {}, prompt.encode())
 
     def failure(self, returncode: int | None, stdout: bytes) -> str | None:
@@ -387,6 +394,74 @@ def test_every_requested_seat_gets_an_honest_receipt_and_no_turn_is_retried(work
     hung = int((double.directory / "pid-2").read_text())
     with pytest.raises(ProcessLookupError):  # the hung client was killed and reaped, not left behind
         os.kill(hung, 0)
+
+
+@pytest.mark.parametrize("arrives", ["during the claim", "during the identity check", "after the seat's files"])
+def test_a_stop_that_arrives_before_a_seats_client_starts_means_the_client_never_starts(
+    workspace, tmp_path, monkeypatch, arrives
+):
+    north = workspace("north")
+    double = Scripted(tmp_path / "runs", "ok", "ok")
+    monkeypatch.setitem(PROVIDERS, "double", double)
+    stop, started, call, popen = threading.Event(), [], remote.call, subprocess.Popen
+
+    def call_then_stop(host, bearer, tool, arguments):
+        """The host finishes the call, and the stop has arrived by the time its answer is back."""
+        answer = call(host, bearer, tool, arguments)
+        if (tool == "claim_alias" and arrives == "during the claim") or (
+            tool == "whoami" and "token" in arguments and arrives == "during the identity check"
+        ):
+            stop.set()
+        return answer
+
+    def spawn(*args, **kwargs):
+        started.append(args)
+        return popen(*args, **kwargs)
+
+    monkeypatch.setattr(remote, "call", call_then_stop)
+    monkeypatch.setattr(native.subprocess, "Popen", spawn)
+    if arrives == "after the seat's files":
+        double.before_turn = stop.set
+
+    report = launcher.launch(
+        north.base,
+        north.tokens["guest"],
+        workspace="north",
+        provider="double",
+        model="m",
+        agents=2,
+        goal="g",
+        concurrency=1,
+        stop=stop,
+    )
+
+    assert started == [] and not any(name.isdigit() for name in os.listdir(double.directory))
+    assert [seat["outcome"] for seat in report["seats"]] == ["not_started", "not_started"]
+    # The claim already in flight took effect, and its receipt names the alias. No later seat claimed one.
+    assert report["seats"][0]["alias"] and report["seats"][1]["alias"] is None and alias_count(north) == 1
+
+
+def test_a_seat_whose_local_files_cannot_be_made_fails_alone_and_the_other_receipts_are_kept(
+    workspace, tmp_path, monkeypatch
+):
+    north = workspace("north")
+    double = Scripted(tmp_path / "runs", "ok", "ok")
+    double.in_the_way = ("seat-2.json", "seat-3")  # seat 2's credential file and seat 3's working directory
+    monkeypatch.setitem(PROVIDERS, "double", double)
+
+    report = launcher.launch(
+        north.base, north.tokens["guest"], workspace="north", provider="double", model="m", agents=3, goal="g"
+    )
+
+    assert [(seat["outcome"], seat.get("reason")) for seat in report["seats"]] == [
+        ("completed", None),
+        ("failed", "local_setup"),
+        ("failed", "local_setup"),
+    ]
+    assert all(seat["alias"] and seat["code"] for seat in report["seats"])
+    assert [name for name in os.listdir(double.directory) if name.isdigit()] == ["0"]  # one client ran
+    printed = json.dumps(report)
+    assert str(double.prepared[0][1]) not in printed and north.tokens["guest"] not in printed
 
 
 def test_fifty_seats_run_a_few_at_a_time_and_the_hosts_claim_limit_refuses_the_rest(workspace, tmp_path, monkeypatch):
