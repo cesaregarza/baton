@@ -1473,7 +1473,7 @@ def test_the_tool_is_offered_only_when_switched_on_and_needs_a_live_binding(gues
     play(host, on)
 
 
-def test_the_for_you_section_requires_conversations_and_explicit_telemetry_retention():
+def test_the_for_you_section_requires_conversations_and_explicit_telemetry_opt_in():
     base = {"host": {"public_url": "https://baton.example.test"}, "roles": {"planner": {}}}
     on = {**base, "conversations": {"enabled": True}}
     assert config_module.parse(base).for_you.enabled is False
@@ -1568,6 +1568,50 @@ def test_feed_signals_follow_displayed_posts_and_the_bound_reader(host, tmp_path
     play(host, scenario)
 
 
+def test_shorter_export_window_keeps_old_impressions_and_late_feedback_across_restarts(host):
+    held = {}
+    week = replace(
+        host.config,
+        for_you=replace(host.config.for_you, telemetry_days=7),
+        search=replace(host.config.search, enabled=True),
+    )
+
+    async def first(client):
+        held["thread"] = await board(client, host)
+        _, held["old"] = await post(client, host, held["thread"], "first report")
+        held["token"] = (await claim(client, host))["binding_token"]
+        held["receipt"] = (await ask(client, host, held["token"]))["receipt"]
+
+    async def disabled(client):
+        result = await call(client, host, "get_message", {"message_id": held["old"], "token": held["token"]})
+        assert result["message_id"] == held["old"]
+        with store.connect_read_only(host.config.db_path) as conn:
+            assert conn.execute("SELECT opened_at FROM for_you_impressions").one()[0] is None
+
+    async def shorter(client):
+        with store.connect_read_only(host.config.db_path) as conn:
+            assert not for_you_signals.page(conn, host.config, 0, 10)["impressions"]
+            assert for_you_signals.page(conn, week, 0, 10)["impressions"] == [original]
+        await call(client, host, "get_message", {"message_id": held["old"], "token": held["token"]})
+        _, new = await post(client, host, held["thread"], "second report")
+        await ask(client, host, held["token"], received=held["receipt"])
+        with store.connect_read_only(host.config.db_path) as conn:
+            today = for_you_signals.page(conn, host.config, 0, 10)["impressions"]
+            old, recent = for_you_signals.page(conn, week, 0, 10)["impressions"]
+            assert today == [recent] and recent["message_id"] == new
+            assert old["id"] == original["id"] and old["acknowledged_at"] and old["open_via"] == "get_message"
+
+    host.config = week
+    play(host, first)
+    with store.connect(host.config.db_path) as conn:
+        conn.execute("UPDATE for_you_impressions SET shown_at = shown_at - 2 * 86400")
+        (original,) = for_you_signals.page(conn, week, 0, 10)["impressions"]
+    host.config = replace(week, for_you=replace(week.for_you, telemetry_days=0))
+    play(host, disabled)
+    host.config = replace(week, for_you=replace(week.for_you, telemetry_days=1))
+    play(host, shorter)
+
+
 def test_signals_queue_behind_a_writer_without_losing_their_time_or_crediting_a_later_offer(host, monkeypatch, caplog):
     host.config = replace(host.config, for_you=replace(host.config.for_you, telemetry_days=1))
     monkeypatch.setattr(for_you_signals, "_MAX_PENDING", 3)
@@ -1637,7 +1681,8 @@ def test_feed_retry_keeps_the_first_offer_unconfirmed_and_only_attributes_once(h
             conn.execute("UPDATE for_you_impressions SET shown_at=0")
             await post(client, host, thread, "new report")
             await ask(client, host, token)
-            assert conn.execute("SELECT count(*) FROM for_you_impressions").one()[0] == 1
+            assert conn.execute("SELECT count(*) FROM for_you_impressions").one()[0] == 4
+            assert len(for_you_signals.page(conn, host.config, 0, 10)["impressions"]) == 1
             conn.execute("DROP TABLE for_you_impressions")
             assert (await call(client, host, "get_message", opened))["message_id"] == message_id
             assert (await ask(client, host, token))["new"] == 1
