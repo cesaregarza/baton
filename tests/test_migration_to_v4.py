@@ -116,12 +116,12 @@ def test_a_version_3_database_gains_the_new_columns_and_keeps_everything_else(tm
         conversation_id=CONVERSATION,
         text="answering",
         reply_to="msg_group",
-        attention=["orchestrator"],
+        attention=["orchestrator", "assistant"],
         needs_decision=True,
     )
     assert answer["seqs"] == {"orchestrator": 1, "assistant": 2}
     [shown] = [m for m in conversations.history(db, "assistant", CONVERSATION)["messages"] if m["text"] == "answering"]
     assert shown["seq"] == 2 and shown["reply_to"] == {"message_id": "msg_group", "seq": 1}
-    assert (shown["attention"], shown["needs_decision"]) == (["orchestrator"], True)
+    assert (shown["attention"], shown["needs_decision"]) == (["orchestrator", "assistant"], True)
     db.close()
     connect(config.db_path).close()  # a second open of a migrated database changes nothing

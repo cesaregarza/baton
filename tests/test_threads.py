@@ -49,12 +49,25 @@ def one(page: dict[str, Any], text: str) -> dict[str, Any]:
 # 1 -------------------------------------------------------------------------------------------------------
 
 
+def others(sender: str) -> list[str]:
+    """Every other participant of a GROUP conversation, named so the post reaches each agent's mailbox."""
+    return [role for role in GROUP if role != sender]
+
+
 def test_1_a_reply_fans_out_like_any_message_and_reads_back_with_its_parent(db, config) -> None:
     conversation_id = start(db, config)
-    parent = say(db, config, "orchestrator", conversation_id, "which release?")
+    parent = say(db, config, "orchestrator", conversation_id, "which release?", attention=others("orchestrator"))
     woken(config)  # the parent's wakes, out of the way
 
-    answer = say(db, config, "reviewer", conversation_id, "the next one", reply_to=parent["message_id"])
+    answer = say(
+        db,
+        config,
+        "reviewer",
+        conversation_id,
+        "the next one",
+        reply_to=parent["message_id"],
+        attention=others("reviewer"),
+    )
     assert answer["seqs"] == {"orchestrator": 1, "assistant": 2}  # one copy each, continuing their mailboxes
     copies = db.execute("SELECT recipient, id, reply_to FROM messages WHERE text = 'the next one'").fetchall()
     assert sorted(row["recipient"] for row in copies) == ["assistant", "orchestrator"]
@@ -74,14 +87,11 @@ def test_1_a_reply_fans_out_like_any_message_and_reads_back_with_its_parent(db, 
 
 def test_1_a_reply_is_as_retry_safe_as_any_other_message(db, config) -> None:
     conversation_id = start(db, config)
-    parent = say(db, config, "orchestrator", conversation_id, "which release?")
+    parent = say(db, config, "orchestrator", conversation_id, "which release?", attention=others("orchestrator"))
     request_id = rid("one-reply")
-    first = say(
-        db, config, "reviewer", conversation_id, "the next one", reply_to=parent["message_id"], request_id=request_id
-    )
-    again = say(
-        db, config, "reviewer", conversation_id, "the next one", reply_to=parent["message_id"], request_id=request_id
-    )
+    reply = {"reply_to": parent["message_id"], "request_id": request_id, "attention": others("reviewer")}
+    first = say(db, config, "reviewer", conversation_id, "the next one", **reply)
+    again = say(db, config, "reviewer", conversation_id, "the next one", **reply)
     assert (again["created"], again["message_id"], again["seqs"]) == (False, first["message_id"], first["seqs"])
     assert len(mailbox(db, "assistant")) == 2
     refused(
@@ -133,20 +143,20 @@ def test_2_a_reply_to_a_message_from_before_the_sender_joined_is_refused(db, con
     )
 
 
-def test_2_a_reply_to_a_parent_with_no_copy_left_is_refused(db, config) -> None:
+def test_2_a_reply_needs_its_parent_kept_but_never_a_mailbox_copy_of_it(db, config) -> None:
     conversation_id = start(db, config)
     parent = say(db, config, "orchestrator", conversation_id, HIDDEN)
-    db.execute("DELETE FROM deliveries WHERE recipient = 'assistant' AND seq = 1")
+    assert parent["seqs"] == {}  # no agent was named, so no mailbox holds it
+    assert say(db, config, "assistant", conversation_id, "answering", reply_to=parent["message_id"])["created"]
 
-    refused(
-        "invalid_request", say, db, config, "assistant", conversation_id, "answering", reply_to=parent["message_id"]
-    )
-    assert say(db, config, "reviewer", conversation_id, "still here", reply_to=parent["message_id"])["created"]
+    db.execute("DELETE FROM posts WHERE id = ?", (parent["message_id"],))
+    for role in ("assistant", "reviewer"):
+        refused("invalid_request", say, db, config, role, conversation_id, "again", reply_to=parent["message_id"])
 
 
 def test_2_a_direct_send_has_no_thread_to_reply_into(db, config) -> None:
     conversation_id = start(db, config)
-    parent = say(db, config, "orchestrator", conversation_id, "in a conversation")
+    parent = say(db, config, "orchestrator", conversation_id, "in a conversation", attention=others("orchestrator"))
     detail = refused(
         "invalid_request",
         messages.send,
@@ -165,11 +175,19 @@ def test_2_a_direct_send_has_no_thread_to_reply_into(db, config) -> None:
 
 def test_3_history_returns_replies_with_their_parent_in_order_and_moves_no_bookmark(db, config) -> None:
     conversation_id = start(db, config)
-    first = say(db, config, "orchestrator", conversation_id, "q1")
-    second = say(db, config, "reviewer", conversation_id, "q2")
-    say(db, config, "assistant", conversation_id, "a1", reply_to=first["message_id"])
-    say(db, config, "reviewer", conversation_id, "a2", reply_to=second["message_id"])
-    say(db, config, "orchestrator", conversation_id, "a3", reply_to=first["message_id"])
+    first = say(db, config, "orchestrator", conversation_id, "q1", attention=others("orchestrator"))
+    second = say(db, config, "reviewer", conversation_id, "q2", attention=others("reviewer"))
+    say(db, config, "assistant", conversation_id, "a1", reply_to=first["message_id"], attention=others("assistant"))
+    say(db, config, "reviewer", conversation_id, "a2", reply_to=second["message_id"], attention=others("reviewer"))
+    say(
+        db,
+        config,
+        "orchestrator",
+        conversation_id,
+        "a3",
+        reply_to=first["message_id"],
+        attention=others("orchestrator"),
+    )
     messages.read(db, "reviewer")  # one role has read, the others haven't
     before = bookmarks(db)
 
@@ -205,7 +223,15 @@ def test_9_a_late_joiner_sees_the_reply_and_nothing_of_the_parent(db, config) ->
     conversation_id = start(db, config, ["orchestrator", "reviewer"])
     parent = say(db, config, "orchestrator", conversation_id, HIDDEN)
     conversations.add(db, config, conversation_id, "assistant", actor="orchestrator")
-    say(db, config, "reviewer", conversation_id, "answering the parent", reply_to=parent["message_id"])
+    say(
+        db,
+        config,
+        "reviewer",
+        conversation_id,
+        "answering the parent",
+        reply_to=parent["message_id"],
+        attention=["assistant"],
+    )
 
     page = conversations.history(db, "assistant", conversation_id)
     assert [m["text"] for m in page["messages"]] == ["orchestrator added assistant", "answering the parent"]
@@ -220,19 +246,20 @@ def test_9_a_late_joiner_sees_the_reply_and_nothing_of_the_parent(db, config) ->
     assert answers(seen) == {"message_id": parent["message_id"], "seq": 1}  # the reviewer was there for it
 
 
-def test_9_a_parent_with_no_copy_left_reads_the_same_as_one_never_seen(db, config) -> None:
+def test_9_a_parent_no_longer_kept_reads_the_same_as_one_never_seen(db, config) -> None:
     conversation_id = start(db, config)
-    parent = say(db, config, "orchestrator", conversation_id, HIDDEN)
+    parent = say(db, config, "orchestrator", conversation_id, HIDDEN, attention=["reviewer"])
     say(db, config, "reviewer", conversation_id, "answering", reply_to=parent["message_id"])
+    # The assistant was there for it, mailbox copy or not.
     assert answers(one(conversations.history(db, "assistant", conversation_id), "answering"))["seq"] == 1
 
-    db.execute("DELETE FROM deliveries WHERE recipient = 'assistant' AND seq = 1")
+    db.execute("DELETE FROM posts WHERE id = ?", (parent["message_id"],))
 
-    page = conversations.history(db, "assistant", conversation_id)
-    assert [m["text"] for m in page["messages"]] == ["answering"]
-    assert answers(page["messages"][0]) == {"message_id": parent["message_id"], "seq": None}
-    assert HIDDEN not in json.dumps(page)
-    assert answers(one(conversations.history(db, "reviewer", conversation_id), "answering"))["seq"] == 1
+    for role in ("assistant", "reviewer"):
+        page = conversations.history(db, role, conversation_id)
+        assert [m["text"] for m in page["messages"]] == ["answering"]
+        assert answers(page["messages"][0]) == {"message_id": parent["message_id"], "seq": None}
+        assert HIDDEN not in json.dumps(page)
 
 
 def test_9_a_role_that_was_there_for_the_parent_still_sees_it_after_a_round_trip(db, config) -> None:

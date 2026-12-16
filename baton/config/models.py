@@ -19,11 +19,12 @@ class ConfigError(ValueError):
 class Wake:
     """How a role is told something is waiting for it: at most one of a webhook, a command or an integration.
 
-    `only_when_addressed` narrows *when* a conversation message wakes the role; the role receives every
-    message regardless. `True`: only a message that names the role in `attention` or asks for a decision.
-    `False`: every message. Left out (`None`): `Config.conversation_wakes` chooses, and a persistent agent
-    is then woken only by a message whose `attention` names it. Anything else addressed to the role alone
-    -- a direct message, a job change, an escalation -- wakes it either way.
+    `only_when_addressed` narrows *when* a conversation message in the role's mailbox wakes it. `True`: only
+    a message that names the role in `attention` or asks for a decision. `False`: every message it receives.
+    Left out (`None`): `Config.conversation_wakes` chooses. It never decides what the mailbox receives: a
+    persistent agent receives only conversation messages whose `attention` names it, whatever this says.
+    Anything else addressed to the role alone -- a direct message, a job change, an escalation -- wakes it
+    either way.
     """
 
     webhook: str | None = None
@@ -337,12 +338,14 @@ class Config:
         return None if entry.human else "persistent"
 
     def conversation_wakes(self, role: str) -> Literal["every", "addressed", "direct"]:
-        """Which conversation messages wake `role`. Mailbox delivery and every other kind of wake are unaffected.
+        """Which delivered conversation messages wake `role`. Every other kind of wake is unaffected.
 
         `every`: each message, as `only_when_addressed = false` asks. `addressed`: one whose `attention` names
         the role, or any decision request, as `only_when_addressed = true` asks. `direct`: only one whose
         `attention` names the role. With the setting left out a persistent agent gets `direct`, and any other
-        role -- a human seat among them -- keeps `every`.
+        role -- a human seat among them -- keeps `every`. This filters only what reached the mailbox, so it
+        cannot widen a persistent agent past `conversations.delivery.delivers_to`, which keeps every other
+        post on the board.
         """
         entry = self.roles.get(role)
         chosen = entry.wake.only_when_addressed if entry is not None else None

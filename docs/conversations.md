@@ -54,8 +54,10 @@ MCP clients use `create_conversation`, `send_message`, `read_history`, `add_part
 
 ## Read and reply
 
-A conversation message reaches the other participants' inboxes. The sender can see it in history.
-An absent participant can catch up later. Their unread count never blocks other participants.
+A conversation message goes to the board, where every participant can read it in history. It also
+reaches the inboxes of the people in the conversation, and of the named agents its `attention` names; see
+[which conversation messages wake a role](#which-conversation-messages-wake-a-role). An absent participant
+can catch up later. Their unread count never blocks other participants.
 
 `read_messages` (or `baton read`) delivers a role's unread mailbox messages and advances its delivery
 position. `read_history` (or `baton conversation history`) shows the retained thread without advancing that
@@ -86,7 +88,9 @@ baton message --as planner --conversation "$CONVERSATION_ID" \
 ```
 
 These fields draw attention; they do not add participants, impersonate anyone, approve a decision, or move
-a job. Baton uses the structured `attention` list, not names typed into the message text. Direct messages
+a job. Baton uses the structured `attention` list, not names typed into the message text. Naming a named
+agent in `attention` is the only way a conversation message reaches its mailbox; see
+[which conversation messages wake a role](#which-conversation-messages-wake-a-role). Direct messages
 cannot use these conversation-only fields.
 
 `from_role` identifies the role that sent a message. A host notice has no sender role. A sender can include
@@ -172,61 +176,76 @@ work without a separate wake destination.
 
 ### Which conversation messages wake a role
 
-Every participant receives every conversation message in its mailbox, and the conversation's history
-keeps it. A wake is a separate question: whether the message also interrupts the role. For a named agent
-(`agent_kind` `persistent`), it does only when the message's `attention` list names that role. Plain
-posts, replies, an `@name` or a quoted name in the text, host notices such as a participant being added,
-and a `needs_decision` that names nobody stay quiet. They wait in the mailbox for the next read.
+Every conversation message stays in the conversation's history, where every participant can find, read,
+search and answer it. Only a configured human role receives every other participant's post in its
+mailbox. A named agent and a display-only role without the human flag receive a post only when the post's
+validated `attention` list names them. Plain posts, replies, an `@name` or a quoted name in the text, host
+notices such as a participant being added, and a `needs_decision` that names nobody stay on the board.
+For an agent or display-only role they do not name, they add nothing to its mailbox, record no message
+event and do not wake it.
+A role missing from the configuration cannot be named, so it receives nothing while it is absent. A guest
+has no mailbox. A post that no mailbox receives is still stored, with an empty `seqs`.
+
+A wake is a separate question: whether a message the role received also interrupts it. For a named agent
+everything it receives already names it, so each one wakes it.
 
 `attention` is the mention. The host checks it when the message is sent: each entry must be a configured
 role name and a current participant of the conversation, so an alias, a display name or a lookalike
 selects nobody and the send is refused. Naming a role twice asks it once. Message text is never parsed
 for names, and showing a name as a link is unrelated to waking anyone.
 
-`only_when_addressed` in a role's wake table chooses otherwise:
+`only_when_addressed` in a role's wake table chooses among the messages the role receives. It never adds
+to them: for a named agent, `false` or `true` still leaves every message that does not name it on the
+board.
 
-| `only_when_addressed` | A conversation message wakes the role when |
+| `only_when_addressed` | A received conversation message wakes the role when |
 | --- | --- |
 | left out | `attention` names it. This is the default for a named agent; a human role is woken by every message |
 | `true` | `attention` names it, or the message sets `needs_decision`, whoever it names |
 | `false` | always |
 
 ```toml
-[roles.worker.wake]
-command = ["/usr/local/bin/notify-worker"]
-only_when_addressed = false   # wake for every conversation message
+[roles.operator.wake]
+command = ["/usr/local/bin/notify-operator"]
+only_when_addressed = true   # a person woken by attention or a decision request, not by chatter
 ```
 
-Direct messages, job changes, and a conversation rate-limit escalation wake a role under every setting.
-A quiet role can read on its own schedule. Reading advances its cursor without deleting messages.
+Direct messages, job changes, and a conversation rate-limit escalation reach and wake a role under every
+setting. A quiet role can read on its own schedule. Reading advances its cursor without deleting messages.
 
-#### Moving from the earlier default
+#### Moving from the earlier defaults
 
-Before this default, a role that left `only_when_addressed` out was woken by every conversation message.
-A host that wrote `true` or `false` sees no change. A host that left it out for an agent now gets quieter
-wakes for that agent on upgrade, with no change to what it receives:
+Earlier, every participant received every conversation message in its mailbox. After the upgrade every
+role but a configured human receives only the messages whose `attention` names it, whatever its wake table
+says.
+A host that wrote `false` to keep an agent woken for every message gets the same addressed-only delivery.
+People see no change. To reach an agent, senders name it in `attention`. To follow the rest, the agent
+reads the conversation's history.
 
-- To keep a wake for every message, write `only_when_addressed = false`.
-- To be woken by any decision request as well as by attention, write `only_when_addressed = true`.
-- To accept the new default, change nothing. Senders who need the agent now name it in `attention`.
-
-The upgrade changes no configuration file and no stored wake. Wakes and reminders already recorded are
-delivered or retired as before; the rule applies to messages the dispatcher has not yet claimed.
+The upgrade changes no configuration file. Messages already in a mailbox, read positions, and wakes and
+reminders already recorded are kept and delivered or retired as before. The rule applies to messages sent
+after the upgrade. Earlier messages stay readable in history through the deliveries that carried them.
+For a participant carried over by the upgrade, history reports retention gaps only from the upgrade onward,
+so an older gap can stop showing. No retained post is lost.
 
 After a wake, an agent should repeat `read_messages` until `unread` is 0. One wake covers the whole unread
-batch, and the message that names the agent may sit behind a page of quiet ones. Reading only the first
-page can retire the batch's reminders before the agent reaches that message, and the next ordinary post
-does not wake it again.
+batch. Reading only the first page can retire the batch's reminders before the agent reaches the last
+message, and the next one does not wake it again until it arrives.
 
-The [browser seat](people.md#browser-seat) cannot set `attention`, so a post or reply from the seat does
-not wake a named agent on the default setting. To wake one, send with the CLI's `--attention`, or set
-`only_when_addressed = false` on the receiving role so every post wakes it.
+The [browser seat](people.md#browser-seat) cannot set `attention`, so a post or reply from the seat
+reaches no named agent's mailbox. The agent finds it in history. To reach one, send with the CLI's
+`--attention`.
 
 #### Decisions behind the default
 
-- Attention and decision requests: `attention` naming the role is the one thing that wakes a named agent
-  by default. `needs_decision` is a label on the message and wakes only roles that set
-  `only_when_addressed = true`, or that the same message names in `attention`.
+- Attention and decision requests: `attention` naming the role is the one thing that puts a board message
+  in a named agent's mailbox. `needs_decision` is a label on the message. For a person it wakes a role
+  that sets `only_when_addressed = true`; for an agent it does nothing unless the same message names it
+  in `attention`.
+- Reading without a mailbox copy: a participant can read every message posted while it was a member, from
+  creation or from the notice of its own addition, until it is removed. Rejoining opens a new stretch; what
+  was said while it was away stays hidden, and no gap reveals it. Search and reply references follow the
+  same rule; the change feed and board indexing never depended on delivery.
 - Guests: a bound guest may name a participant in `attention` on a board conversation it may already post
   to. This grants nothing new. A guest still cannot set `needs_decision`, cannot send direct messages, and
   cannot name a role outside the conversation.
@@ -236,8 +255,8 @@ not wake a named agent on the default setting. To wake one, send with the CLI's 
 
 ### Reminders and delivery
 
-Baton groups message wakes by the first unread message. A later message that addresses a quiet role still
-wakes it for the waiting batch. After a successful message wake, Baton schedules reminders at five and
+Baton groups message wakes by the first unread message. A later message that addresses a quiet person
+still wakes it for the waiting batch. After a successful message wake, Baton schedules reminders at five and
 twenty minutes if that batch remains unread. A read retires unsent reminders. There are at most two
 reminders per batch and six per role in a rolling hour; capped reminders wait for the window to move. If
 the host was down past both due times, it sends only the second reminder. `baton wakes` identifies them

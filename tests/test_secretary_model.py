@@ -123,8 +123,8 @@ def test_command_model_assesses_grouped_conversation_once_caches_and_reads_baton
     with make_world(tmp_path) as world:
         room = conversation(world)
         model = Model(world, tmp_path)
-        first = say(world, room, "worker", "The migration is ready")
-        second = say(world, room, "reviewer", "The review found one follow up")
+        first = say(world, room, "worker", "The migration is ready", attention=["planner"])
+        second = say(world, room, "reviewer", "The review found one follow up", attention=["planner"])
         before = table_hashes(world.baton, exclude={"secretary_summaries"})
         before_archived = archived_summary_count(world.baton)
 
@@ -180,7 +180,7 @@ def test_reply_to_an_older_visible_message_supplies_reply_context_after_coverage
         parent = say(world, room, "planner", "Please check the rollout", attention=["worker"])
         first = _decide(world)
         asyncio.run(Secretary(world.config, world.state_path, world.policy_path).acknowledge(first["decision_id"]))
-        reply = say(world, room, "worker", "The rollout is ready", reply_to=parent["message_id"])
+        reply = say(world, room, "worker", "The rollout is ready", reply_to=parent["message_id"], attention=["planner"])
 
         result = _decide(world)
         [request] = model.requests[1:]
@@ -375,7 +375,7 @@ def test_revoking_visibility_during_inference_discards_the_summary(tmp_path) -> 
     with make_world(tmp_path) as world:
         room = conversation(world)
         model = Model(world, tmp_path, plan={"steps": [{"sleep": 0.5}]})
-        say(world, room, "worker", "A private progress report")
+        say(world, room, "worker", "A private progress report", attention=["planner"])
 
         async def run():
             task = asyncio.create_task(

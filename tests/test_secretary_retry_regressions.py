@@ -46,7 +46,10 @@ def test_six_message_page_retries_transport_failures_without_splitting_or_notici
         now = [100.0]
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
-        sent = [say(world, room, "worker", f"Message {number} for the same alert page") for number in range(6)]
+        sent = [
+            say(world, room, "worker", f"Message {number} for the same alert page", attention=["planner"])
+            for number in range(6)
+        ]
         event_ids = {f"message:{message['message_id']}" for message in sent}
 
         asyncio.run(_step(worker))
@@ -87,7 +90,7 @@ def test_standalone_decide_retries_failed_page_after_backoff(tmp_path, monkeypat
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         secretary = worker.instance.secretary
         asyncio.run(secretary.activate())
-        sent = say(world, room, "worker", "Retry this standalone page")
+        sent = say(world, room, "worker", "Retry this standalone page", attention=["planner"])
         trigger = f"message:{sent['seqs']['planner']}" if with_trigger else None
 
         with pytest.raises(SecretaryUnavailable):
@@ -113,7 +116,7 @@ def test_standalone_oversized_first_event_recovers_after_context_bound_increases
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         secretary = worker.instance.secretary
         asyncio.run(secretary.activate())
-        sent = say(world, room, "worker", "A sufficiently large event " + "x" * 1400)
+        sent = say(world, room, "worker", "A sufficiently large event " + "x" * 1400, attention=["planner"])
 
         with pytest.raises(InboxTooLarge):
             asyncio.run(secretary.decide(budget_seconds=5))
@@ -137,7 +140,10 @@ def test_invalid_json_content_still_splits_after_content_failure_limit(tmp_path,
         now = [100.0]
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
-        sent = [say(world, room, "worker", f"Invalid-response split source {number}") for number in range(2)]
+        sent = [
+            say(world, room, "worker", f"Invalid-response split source {number}", attention=["planner"])
+            for number in range(2)
+        ]
         expected_sources = {f"message:{message['message_id']}" for message in sent}
 
         asyncio.run(_step(worker))
@@ -180,7 +186,7 @@ def test_digest_failure_notice_preserves_mode_and_prior_hold(tmp_path, monkeypat
         now = [100.0]
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
-        say(world, room, "worker", "This event is held for its digest")
+        say(world, room, "worker", "This event is held for its digest", attention=["planner"])
 
         asyncio.run(_step(worker))
         assert model.requests[0]["context"]["mode"] == "alert"
@@ -213,7 +219,7 @@ def test_terminal_notice_persist_crash_recovers_idempotently_without_model_call(
         now = [100.0]
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
-        say(world, room, "worker", "Persist its deterministic failure notice")
+        say(world, room, "worker", "Persist its deterministic failure notice", attention=["planner"])
 
         persisted: list[dict] = []
         original_persist = queue_module.persist
@@ -272,13 +278,13 @@ def test_poll_uses_one_full_budget_lane_then_switches_to_other_due_lane(tmp_path
         now = [100.0]
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
-        held_message = say(world, room, "worker", "Hold this first page for a digest")
+        held_message = say(world, room, "worker", "Hold this first page for a digest", attention=["planner"])
         asyncio.run(_step(worker))
         assert model.requests[0]["context"]["mode"] == "alert"
         held_row = next(row for row in _windows(world) if row[5] == "held")
         assert held_row[2:5] == ("digest", 0, 0)
 
-        retry_message = say(world, room, "reviewer", "This second page needs a retry")
+        retry_message = say(world, room, "reviewer", "This second page needs a retry", attention=["planner"])
         asyncio.run(_step(worker))
         retry_row = next(row for row in _windows(world) if row[5] == "retry")
         assert retry_row[2:5] == ("alert", 1, 0)

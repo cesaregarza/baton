@@ -85,7 +85,7 @@ def test_an_old_read_thread_message_survives_a_later_read(db, config) -> None:
 
     read_everywhere(db)  # the reads that used to delete it
 
-    assert count(db, "SELECT COUNT(*) FROM messages WHERE conversation_id = ?", conversation_id) == 4  # two copies each
+    assert count(db, "SELECT COUNT(*) FROM posts WHERE conversation_id = ?", conversation_id) == 2
     page = conversations.history(db, "assistant", conversation_id, config=config)
     assert [m["text"] for m in page["messages"]] == ["note 1", "note 2"]
     assert page["retention_gaps"] == []

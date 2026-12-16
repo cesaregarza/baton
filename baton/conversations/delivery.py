@@ -15,6 +15,7 @@ RATE_WINDOW = timedelta(hours=1)
 
 def _tell_of_move(
     conn: Connection,
+    config: Config,
     conversation_id: str,
     grant: Row,
     identity: dict[str, str],
@@ -38,6 +39,7 @@ def _tell_of_move(
     )
     _fan_out(
         conn,
+        config,
         conversation_id,
         queries._participants(conn, conversation_id),
         messages.Post(sender=None, text=text, notice=notice),
@@ -104,15 +106,51 @@ def _alert_guest_cap(conn: Connection, config: Config) -> None:
     ).deliver(conn, [role])
 
 
-def _fan_out(conn: Connection, conversation_id: str, recipients: list[str], post: messages.Post) -> dict[str, int]:
-    """Allocate the board position and every delivery in the same transaction."""
-    recipients = [role for role in recipients if role != "guest"]
+def delivers_to(config: Config, role: str, post: messages.Post) -> bool:
+    """Whether a board post goes into `role`'s mailbox, beyond being on the board for it to read.
+
+    Only a configured person receives every post. Any other participant -- an agent, a display-only role,
+    one this config does not have at the moment -- receives only a post whose validated `attention` names
+    it: a reply, an @name in the text, a decision request or a host notice stays on the board, and no wake
+    setting changes that. A guest has no mailbox, even under a legacy human flag.
+    """
+    if role == "guest":
+        return False
+    entry = config.roles.get(role)
+    return (entry is not None and entry.human) or role in (post.attention or ())
+
+
+def _fan_out(
+    conn: Connection, config: Config, conversation_id: str, audience: list[str], post: messages.Post
+) -> dict[str, int]:
+    """Allocate the board position, and in the same transaction the deliveries `delivers_to` admits.
+
+    The post is stored and announced to the change log whoever receives it; `audience` reads it by membership.
+    """
     conversation_seq = conn.execute(
         "UPDATE conversations SET last_seq = last_seq + 1, last_activity_at = ? WHERE id = ? RETURNING last_seq",
         (events.now(), conversation_id),
     ).one()[0]
     changes.record(conn, conversation_id, "message_added", message_id=post.message_id)
+    recipients = [role for role in audience if delivers_to(config, role, post)]
     return post.deliver(conn, recipients, conversation_id=conversation_id, conversation_seq=conversation_seq)
+
+
+def join(conn: Connection, conversation_id: str, role: str, from_seq: int) -> None:
+    """Open `role`'s membership from `from_seq`, the first board position it may read. A guest gets none."""
+    if role != "guest":
+        conn.execute(
+            "INSERT INTO memberships (conversation_id, role, from_seq) VALUES (?, ?, ?)",
+            (conversation_id, role, from_seq),
+        )
+
+
+def leave(conn: Connection, conversation_id: str, role: str, through_seq: int) -> None:
+    """Close `role`'s open membership at `through_seq`, the last board position it may read."""
+    conn.execute(
+        "UPDATE memberships SET through_seq = ? WHERE conversation_id = ? AND role = ? AND through_seq IS NULL",
+        (through_seq, conversation_id, role),
+    )
 
 
 def _sent_within_window(conn: Connection, conversation_id: str) -> int:

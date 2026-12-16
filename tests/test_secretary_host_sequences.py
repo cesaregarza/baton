@@ -56,7 +56,7 @@ def test_host_recovers_saved_result_after_process_exit_with_current_visibility(t
         worker, model = _worker(world, tmp_path, plan={"summary": "Synthetic private room detail."})
         secretary = worker.instance.secretary
         asyncio.run(secretary.activate())
-        say(world, room, "worker", "Synthetic private room detail.")
+        say(world, room, "worker", "Synthetic private room detail.", attention=["planner"])
         _crash_callback(world, "persist")
         assert archived_summary_count(world.baton) == 1
         [saved] = _backlog(world).log.recent()
@@ -88,11 +88,11 @@ def test_hourly_digest_is_not_blocked_by_alert_retry_before_or_after_backoff(tmp
         asyncio.run(secretary.activate())
         for attempt, elapsed in enumerate((2, 20)):
             model.set_plan({"decision": "hold", "summary": "", "sources": []})
-            held = say(world, room, "worker", f"Digest item {attempt}")
+            held = say(world, room, "worker", f"Digest item {attempt}", attention=["planner"])
             result = asyncio.run(secretary.decide(budget_seconds=10, trigger=f"message:{held['seqs']['planner']}"))
             assert result["decision"] == "hold"
             model.set_plan({"steps": [{"exit": 1}]})
-            alert = say(world, room, "reviewer", f"Failed alert {attempt}")
+            alert = say(world, room, "reviewer", f"Failed alert {attempt}", attention=["planner"])
             with pytest.raises(SecretaryUnavailable):
                 asyncio.run(secretary.decide(budget_seconds=10, trigger=f"message:{alert['seqs']['planner']}"))
             now[0] += elapsed
@@ -118,7 +118,7 @@ def test_overlapping_callbacks_ignore_late_failure_after_success(tmp_path, monke
         now = [100.0]
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
-        say(world, room, "worker", "Both callbacks attempt this same page")
+        say(world, room, "worker", "Both callbacks attempt this same page", attention=["planner"])
         with pytest.raises(SecretaryUnavailable):
             asyncio.run(secretary.decide(budget_seconds=10))
         now[0] += 2
@@ -177,7 +177,7 @@ def test_page_own_answer_before_process_exit_is_not_evidence_for_splitting(tmp_p
         now = [100.0]
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
-        say(world, room, "worker", "One page must not supply its own health evidence")
+        say(world, room, "worker", "One page must not supply its own health evidence", attention=["planner"])
         with pytest.raises(SecretaryUnavailable):
             asyncio.run(secretary.decide(budget_seconds=10))
         model.set_plan({})

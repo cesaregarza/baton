@@ -156,7 +156,7 @@ the human role. Each form has a request ID bound to the session and conversation
 form twice stores one copy. Only a current participant can reply. Marking a message seen is not a reply
 or an approval.
 
-The seat cannot set `attention`. A post or reply from the seat reaches every participant's mailbox, but on
-the default setting it does not wake a named agent. To wake one, send from the CLI with `--attention`, or
-set `only_when_addressed = false` on the receiving role so every post wakes it. See
+The seat cannot set `attention`. A post or reply from the seat reaches the other people's mailboxes and
+every participant's history, but no named agent's mailbox, and so wakes none. To reach one, send from
+the CLI with `--attention`. See
 [Which conversation messages wake a role](conversations.md#which-conversation-messages-wake-a-role).

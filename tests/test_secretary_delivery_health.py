@@ -36,11 +36,11 @@ async def _exercise_delivery_recovery(worker: Worker, model, world, room, marker
         await _wait_for(marker.exists)
         assert not queued.exists() and worker.instance.receipts.get("queued") is None
 
-        say(world, room, "reviewer", "Second alert while delivery is retrying")
+        say(world, room, "reviewer", "Second alert while delivery is retrying", attention=["planner"])
         await _wait_for(lambda: len(model.requests) >= 2)
         assert not queued.exists() and worker.instance.receipts.get("queued") is None
 
-        say(world, room, "worker", "Third alert while delivery is retrying")
+        say(world, room, "worker", "Third alert while delivery is retrying", attention=["planner"])
         await _wait_for(lambda: len(model.requests) >= 3)
         assert not queued.exists() and worker.instance.receipts.get("queued") is None
         assert len(starts.read_text().splitlines()) == 1
@@ -98,7 +98,7 @@ def test_hung_delivery_keeps_polling_and_recovers_without_queueing_failed_offer(
         worker = Worker(replace(worker.instance, codex=str(codex), delivery_timeout_seconds=20, poll_seconds=0.02))
         worker.instance.receipts.bind("delivery_health_test")
         asyncio.run(worker.instance.secretary.activate())
-        say(world, room, "worker", "First alert starts a hung delivery")
+        say(world, room, "worker", "First alert starts a hung delivery", attention=["planner"])
 
         health = asyncio.run(_exercise_delivery_recovery(worker, model, world, room, marker, release, queued, starts))
 
@@ -189,7 +189,7 @@ def test_cancelling_worker_reaps_inflight_delivery(tmp_path) -> None:
         worker = Worker(replace(worker.instance, codex=str(codex), delivery_timeout_seconds=20, poll_seconds=0.02))
         worker.instance.receipts.bind("cancel_delivery")
         asyncio.run(worker.instance.secretary.activate())
-        say(world, room, "worker", "Start a delivery that must be cancelled")
+        say(world, room, "worker", "Start a delivery that must be cancelled", attention=["planner"])
 
         async def cancel_worker() -> int:
             task = asyncio.create_task(worker.run())

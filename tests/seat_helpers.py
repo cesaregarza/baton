@@ -215,8 +215,8 @@ def mailbox(host: SeatHost, role: str = "operator") -> tuple[int, int]:
 def stored_by_seat(host: SeatHost) -> list[tuple]:
     import sqlite3
 
+    # The posts themselves: a seat post names nobody, so an agent's mailbox never holds a copy of it.
     conn = sqlite3.connect(host.config.db_path)
     return conn.execute(
-        "SELECT DISTINCT id, conversation_id, text, author_kind FROM messages"
-        " WHERE sender = 'operator' ORDER BY conversation_seq"
+        "SELECT id, conversation_id, text, author_kind FROM posts WHERE sender = 'operator' ORDER BY conversation_seq"
     ).fetchall()

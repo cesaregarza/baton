@@ -373,7 +373,7 @@ def invariant_holds(db, generation: str) -> bool:
             "SELECT from_seq, to_seq FROM artifact_inputs WHERE version_id = ?", (version_id,)
         ):
             for (message_id,) in db.execute(
-                "SELECT DISTINCT id FROM messages WHERE conversation_id = ? AND conversation_seq BETWEEN ? AND ?",
+                "SELECT id FROM posts WHERE conversation_id = ? AND conversation_seq BETWEEN ? AND ?",
                 (conversation_id, from_seq, to_seq),
             ):
                 if ("message", message_id) not in covered:

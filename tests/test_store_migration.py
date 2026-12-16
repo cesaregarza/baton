@@ -62,9 +62,14 @@ def test_a_version_2_database_is_migrated_and_keeps_its_messages(tmp_path: Path)
     conversation_id = conversations.create(db, config, actor="orchestrator", title="t", participants=GROUP)[
         "conversation_id"
     ]
-    assert conversations.send(db, config, sender="reviewer", conversation_id=conversation_id, text="group")["seqs"] == {
-        "orchestrator": 1,
-        "assistant": 3,
-    }
+    sent = conversations.send(
+        db,
+        config,
+        sender="reviewer",
+        conversation_id=conversation_id,
+        text="group",
+        attention=["orchestrator", "assistant"],
+    )
+    assert sent["seqs"] == {"orchestrator": 1, "assistant": 3}
     db.close()
     connect(config.db_path).close()  # a second open of a migrated database changes nothing

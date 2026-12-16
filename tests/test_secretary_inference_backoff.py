@@ -30,7 +30,7 @@ def test_visibility_changes_after_model_answers_preserve_exponential_backoff(tmp
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         for room in rooms:
-            say(world, room, "worker", "A room whose access will change during inference")
+            say(world, room, "worker", "A room whose access will change during inference", attention=["planner"])
         if previous_failure:
             model.set_plan({"steps": [{"exit": 1}]})
             with pytest.raises(SecretaryUnavailable):

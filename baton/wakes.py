@@ -5,11 +5,12 @@ A wake carries no message text or job body, only what to look at:
 credentials, so a duplicated, late or forged wake is harmless.
 
 Messages coalesce: a role is woken once per unread batch, keyed by its first
-unread seq, and a read supersedes a pending wake. Which conversation messages
-wake a role is `Config.conversation_wakes`: a persistent agent is woken only by
-one whose `attention` names it unless its `only_when_addressed` says otherwise.
-Such a role is still woken from its first unread seq, so one wake covers the
-quiet ones already waiting. Every wake is recorded
+unread seq, and a read supersedes a pending wake. A wake follows a delivery: a
+board post a role's mailbox never received (for a persistent agent, any post
+whose `attention` does not name it) records no message event and wakes nothing.
+Which delivered conversation messages wake a role is `Config.conversation_wakes`.
+A role filtered there is still woken from its first unread seq, so one wake
+covers the quiet ones already waiting. Every wake is recorded
 before delivery and retried with backoff until it succeeds, is superseded, or
 runs out of attempts.
 

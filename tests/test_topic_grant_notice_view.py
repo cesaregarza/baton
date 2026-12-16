@@ -42,6 +42,7 @@ def store_moved_notice(host, conversation_id: str) -> str:
         with transaction(conn):
             delivery._fan_out(
                 conn,
+                host.config,
                 conversation_id,
                 ["orchestrator", "operator"],
                 messages.Post(sender=None, text=text, notice=notice),

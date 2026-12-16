@@ -73,7 +73,7 @@ class Conversation:
                     conn, conversation_id=conversation_id, actor=who, before=before, after=topic, grant_id=grant_id
                 )
                 if grant is not None:
-                    delivery._tell_of_move(conn, conversation_id, grant, identity or {}, who, before, topic)
+                    delivery._tell_of_move(conn, config, conversation_id, grant, identity or {}, who, before, topic)
         return {"conversation_id": conversation_id, "topic": topic, "changed": topic != before}
 
     @staticmethod
@@ -198,18 +198,23 @@ class Conversation:
                     "INSERT INTO participants (conversation_id, role, added_at) VALUES (?, ?, ?)",
                     [(conversation_id, role, stamp) for role in roles],
                 )
+                for role in roles:
+                    delivery.join(conn, conversation_id, role, 1)
                 summary = queries._summary(conn, queries._load(conn, conversation_id))
         if refusal is not None:
             raise refusal
         return {**summary, "request_id": request_id, "created": True}
 
     def add(self, config: Config, participant: str, *, actor: str) -> dict[str, Any]:
-        """Add a participant and tell every participant, the new one included. Adding a present one changes nothing."""
+        """Add a participant, with a host notice every participant can read, the new one included.
+
+        It reads from that notice on. Adding a present one changes nothing.
+        """
         conn = self.connection
         conversation_id = self.id
         settings = access._may_manage(config, actor, participant)
         with conn.transaction():
-            queries._load(conn, conversation_id)
+            conversation = queries._load(conn, conversation_id)
             current = queries._participants(conn, conversation_id)
             if participant not in current:
                 if len(current) >= settings.max_participants:
@@ -220,9 +225,12 @@ class Conversation:
                     "INSERT INTO participants (conversation_id, role, added_at) VALUES (?, ?, ?)",
                     (conversation_id, participant, events.now()),
                 )
+                # It reads from the notice of its own addition on, never what was said before it came back.
+                delivery.join(conn, conversation_id, participant, conversation["last_seq"] + 1)
                 changes.record(conn, conversation_id, "participant_added", role=participant)
                 delivery._fan_out(
                     conn,
+                    config,
                     conversation_id,
                     [*current, participant],
                     messages.Post(
@@ -235,12 +243,12 @@ class Conversation:
         return {"conversation_id": conversation_id, "participants": participants, "changed": participant not in current}
 
     def remove(self, config: Config, participant: str, *, actor: str) -> dict[str, Any]:
-        """Remove a participant and tell the ones who remain; it receives nothing from then on."""
+        """Remove a participant and tell the ones who remain; it receives and reads nothing from then on."""
         conn = self.connection
         conversation_id = self.id
         access._may_manage(config, actor, participant, allow_guest=True)
         with conn.transaction():
-            queries._load(conn, conversation_id)
+            conversation = queries._load(conn, conversation_id)
             current = queries._participants(conn, conversation_id)
             if participant in current:
                 if len(current) <= queries.MIN_PARTICIPANTS:
@@ -248,9 +256,11 @@ class Conversation:
                 conn.execute(
                     "DELETE FROM participants WHERE conversation_id = ? AND role = ?", (conversation_id, participant)
                 )
+                delivery.leave(conn, conversation_id, participant, conversation["last_seq"])
                 changes.record(conn, conversation_id, "participant_removed", role=participant)
                 delivery._fan_out(
                     conn,
+                    config,
                     conversation_id,
                     [role for role in current if role != participant],
                     messages.Post(
@@ -276,12 +286,14 @@ class Conversation:
         needs_decision: bool = False,
         identity: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Send to every other participant at once; `seqs` gives each recipient's seq. A retry replays.
+        """Post to the board for every participant at once; `seqs` gives each mailbox delivery's seq. A retry replays.
 
-        `reply_to` is the message_id of a message in this conversation that the
-        sender can see. `attention` names the participants it asks to look, and
-        `needs_decision` asks the conversation for one; both only draw attention.
-        Which of them wakes a recipient is `Config.conversation_wakes`.
+        Every participant can read the post in history. Which of them also receive it in their mailbox is
+        `delivery.delivers_to`: a persistent agent only when `attention` names it, so `seqs` may be empty
+        while the post is still stored. `reply_to` is the message_id of a message in this conversation that
+        the sender can see. `attention` names the participants it asks to look, and `needs_decision` asks
+        the conversation for one; both only draw attention. Which delivery wakes a recipient is
+        `Config.conversation_wakes`.
 
         A failed authorization or an hourly conversation limit refuses the whole send.
         Hitting the limit wakes the escalation role at most once an hour.
@@ -356,7 +368,7 @@ class Conversation:
                     needs_decision=needs_decision,
                     identity=identity if guest else None,
                 )
-                seqs = delivery._fan_out(conn, conversation_id, recipients, post)
+                seqs = delivery._fan_out(conn, config, conversation_id, recipients, post)
                 message_id = post.message_id
                 conn.execute(
                     "INSERT INTO message_requests (request_id, request_digest, message_id, seqs, created_at)"
@@ -394,7 +406,8 @@ class Conversation:
     ) -> dict[str, Any]:
         """A readable conversation page, oldest first, with retained gaps reported explicitly.
 
-        Participants see retained posts they sent or received. A role with
+        Participants see retained posts they sent, received, or that were posted while they were a member,
+        mailbox copy or not. A role with
         ``can_view_all_conversations`` sees retained history from before it joined. Reading
         marks nothing read and moves no cursor. ``before_seq`` reads backwards, oldest first.
         ``through_seq`` caps forward reads at a fixed inclusive head; it cannot be combined with backwards reads.

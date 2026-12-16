@@ -59,7 +59,7 @@ def test_a_reply_over_mcp_carries_its_attention_and_resolves_its_parent_per_read
                     },
                 )
             )
-            assert set(answered["seqs"]) == {"orchestrator", "reviewer"}
+            assert set(answered["seqs"]) == {"reviewer"}  # the one agent it names
 
             # The three arguments belong to a conversation; a direct send has no thread to reply into.
             refused = payload(

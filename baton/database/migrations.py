@@ -11,7 +11,7 @@ from baton.config import ConfigError
 
 from .driver import Connection
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 MIGRATES_FROM = tuple(range(2, SCHEMA_VERSION))
 
 # Step 26 replaces the messages table. Keep the v2 uniqueness constraint
@@ -126,6 +126,8 @@ _ADDED_TABLES = {
     # reason as the messages'.
     24: ("wiki_pages", "wiki_revisions"),
     26: ("posts", "deliveries"),
+    # Each participant's stretch of board positions, so a post can be readable without a mailbox copy.
+    27: ("memberships",),
 }
 
 
@@ -239,11 +241,26 @@ def _split_messages(conn: Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS messages_fts")
 
 
+def _open_memberships(conn: Connection) -> None:
+    """Open one membership for every current participant other than a guest, from the thread's next seq.
+
+    Every post before this version reached each member as a delivery, so that delivery, or its own authorship,
+    stays the proof of what it may read there. Nothing is reconstructed from clocks or notices, which can tie
+    or be gone, so an upgrade never widens what a member could read before it.
+    """
+    conn.execute(
+        "INSERT INTO memberships (conversation_id, role, from_seq)"
+        " SELECT p.conversation_id, p.role, c.last_seq + 1"
+        " FROM participants p JOIN conversations c ON c.id = p.conversation_id WHERE p.role != 'guest'"
+    )
+
+
 # Steps a plain statement cannot express, because they read the data and may refuse the upgrade.
 _PROCEDURES: dict[int, tuple[Callable[[Connection], None], ...]] = {
     15: (_discover_topics,),
     16: (_give_topic_ids,),
     20: (_number_bindings,),
     26: (_split_messages,),
+    27: (_open_memberships,),
 }
 _STEPS = tuple(sorted(_ADDED_COLUMNS.keys() | _BACKFILL.keys() | _ADDED_TABLES.keys() | _PROCEDURES.keys()))

@@ -117,15 +117,22 @@ def test_after_a_position_lists_each_message_the_principal_sees_once_with_its_te
     with make_world(tmp_path) as world:
         room = conversation(world)
         direct = messages.send(world.baton, sender="worker", recipient="planner", text="Direct words")
-        asked = say(world, room, "planner", "Please check", attention=["worker"])  # one copy per other participant
-        reply = say(world, room, "worker", "Reply words", reply_to=asked["message_id"], relayed=RELAYED)
+        asked = say(world, room, "planner", "Please check", attention=["worker"])  # one copy, to the worker it names
+        reply = say(
+            world, room, "worker", "Reply words", reply_to=asked["message_id"], relayed=RELAYED, attention=["planner"]
+        )
         alias_id = "al_0000000000000001"
         world.baton.execute(
             "INSERT INTO aliases (id,name,skeleton,verifier,created_at) VALUES (?,?,?,?,?)",
             (alias_id, "lane-a", "lane-a", "synthetic-verifier", 0.0),
         )
         guest = say(
-            world, room, "guest", "Guest words", identity={"alias_id": alias_id, "alias": "lane-a", "code": "ab12"}
+            world,
+            room,
+            "guest",
+            "Guest words",
+            identity={"alias_id": alias_id, "alias": "lane-a", "code": "ab12"},
+            attention=["planner", "worker"],
         )
         code, page = _read(world, capsys, "--after", "0")
         assert code == 0 and page["principal"] == "planner" and page["after"] == 0
@@ -164,7 +171,7 @@ def test_visibility_matches_the_principals_visible_messages_and_others_never_app
         seen = [
             messages.send(world.baton, sender="worker", recipient="planner", text="To the principal"),
             messages.send(world.baton, sender="planner", recipient="worker", text="From the principal"),
-            say(world, room, "reviewer", "In a shared room"),
+            say(world, room, "reviewer", "In a shared room", attention=["planner"]),
         ]
         with transaction(world.baton):
             post = messages.Post(sender=None, text="Host notice", notice={"kind": "limit"})
@@ -172,7 +179,7 @@ def test_visibility_matches_the_principals_visible_messages_and_others_never_app
             notice = post.message_id
         hidden = [
             messages.send(world.baton, sender="worker", recipient="reviewer", text=f"Between them: {SECRET}"),
-            say(world, left, "worker", f"Before it left: {SECRET}"),
+            say(world, left, "worker", f"Before it left: {SECRET}", attention=["planner"]),  # a copy it then loses
         ]
         conversations.remove(world.baton, world.config, left, "planner", actor="planner")
         hidden.append(say(world, left, "reviewer", f"After it left: {SECRET}"))
@@ -190,7 +197,7 @@ def test_visibility_matches_the_principals_visible_messages_and_others_never_app
 def test_reads_by_id_return_what_the_principal_can_see_and_list_the_rest_missing(tmp_path, capsys) -> None:
     with make_world(tmp_path) as world:
         room = conversation(world)
-        visible = say(world, room, "worker", "Visible words", relayed=RELAYED)
+        visible = say(world, room, "worker", "Visible words", relayed=RELAYED)  # on the board, in no mailbox
         theirs = messages.send(world.baton, sender="worker", recipient="reviewer", text=f"Theirs: {SECRET}")
         absent = "msg_" + "0" * 16
         code, page = _read(world, capsys, "--ids", ",".join([theirs["message_id"], visible["message_id"], absent]))
@@ -209,7 +216,9 @@ def test_reads_by_id_return_what_the_principal_can_see_and_list_the_rest_missing
 def test_a_page_is_bounded_by_count_and_bytes_and_the_next_one_starts_where_it_stopped(tmp_path, capsys) -> None:
     with make_world(tmp_path) as world:
         room = conversation(world)
-        own = [say(world, room, "planner", f"Own post {number}") for number in range(2)]  # two copies each
+        own = [
+            say(world, room, "planner", f"Own post {number}", attention=["worker", "reviewer"]) for number in range(2)
+        ]  # two copies each
         long = [messages.send(world.baton, sender="worker", recipient="planner", text="x" * 3000) for _ in range(3)]
         order = [sent["message_id"] for sent in own + long]
         pages, after = [], 0
@@ -353,7 +362,7 @@ def test_pages_over_mixed_kinds_keep_their_position_and_repeat_the_same(tmp_path
         for number in range(3):
             messages.send(world.baton, sender="worker", recipient="planner", text=f"Direct {number}")
             _append(world, NEW_KIND, data={"number": number})
-            say(world, room, "planner", f"Own post {number}")  # two copies, listed once, as context
+            say(world, room, "planner", f"Own post {number}", attention=["worker", "reviewer"])  # two copies, once
             _append(world, NEW_KIND, actor="planner", audience="reviewer", data={"number": number})
         whole = _read(world, capsys, "--after", "0", "--limit", "100")[1]
         assert [kind for kind, _ in _kinds(whole, "deliveries")] == ["message", NEW_KIND] * 3

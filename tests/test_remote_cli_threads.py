@@ -128,16 +128,15 @@ def test_a_remote_reply_keeps_its_parent_its_attention_and_its_decision_mark(qui
 
     db = connect(host.config.db_path)
     try:
-        assert stored(db, "the next one") == [
-            ("assistant", parent["message_id"], ["assistant"], 1, "human"),
-            ("reviewer", parent["message_id"], ["assistant"], 1, "human"),
-        ]
+        # Only the agent it names receives it. The reviewer's old `only_when_addressed = false` asks for a wake
+        # per message it receives, and never creates a delivery.
+        assert stored(db, "the next one") == [("assistant", parent["message_id"], ["assistant"], 1, "human")]
     finally:
         db.close()
 
     # The quiet role is woken exactly once, from its first unread, and not again.
     calls = woken(host.config)
-    assert sorted((call["role"], call["first_unread_seq"]) for call in calls) == [("assistant", 1), ("reviewer", 1)]
+    assert sorted((call["role"], call["first_unread_seq"]) for call in calls) == [("assistant", 1)]
     assert woken(host.config) == []
 
     code, page = remote(host, capsys, monkeypatch, "conversation", "history", conversation_id)
@@ -210,7 +209,7 @@ def test_the_remote_cli_still_gets_the_hosts_refusals_for_the_three(quiet_host, 
     assert (code, refused["error"]) == (1, "invalid_request"), refused
     db = connect(host.config.db_path)
     try:
-        assert db.execute("SELECT COUNT(*) FROM messages WHERE text = 'x'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM posts WHERE text = 'x'").fetchone()[0] == 0
     finally:
         db.close()
 

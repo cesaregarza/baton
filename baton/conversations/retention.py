@@ -13,13 +13,24 @@ def _access_start_seq(
 ) -> int | None:
     """Earliest sequence whose visibility is independently established, or None if unknown.
 
-    A client cursor is not proof that a role could read earlier messages. For late joiners, the retained
-    participant-added notice is the only sequence-level evidence available without a schema change.
+    A client cursor is not proof that a role could read earlier messages. A current membership is: its open
+    stretch starts where the role's reading does. Gaps are reported only from there, never across an earlier
+    stretch it left, so an absence or a stretch before joining never reads as deleted posts. Every participant
+    but a guest has one, from creation, its join, or the upgrade that began keeping them; a guest keeps the
+    older proof of the retained participant-added notice it received.
     """
-    if view_all or (participant is not None and participant["added_at"] == conversation["created_at"]):
+    if view_all:
         return 1
     if participant is None:
         return None
+    current = conn.execute(
+        "SELECT from_seq FROM memberships WHERE conversation_id = ? AND role = ? AND through_seq IS NULL",
+        (conversation_id, role),
+    ).fetchone()
+    if current is not None:
+        return current["from_seq"]
+    if participant["added_at"] == conversation["created_at"]:
+        return 1
     rows = conn.execute(
         "SELECT conversation_seq, notice FROM messages WHERE conversation_id = ? "
         "AND recipient = ? AND notice IS NOT NULL AND at >= ? ORDER BY conversation_seq",

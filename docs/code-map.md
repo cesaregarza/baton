@@ -58,6 +58,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change inbox delivery or acknowledgment | `messages/inbox.py` | `mailbox.py` owns sequence positions and retiring answered wakes |
 | Change the message response shape | `messages/rendering.py` | Resolves visible reply parents and bounds pages |
 | Change conversation behavior | `conversations/conversation.py` | `access.py` checks permissions; `delivery.py` handles fanout and limits |
+| Change which board posts reach a mailbox | `conversations/delivery.py` (`delivers_to`) | Readers are proven by `memberships`, opened and closed by `delivery.join`/`leave` and checked in `board_read.message_condition`, never by delivery |
 | Change conversation listing | `conversations/queries.py` | The same module loads thread summaries and participant rows |
 | Change retained history | `Conversation.history()` | `conversations/retention.py` computes visibility boundaries and gaps |
 | Change topic membership or lifecycle | `topics/catalog.py` | `paths.py` validates names; `grants.py` handles delegated permissions |
@@ -122,7 +123,9 @@ For `baton message --to worker`, `cli/messages.py` parses and normalizes argumen
 checks the destination and derives authorship from the acting role. `DirectMessage.send()` owns validation,
 retry identity, mailbox admission and the transaction. Both send paths call `Post.deliver()` once.
 It inserts the authored content, then `mailbox.deliver()` allocates each inbox position and records
-its event. `Inbox.read()` reads the `messages` view and advances the recipient's cursor atomically.
+its event. A conversation post is stored for the whole board, but `delivery.delivers_to` passes only the
+recipients that receive it, so a persistent agent gets a delivery only when `attention` names it.
+`Inbox.read()` reads the `messages` view and advances the recipient's cursor atomically.
 History, search and graph export read `posts` directly.
 
 ## Domain API

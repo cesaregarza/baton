@@ -229,6 +229,14 @@ def test_a_viewer_sees_its_own_conversation_from_its_join_point_like_read_histor
 def test_viewing_moves_no_cursor_and_writes_nothing(tmp_path) -> None:
     config = view_config(tmp_path, view_all=True)
     mine, theirs = seeded(config)
+    # The viewer is not a person, so only a post naming it reaches its mailbox for a view to leave unread.
+    conn = connect(config.db_path)
+    try:
+        conversations.send(
+            conn, config, sender="orchestrator", conversation_id=mine, text="for the viewer", attention=["operator"]
+        )
+    finally:
+        conn.close()
     before = snapshot(config)
     for target in ("/", f"/c/{mine}", f"/c/{theirs}", f"/c/{mine}?after_seq=0", "/style.css", "/missing"):
         get(config, target)
@@ -236,7 +244,7 @@ def test_viewing_moves_no_cursor_and_writes_nothing(tmp_path) -> None:
     conn = connect(config.db_path)
     try:
         unread = messages.read(conn, "operator")
-        assert [m["text"] for m in unread["messages"]] == ["plan is drafted"]
+        assert [m["text"] for m in unread["messages"]] == ["for the viewer"]
     finally:
         conn.close()
 

@@ -251,6 +251,7 @@ def test_a_topic_move_notice_has_the_same_words_in_the_page_and_copy(tmp_path) -
         with transaction(conn):
             delivery._fan_out(
                 conn,
+                config,
                 cid,
                 MINE,
                 messages.Post(

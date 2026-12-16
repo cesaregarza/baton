@@ -52,11 +52,11 @@ def test_wake_survives_a_later_hold_and_worker_restart(tmp_path) -> None:
             plan={"steps": [{}, {"decision": "hold", "summary": "", "sources": []}]},
         )
         asyncio.run(worker.instance.secretary.activate())
-        say(world, room, "worker", "Wake with a summary")
+        say(world, room, "worker", "Wake with a summary", attention=["planner"])
 
         assert asyncio.run(_step(worker)) is None
         [pending] = worker.instance.receipts.get("pending")
-        say(world, room, "reviewer", "Keep this later message for a digest")
+        say(world, room, "reviewer", "Keep this later message for a digest", attention=["planner"])
         assert asyncio.run(_step(worker)) is None
         scanned = Backlog(AttentionLog(world.state_path, world.config.data_dir, "planner")).scanned()
         assert scanned > 0 and len(model.requests) == 2
@@ -78,11 +78,11 @@ def test_later_wake_acknowledgment_does_not_jump_over_an_earlier_hold(tmp_path) 
             plan={"steps": [{"decision": "hold", "summary": "", "sources": []}, {}]},
         )
         asyncio.run(worker.instance.secretary.activate())
-        first = say(world, room, "worker", "Earlier held context")
+        first = say(world, room, "worker", "Earlier held context", attention=["planner"])
         asyncio.run(_step(worker))
         assert worker.instance.receipts.get("pending") == []
         assert archived_summary_count(world.baton) == 0
-        second = say(world, room, "reviewer", "A later wake")
+        second = say(world, room, "reviewer", "A later wake", attention=["planner"])
 
         before = table_hashes(world.baton, exclude={"secretary_summaries"})
         assert asyncio.run(_step(worker)) is None
@@ -115,7 +115,7 @@ def test_failed_page_is_recorded_and_does_not_block_later_new_work(tmp_path, mon
             plan={"steps": [{"exit": 1}, {}]},
         )
         asyncio.run(worker.instance.secretary.activate())
-        first = say(world, room, "worker", "This page will fail once")
+        first = say(world, room, "worker", "This page will fail once", attention=["planner"])
         monkeypatch.setattr("baton.integrations.secretary.worker.time.time", lambda: 100.0)
 
         failure = asyncio.run(_step(worker))
@@ -123,7 +123,7 @@ def test_failed_page_is_recorded_and_does_not_block_later_new_work(tmp_path, mon
         assert failure is None and failed_through > 0 and worker.instance.receipts.get("pending") == []
         assert worker.failed_pages == 1
 
-        second = say(world, room, "reviewer", "Later work must still be assessed")
+        second = say(world, room, "reviewer", "Later work must still be assessed", attention=["planner"])
         failure = asyncio.run(_step(worker))
         [decision] = worker.instance.receipts.get("pending")
         summary = asyncio.run(worker.instance.secretary.pending(decision))
@@ -140,7 +140,7 @@ def test_oversized_first_page_is_retained_and_later_page_still_wakes(tmp_path) -
         policy = json.loads(world.policy_path.read_text())
         world.policy_path.write_text(json.dumps({**policy, "context_bytes": 1024}))
         asyncio.run(worker.instance.secretary.activate())
-        oversized = say(world, room, "worker", "x" * 3000)
+        oversized = say(world, room, "worker", "x" * 3000, attention=["planner"])
 
         failure = asyncio.run(_step(worker))
         backlog = Backlog(AttentionLog(world.state_path, world.config.data_dir, "planner"))
@@ -148,7 +148,7 @@ def test_oversized_first_page_is_retained_and_later_page_still_wakes(tmp_path) -
         assert backlog.scanned() > 0 and worker.instance.receipts.get("pending") == []
         assert worker.failed_pages == 1
 
-        later = say(world, room, "reviewer", "A small later event")
+        later = say(world, room, "reviewer", "A small later event", attention=["planner"])
         asyncio.run(_step(worker))
         [decision] = worker.instance.receipts.get("pending")
         summary = asyncio.run(worker.instance.secretary.pending(decision))
@@ -168,7 +168,7 @@ def test_held_page_is_reassessed_hourly_and_can_later_become_a_summary(tmp_path,
         now = [100.0]
         monkeypatch.setattr("baton.integrations.secretary.worker.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
-        say(world, room, "worker", "A held request gains urgency")
+        say(world, room, "worker", "A held request gains urgency", attention=["planner"])
 
         assert asyncio.run(_step(worker)) is None
         assert len(model.requests) == 1
@@ -190,7 +190,7 @@ def test_failed_alert_recovers_after_sixty_seconds_without_becoming_a_digest(tmp
         now = [100.0]
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
-        sent = say(world, room, "worker", "Retry this alert after one minute")
+        sent = say(world, room, "worker", "Retry this alert after one minute", attention=["planner"])
 
         assert asyncio.run(_step(worker)) is None
         assert worker.failed_pages == 1 and model.requests[0]["context"]["mode"] == "alert"
@@ -223,7 +223,7 @@ def test_three_held_pages_combine_into_one_hourly_digest_call(tmp_path, monkeypa
         asyncio.run(worker.instance.secretary.activate())
 
         for index in range(3):
-            say(world, room, "worker", f"Held update {index}")
+            say(world, room, "worker", f"Held update {index}", attention=["planner"])
             assert asyncio.run(_step(worker)) is None
         assert len(model.requests) == 3 and worker.instance.receipts.get("pending") == []
 

@@ -17,7 +17,9 @@ def add_commands(commands: Any) -> None:
     message = with_role(commands.add_parser("message", help="send a message to a role or a conversation"))
     target = message.add_mutually_exclusive_group()
     target.add_argument("--to")
-    target.add_argument("--conversation", dest="conversation_id", help="every other participant of a conversation")
+    target.add_argument(
+        "--conversation", dest="conversation_id", help="a conversation's board; agents receive it only via --attention"
+    )
     message.add_argument("--text", help="the message; omit to read it from stdin")
     message.add_argument("--job", dest="job_id", help="the job it is about")
     message.add_argument(
@@ -25,7 +27,10 @@ def add_commands(commands: Any) -> None:
         help="words passed on from someone else: a JSON list of {source, at, text}, kept apart from --text",
     )
     message.add_argument("--reply-to", help="in a conversation: the message_id this one answers")
-    message.add_argument("--attention", help="in a conversation: comma-separated participants to ask to look")
+    message.add_argument(
+        "--attention",
+        help="in a conversation: comma-separated participants to ask to look; how a post reaches an agent's inbox",
+    )
     message.add_argument(
         "--needs-decision",
         action="store_true",

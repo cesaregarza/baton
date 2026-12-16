@@ -322,14 +322,17 @@ def test_needs_follows_what_the_viewer_could_read_from_its_join_point(tmp_path) 
     assert needs_items(text(get(flagged, "/needs"))) == ["after the join", "before the join"]
 
 
-def test_needs_drops_a_message_once_the_viewers_copy_is_gone(tmp_path) -> None:
+def test_needs_drops_a_message_once_it_is_no_longer_kept(tmp_path) -> None:
     config = page_config(tmp_path)
     conn = connect(config.db_path)
     try:
         mine = made(conn, config, "Old asks", MINE)
-        conversations.send(conn, config, sender="reviewer", conversation_id=mine, text="old ask", needs_decision=True)
+        old = conversations.send(
+            conn, config, sender="reviewer", conversation_id=mine, text="old ask", needs_decision=True
+        )
         conversations.send(conn, config, sender="reviewer", conversation_id=mine, text="new ask", needs_decision=True)
-        conn.execute("DELETE FROM deliveries WHERE recipient = 'operator' AND seq = 1")
+        # A member reads a post whether or not its mailbox kept a copy; only the post itself going hides it.
+        conn.execute("DELETE FROM posts WHERE id = ?", (old["message_id"],))
     finally:
         conn.close()
     assert needs_items(text(get(config, "/needs"))) == ["new ask"]

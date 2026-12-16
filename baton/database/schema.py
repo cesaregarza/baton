@@ -428,6 +428,18 @@ _SCHEMA = (
         added_at TEXT NOT NULL,
         PRIMARY KEY (conversation_id, role)
     )""",
+    # Each stretch of board positions a role was a participant for: one row per join, from the first seq it
+    # could read to the last, open while it remains. It proves what a member may read without a mailbox copy
+    # of every post; `participants` stays the current-membership check. Guests never get a row.
+    """CREATE TABLE IF NOT EXISTS memberships (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id),
+        role TEXT NOT NULL,
+        from_seq INTEGER NOT NULL,
+        through_seq INTEGER,
+        PRIMARY KEY (conversation_id, role, from_seq)
+    ) WITHOUT ROWID""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS memberships_open ON memberships (conversation_id, role)"
+    " WHERE through_seq IS NULL",
     """CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY,
         request_id TEXT NOT NULL UNIQUE,

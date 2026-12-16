@@ -473,11 +473,10 @@ def test_repeated_posts_never_accumulate_guest_delivery_state(posting_host):
     try:
         assert conn.execute("SELECT COUNT(*) FROM messages WHERE recipient = 'guest'").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM mailboxes WHERE recipient = 'guest'").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 80
-        assert {tuple(row) for row in conn.execute("SELECT recipient, last_seq, read_seq FROM mailboxes")} == {
-            ("planner", 40, 0),
-            ("worker", 40, 0),
-        }
+        # Posts that name nobody stay on the board: the agents' mailboxes are untouched as well.
+        assert conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0] == 40
+        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM mailboxes").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM participants WHERE role='guest'").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM wakes WHERE role='guest'").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM cursors WHERE name='wait:guest'").fetchone()[0] == 0
@@ -725,7 +724,12 @@ def test_mailbox_wait_fallback_search_and_existing_html_show_attribution(posting
             client,
             posting_host,
             "send_message",
-            {"conversation_id": conv, "text": "read projection", "token": bound["binding_token"]},
+            {
+                "conversation_id": conv,
+                "text": "read projection",
+                "token": bound["binding_token"],
+                "attention": ["planner", "worker"],  # a guest names the agents to reach their mailboxes
+            },
         )
         inbox = await call(client, posting_host, "read_messages", role="planner")
         assert identity(inbox["messages"][0]) == identity(bound)
@@ -778,7 +782,7 @@ def test_optional_post_validation_never_echoes_binding_proof(posting_host, caplo
                 assert payload(response)["error"] in {"invalid_request", "forbidden"}, case
                 assert proof not in caplog.text and proof not in posting_host.config.audit_path.read_text(), case
                 assert conn.execute("SELECT COUNT(*) FROM alias_posts").fetchone()[0] == 0, case
-                assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0, case
+                assert conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0] == 0, case
                 assert conn.execute("SELECT COUNT(*) FROM message_requests").fetchone()[0] == 0, case
         finally:
             conn.close()
