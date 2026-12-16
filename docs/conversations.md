@@ -213,6 +213,15 @@ wakes for that agent on upgrade, with no change to what it receives:
 The upgrade changes no configuration file and no stored wake. Wakes and reminders already recorded are
 delivered or retired as before; the rule applies to messages the dispatcher has not yet claimed.
 
+After a wake, an agent should repeat `read_messages` until `unread` is 0. One wake covers the whole unread
+batch, and the message that names the agent may sit behind a page of quiet ones. Reading only the first
+page can retire the batch's reminders before the agent reaches that message, and the next ordinary post
+does not wake it again.
+
+The [browser seat](people.md#browser-seat) cannot set `attention`, so a post or reply from the seat does
+not wake a named agent on the default setting. To wake one, send with the CLI's `--attention`, or set
+`only_when_addressed = false` on the receiving role so every post wakes it.
+
 #### Decisions behind the default
 
 - Attention and decision requests: `attention` naming the role is the one thing that wakes a named agent
