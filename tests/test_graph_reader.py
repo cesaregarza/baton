@@ -506,9 +506,7 @@ def test_authorization_precedes_everything_and_revocations_stop_paging(graphed, 
     viewer_first = reader.read_graph(db, config, "viewer", cid, state="all", limit=1)
     assert reader.read_graph_entries(db, config, "viewer", cid, ["1-1"])["entries"]
     # Retention loss of one source input hides the graph from everyone, including a board-wide viewer.
-    sent = db.execute(
-        "SELECT DISTINCT id FROM messages WHERE conversation_id = ? AND conversation_seq = 2", (cid,)
-    ).one()[0]
+    sent = db.execute("SELECT id FROM posts WHERE conversation_id = ? AND conversation_seq = 2", (cid,)).one()[0]
     lose(db, sent)
     refused(
         "graph_unavailable",
@@ -615,9 +613,7 @@ def test_history_through_seq_keeps_a_fixed_head_and_authorizes_first(graphed, ca
     refused("invalid_request", reviewer.read, 0, 20, through_seq=99)
     refused("not_a_participant", Agent(db, config, "outsider").thread(cid).read, 0, 20, through_seq=99)
     # A retained gap inside the fixed head is reported as a gap, and the final empty page advances to the head.
-    lost = db.execute(
-        "SELECT DISTINCT id FROM messages WHERE conversation_id = ? AND conversation_seq = 7", (cid,)
-    ).one()[0]
+    lost = db.execute("SELECT id FROM posts WHERE conversation_id = ? AND conversation_seq = 7", (cid,)).one()[0]
     lose(db, lost)
     final = reviewer.read(6, 20, through_seq=7)
     assert (
@@ -682,9 +678,9 @@ def test_guest_reads_the_graph_through_mcp_and_follows_the_raw_tail_to_the_captu
         assert args == {"conversation_id": cid, "after_seq": 5, "through_seq": 7, "limit": 20}
         with connect(config.db_path) as db:
             say(db, config, cid, "posted while the guest reads", sender="planner")  # seq 8: outside the head
-            lost = db.execute(
-                "SELECT DISTINCT id FROM messages WHERE conversation_id = ? AND conversation_seq = 7", (cid,)
-            ).one()[0]
+            lost = db.execute("SELECT id FROM posts WHERE conversation_id = ? AND conversation_seq = 7", (cid,)).one()[
+                0
+            ]
             lose(db, lost)  # seq 7 is gone: the tail ends in an explicit gap
         seen, gaps = [], []
         while True:

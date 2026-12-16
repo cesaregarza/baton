@@ -391,7 +391,8 @@ def seed_legacy_guest_copy(config, message_id: str) -> None:
     conn = connect(config.db_path)
     try:
         with transaction(conn):
-            row = conn.execute("SELECT * FROM messages WHERE id = ? LIMIT 1", (message_id,)).fetchone()
+            # The post itself: a board post may have no delivery at all to copy from.
+            row = conn.execute("SELECT * FROM posts WHERE id = ?", (message_id,)).fetchone()
             assert row is not None
             from baton.messages import mailbox
 

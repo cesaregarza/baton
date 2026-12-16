@@ -378,7 +378,7 @@ def test_before_filters_messages_by_send_time_and_artifacts_by_when_written(db, 
     conversation_id, sent = converse(db, config, 1)
     say(db, config, conversation_id, "kestrel message")
     publish(db, config, conversation_id, body="kestrel summary")
-    message_id = db.execute("SELECT id FROM messages WHERE text = 'kestrel message' LIMIT 1").fetchone()[0]
+    message_id = db.execute("SELECT id FROM posts WHERE text = 'kestrel message'").fetchone()[0]
 
     def kinds_found(before: str) -> set[str]:
         hits = search.search(db, config, "assistant", "kestrel", kinds=["message", "summary"], before=before)["hits"]

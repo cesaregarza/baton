@@ -58,11 +58,12 @@ description = "Picks up jobs and reports back"
 # command = ["/usr/local/bin/notify-worker"]   # argv, no shell; the wake JSON arrives on stdin
 # integration = "<name>"                       # an enabled integration; see docs/integrations/
 # timeout_seconds = 10
-# A role receives every conversation message; this chooses which of them also wake it. Left out, a named
-# agent is woken only by a message whose attention names it, and a human role by every message.
+# This chooses which received conversation messages wake the role; it never adds to what it receives. A named
+# agent receives, and is woken by, only messages whose attention names it, under every setting; the rest stay
+# in history. A human role receives every message and, left out, is woken by each.
 # Direct messages and job changes wake it under every setting. See docs/conversations.md#notifications.
 # only_when_addressed = true                   # attention that names it, or any decision request
-# only_when_addressed = false                  # every conversation message (the default before this one)
+# only_when_addressed = false                  # every conversation message it receives
 
 # Alias count is unlimited; names persist. Valid bindings work across authenticated guest credentials.
 # Binding and claim rate limits are positive whole numbers; a claim at the binding cap replaces the oldest binding.

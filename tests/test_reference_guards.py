@@ -152,7 +152,8 @@ GOLDEN = {
         ],
         "next_cursor": None,
     },
-    "post": {"conversation_id": ID, "created": True, "message_id": ID, "request_id": ID, "seqs": {"worker": 1}},
+    # The post names no one, so it stays on the board and reaches no agent's mailbox.
+    "post": {"conversation_id": ID, "created": True, "message_id": ID, "request_id": ID, "seqs": {}},
 }
 
 

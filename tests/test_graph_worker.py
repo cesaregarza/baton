@@ -863,9 +863,7 @@ def test_a_thread_waits_for_a_full_batch_or_for_its_oldest_post(tmp_path) -> Non
     assert (record["phase"], record["published_W"], record["target_head"]) == ("idle", 3, 4)
     assert kinds(transport) == ["extract"]
     with connect(config.db_path) as db:
-        oldest = db.execute(
-            "SELECT MIN(at) FROM messages WHERE conversation_id = ? AND conversation_seq = 4", (cid,)
-        ).one()[0]
+        oldest = db.execute("SELECT at FROM posts WHERE conversation_id = ? AND conversation_seq = 4", (cid,)).one()[0]
     clock.now = datetime.fromisoformat(oldest).timestamp() + 3599
     assert worker.cycle()["records"][cid]["phase"] == "idle" and len(transport.calls) == 1
     clock.now += 1  # the oldest waiting post has now waited max_wait_seconds

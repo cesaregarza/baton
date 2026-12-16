@@ -59,7 +59,11 @@ def workers_end_with_their_test() -> Any:
 
 
 def push_config(tmp_path: Path, *, table: dict[str, Any] | None = None, roles: dict[str, Any] | None = None) -> Config:
-    """Lane A's generic roles with the push on for `assistant`, unless `table` says otherwise."""
+    """Lane A's generic roles with the push on for `assistant`, unless `table` says otherwise.
+
+    `assistant` is a person here, as the push is meant for: a person receives every conversation message,
+    while a named agent receives a decision only when its attention names it.
+    """
     settings = (
         {
             "enabled": True,
@@ -77,7 +81,7 @@ def push_config(tmp_path: Path, *, table: dict[str, Any] | None = None, roles: d
             or {
                 "orchestrator": {"can_create_conversations": True, "can_manage_participants": True},
                 "reviewer": {},
-                "assistant": {},
+                "assistant": {"human": True},
                 "outsider": {},
             },
             "conversations": {"enabled": True},
@@ -147,6 +151,22 @@ def test_it_pushes_only_what_the_role_received(tmp_path) -> None:
     say(db, config, ROLE, mine, "the role's own question", needs_decision=True)
     push.poll_once()
     assert channel.calls == []
+
+
+def test_an_agent_push_role_receives_only_the_decisions_that_name_it(tmp_path) -> None:
+    roles = {"orchestrator": {"can_create_conversations": True}, "reviewer": {}, "assistant": {}, "outsider": {}}
+    config = push_config(tmp_path, roles=roles)
+    db = connect(config.db_path)
+    channel = Channel()
+    push = pusher(config, channel)
+    push.poll_once()
+    cid = start(db, config)
+    say(db, config, "orchestrator", cid, "decide, naming no one", needs_decision=True)
+    push.poll_once()
+    assert channel.calls == []
+    say(db, config, "orchestrator", cid, "decide, naming the role", needs_decision=True, attention=[ROLE])
+    push.poll_once()
+    assert len(channel.calls) == 1
 
 
 def test_a_backlog_from_before_it_was_enabled_is_not_pushed(tmp_path) -> None:
@@ -289,7 +309,8 @@ def test_a_failing_endpoint_never_blocks_or_fails_the_send_and_logs_no_content(
         sent = say(db, config, "orchestrator", cid, f"decide {SECRET_SHAPED}", needs_decision=True)
         assert time.monotonic() - began < 0.5, "the send waited on the push"
         assert sent["created"] is True
-        assert db.execute("SELECT COUNT(*) FROM messages WHERE id = ?", (sent["message_id"],)).fetchone()[0] == 2
+        assert sent["seqs"] == {ROLE: 1}  # the person received it; the agent it does not name did not
+        assert db.execute("SELECT COUNT(*) FROM posts WHERE id = ?", (sent["message_id"],)).fetchone()[0] == 1
         deadline = time.monotonic() + 10
         while push.counts()["failed"] < 1 and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -544,7 +565,8 @@ def test_a_link_past_the_first_page_opens_the_page_holding_the_message(tmp_path)
     cid = start(db, config)
     for number in range(1, 105):
         say(db, config, "orchestrator", cid, f"context {number}")
-    say(db, config, "orchestrator", cid, "the late decision", needs_decision=True)
+    # The viewer is not a person, so only a decision that names it reaches its mailbox.
+    say(db, config, "orchestrator", cid, "the late decision", needs_decision=True, attention=[ROLE])
     push.poll_once()
     [call] = channel.calls
     link = call["headers"]["Click"]

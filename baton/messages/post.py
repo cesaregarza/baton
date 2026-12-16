@@ -41,11 +41,15 @@ class Post:
         conversation_id: str | None = None,
         conversation_seq: int | None = None,
     ) -> dict[str, int]:
-        """Persist once, then allocate inbox positions within the caller's admitted write transaction."""
+        """Persist once, then allocate inbox positions within the caller's admitted write transaction.
+
+        A direct message has exactly one recipient. A board post may have none: it is kept on the board
+        either way, and its readers are proven by membership, not by a mailbox copy.
+        """
         if not conn.in_transaction:
             raise RuntimeError("delivery requires an open write transaction")
-        if not recipients or (conversation_id is None and len(recipients) != 1):
-            raise ValueError("a post needs recipients and a direct message needs exactly one")
+        if conversation_id is None and len(recipients) != 1:
+            raise ValueError("a direct message needs exactly one recipient")
         identity = self.identity or {}
         conn.execute(
             "INSERT INTO posts (id, job_id, conversation_id, conversation_seq, sender, author_kind,"

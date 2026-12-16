@@ -198,7 +198,12 @@ def test_archive_pages_past_hidden_rows_and_scan_budget_without_losing_visible_r
                 participants=["planner", "worker", "reviewer"],
             )["conversation_id"]
             sent = conversations.send(
-                board, world.config, sender="worker", conversation_id=room, text="source later revoked"
+                board,
+                world.config,
+                sender="worker",
+                conversation_id=room,
+                text="source later revoked",
+                attention=["planner"],
             )
             message_id = sent["message_id"]
             event = board.execute(
@@ -263,10 +268,12 @@ def _trace_visible_message(monkeypatch):
 
 
 def _assert_indexed_lookup(board, statements):
-    """Check the actual lookup plan, including both sides of the inbox view."""
-    query = next(sql for sql in statements if "WHERE m.id=" in sql)
-    plan = " ".join(row[3].upper() for row in board.execute("EXPLAIN QUERY PLAN " + query))
-    assert "SEARCH " in plan and "(ID=?)" in plan and "SCAN " not in plan, plan
+    """Check the actual lookup plans, both sides of the inbox view and the board-post fallback when it ran."""
+    queries = [sql for sql in statements if "WHERE m.id=" in sql]
+    assert queries
+    for query in queries:
+        plan = " ".join(row[3].upper() for row in board.execute("EXPLAIN QUERY PLAN " + query))
+        assert "SEARCH " in plan and "(ID=?)" in plan and "SCAN " not in plan, plan
 
 
 def test_archive_checks_only_limit_plus_one_sources_with_indexed_message_lookup(tmp_path, monkeypatch) -> None:
@@ -283,7 +290,9 @@ def test_archive_checks_only_limit_plus_one_sources_with_indexed_message_lookup(
                 title="Lookup plan test",
                 participants=["planner", "worker", "reviewer"],
             )["conversation_id"]
-            sent = conversations.send(board, world.config, sender="worker", conversation_id=room, text="source")
+            sent = conversations.send(
+                board, world.config, sender="worker", conversation_id=room, text="source", attention=["planner"]
+            )
             event = board.execute(
                 "SELECT pos,seq,audience FROM events WHERE kind='message'"
                 " AND json_extract(data,'$.message_id')=? LIMIT 1",
@@ -338,7 +347,7 @@ def test_archive_keeps_actual_reply_parent_citation_visible_until_revoked(tmp_pa
         room = conversation(world)
         parent = say(world, room, "planner", "Please check the rollout", attention=["worker"])
         _, before_reply = InboxWindow.head(world.config)
-        reply = say(world, room, "worker", "The rollout is ready", reply_to=parent["message_id"])
+        reply = say(world, room, "worker", "The rollout is ready", reply_to=parent["message_id"], attention=["planner"])
         policy = load_policy(world.config, world.policy_path)
         board = connect(world.config.db_path)
         window = InboxWindow.read(world.config, policy, before_reply)
@@ -405,6 +414,7 @@ def test_archive_rechecks_reply_parent_when_view_all_is_revoked(tmp_path, monkey
             conversation_id=room,
             text="The rollout is ready",
             reply_to=parent["message_id"],
+            attention=["reviewer"],
         )
         policy_path = policy(world, principal="reviewer", secretary_id="reviewer-secretary")
         secretary_policy = load_policy(world.config, policy_path)
@@ -451,7 +461,9 @@ def test_archive_citation_budget_stops_before_advancing_a_partial_row(tmp_path, 
             title="Citation budget",
             participants=["planner", "worker", "reviewer"],
         )["conversation_id"]
-        visible = conversations.send(world.baton, world.config, sender="worker", conversation_id=room, text="visible")
+        visible = conversations.send(
+            world.baton, world.config, sender="worker", conversation_id=room, text="visible", attention=["planner"]
+        )
         hidden_room = conversations.create(
             world.baton,
             world.config,
@@ -460,7 +472,12 @@ def test_archive_citation_budget_stops_before_advancing_a_partial_row(tmp_path, 
             participants=["planner", "worker", "reviewer"],
         )["conversation_id"]
         hidden = conversations.send(
-            world.baton, world.config, sender="worker", conversation_id=hidden_room, text="hidden"
+            world.baton,
+            world.config,
+            sender="worker",
+            conversation_id=hidden_room,
+            text="hidden",
+            attention=["planner"],
         )
         visible_pos = world.baton.execute(
             "SELECT pos FROM events WHERE kind='message' AND json_extract(data,'$.message_id')=?",

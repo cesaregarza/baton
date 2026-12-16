@@ -28,7 +28,7 @@ def signed_in(tmp_path: Path):
 
 def _stored(host) -> int:
     conn = sqlite3.connect(host.config.db_path)
-    return conn.execute("SELECT COUNT(*) FROM messages WHERE sender = 'operator'").fetchone()[0]
+    return conn.execute("SELECT COUNT(*) FROM posts WHERE sender = 'operator'").fetchone()[0]
 
 
 def test_a_well_formed_send_is_stored_as_the_person(signed_in) -> None:
@@ -36,7 +36,7 @@ def test_a_well_formed_send_is_stored_as_the_person(signed_in) -> None:
     response = post(host.config, f"/seat/c/{conversation}/send", fields, cookies=cookies)
     assert response.status == 303
     conn = sqlite3.connect(host.config.db_path)
-    assert conn.execute("SELECT DISTINCT sender, author_kind FROM messages WHERE sender = 'operator'").fetchall() == [
+    assert conn.execute("SELECT sender, author_kind FROM posts WHERE sender = 'operator'").fetchall() == [
         ("operator", "human")
     ]
 

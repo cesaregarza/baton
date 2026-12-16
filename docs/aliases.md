@@ -188,8 +188,9 @@ belonging to another alias is refused.
   `title` and `description` may be set.
 - `thread.organise`: `set_topic(conversation_id, topic, grant_token=..., token=...)` moves a thread when both its
   current topic and the destination are covered by the grant. The grantee need not be a participant, and a move
-  gives it no read or post access. A grantee cannot clear a thread's topic. Every participant gets a host notice
-  saying who moved the thread, from where, to where, and under which grant.
+  gives it no read or post access. A grantee cannot clear a thread's topic. Every participant can read a host notice
+  in the thread saying who moved it, from where, to where, and under which grant; people also get it in
+  their mailbox.
 - `reference.edit`: `edit_reference(topic, name, body, expected_revision, grant_token=..., token=...)` writes the next
   revision of a reference in the grant's topic, or in a direct subtopic of it when the grant inherits, and creates the
   reference when `expected_revision` is 0. The key is for edits only: reading a reference, with `read_reference` or

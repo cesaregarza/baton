@@ -187,18 +187,48 @@ def test_12_two_oauth_clients_and_a_cli_agent_hold_one_conversation(group_host, 
             assert [c["conversation_id"] for c in listed["conversations"]] == [conversation_id]
             assert listed["next_cursor"] is None
 
-            assert cli_as(host, capsys, "message", "--conversation", conversation_id, "--text", "1 from cli")[0] == 0
+            # Each names the others in attention: that is what puts a post in an agent's mailbox.
+            assert (
+                cli_as(
+                    host,
+                    capsys,
+                    "message",
+                    "--conversation",
+                    conversation_id,
+                    "--text",
+                    "1 from cli",
+                    "--attention",
+                    "reviewer,assistant",
+                )[0]
+                == 0
+            )
             sent = payload(
                 await reviewer.call_tool(
-                    "send_message", {"conversation_id": conversation_id, "text": "2 from reviewer"}
+                    "send_message",
+                    {
+                        "conversation_id": conversation_id,
+                        "text": "2 from reviewer",
+                        "attention": ["orchestrator", "assistant"],
+                    },
                 )
             )
             assert set(sent["seqs"]) == {"orchestrator", "assistant"}
             payload(
                 await assistant.call_tool(
-                    "send_message", {"conversation_id": conversation_id, "text": "3 from assistant"}
+                    "send_message",
+                    {
+                        "conversation_id": conversation_id,
+                        "text": "3 from assistant",
+                        "attention": ["orchestrator", "reviewer"],
+                    },
                 )
             )
+            quiet = payload(
+                await assistant.call_tool("send_message", {"conversation_id": conversation_id, "text": "4 routine"})
+            )
+            assert quiet["seqs"] == {}  # stored on the board, in nobody's mailbox
+            code, routine = cli_as(host, capsys, "message", "--conversation", conversation_id, "--text", "5 routine")
+            assert code == 0 and routine["created"] is True and routine["seqs"] == {}
 
             seen = {
                 "reviewer": payload(await reviewer.call_tool("read_messages", {})),
@@ -209,7 +239,9 @@ def test_12_two_oauth_clients_and_a_cli_agent_hold_one_conversation(group_host, 
                 ("orchestrator", "1 from cli"),
                 ("reviewer", "2 from reviewer"),
                 ("assistant", "3 from assistant"),
-            ]  # its own message too, in order
+                ("assistant", "4 routine"),
+                ("orchestrator", "5 routine"),
+            ]  # its own message too, in order, and the one no mailbox received
             assert payload(await reviewer.call_tool("read_messages", {}))["messages"] == []  # history marked nothing
             return seen
 
@@ -249,7 +281,7 @@ def test_4_a_client_cannot_set_from_role(group_host, capsys) -> None:
 
     anyio.run(run)
     conn = connect(host.config.db_path)
-    rows = conn.execute("SELECT sender FROM messages WHERE text = 'spoof'").fetchall()
+    rows = conn.execute("SELECT sender FROM posts WHERE text = 'spoof'").fetchall()
     assert {row["sender"] for row in rows} <= {"assistant"}
     for message in messages.read(conn, "reviewer", after_seq=0)["messages"]:
         assert message["from_role"] == "assistant"

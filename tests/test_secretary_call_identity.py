@@ -99,15 +99,20 @@ class _Recovery:
         asyncio.run(self.secretary.activate())
         room = conversation(self.world)
         if kind == "summary":
-            self.events = [say(self.world, room, "worker", f"Retried update {number}") for number in range(2)]
+            self.events = [
+                say(self.world, room, "worker", f"Retried update {number}", attention=["planner"])
+                for number in range(2)
+            ]
             self.model.set_plan({"steps": [{"exit": 1}]})
             result, error, _ = asyncio.run(_callback(self.secretary, _trigger(self.events[-1])))
             assert result is None and error is not None
             self.model.set_plan({})
             _at_next_retry(self.world, self.now)
         else:
-            self.events = [say(self.world, room, "worker", "x" * (CANDIDATE_BOUNDS["context_bytes"] + 1024))]
-        self.later = say(self.world, room, "reviewer", "A later update beyond the page")
+            self.events = [
+                say(self.world, room, "worker", "x" * (CANDIDATE_BOUNDS["context_bytes"] + 1024), attention=["planner"])
+            ]
+        self.later = say(self.world, room, "reviewer", "A later update beyond the page", attention=["planner"])
         self.kind = kind
 
     def trigger(self, kind: str, *, first: bool) -> str | None:
@@ -195,7 +200,7 @@ class _DigestRecovery:
         asyncio.run(self.secretary.activate())
         room = conversation(self.world)
         # The callbacks' trigger is the held message itself, so the digest page holds it.
-        self.trigger = _trigger(say(self.world, room, "worker", "Held update"))
+        self.trigger = _trigger(say(self.world, room, "worker", "Held update", attention=["planner"]))
         self.model.set_plan({"steps": [HOLD]})
         result, error, _ = asyncio.run(_callback(self.secretary, self.trigger))
         assert error is None and result is not None and result["brief"] == ""
@@ -287,7 +292,7 @@ def test_a_trigger_at_the_end_of_a_page_is_that_pages_and_the_next_page_is_catch
         asyncio.run(secretary.activate())
         # With no other participant, the planner's copy of each message is the newest event, so a page ends at it.
         room = conversation(world, ["planner", "worker"])
-        trigger = _trigger(say(world, room, "worker", "The first update"))
+        trigger = _trigger(say(world, room, "worker", "The first update", attention=["planner"]))
         first, error, _ = asyncio.run(_callback(secretary, trigger))
         assert error is None and first is not None and first["kind"] == "summary"
         [row] = world.baton.execute(
@@ -301,7 +306,7 @@ def test_a_trigger_at_the_end_of_a_page_is_that_pages_and_the_next_page_is_catch
         # its wake is, assesses that page as catch-up: its summary, or the notice the queue builds for it, never
         # names the trigger.
         text = "A later update" if kind == "summary" else "x" * (CANDIDATE_BOUNDS["context_bytes"] + 1024)
-        say(world, room, "worker", text)
+        say(world, room, "worker", text, attention=["planner"])
         later, error, _ = asyncio.run(_callback(secretary, trigger))
         assert error is None and later is not None and later["kind"] == kind
         assert later["since"] == row["pos"] and _labels(later) == (None, True)
@@ -318,7 +323,7 @@ def test_an_engine_notice_for_one_trigger_is_never_the_result_of_a_call_for_anot
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
         _, floor = asyncio.run(secretary.activate())
         room = conversation(world)
-        sent = [say(world, room, "worker", f"Engine update {number}") for number in range(3)]
+        sent = [say(world, room, "worker", f"Engine update {number}", attention=["planner"]) for number in range(3)]
         explicit = {"since": floor, "floor": floor}
 
         # Three calls on the same window: two for different events on it, and one with none. Each notice is the
@@ -343,7 +348,7 @@ def _held(tmp_path, monkeypatch):
     monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
     asyncio.run(secretary.activate())
     room = conversation(world)
-    sent = [say(world, room, "worker", f"Held update {number}") for number in range(2)]
+    sent = [say(world, room, "worker", f"Held update {number}", attention=["planner"]) for number in range(2)]
     return world, model, secretary, now, sent
 
 
@@ -520,7 +525,7 @@ def test_a_stalled_empty_read_never_discards_a_page_another_callback_finished_si
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
-        sent = [say(world, room, "worker", f"Retried update {number}") for number in range(2)]
+        sent = [say(world, room, "worker", f"Retried update {number}", attention=["planner"]) for number in range(2)]
         trigger = _trigger(sent[-1])
         model.set_plan({"steps": [{"exit": 1}]})
         result, error, _ = asyncio.run(_callback(secretary, trigger))
@@ -588,7 +593,7 @@ def test_an_exhausted_page_whose_events_stop_being_visible_is_discarded_as_the_f
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
         asyncio.run(secretary.activate())
         room = conversation(world)
-        say(world, room, "worker", "x" * (CANDIDATE_BOUNDS["context_bytes"] + 1024))
+        say(world, room, "worker", "x" * (CANDIDATE_BOUNDS["context_bytes"] + 1024), attention=["planner"])
         [event] = world.baton.execute("SELECT pos FROM events WHERE kind='message' AND audience='planner'").fetchall()
 
         # The planner leaves the conversation after the refusal is stored and before its notice reads what to cite,

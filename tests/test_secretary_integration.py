@@ -238,7 +238,7 @@ def test_install_generated_hook_worker_receive_and_explicit_ack_lifecycle(tmp_pa
         assert refused.returncode == 0 and refused_output is None
         assert _status(instance)["session"] == SESSION
 
-        sent = say(world, room, "worker", "A private synthetic progress note")
+        sent = say(world, room, "worker", "A private synthetic progress note", attention=["planner"])
         model = _model(world, tmp_path)
         worker = _start_worker(instance)
         try:
@@ -261,7 +261,7 @@ def test_install_generated_hook_worker_receive_and_explicit_ack_lifecycle(tmp_pa
             # A second notification must be delivered while the first remains unacknowledged.
             if product == "codex":
                 _wait_for_receipt(instance, "queued")
-            unacknowledged = say(world, room, "reviewer", "Another update before acknowledgment")
+            unacknowledged = say(world, room, "reviewer", "Another update before acknowledgment", attention=["planner"])
             _wait_for_receipt(instance, "pending", lambda pending: len(pending or []) == 2)
             summaries = json.loads(_cli(instance, "receive").stdout)
             pending = Receipts(instance.parent / "delivery.sqlite").get("pending")
@@ -275,7 +275,7 @@ def test_install_generated_hook_worker_receive_and_explicit_ack_lifecycle(tmp_pa
 
             ack = _cli(instance, "acknowledge", summary["decision_id"])
             assert ack.returncode == 0
-            second = say(world, room, "reviewer", "A new follow-up after acknowledgment")
+            second = say(world, room, "reviewer", "A new follow-up after acknowledgment", attention=["planner"])
             source_before = table_hashes(world.baton, exclude={"secretary_summaries"})
             _wait_for_receipt(
                 instance,
@@ -302,7 +302,7 @@ def test_pending_result_survives_worker_kill_restart_and_duplicate_lock(tmp_path
         room = conversation(world)
         project, instance, codex_log, *_ = _install(world, tmp_path, "codex")
         _hook(project, instance, {"hook_event_name": "SessionStart", "session_id": SESSION, "cwd": str(project)})
-        sent = say(world, room, "worker", "Survive a worker restart")
+        sent = say(world, room, "worker", "Survive a worker restart", attention=["planner"])
         model = _model(world, tmp_path)
         before = table_hashes(world.baton, exclude={"secretary_summaries"})
         before_archived = archived_summary_count(world.baton)
@@ -345,7 +345,7 @@ def test_visibility_revocation_before_receive_discards_brief_and_rejects_ack(tmp
         room = conversation(world)
         project, instance, *_ = _install(world, tmp_path, "claude-code")
         _model(world, tmp_path)
-        say(world, room, "worker", "Visibility must be checked at delivery")
+        say(world, room, "worker", "Visibility must be checked at delivery", attention=["planner"])
         worker = _start_worker(instance)
         try:
             _wait_for_receipt(instance, "pending")

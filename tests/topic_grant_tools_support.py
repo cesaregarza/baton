@@ -240,10 +240,13 @@ class Scene:
         ]
 
     def moved_notices(self, conversation_id: str) -> list[tuple[str, dict[str, Any], str]]:
-        """Every topic_moved notice stored for a thread: (recipient, notice, text), in recipient order."""
+        """Every topic_moved notice stored for a thread, once for each member whose membership covers it:
+        (reader, notice, text), in reader order. A notice is on the board, not in an agent's mailbox."""
         rows = self.query(
-            "SELECT recipient, notice, text, sender FROM messages WHERE conversation_id = ?"
-            " AND notice IS NOT NULL ORDER BY recipient, seq",
+            "SELECT s.role AS recipient, p.notice, p.text FROM posts p JOIN memberships s"
+            " ON s.conversation_id = p.conversation_id AND s.from_seq <= p.conversation_seq"
+            " AND (s.through_seq IS NULL OR p.conversation_seq <= s.through_seq)"
+            " WHERE p.conversation_id = ? AND p.notice IS NOT NULL ORDER BY s.role, p.conversation_seq",
             conversation_id,
         )
         return [

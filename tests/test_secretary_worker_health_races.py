@@ -43,7 +43,7 @@ def test_delivery_completion_preserves_retrying_pass_health(tmp_path) -> None:
         worker = Worker(replace(base_worker.instance, codex=str(codex), delivery_timeout_seconds=20, poll_seconds=0.02))
         worker.instance.receipts.bind("worker_health_race")
         asyncio.run(worker.instance.secretary.activate())
-        say(world, room, "worker", "Start a blocked delivery")
+        say(world, room, "worker", "Start a blocked delivery", attention=["planner"])
 
         original_step = worker.step
         pass_count = 0

@@ -51,8 +51,8 @@ def test_a_reply_parent_is_paged_with_its_reply_counted_or_carried_as_context(tm
     """Three reads of one parent and its reply; reads change nothing, so they share the conversation."""
     with make_world(tmp_path) as world:
         room = conversation(world)
-        parent = say(world, room, "worker", "Original request")
-        reply = say(world, room, "worker", "Following up", reply_to=parent["message_id"])
+        parent = say(world, room, "worker", "Original request", attention=["planner"])
+        reply = say(world, room, "worker", "Following up", reply_to=parent["message_id"], attention=["planner"])
         policy = _policy(world, max_events=2)
 
         # From the start the parent is on the page itself and counts toward its limit.
@@ -119,7 +119,7 @@ def test_reference_window_contains_only_visible_identities_and_stable_digest(tmp
     with make_world(tmp_path) as world:
         visible = _send(world, "Visible authored body")
         room = conversation(world)
-        hidden = say(world, room, "worker", "Removed membership body")
+        hidden = say(world, room, "worker", "Removed membership body", attention=["planner"])
         conversations.remove(cast(Connection, world.baton), world.config, room, "planner", actor="planner")
         end = _position(world, hidden["message_id"])
 

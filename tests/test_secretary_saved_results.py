@@ -73,7 +73,7 @@ def test_saved_result_recovers_after_persist_crash_without_reassessment(
         now = [100.0]
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
-        sent = say(world, room, "worker", "Keep this assessment available for recovery")
+        sent = say(world, room, "worker", "Keep this assessment available for recovery", attention=["planner"])
 
         original_persist = decide_module.persist
         raised = False
@@ -130,7 +130,7 @@ def test_untriggered_standalone_retry_waits_then_recovers_old_page_before_new_tr
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         secretary = worker.instance.secretary
         asyncio.run(secretary.activate())
-        first = say(world, room, "worker", "This first page fails and must be retained")
+        first = say(world, room, "worker", "This first page fails and must be retained", attention=["planner"])
         first_trigger = f"message:{first['seqs']['planner']}"
 
         with pytest.raises(SecretaryUnavailable) as failed:
@@ -143,7 +143,7 @@ def test_untriggered_standalone_retry_waits_then_recovers_old_page_before_new_tr
         assert waiting.value.extra["retryable"] is True
         assert len(model.requests) == 1
 
-        second = say(world, room, "reviewer", "A newer page has its own trigger")
+        second = say(world, room, "reviewer", "A newer page has its own trigger", attention=["planner"])
         second_trigger = f"message:{second['seqs']['planner']}"
         now[0] += 2
         recovered_first = asyncio.run(secretary.decide(budget_seconds=5, trigger=second_trigger))
@@ -184,7 +184,7 @@ def test_untriggered_digest_retry_returns_acknowledgeable_keep_summary(tmp_path,
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         secretary = worker.instance.secretary
         asyncio.run(secretary.activate())
-        sent = say(world, room, "worker", "Hold this event for a scheduled digest")
+        sent = say(world, room, "worker", "Hold this event for a scheduled digest", attention=["planner"])
 
         held = asyncio.run(secretary.decide(budget_seconds=5))
         assert held["decision"] == "hold" and held["brief"] == ""

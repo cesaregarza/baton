@@ -46,6 +46,19 @@ def old_database(config: Config, version: int, request_id: str) -> None:
     config.data_dir.mkdir(mode=0o700)
     raw = sqlite3.connect(config.db_path)
     raw.executescript((FIXTURES / f"schema_v{version}.sql").read_text())
+    if version >= 26:
+        # From 26 `messages` is a view over one post and its deliveries. These connection-only triggers store
+        # the same rows the older versions get, so every version below carries identical data.
+        raw.executescript(
+            "CREATE TEMP TRIGGER legacy_insert INSTEAD OF INSERT ON messages BEGIN"
+            " INSERT OR IGNORE INTO posts (id, job_id, conversation_id, conversation_seq, sender, author_kind,"
+            " text, notice, needs_decision, at) VALUES (NEW.id, NEW.job_id, NEW.conversation_id,"
+            " NEW.conversation_seq, NEW.sender, NEW.author_kind, NEW.text, NEW.notice,"
+            " COALESCE(NEW.needs_decision, 0), NEW.at);"
+            " INSERT INTO deliveries (post_id, recipient, seq) VALUES (NEW.id, NEW.recipient, NEW.seq); END;"
+            "CREATE TEMP TRIGGER legacy_update INSTEAD OF UPDATE OF author_kind ON messages BEGIN"
+            " UPDATE posts SET author_kind = NEW.author_kind WHERE id = NEW.id; END;"
+        )
     stamp = events.now()
     digest = events.request_digest(
         "send", {"sender": "reviewer", "recipient": "assistant", "text": "direct", "job_id": None}
@@ -192,15 +205,26 @@ def test_every_older_schema_there_is_a_fixture_for_reaches_the_current_one_whole
             conversation_id=CONVERSATION,
             text="answering",
             reply_to="msg_group",
-            attention=["orchestrator"],
+            attention=["orchestrator", "assistant"],
             needs_decision=True,
         )
         [shown] = [
             m for m in conversations.history(db, "assistant", CONVERSATION)["messages"] if m["text"] == "answering"
         ]
         assert shown["seq"] == 3 and shown["reply_to"] == {"message_id": "msg_group", "seq": 1}
-        assert (shown["attention"], shown["needs_decision"], shown["author_kind"]) == (["orchestrator"], True, "agent")
-        assert answer["seqs"]["assistant"] == 4
+        assert (shown["attention"], shown["needs_decision"], shown["author_kind"]) == (
+            ["orchestrator", "assistant"],
+            True,
+            "agent",
+        )
+        assert answer["seqs"] == {"orchestrator": 2, "assistant": 4}  # each mailbox numbered on from before
+        # Every carried-over participant's membership opens after the posts it had, which its deliveries still
+        # prove; a post naming nobody reaches no agent's mailbox and is still in each one's history.
+        carried_over = db.execute("SELECT * FROM memberships WHERE conversation_id = ?", (CONVERSATION,))
+        assert sorted(tuple(row) for row in carried_over) == [(CONVERSATION, role, 3, None) for role in sorted(GROUP)]
+        quiet = conversations.send(db, config, sender="reviewer", conversation_id=CONVERSATION, text="routine")
+        assert quiet["seqs"] == {}
+        assert conversations.history(db, "assistant", CONVERSATION)["messages"][-1]["text"] == "routine"
         # It has no topic yet, and can be given one straight away once the topic exists.
         [listed] = conversations.list_for(db, "reviewer")
         assert listed["conversation_id"] == CONVERSATION
@@ -266,6 +290,51 @@ def test_upgrade_preserves_distinct_delivery_times_and_one_searchable_post(tmp_p
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         plan = db.execute("EXPLAIN QUERY PLAN SELECT text FROM posts WHERE id = 'msg_group'").one()[3]
         assert "SEARCH" in plan, plan
+
+
+def test_schema_27_opens_every_membership_at_the_next_seq_and_keeps_what_each_read(tmp_path: Path) -> None:
+    """Every clock ties, as a frozen clock leaves them. `outsider` joined at 3, left after it and came back for 5,
+    so on 26 it reads only what reached it. The upgrade opens every membership after the last post and widens
+    nothing: older posts stay proven by their deliveries and authorship alone, and none reads as a gap."""
+    config = group_config(tmp_path)
+    old_database(config, 26, rid("memberships"))
+    with sqlite3.connect(config.db_path) as raw:
+        (created,) = raw.execute("SELECT created_at FROM conversations WHERE id = ?", (CONVERSATION,)).fetchone()
+        raw.execute(
+            "INSERT INTO participants (conversation_id, role, added_at) VALUES (?, 'outsider', ?)",
+            (CONVERSATION, created),
+        )
+        posts = ((3, "with outsider"), (4, "while outsider was away"), (5, "after outsider came back"))
+        for seq, text in posts:
+            raw.execute(
+                "INSERT INTO posts (id, conversation_id, conversation_seq, sender, author_kind, text, at)"
+                " VALUES (?, ?, ?, 'orchestrator', 'agent', ?, ?)",
+                (f"msg_{seq}", CONVERSATION, seq, text, created),
+            )
+        copies = [("msg_3", "reviewer", 3), ("msg_4", "reviewer", 4), ("msg_5", "reviewer", 5)]
+        copies += [("msg_3", "assistant", 4), ("msg_4", "assistant", 5), ("msg_5", "assistant", 6)]
+        copies += [("msg_3", "outsider", 2), ("msg_5", "outsider", 3)]
+        raw.executemany("INSERT INTO deliveries (post_id, recipient, seq) VALUES (?, ?, ?)", copies)
+        for recipient, last, read in (("reviewer", 5, 1), ("assistant", 6, 2), ("outsider", 3, 0)):
+            raw.execute("UPDATE mailboxes SET last_seq = ?, read_seq = ? WHERE recipient = ?", (last, read, recipient))
+        raw.execute("UPDATE conversations SET last_seq = 5")
+        positions = raw.execute("SELECT * FROM mailboxes ORDER BY recipient").fetchall()
+        delivered = raw.execute("SELECT * FROM deliveries ORDER BY recipient, seq").fetchall()
+
+    def seqs(db: Any, role: str) -> list[int]:
+        return [m["seq"] for m in conversations.history(db, role, CONVERSATION)["messages"]]
+
+    with connect(config.db_path) as db:
+        assert sorted(
+            (row["role"], row["from_seq"], row["through_seq"]) for row in db.execute("SELECT * FROM memberships")
+        ) == [(role, 6, None) for role in ("assistant", "orchestrator", "outsider", "reviewer")]
+        assert [tuple(row) for row in db.execute("SELECT * FROM mailboxes ORDER BY recipient")] == positions
+        assert [tuple(row) for row in db.execute("SELECT * FROM deliveries ORDER BY recipient, seq")] == delivered
+        assert seqs(db, "outsider") == [3, 5]
+        assert (seqs(db, "reviewer"), seqs(db, "orchestrator")) == ([1, 2, 3, 4, 5], [1, 2, 3, 4, 5])
+        conversations.send(db, config, sender="orchestrator", conversation_id=CONVERSATION, text="after the upgrade")
+        assert seqs(db, "outsider") == [3, 5, 6]
+        assert conversations.history(db, "outsider", CONVERSATION)["retention_gaps"] == []
 
 
 @pytest.mark.parametrize(
@@ -368,4 +437,5 @@ WHOLE_TABLES = {
     23: {"graph_snapshots"},  # a summary version's optional canonical graph snapshot
     24: {"wiki_pages", "wiki_revisions"},  # the shared wiki's pages and their revisions
     26: {"posts", "deliveries"},
+    27: {"memberships"},  # each participant's stretch of readable board positions
 }

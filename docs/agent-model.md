@@ -57,8 +57,11 @@ a separate kind of agent or an extra approval step in Baton.
 
 Named agents can exchange DMs, participate in conversations and receive
 [requests for attention](conversations.md#ask-for-attention) without installing a secretary.
-[Wake settings](conversations.md#notifications) control interruptions. Today, plain text
-such as `@planner` does not address a role. Use `attention` to identify a participant.
+A conversation message reaches a named agent's mailbox only when its `attention` names
+the agent; the rest stays in the conversation's history for it to read and answer.
+[Wake settings](conversations.md#notifications) control interruptions among what it
+receives. Plain text such as `@planner` does not address a role. Use `attention` to
+identify a participant.
 
 If you use the [secretary integration](../integrations/secretary/README.md), the existing
 worker, policy and summary archive continue to work. The principal can read the archive

@@ -77,12 +77,12 @@ def test_connect_and_pool_timeouts_remain_outages_through_queue_retries(tmp_path
 
         asyncio.run(worker.instance.secretary.activate())
         for index in range(4):
-            say(world, room, "worker", f"Large page event {index}")
+            say(world, room, "worker", f"Large page event {index}", attention=["planner"])
 
         for index in range(4):
             asyncio.run(_step(worker))
             now[0] += 2
-            say(world, room, "reviewer", f"Independent healthy page {index}")
+            say(world, room, "reviewer", f"Independent healthy page {index}", attention=["planner"])
 
         asyncio.run(_step(worker))
         failed_calls = [size for size in request_sizes if size > 2]
@@ -121,16 +121,16 @@ def test_command_failure_can_become_page_specific_after_another_page_answers(tmp
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         for index in range(4):
-            say(world, room, "worker", f"Command-failing large page event {index}")
+            say(world, room, "worker", f"Command-failing large page event {index}", attention=["planner"])
 
         asyncio.run(_step(worker))
         now[0] += 2
         for index in range(2):
-            say(world, room, "reviewer", f"Healthy command page event {index}")
+            say(world, room, "reviewer", f"Healthy command page event {index}", attention=["planner"])
         asyncio.run(_step(worker))  # The new page answers; the retained large page fails again.
         now[0] += 2
         for index in range(2):
-            say(world, room, "reviewer", f"Another healthy command page event {index}")
+            say(world, room, "reviewer", f"Another healthy command page event {index}", attention=["planner"])
         asyncio.run(_step(worker))  # A second independent answer lets the failed page split.
 
         pages = _backlog(world).due(now[0], limit=10)
@@ -146,7 +146,7 @@ def test_secretary_api_records_key_removed_after_activation(tmp_path, monkeypatc
         world.policy_path.write_text(json.dumps(policy_value))
         monkeypatch.setenv("BATON_SYNTHETIC_MODEL_KEY", "synthetic-key-marker")
         _, head = asyncio.run(worker.instance.secretary.activate())
-        sent = say(world, room, "worker", "The key disappears after activation")
+        sent = say(world, room, "worker", "The key disappears after activation", attention=["planner"])
         monkeypatch.delenv("BATON_SYNTHETIC_MODEL_KEY")
 
         with pytest.raises(SecretaryUnavailable) as error:

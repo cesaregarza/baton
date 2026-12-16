@@ -359,7 +359,11 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         to: str | None = None,
         conversation_id: Annotated[
             str | None,
-            Field(description="Send to every other participant of this conversation instead of to one role."),
+            Field(
+                description="Post to this conversation's board, readable by every participant, instead of "
+                "sending to one role. People in it also receive it in their mailbox; an agent does only "
+                "when `attention` names it."
+            ),
         ] = None,
         job_id: str | None = None,
         relayed: Annotated[
@@ -382,8 +386,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             Field(
                 description="The participants you ask to look at this message. Only in a conversation, and only "
                 "its current participants. It draws attention and nothing else: it never adds anyone "
-                "to the conversation and never speaks for them. Naming an agent here is what interrupts it; "
-                "an @name in the text does not."
+                "to the conversation and never speaks for them. Naming an agent here is the only way the "
+                "message reaches its mailbox and wakes it; an @name in the text, a reply or needs_decision "
+                "does not, and the agent finds those in read_history."
             ),
         ] = None,
         identity: dict[str, str] | None = None,
@@ -406,7 +411,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
 
         Guests require a binding `token` and readable conversation, without direct recipient, job or decision.
         Speak as yourself. Attribute other people's statements and preferences to them.
-        Returns its seq in the recipient's mailbox, or for a conversation each recipient's seq in `seqs`.
+        Returns its seq in the recipient's mailbox, or for a conversation each mailbox recipient's seq in
+        `seqs`, which is empty when it reached nobody's mailbox; the post is stored on the board either way.
         A conversation message may answer another (`reply_to`) and may ask particular participants to look
         (`attention`, `needs_decision`); a direct message is already addressed to its recipient.
         """
@@ -549,6 +555,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
     ) -> dict[str, Any]:
         """Retained conversation messages readable by your role, numbered in conversation order.
 
+        Includes every message posted while you were a participant, whether or not it reached your mailbox:
+        an agent finds replies, plain posts and notices that did not name it here.
         Keep next_seq locally for catch-up. Fewer rows than limit never means the page was the last one.
         This marks nothing read and moves no shared delivery cursor.
         """
@@ -721,12 +729,12 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             return search_module.keyword_mode(conn)
 
     def add_participant(self, role: str, conversation_id: str, participant: str) -> dict[str, Any]:
-        """Add a role to a conversation; every participant gets a host notice. Adding one already in changes nothing."""
+        """Add a role to a conversation, with a host notice in its history. Adding one already in changes nothing."""
         with self._conn() as conn:
             return Agent(conn, self._config, role).thread(conversation_id).add_participant(participant)
 
     def remove_participant(self, role: str, conversation_id: str, participant: str) -> dict[str, Any]:
-        """Remove a role from a conversation; it receives nothing more, and the others get a host notice."""
+        """Remove a role from a conversation; it receives and reads nothing more, and the others get a host notice."""
         with self._conn() as conn:
             return Agent(conn, self._config, role).thread(conversation_id).remove_participant(participant)
 

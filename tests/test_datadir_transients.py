@@ -83,7 +83,12 @@ def push_setup(tmp_path: Path, transport: Callable[..., int]) -> tuple[Any, Any,
     config = config_module.parse(
         {
             "host": {"public_url": "http://127.0.0.1:8765", "data_dir": str(tmp_path / "data")},
-            "roles": {"orchestrator": {"can_create_conversations": True}, "reviewer": {}, "assistant": {}},
+            # The push role is a person, who receives every conversation message, decisions included.
+            "roles": {
+                "orchestrator": {"can_create_conversations": True},
+                "reviewer": {},
+                "assistant": {"human": True},
+            },
             "conversations": {"enabled": True},
             "integrations": {
                 "decision_push": {"enabled": True, "role": "assistant", "url": "https://push.example.test/d"}

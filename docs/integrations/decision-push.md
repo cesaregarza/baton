@@ -24,7 +24,8 @@ The [dashboard](../people.md#read-only-dashboard) needs its own authentication w
 
 A new conversation message triggers a push when the configured role receives it and the message has
 `needs_decision` set. Attention alone, direct messages, job changes, and the role's own question do not
-trigger a push.
+trigger a push. A person receives every message in their conversations. A named agent receives one only
+when its `attention` names the agent, so for an agent role only a decision request that names it pushes.
 
 Each message is considered at most once. Retrying the same send does not create a new message. The
 integration keeps its place across restarts. When first enabled, it starts at the end of the role's mailbox,

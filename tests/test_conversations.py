@@ -16,7 +16,7 @@ from test_messages import rid
 from test_wakes import Recorder
 
 from baton import config as config_module
-from baton import jobs, messages, wakes
+from baton import events, jobs, messages, search, wakes
 from baton.config import Config, ConfigError
 from baton.database.store import connect
 from baton.errors import BatonError
@@ -28,7 +28,7 @@ except ImportError:  # written before the module: each test then fails on its ow
     conversations = None  # type: ignore[assignment]
 
 GROUP = ["orchestrator", "reviewer", "assistant"]
-# These scenarios are about delivery to every participant, so each role opts in to a wake per message.
+# Each role opts in to a wake for every message it receives; an agent receives only a post naming it in attention.
 WAKE = {"wake": {"command": ["true"], "only_when_addressed": False}}
 
 
@@ -178,8 +178,8 @@ def test_2_a_send_leaves_one_delivery_per_other_participant_and_none_for_the_sen
     conversation_id = start(db, config)
     woken(config)  # the direct message's wake, out of the way
 
-    first = say(db, config, "orchestrator", conversation_id, "first")
-    second = say(db, config, "orchestrator", conversation_id, "second")
+    first = say(db, config, "orchestrator", conversation_id, "first", attention=["reviewer", "assistant"])
+    second = say(db, config, "orchestrator", conversation_id, "second", attention=["reviewer", "assistant"])
     assert first["seqs"] == {"reviewer": 2, "assistant": 1}
     assert second["seqs"] == {"reviewer": 3, "assistant": 2}
     for role, seqs in (("reviewer", [1, 2, 3]), ("assistant", [1, 2])):
@@ -210,20 +210,20 @@ def test_failure_on_the_last_delivery_rolls_back_the_whole_post_and_allows_a_ret
     tables = ("posts", "deliveries", "mailboxes", "events", "message_requests", "change_log", "wakes")
     before = [count(db, table) for table in tables]
     with pytest.raises(sqlite3.IntegrityError, match="second delivery failed"):
-        say(db, config, "orchestrator", cid, "retry me", request_id=request_id)
+        say(db, config, "orchestrator", cid, "retry me", request_id=request_id, attention=["reviewer", "assistant"])
     assert [count(db, table) for table in tables] == before
     assert tuple(db.execute("SELECT last_seq, revision FROM conversations").fetchone()) == (0, 0)
 
     db.execute("DROP TRIGGER fail_second")
-    sent = say(db, config, "orchestrator", cid, "retry me", request_id=request_id)
+    sent = say(db, config, "orchestrator", cid, "retry me", request_id=request_id, attention=["reviewer", "assistant"])
     assert sent["seqs"] == {"assistant": 1, "reviewer": 1}
     assert count(db, "posts") == 1
 
 
 def test_2_and_6_each_recipient_is_woken_once_per_unread_batch_and_the_sender_never(db, config) -> None:
     conversation_id = start(db, config)
-    say(db, config, "orchestrator", conversation_id, "one")
-    say(db, config, "orchestrator", conversation_id, "two")
+    say(db, config, "orchestrator", conversation_id, "one", attention=["reviewer", "assistant"])
+    say(db, config, "orchestrator", conversation_id, "two", attention=["reviewer", "assistant"])
     calls = woken(config)
     assert sorted((c["role"], c["reason"], c["first_unread_seq"]) for c in calls) == [
         ("assistant", "message", 1),
@@ -266,13 +266,14 @@ def test_4_the_stored_from_role_is_the_sender_the_caller_is_bound_to(db, config)
 def test_5_a_retry_replays_and_a_changed_retry_conflicts(db, config) -> None:
     conversation_id = start(db, config)
     request_id = rid("group-retry")
-    first = say(db, config, "reviewer", conversation_id, "once", request_id=request_id)
-    again = say(db, config, "reviewer", conversation_id, "once", request_id=request_id)
+    attention = ["orchestrator", "assistant"]
+    first = say(db, config, "reviewer", conversation_id, "once", request_id=request_id, attention=attention)
+    again = say(db, config, "reviewer", conversation_id, "once", request_id=request_id, attention=attention)
     assert first["created"] is True and again["created"] is False
     assert (again["message_id"], again["seqs"]) == (first["message_id"], first["seqs"])
     assert [len(mailbox(db, role)) for role in ("orchestrator", "assistant")] == [1, 1]
     assert sorted(c["role"] for c in woken(config)) == ["assistant", "orchestrator"]
-    say(db, config, "reviewer", conversation_id, "once", request_id=request_id)
+    say(db, config, "reviewer", conversation_id, "once", request_id=request_id, attention=attention)
     assert woken(config) == []
 
     refused("idempotency_conflict", say, db, config, "reviewer", conversation_id, "different", request_id=request_id)
@@ -294,8 +295,8 @@ def test_5_a_retry_replays_and_a_changed_retry_conflicts(db, config) -> None:
 
 def test_6_one_participant_reading_leaves_the_others_cursors_alone(db, config) -> None:
     conversation_id = start(db, config)
-    say(db, config, "orchestrator", conversation_id, "one")
-    say(db, config, "orchestrator", conversation_id, "two")
+    say(db, config, "orchestrator", conversation_id, "one", attention=["reviewer", "assistant"])
+    say(db, config, "orchestrator", conversation_id, "two", attention=["reviewer", "assistant"])
 
     assert len(messages.read(db, "reviewer")["messages"]) == 2
     assert conversations.history(db, "reviewer", conversation_id)["messages"][0]["text"] == "one"
@@ -323,9 +324,10 @@ def test_7_one_dormant_recipient_does_not_block_anyone(db, config) -> None:
         for i in range(500):
             messages.Post(sender="outsider", text=str(i)).deliver(db, ["assistant"])
     request = rid("backlog")
-    sent = say(db, config, "orchestrator", conversation_id, "to all", request_id=request)
+    both = ["reviewer", "assistant"]
+    sent = say(db, config, "orchestrator", conversation_id, "to all", request_id=request, attention=both)
     assert sent["seqs"] == {"reviewer": 1, "assistant": 501}
-    again = say(db, config, "orchestrator", conversation_id, "to all", request_id=request)
+    again = say(db, config, "orchestrator", conversation_id, "to all", request_id=request, attention=both)
     assert again == {**sent, "created": False}
     assert messages.unread(db, "assistant") == 501
     assert messages.unread(db, "reviewer") == 1
@@ -342,11 +344,11 @@ def test_8_past_the_hourly_limit_sends_are_refused_and_the_escalation_role_is_wo
     for index in range(3):
         say(db, config, "reviewer", conversation_id, f"m{index}")
     woken(config)
-    stored = count(db, "messages")
+    stored = count(db, "posts")
 
     for sender in ("reviewer", "assistant", "reviewer"):
         refused("conversation_rate_limited", say, db, config, sender, conversation_id, "one more")
-    assert count(db, "messages") == stored
+    assert count(db, "posts") == stored
     calls = woken(config)
     assert [(c["role"], c["reason"], c["conversation_id"]) for c in calls] == [
         ("outsider", "conversation.rate_limited", conversation_id)
@@ -377,21 +379,22 @@ def test_9_managing_participants_needs_permission_and_tells_every_participant(db
     added = conversations.add(db, config, conversation_id, "outsider", actor="orchestrator")
     assert added["changed"] is True and sorted(added["participants"]) == sorted([*GROUP, "outsider"])
     for role in [*GROUP, "outsider"]:
-        [notice] = mailbox(db, role)
-        assert (notice["sender"], notice["conversation_id"]) == (None, conversation_id)
-    [shown] = conversations.history(db, "reviewer", conversation_id)["messages"]
-    assert shown["from_role"] is None
-    assert shown["notice"] == {"event": "participant_added", "participant": "outsider", "by": "orchestrator"}
+        # Every participant, the new one included, reads the notice on the board; no agent's mailbox holds it.
+        assert mailbox(db, role) == []
+        [shown] = conversations.history(db, role, conversation_id)["messages"]
+        assert (shown["from_role"], shown["conversation_id"]) == (None, conversation_id)
+        assert shown["notice"] == {"event": "participant_added", "participant": "outsider", "by": "orchestrator"}
     assert conversations.add(db, config, conversation_id, "outsider", actor="orchestrator")["changed"] is False
 
     removed = conversations.remove(db, config, conversation_id, "assistant", actor="orchestrator")
     assert removed["changed"] is True and "assistant" not in removed["participants"]
     for role in ("orchestrator", "reviewer", "outsider"):
-        assert mailbox(db, role)[-1]["text"] == "orchestrator removed assistant"
-    assistant_has = len(mailbox(db, "assistant"))
+        assert history(db, role, conversation_id)[-1] == (None, "orchestrator removed assistant")
+        assert mailbox(db, role) == []
 
-    say(db, config, "reviewer", conversation_id, "after the removal")
-    assert len(mailbox(db, "assistant")) == assistant_has  # nothing after it
+    say(db, config, "reviewer", conversation_id, "after the removal", attention=["orchestrator", "outsider"])
+    assert [row["text"] for row in mailbox(db, "outsider")] == ["after the removal"]
+    assert mailbox(db, "assistant") == []  # nothing after it
     refused("not_a_participant", say, db, config, "assistant", conversation_id, "still here?")
     refused("not_a_participant", conversations.history, db, "assistant", conversation_id)
     assert [c["conversation_id"] for c in conversations.list_for(db, "assistant")] == []
@@ -495,7 +498,7 @@ def test_13_a_malformed_relayed_entry_is_refused_naming_the_field(db, config, re
     detail = refused("invalid_request", say, db, config, "assistant", conversation_id, "x", relayed=relayed)
     assert detail.startswith(field), detail
     refused("invalid_request", messages.send, db, sender="assistant", recipient="reviewer", text="x", relayed=relayed)
-    assert count(db, "messages") == 0
+    assert count(db, "posts") == 0
 
 
 def test_13_relayed_words_count_toward_the_message_size_limit(db, config) -> None:
@@ -521,12 +524,12 @@ def bookmarks(db: sqlite3.Connection) -> tuple[list[tuple], list[tuple]]:
 
 def test_14_a_history_read_moves_no_bookmark_and_unread_delivery_still_returns_each_message_once(db, config) -> None:
     conversation_id = start(db, config)
-    say(db, config, "orchestrator", conversation_id, "one")
-    say(db, config, "reviewer", conversation_id, "two")
+    say(db, config, "orchestrator", conversation_id, "one", attention=["reviewer", "assistant"])
+    say(db, config, "reviewer", conversation_id, "two", attention=["orchestrator", "assistant"])
     messages.read(db, "reviewer")  # one role has read, the others haven't
-    say(db, config, "orchestrator", conversation_id, "three")
+    say(db, config, "orchestrator", conversation_id, "three", attention=["reviewer", "assistant"])
     inbox.take(db, "assistant")
-    say(db, config, "assistant", conversation_id, "four")
+    say(db, config, "assistant", conversation_id, "four", attention=["orchestrator", "reviewer"])
     before = bookmarks(db)
 
     for role in GROUP:
@@ -553,14 +556,18 @@ def test_14_history_respects_missing_copies_and_page_limits(db, config) -> None:
         "invalid_request", conversations.history, db, "assistant", conversation_id, limit=messages.MAX_PAGE_MESSAGES + 1
     )
 
-    db.execute("DELETE FROM deliveries WHERE recipient = 'assistant' AND seq = 1")
-    assert [text for _, text in history(db, "assistant", conversation_id)] == ["m1", "m2", "m3", "m4"]
+    # No mailbox copy is needed to read a post; one no longer kept is reported as a gap.
+    assert count(db, "deliveries") == 0
+    db.execute("DELETE FROM posts WHERE conversation_id = ? AND conversation_seq = 1", (conversation_id,))
+    page = conversations.history(db, "assistant", conversation_id)
+    assert [m["text"] for m in page["messages"]] == ["m1", "m2", "m3", "m4"]
+    assert page["retention_gaps"] == [{"from_seq": 1, "to_seq": 1}]
 
 
 def test_15_the_readers_own_messages_are_in_its_history_in_order_and_never_in_its_mailbox(db, config) -> None:
     conversation_id = start(db, config)
     sent = [
-        say(db, config, sender, conversation_id, text)
+        say(db, config, sender, conversation_id, text, attention=[role for role in GROUP if role != sender])
         for sender, text in (("reviewer", "r1"), ("orchestrator", "o1"), ("reviewer", "r2"), ("assistant", "a1"))
     ]
 
@@ -587,11 +594,17 @@ def test_16_a_non_participant_or_a_removed_one_gets_no_history(db, config) -> No
     refused("unknown_conversation", conversations.history, db, "assistant", "conv_nonexistent")
 
 
-def test_17_a_late_joiner_sees_history_from_its_join_and_keeps_its_delivery_after_removal(db, config) -> None:
+def test_17_a_late_joiner_sees_history_from_its_join_and_keeps_its_delivery_after_removal(
+    db, config, monkeypatch
+) -> None:
+    # One frozen clock: every join, removal and post ties, so only the stored seq boundaries can tell them apart.
+    frozen = events.now()
+    monkeypatch.setattr(events, "now", lambda: frozen)
     conversation_id = start(db, config, ["orchestrator", "reviewer"])
-    say(db, config, "orchestrator", conversation_id, "before the join")
+    before = say(db, config, "orchestrator", conversation_id, "before the join")
     conversations.add(db, config, conversation_id, "assistant", actor="orchestrator")
-    say(db, config, "reviewer", conversation_id, "after the join")
+    first = say(db, config, "reviewer", conversation_id, "after the join", attention=["assistant"])
+    refused("unknown_message", search.get_message, db, config, "assistant", before["message_id"])
     assert history(db, "assistant", conversation_id) == [
         (None, "orchestrator added assistant"),
         ("reviewer", "after the join"),
@@ -603,11 +616,27 @@ def test_17_a_late_joiner_sees_history_from_its_join_and_keeps_its_delivery_afte
     conversations.remove(db, config, conversation_id, "assistant", actor="orchestrator")
     say(db, config, "reviewer", conversation_id, "after the removal")
     refused("not_a_participant", conversations.history, db, "assistant", conversation_id)
-    assert [m["text"] for m in messages.read(db, "assistant")["messages"]] == [
-        "orchestrator added assistant",
-        "after the join",
-    ]
+    assert [m["text"] for m in messages.read(db, "assistant")["messages"]] == ["after the join"]
     assert ("assistant", "from the late joiner") in history(db, "reviewer", conversation_id)
+
+    # Back again, it reads its first stretch and its return: neither what was said while it was away nor, by a
+    # gap, that anything was.
+    away = say(db, config, "reviewer", conversation_id, "while it was away")
+    conversations.add(db, config, conversation_id, "assistant", actor="orchestrator")
+    refused("unknown_message", search.get_message, db, config, "assistant", away["message_id"])
+    refused("invalid_request", say, db, config, "assistant", conversation_id, "re", reply_to=away["message_id"])
+    assert search.get_message(db, config, "assistant", first["message_id"])["text"] == "after the join"
+    say(db, config, "orchestrator", conversation_id, "after the return")
+    page = conversations.history(db, "assistant", conversation_id)
+    assert [(m["seq"], m["from_role"], m["text"]) for m in page["messages"]] == [
+        (2, None, "orchestrator added assistant"),
+        (3, "reviewer", "after the join"),
+        (4, "assistant", "from the late joiner"),
+        (8, None, "orchestrator added assistant"),
+        (9, "orchestrator", "after the return"),
+    ]
+    assert page["retention_gaps"] == []
+    assert messages.read(db, "assistant")["messages"] == []  # the routine post stayed on the board
 
 
 # 11 -------------------------------------------------------------------------------------------------------

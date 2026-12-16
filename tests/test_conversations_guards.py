@@ -61,7 +61,7 @@ def test_wait_hands_each_recipient_its_own_copy(tmp_path: Path) -> None:
     messages.send(db, sender="outsider", recipient="reviewer", text="so the two mailboxes number differently")
     messages.read(db, "reviewer")
     conversation_id = start(db, config)
-    say(db, config, "orchestrator", conversation_id, "to both")
+    say(db, config, "orchestrator", conversation_id, "to both", attention=["assistant", "reviewer"])
     for role, seq in (("assistant", 1), ("reviewer", 2)):
         [event] = inbox.take(db, role)["events"]
         assert (event["data"]["seq"], event["message"]["seq"], event["message"]["text"]) == (seq, seq, "to both")
@@ -71,7 +71,7 @@ def test_a_role_added_back_sees_each_stretch_it_was_in_and_nothing_between(tmp_p
     config = group_config(tmp_path)
     db = connect(config.db_path)
     conversation_id = start(db, config)
-    say(db, config, "orchestrator", conversation_id, "first stretch")
+    say(db, config, "orchestrator", conversation_id, "first stretch", attention=["assistant"])
     conversations.remove(db, config, conversation_id, "assistant", actor="orchestrator")
     say(db, config, "orchestrator", conversation_id, "while it was away")
     conversations.add(db, config, conversation_id, "assistant", actor="orchestrator")

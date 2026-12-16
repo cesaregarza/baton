@@ -180,13 +180,18 @@ def _retained(tmp_path, monkeypatch, *, earlier_count: int = 3) -> Retained:
     # Four rooms keep every room under its hourly message limit.
     rooms = [conversation(world) for _ in range(4)]
 
-    delivered_parent = say(world, rooms[0], "worker", "A delivered request that a later reply answers")
+    delivered_parent = say(
+        world, rooms[0], "worker", "A delivered request that a later reply answers", attention=["planner"]
+    )
     result, error, _ = asyncio.run(_callback(secretary, _trigger(delivered_parent)))
     assert error is None and result is not None and result["kind"] == "summary"
     asyncio.run(secretary.acknowledge(result["decision_id"]))
     delivered_id = result["decision_id"]
 
-    earlier = [say(world, rooms[3], "reviewer", f"An earlier update {number}") for number in range(earlier_count)]
+    earlier = [
+        say(world, rooms[3], "reviewer", f"An earlier update {number}", attention=["planner"])
+        for number in range(earlier_count)
+    ]
     result, error, pending = asyncio.run(_callback(secretary, _trigger(earlier[-1])))
     assert error is None and result is not None and result["kind"] == "summary"
     assert [summary["decision_id"] for summary in pending] == [result["decision_id"]]
@@ -202,7 +207,14 @@ def _retained(tmp_path, monkeypatch, *, earlier_count: int = 3) -> Retained:
         else:
             room, reply_to = rooms[2] if number in REPLIES.values() else rooms[1 + number % 2], None
         events.append(
-            say(world, room, "worker", f"Coordination update {number} in the retained range", reply_to=reply_to)
+            say(
+                world,
+                room,
+                "worker",
+                f"Coordination update {number} in the retained range",
+                reply_to=reply_to,
+                attention=["planner"],
+            )
         )
 
     model.set_plan({"steps": [{"exit": 1}]})
@@ -398,7 +410,9 @@ def test_newer_pages_go_ahead_of_the_old_range_and_delivery_waits_at_its_gap(tmp
     with retained.world:
         world, model, secretary, now = retained.world, retained.model, retained.secretary, retained.now
         _edit_to_candidate(retained)
-        newer = say(world, retained.rooms[1], "reviewer", "A newer message after the retained range")
+        newer = say(
+            world, retained.rooms[1], "reviewer", "A newer message after the retained range", attention=["planner"]
+        )
         trigger = _trigger(newer)
 
         # The range is due, so the callback spends itself on it: refused and split, and the trigger isn't reached.
@@ -448,7 +462,7 @@ def test_newer_pages_go_ahead_of_the_old_range_and_delivery_waits_at_its_gap(tmp
         expected = Counter(f"message:{sent['message_id']}" for sent in [*retained.earlier, *retained.events, newer])
         assert _event_keys(acknowledged) == expected
 
-        later = say(world, retained.rooms[2], "reviewer", "A trigger after the recovered range")
+        later = say(world, retained.rooms[2], "reviewer", "A trigger after the recovered range", attention=["planner"])
         result, error, _ = asyncio.run(_callback(secretary, _trigger(later)))
         assert error is None and result is not None and result["trigger"] == _trigger(later)
 
@@ -575,13 +589,23 @@ def test_the_scheduled_lane_alternates_a_due_digest_and_a_due_retry_when_new_eve
         held, failed = [], []
         for number in range(3):
             model.set_plan(HOLD)
-            held.append([say(world, rooms[0], "worker", f"Routine update {number}.{n}") for n in range(3)])
+            held.append(
+                [
+                    say(world, rooms[0], "worker", f"Routine update {number}.{n}", attention=["planner"])
+                    for n in range(3)
+                ]
+            )
             result, error, _ = asyncio.run(_callback(secretary, _trigger(held[-1][-1])))
             assert error is None and result is not None and result["decision"] == "hold"
             if number == 2:
                 break
             model.set_plan({"steps": [{"exit": 1}]})
-            failed.append([say(world, rooms[1], "reviewer", f"A failed update {number}.{n}") for n in range(2)])
+            failed.append(
+                [
+                    say(world, rooms[1], "reviewer", f"A failed update {number}.{n}", attention=["planner"])
+                    for n in range(2)
+                ]
+            )
             result, error, _ = asyncio.run(_callback(secretary, _trigger(failed[-1][-1])))
             assert result is None and isinstance(error, SecretaryUnavailable)
         assert [row["status"] for row in _rows(world)] == ["held", "retry", "held", "retry", "held"]
@@ -591,7 +615,7 @@ def test_the_scheduled_lane_alternates_a_due_digest_and_a_due_retry_when_new_eve
             scan lane holds them; the scheduled lane's model answer is valid for a digest and for an alert."""
             now[0] += 3600
             for n in range(new_events):
-                say(world, rooms[2], "worker", f"An update with no callback {now[0]}.{n}")
+                say(world, rooms[2], "worker", f"An update with no callback {now[0]}.{n}", attention=["planner"])
             done = len(model.requests)
             model.set_plan({"steps": [{}] * done + ([HOLD] if new_events else []) + [scheduled or {}]})
             return asyncio.run(_hourly(secretary, model))
@@ -649,7 +673,10 @@ def test_an_idle_scan_lane_leaves_a_lone_due_retry_to_the_scheduled_lane(tmp_pat
         asyncio.run(secretary.activate())
         room = conversation(world)
         model.set_plan({"steps": [{"exit": 1}]})
-        failed = [say(world, room, "reviewer", f"An update whose assessment failed {number}") for number in range(2)]
+        failed = [
+            say(world, room, "reviewer", f"An update whose assessment failed {number}", attention=["planner"])
+            for number in range(2)
+        ]
         result, error, _ = asyncio.run(_callback(secretary, _trigger(failed[-1])))
         assert result is None and isinstance(error, SecretaryUnavailable)
         model.set_plan({})
@@ -676,7 +703,10 @@ def test_each_callback_behind_a_scan_backlog_assesses_the_earliest_page_as_catch
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(2)]
         # Twenty-four events arrived while no callback ran, so the scan cursor is more than two pages behind.
-        backlog = [say(world, rooms[number % 2], "worker", f"Backlog update {number}") for number in range(24)]
+        backlog = [
+            say(world, rooms[number % 2], "worker", f"Backlog update {number}", attention=["planner"])
+            for number in range(24)
+        ]
         log = AttentionLog(world.state_path, world.config.data_dir, "planner")
 
         # Each arriving message's callback assesses the next bounded page from the cursor. Its own trigger is not on
@@ -685,7 +715,9 @@ def test_each_callback_behind_a_scan_backlog_assesses_the_earliest_page_as_catch
         # admission to decide as it decides any wake the secretary has not reached.
         arrivals, results = [], []
         for number in range(2):
-            arrivals.append(say(world, rooms[number % 2], "reviewer", f"Arriving message {number}"))
+            arrivals.append(
+                say(world, rooms[number % 2], "reviewer", f"Arriving message {number}", attention=["planner"])
+            )
             result, error, _ = asyncio.run(_callback(secretary, _trigger(arrivals[-1])))
             assert error is None and result is not None and result["kind"] == "summary"
             assert result["trigger"] is None and model.requests[-1]["context"]["trigger"] is None
@@ -702,7 +734,7 @@ def test_each_callback_behind_a_scan_backlog_assesses_the_earliest_page_as_catch
         assert not waiting & _event_keys(results)
 
         # The third callback's page reaches its trigger, which is then assessed on its page as before, as its own.
-        arrivals.append(say(world, rooms[0], "reviewer", "Arriving message 2"))
+        arrivals.append(say(world, rooms[0], "reviewer", "Arriving message 2", attention=["planner"]))
         result, error, _ = asyncio.run(_callback(secretary, _trigger(arrivals[-1])))
         assert error is None and result is not None and result["trigger"] == _trigger(arrivals[-1])
         assert "catch_up" not in result and "catch_up" not in log.get(result["decision_id"])
@@ -724,12 +756,17 @@ def test_a_callback_that_resumes_a_due_retry_for_a_later_trigger_assesses_it_as_
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
-        failed = [say(world, room, "worker", f"An update whose assessment failed {number}") for number in range(3)]
+        failed = [
+            say(world, room, "worker", f"An update whose assessment failed {number}", attention=["planner"])
+            for number in range(3)
+        ]
         model.set_plan({"steps": [{"exit": 1}]})
         result, error, _ = asyncio.run(_callback(secretary, _trigger(failed[-1])))
         assert result is None and isinstance(error, SecretaryUnavailable)
         model.set_plan({})
-        later = say(world, room, "reviewer", "A later message whose callback finds that retry due")
+        later = say(
+            world, room, "reviewer", "A later message whose callback finds that retry due", attention=["planner"]
+        )
         _at_next_retry(world, now)
         log = AttentionLog(world.state_path, world.config.data_dir, "planner")
 
@@ -759,7 +796,7 @@ def test_an_alert_decide_with_nothing_new_to_scan_never_takes_a_due_digest(tmp_p
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
-        held = [say(world, room, "worker", f"A routine update {number}") for number in range(3)]
+        held = [say(world, room, "worker", f"A routine update {number}", attention=["planner"]) for number in range(3)]
         result, error, _ = asyncio.run(_callback(secretary, _trigger(held[-1])))
         assert error is None and result is not None and result["decision"] == "hold"
         now[0] += 120  # the held page's digest is due
@@ -788,7 +825,7 @@ def test_a_trigger_that_is_not_a_visible_event_is_still_refused_by_every_caller(
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
         _, floor = asyncio.run(secretary.activate())
         room = conversation(world)
-        sent = [say(world, room, "worker", f"Backlog update {number}") for number in range(12)]
+        sent = [say(world, room, "worker", f"Backlog update {number}", attention=["planner"]) for number in range(12)]
         missing = f"message:{sent[-1]['seqs']['planner'] + 1000}"
 
         # Catch-up admits a visible trigger beyond the page, never one that names no visible event: the queue's
@@ -831,7 +868,7 @@ def test_a_job_trigger_beyond_its_page_makes_that_page_catch_up_and_stays_pendin
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
         asyncio.run(secretary.activate())
         room = conversation(world)
-        sent = [say(world, room, "worker", f"Backlog update {number}") for number in range(12)]
+        sent = [say(world, room, "worker", f"Backlog update {number}", attention=["planner"]) for number in range(12)]
         made = jobs.create(world.baton, world.config.jobs, request_id="job-beyond", actor="worker", title="A task")
         created = world.baton.execute(
             "SELECT pos,seq FROM events WHERE job_id=? AND kind='job.created'", (made["job_id"],)
@@ -872,7 +909,10 @@ def test_a_range_that_fits_is_never_split_early_by_a_timeout_or_an_invalid_respo
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
-        sent = [say(world, room, "worker", f"Update {number} on a page that fits") for number in range(6)]
+        sent = [
+            say(world, room, "worker", f"Update {number} on a page that fits", attention=["planner"])
+            for number in range(6)
+        ]
         first, last = (_position(world, sent[index]["message_id"]) for index in (0, -1))
 
         # The early split is for a deterministic refusal before any model call. A model that timed out or answered
@@ -904,13 +944,20 @@ def test_a_short_reply_whose_parent_outweighs_the_byte_bound_gets_a_cited_notice
         asyncio.run(secretary.activate())
         room = conversation(world)
         limit = CANDIDATE_BOUNDS["context_bytes"]
-        parent = say(world, room, "worker", "A long review. " + "y" * 16_000)
+        parent = say(world, room, "worker", "A long review. " + "y" * 16_000, attention=["planner"])
         result, error, _ = asyncio.run(_callback(secretary, _trigger(parent)))
         assert error is None and result is not None and result["kind"] == "summary"
         asyncio.run(secretary.acknowledge(result["decision_id"]))
 
         # A reply whose bytes and its parent's fit together is assessed with the parent as its context.
-        fitting = say(world, room, "reviewer", "A reply that fits. " + "z" * 6_000, reply_to=parent["message_id"])
+        fitting = say(
+            world,
+            room,
+            "reviewer",
+            "A reply that fits. " + "z" * 6_000,
+            reply_to=parent["message_id"],
+            attention=["planner"],
+        )
         result, error, _ = asyncio.run(_callback(secretary, _trigger(fitting)))
         assert error is None and result is not None and result["kind"] == "summary"
         context = model.requests[-1]["context"]
@@ -922,7 +969,14 @@ def test_a_short_reply_whose_parent_outweighs_the_byte_bound_gets_a_cited_notice
         # A reply 3,004 bytes longer fits alone, but its parent lies outside its page and counts in full, so together
         # they pass the byte bound. It is one visible event and cannot split: three counted refusals before any model
         # call, then a notice that cites the reply alone, never a summary of it.
-        reply = say(world, room, "reviewer", "A reply that does not. " + "z" * 9_000, reply_to=parent["message_id"])
+        reply = say(
+            world,
+            room,
+            "reviewer",
+            "A reply that does not. " + "z" * 9_000,
+            reply_to=parent["message_id"],
+            attention=["planner"],
+        )
         alone = _bytes(context["events"]) + 3_004
         together = alone + _bytes(context["reply_context"])
         assert alone <= limit < together
@@ -969,9 +1023,9 @@ def test_an_event_larger_than_the_byte_bound_gets_a_cited_failure_notice_never_a
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
-        before = say(world, room, "worker", "An ordinary message before the large one")
-        large = say(world, room, "worker", text)
-        after = say(world, room, "reviewer", "An ordinary message after the large one")
+        before = say(world, room, "worker", "An ordinary message before the large one", attention=["planner"])
+        large = say(world, room, "worker", text, attention=["planner"])
+        after = say(world, room, "reviewer", "An ordinary message after the large one", attention=["planner"])
 
         # The page before it closes at the event that doesn't fit, so that event is never cut or dropped.
         first, error, _ = asyncio.run(_callback(secretary, _trigger(before)))
@@ -1027,7 +1081,10 @@ def test_a_digest_range_over_narrowed_bounds_splits_into_digest_parts(tmp_path, 
         rooms = [conversation(world) for _ in range(3)]
         held = []
         for number in range(3):
-            page = [say(world, rooms[number], "worker", f"Routine update {number}.{n}") for n in range(4)]
+            page = [
+                say(world, rooms[number], "worker", f"Routine update {number}.{n}", attention=["planner"])
+                for n in range(4)
+            ]
             held.extend(page)
             result, error, _ = asyncio.run(_callback(secretary, _trigger(page[-1])))
             assert error is None and result is not None and result["decision"] == "hold"
@@ -1078,7 +1135,10 @@ def test_a_callback_stalled_inside_its_split_never_puts_back_a_part_another_call
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(4)]
-        sent = [say(world, rooms[number % 4], "worker", f"Range update {number}") for number in range(30)]
+        sent = [
+            say(world, rooms[number % 4], "worker", f"Range update {number}", attention=["planner"])
+            for number in range(30)
+        ]
         trigger = _trigger(sent[-1])
         model.set_plan({"steps": [{"exit": 1}]})
         result, error, _ = asyncio.run(_callback(secretary, trigger))
@@ -1156,7 +1216,7 @@ def test_a_catch_up_call_and_an_untriggered_call_on_one_page_each_keep_their_own
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
         _, floor = asyncio.run(secretary.activate())
         room = conversation(world)
-        sent = [say(world, room, "worker", f"Backlog update {number}") for number in range(12)]
+        sent = [say(world, room, "worker", f"Backlog update {number}", attention=["planner"]) for number in range(12)]
         explicit = {"since": floor, "floor": floor}
         calls = {
             "catch_up": lambda: secretary.decide(budget_seconds=BUDGET, trigger=_trigger(sent[-1]), **explicit),
@@ -1199,7 +1259,10 @@ def test_a_stalled_split_never_deletes_a_page_another_callback_finished_since(tm
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
-        sent = [say(world, room, "worker", f"Update {number} on a page that fits") for number in range(6)]
+        sent = [
+            say(world, room, "worker", f"Update {number} on a page that fits", attention=["planner"])
+            for number in range(6)
+        ]
         trigger = _trigger(sent[-1])
 
         # Two invalid answers leave the page that fits one content failure short of max_attempts.
@@ -1265,11 +1328,15 @@ def test_a_store_written_before_the_passed_over_mark_digests_first_after_the_upg
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(2)]
-        held = [say(world, rooms[0], "worker", f"Routine update {number}") for number in range(3)]
+        held = [
+            say(world, rooms[0], "worker", f"Routine update {number}", attention=["planner"]) for number in range(3)
+        ]
         result, error, _ = asyncio.run(_callback(secretary, _trigger(held[-1])))
         assert error is None and result is not None and result["decision"] == "hold"
         model.set_plan({"steps": [{}] * len(model.requests) + [{"exit": 1}]})
-        failed = [say(world, rooms[1], "reviewer", f"A failed update {number}") for number in range(2)]
+        failed = [
+            say(world, rooms[1], "reviewer", f"A failed update {number}", attention=["planner"]) for number in range(2)
+        ]
         result, error, _ = asyncio.run(_callback(secretary, _trigger(failed[-1])))
         assert result is None and isinstance(error, SecretaryUnavailable)
 
@@ -1305,11 +1372,15 @@ def test_split_parts_start_unmarked_so_a_due_digest_goes_first(tmp_path, monkeyp
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(2)]
-        held = [say(world, rooms[0], "worker", f"Routine update {number}") for number in range(3)]
+        held = [
+            say(world, rooms[0], "worker", f"Routine update {number}", attention=["planner"]) for number in range(3)
+        ]
         result, error, _ = asyncio.run(_callback(secretary, _trigger(held[-1])))
         assert error is None and result is not None and result["decision"] == "hold"
         model.set_plan({"steps": [{}] * len(model.requests) + [{"exit": 1}]})
-        ranged = [say(world, rooms[1], "reviewer", f"A range update {number}") for number in range(12)]
+        ranged = [
+            say(world, rooms[1], "reviewer", f"A range update {number}", attention=["planner"]) for number in range(12)
+        ]
         result, error, _ = asyncio.run(_callback(secretary, _trigger(ranged[-1])))
         assert result is None and isinstance(error, SecretaryUnavailable)
         policy(world, **CANDIDATE_BOUNDS)
@@ -1338,7 +1409,10 @@ def test_a_refusal_after_the_model_answered_keeps_the_counted_path_and_never_spl
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
-        sent = [say(world, room, "worker", f"Update {number} on a page that fits") for number in range(6)]
+        sent = [
+            say(world, room, "worker", f"Update {number} on a page that fits", attention=["planner"])
+            for number in range(6)
+        ]
         first, last = (_position(world, sent[index]["message_id"]) for index in (0, -1))
 
         # The page fits when it is read, and the model answers. The re-read that checks the sources did not change
@@ -1384,7 +1458,7 @@ def test_a_callback_that_resumes_a_due_digest_retry_labels_it_catch_up(tmp_path,
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
-        held = [say(world, room, "worker", f"Routine update {number}") for number in range(3)]
+        held = [say(world, room, "worker", f"Routine update {number}", attention=["planner"]) for number in range(3)]
         result, error, _ = asyncio.run(_callback(secretary, _trigger(held[-1])))
         assert error is None and result is not None and result["decision"] == "hold"
         now[0] += 120
@@ -1393,7 +1467,9 @@ def test_a_callback_that_resumes_a_due_digest_retry_labels_it_catch_up(tmp_path,
         [digest] = _retrying(world)
         assert digest["mode"] == "digest"
         model.set_plan({})
-        later = say(world, room, "reviewer", "A later message whose callback finds the digest retry due")
+        later = say(
+            world, room, "reviewer", "A later message whose callback finds the digest retry due", attention=["planner"]
+        )
         _at_next_retry(world, now)
         log = AttentionLog(world.state_path, world.config.data_dir, "planner")
 
@@ -1419,11 +1495,15 @@ def test_a_retry_lane_cut_off_before_its_attempt_records_anything_never_holds_la
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(3)]
-        held = [say(world, rooms[0], "worker", f"Routine update {number}") for number in range(3)]
+        held = [
+            say(world, rooms[0], "worker", f"Routine update {number}", attention=["planner"]) for number in range(3)
+        ]
         result, error, _ = asyncio.run(_callback(secretary, _trigger(held[-1])))
         assert error is None and result is not None and result["decision"] == "hold"
         model.set_plan({"steps": [{}] * len(model.requests) + [{"exit": 1}]})
-        failed = [say(world, rooms[1], "reviewer", f"A failed update {number}") for number in range(2)]
+        failed = [
+            say(world, rooms[1], "reviewer", f"A failed update {number}", attention=["planner"]) for number in range(2)
+        ]
         result, error, _ = asyncio.run(_callback(secretary, _trigger(failed[-1])))
         assert result is None and isinstance(error, SecretaryUnavailable)
 
@@ -1431,7 +1511,7 @@ def test_a_retry_lane_cut_off_before_its_attempt_records_anything_never_holds_la
             """An hour later, with new events that reached no callback; the scan lane holds them."""
             now[0] += 3600
             for number in range(3):
-                say(world, rooms[2], "worker", f"An update with no callback {now[0]}.{number}")
+                say(world, rooms[2], "worker", f"An update with no callback {now[0]}.{number}", attention=["planner"])
             model.set_plan({"steps": [{}] * len(model.requests) + [HOLD, {}]})
             return asyncio.run(_hourly(secretary, model))
 
@@ -1477,13 +1557,20 @@ def test_a_reassessed_page_starts_unmarked_after_a_digest_change(tmp_path, monke
         rooms = [conversation(world) for _ in range(3)]
 
         # Held, failed, held: the first digest stops at the failed page and marks it.
-        first_held = [say(world, rooms[0], "worker", f"Routine update {number}") for number in range(3)]
+        first_held = [
+            say(world, rooms[0], "worker", f"Routine update {number}", attention=["planner"]) for number in range(3)
+        ]
         assert asyncio.run(_callback(secretary, _trigger(first_held[-1])))[0]["decision"] == "hold"
         model.set_plan({"steps": [{}] * len(model.requests) + [{"exit": 1}]})
-        failed = [say(world, rooms[1], "reviewer", f"A failed update {number}") for number in range(2)]
+        failed = [
+            say(world, rooms[1], "reviewer", f"A failed update {number}", attention=["planner"]) for number in range(2)
+        ]
         assert isinstance(asyncio.run(_callback(secretary, _trigger(failed[-1])))[1], SecretaryUnavailable)
         model.set_plan(HOLD)
-        second_held = [say(world, rooms[0], "worker", f"Another routine update {number}") for number in range(3)]
+        second_held = [
+            say(world, rooms[0], "worker", f"Another routine update {number}", attention=["planner"])
+            for number in range(3)
+        ]
         assert asyncio.run(_callback(secretary, _trigger(second_held[-1])))[0]["decision"] == "hold"
         now[0] += 120
         model.set_plan({})
@@ -1493,7 +1580,9 @@ def test_a_reassessed_page_starts_unmarked_after_a_digest_change(tmp_path, monke
 
         # A callback finishes the marked retry, and a digest change then turns both ready pages back into retries.
         # A reassessed page has not been passed over, so the next scheduled lane digests the held page that is due.
-        later = say(world, rooms[2], "reviewer", "A later message whose callback finds the retry due")
+        later = say(
+            world, rooms[2], "reviewer", "A later message whose callback finds the retry due", attention=["planner"]
+        )
         result, error, _ = asyncio.run(_callback(secretary, _trigger(later)))
         assert error is None and result is not None and result["catch_up"] is True
         policy(world, summary_bytes=2048)
@@ -1520,11 +1609,15 @@ def test_a_callback_whose_retry_fails_again_clears_the_mark_so_the_next_lane_dig
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(3)]
-        held = [say(world, rooms[0], "worker", f"Routine update {number}") for number in range(3)]
+        held = [
+            say(world, rooms[0], "worker", f"Routine update {number}", attention=["planner"]) for number in range(3)
+        ]
         result, error, _ = asyncio.run(_callback(secretary, _trigger(held[-1])))
         assert error is None and result is not None and result["decision"] == "hold"
         model.set_plan({"steps": [{}] * len(model.requests) + [{"exit": 1}]})
-        failed = [say(world, rooms[1], "reviewer", f"A failed update {number}") for number in range(2)]
+        failed = [
+            say(world, rooms[1], "reviewer", f"A failed update {number}", attention=["planner"]) for number in range(2)
+        ]
         result, error, _ = asyncio.run(_callback(secretary, _trigger(failed[-1])))
         assert result is None and isinstance(error, SecretaryUnavailable)
 
@@ -1532,7 +1625,7 @@ def test_a_callback_whose_retry_fails_again_clears_the_mark_so_the_next_lane_dig
             """An hour later, with new events that reached no callback; the scan lane holds them."""
             now[0] += 3600
             for number in range(3):
-                say(world, rooms[2], "worker", f"An update with no callback {now[0]}.{number}")
+                say(world, rooms[2], "worker", f"An update with no callback {now[0]}.{number}", attention=["planner"])
             model.set_plan({"steps": [{}] * len(model.requests) + [HOLD, {}]})
             return asyncio.run(_hourly(secretary, model))
 

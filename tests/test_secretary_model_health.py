@@ -98,7 +98,7 @@ def test_rejected_or_unavailable_model_is_reported_then_recovers(tmp_path, monke
         behavior, requests = {"failure": status}, []
         with _model_api(world, behavior, requests):
             asyncio.run(worker.instance.secretary.activate())
-            say(world, room, "worker", "A synthetic incoming update")
+            say(world, room, "worker", "A synthetic incoming update", attention=["planner"])
             failed = asyncio.run(_run_until_engine_health(worker))
             assert failed["status"] == "degraded"
             assert failed["model"]["status"] == "unavailable"
@@ -141,7 +141,7 @@ def test_other_successful_pages_allow_large_failed_page_to_split(tmp_path, monke
         requests = []
         with _model_api(world, {"failure": failure, "max_events": 2}, requests):
             asyncio.run(worker.instance.secretary.activate())
-            originals = [say(world, room, "worker", f"Large page event {i}") for i in range(4)]
+            originals = [say(world, room, "worker", f"Large page event {i}", attention=["planner"]) for i in range(4)]
             for _ in range(4):
                 asyncio.run(_step(worker))
                 now[0] += 900
@@ -150,7 +150,7 @@ def test_other_successful_pages_allow_large_failed_page_to_split(tmp_path, monke
             assert failed.attempts == 4 and failed.content_failures == 0
             assert archived_summary_count(world.baton) == 0
             for index in range(2):
-                say(world, room, "reviewer", f"A small healthy page {index}")
+                say(world, room, "reviewer", f"A small healthy page {index}", attention=["planner"])
                 asyncio.run(_step(worker))
                 now[0] += 2
             pages = backlog.due(now[0], limit=10)

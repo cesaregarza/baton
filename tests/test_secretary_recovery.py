@@ -65,8 +65,8 @@ def test_standalone_decide_advances_scan_past_hold_and_assesses_the_earliest_pag
         world.policy_path.write_text(json.dumps(policy))
         secretary = worker.instance.secretary
         asyncio.run(secretary.activate())
-        first = say(world, room, "worker", "Hold this first message")
-        second = say(world, room, "reviewer", "The second page needs attention")
+        first = say(world, room, "worker", "Hold this first message", attention=["planner"])
+        second = say(world, room, "reviewer", "The second page needs attention", attention=["planner"])
         trigger = f"message:{second['seqs']['planner']}"
 
         # This call used to refuse a trigger beyond the bounded page before queueing the page, so while a backlog
@@ -100,8 +100,8 @@ def test_repeated_invalid_multi_event_page_splits_and_finishes_with_source_linke
         now = [100.0]
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
-        first = say(world, room, "worker", "First message for the failing page")
-        second = say(world, room, "reviewer", "Second message for the failing page")
+        first = say(world, room, "worker", "First message for the failing page", attention=["planner"])
+        second = say(world, room, "reviewer", "Second message for the failing page", attention=["planner"])
 
         asyncio.run(_step(worker))
         assert len(model.requests) == 1 and worker.failed_pages == 1
@@ -140,7 +140,7 @@ def test_repeated_invalid_multi_event_page_splits_and_finishes_with_source_linke
         assert worker.instance.receipts.get("pending") == [first_notice, second_notice]
 
         model.set_plan({})
-        third = say(world, room, "worker", "The poller can process work after terminal notices")
+        third = say(world, room, "worker", "The poller can process work after terminal notices", attention=["planner"])
         asyncio.run(_step(worker))
         decisions = worker.instance.receipts.get("pending")
         assert len(decisions) == 3

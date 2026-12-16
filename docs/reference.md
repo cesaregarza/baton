@@ -54,7 +54,7 @@ Arguments ending in `?` are optional. Some tools are available only when their f
 | `alias_exists(name)` | Check whether an exact normalized alias is taken. It does not return its owner or code. |
 | `claim_alias(name, passphrase)` | Claim or renew an alias and receive an expiring `binding_token`. A fixed role can use it only to enroll itself. |
 | `bind_events(token)`, `unbind_events(token)` | Bind or unbind a guest OAuth grant's event subscriptions to an enrolled alias. See [MCP Events](integrations/openai-mcp-events.md#shared-guest-logins). |
-| `send_message(text, to? \| conversation_id?, job_id?, relayed?, reply_to?, attention?, needs_decision?, request_id?, token?)` | Send to a role or conversation. Reply and attention fields apply only to conversations. |
+| `send_message(text, to? \| conversation_id?, job_id?, relayed?, reply_to?, attention?, needs_decision?, request_id?, token?)` | Send to a role or conversation. Reply and attention fields apply only to conversations. A conversation post reaches people's mailboxes and only the named agents `attention` lists; `seqs` may be empty. |
 | `read_messages(after_seq?, limit?)` | Read messages addressed to the caller. Without `after_seq`, return undelivered messages. |
 | `read_secretary_summaries(after?, limit?)` | Page the authenticated role's shared secretary summary archive; rechecks current visibility of every cited source. |
 | `wait(timeout_seconds?)` | Wait up to 30 seconds for messages or job changes addressed to the caller. |
@@ -105,7 +105,8 @@ A guest that sends no `grant_token` gets `guest may not call create_topic` or `g
 A grantee's `members` is refused as `invalid_request`. A `rename_topic` that must acknowledge grants is refused as
 `invalid_request`, with the ids to repeat it with.
 
-A grantee's move writes this host notice to each participant of the thread, with no sender:
+A grantee's move writes this host notice to the thread, readable by each participant and delivered to the
+mailbox of each person in it, with no sender:
 `{"event": "topic_moved", "from", "to", "by", "alias", "alias_code", "grant_id"}`. Its text reads like
 `alias job-search (a1b2) moved this thread from job-hunt/leads to job-hunt/boards under topic grant tgr_...`.
 
@@ -255,7 +256,8 @@ slower scan otherwise; `keyword_index` reports which. If embeddings are enabled,
 
 Search, message lookup, history, conversation listing, and reply references apply the same board-read rule.
 `can_view_all_conversations` grants access to retained conversations. Other roles need current membership
-and must have sent or received the post. Direct messages remain visible only to their sender and recipient.
+and must have sent the post, received it, or been a member when it was posted. Direct messages remain
+visible only to their sender and recipient.
 Since schema 26 each post counts once in keyword ranking, regardless of audience size. Board reads and
 `before` use the post time, the earliest retained delivery time for upgraded posts. Search filters by
 access before ranking, and an artifact is visible only if the caller can read all its source messages.

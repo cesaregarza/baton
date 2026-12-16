@@ -70,7 +70,7 @@ def test_worker_persists_engine_failure_when_model_holds_or_fails(tmp_path, monk
         now = [100.0]
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
-        say(world, room, "worker", "A low-priority synthetic update")
+        say(world, room, "worker", "A low-priority synthetic update", attention=["planner"])
 
         health = asyncio.run(_run_until_engine_health(worker))
 
@@ -88,7 +88,7 @@ def test_worker_persists_engine_failure_when_model_holds_or_fails(tmp_path, monk
         model.set_plan({"decision": "wake", "summary": "The retry succeeded."})
         model.set_engine_plan({"decision": "keep", "wake_probability": 0.2})
         worker.instance.receipts.set("health", None)
-        say(world, room, "worker", "A new alert after the engine recovered")
+        say(world, room, "worker", "A new alert after the engine recovered", attention=["planner"])
         recovered = asyncio.run(_run_until_engine_health(worker))
         assert recovered["status"] == "running"
         assert recovered["engine"]["status"] == "available"
@@ -118,7 +118,7 @@ def test_engine_timeout_does_not_limit_delayed_codex_delivery(tmp_path) -> None:
         worker = Worker(replace(worker.instance, codex=str(codex)))
         worker.instance.receipts.bind("session_observability")
         asyncio.run(worker.instance.secretary.activate())
-        say(world, room, "worker", "A synthetic update to deliver")
+        say(world, room, "worker", "A synthetic update to deliver", attention=["planner"])
 
         health = asyncio.run(_run_until_delivery(worker))
 

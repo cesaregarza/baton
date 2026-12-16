@@ -62,10 +62,23 @@ def _epoch(baton: Connection) -> str:
 
 
 def _visible_message(baton: Connection, config: Config, principal: str, message_id: str) -> Row | None:
+    """A message the principal may read: its own copy first, else any visible copy, else the board post itself.
+
+    A board post reaches a persistent agent's mailbox only when it names the agent, so one it may read in
+    history -- a parent, or a post it is asked about by id -- can have no copy anywhere.
+    """
     condition, params = board_read.message_condition(config, principal, delivery=True)
-    return baton.execute(
+    row = baton.execute(
         f"SELECT m.* FROM messages m WHERE m.id=:message_id AND {condition}"
         " ORDER BY (m.recipient = :reader) DESC, m.seq LIMIT 1",
+        {**params, "message_id": message_id},
+    ).fetchone()
+    if row is not None:
+        return row
+    condition, params = board_read.message_condition(config, principal)
+    return baton.execute(
+        "SELECT m.*, NULL AS recipient, NULL AS seq FROM posts m"
+        f" WHERE m.id=:message_id AND m.conversation_id IS NOT NULL AND {condition}",
         {**params, "message_id": message_id},
     ).fetchone()
 

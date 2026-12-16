@@ -434,38 +434,33 @@ def test_history_does_not_call_prejoin_messages_retention_gaps(db, config) -> No
     say(db, config, "reviewer", conversation_id, "before the viewer joined")
     conversations.add(db, config, conversation_id, "outsider", actor="orchestrator")
     say(db, config, "assistant", conversation_id, "after the viewer joined")
-    db.execute(
-        "DELETE FROM deliveries WHERE recipient = 'outsider' AND post_id IN"
-        " (SELECT id FROM posts WHERE conversation_id = ? AND conversation_seq = 3)",
-        (conversation_id,),
-    )
 
+    def lose(*seqs: int) -> None:
+        """Posts no longer kept: gone from the board itself, for every reader, mailbox copy or not."""
+        for seq in seqs:
+            db.execute("DELETE FROM posts WHERE conversation_id = ? AND conversation_seq = ?", (conversation_id, seq))
+
+    lose(3)
     history = conversations.history(db, "outsider", conversation_id, config=config)
     assert [item["seq"] for item in history["messages"]] == [2]
     assert history["retention_gaps"] == [{"from_seq": 3, "to_seq": 3}]
 
-    db.execute(
-        "DELETE FROM deliveries WHERE recipient = 'outsider' AND post_id IN"
-        " (SELECT id FROM posts WHERE conversation_id = ?)",
-        (conversation_id,),
-    )
+    # Its membership, not a retained join marker or copy, says where its reading starts: what it was there
+    # for is reported lost, and what came before it joined never is.
+    lose(2)
     empty = conversations.history(db, "outsider", conversation_id, config=config)
     assert empty["messages"] == []
-    assert empty["retention_gaps"] == []
+    assert empty["retention_gaps"] == [{"from_seq": 2, "to_seq": 3}]
     empty_backwards = conversations.history(db, "outsider", conversation_id, before_seq=5, config=config)
     assert empty_backwards["messages"] == []
-    assert empty_backwards["retention_gaps"] == []
+    assert empty_backwards["retention_gaps"] == [{"from_seq": 2, "to_seq": 3}]
 
     say(db, config, "reviewer", conversation_id, "after the deleted join marker")
     say(db, config, "assistant", conversation_id, "retained after the join")
-    db.execute(
-        "DELETE FROM deliveries WHERE recipient = 'outsider' AND post_id IN"
-        " (SELECT id FROM posts WHERE conversation_id = ? AND conversation_seq = 4)",
-        (conversation_id,),
-    )
+    lose(4)
     after_arbitrary_cursor = conversations.history(db, "outsider", conversation_id, after_seq=1, config=config)
     assert [item["seq"] for item in after_arbitrary_cursor["messages"]] == [5]
-    assert after_arbitrary_cursor["retention_gaps"] == []
+    assert after_arbitrary_cursor["retention_gaps"] == [{"from_seq": 2, "to_seq": 4}]
 
 
 def test_history_does_not_infer_gap_boundaries_from_pre_rejoin_copies(db, config) -> None:
@@ -475,15 +470,12 @@ def test_history_does_not_infer_gap_boundaries_from_pre_rejoin_copies(db, config
     say(db, config, "reviewer", conversation_id, "while outsider was away")
     conversations.add(db, config, conversation_id, "outsider", actor="orchestrator")
     say(db, config, "reviewer", conversation_id, "after outsider returned")
-    db.execute(
-        "DELETE FROM deliveries WHERE recipient = 'outsider' AND post_id IN"
-        " (SELECT id FROM posts WHERE conversation_id = ? AND conversation_seq = 4)",
-        (conversation_id,),
-    )
+    db.execute("DELETE FROM posts WHERE conversation_id = ? AND conversation_seq = 4", (conversation_id,))
 
     history = conversations.history(db, "outsider", conversation_id, config=config)
     assert [item["seq"] for item in history["messages"]] == [1, 5]
-    assert history["retention_gaps"] == []
+    # The lost notice of its return is reported; what was said while it was away is not, not even as a gap.
+    assert history["retention_gaps"] == [{"from_seq": 4, "to_seq": 4}]
 
 
 def test_empty_late_joiner_history_advances_to_listed_tip_without_inventing_gaps(db, config) -> None:
@@ -492,16 +484,12 @@ def test_empty_late_joiner_history_advances_to_listed_tip_without_inventing_gaps
     say(db, config, "assistant", conversation_id, "still before the viewer joined")
     conversations.add(db, config, conversation_id, "outsider", actor="orchestrator")
     listed = conversations.list_readable(db, config, "outsider")[0]
-    db.execute(
-        "DELETE FROM deliveries WHERE recipient = 'outsider' AND post_id IN"
-        " (SELECT id FROM posts WHERE conversation_id = ?)",
-        (conversation_id,),
-    )
+    db.execute("DELETE FROM posts WHERE conversation_id = ? AND conversation_seq = 3", (conversation_id,))
 
     history = conversations.history(db, "outsider", conversation_id, config=config)
     assert listed["last_seq"] == 3
     assert history["messages"] == []
-    assert history["retention_gaps"] == []
+    assert history["retention_gaps"] == [{"from_seq": 3, "to_seq": 3}]  # its own join, never what came before
     assert history["next_seq"] == listed["last_seq"]
 
 
@@ -512,7 +500,13 @@ def test_wait_reply_parent_uses_the_shared_board_predicate(db, config, monkeypat
     parent = say(db, config, "reviewer", conversation_id, "before viewer joined")
     conversations.add(db, config, conversation_id, "viewer", actor="orchestrator")
     reply = conversations.send(
-        db, config, sender="assistant", conversation_id=conversation_id, text="reply", reply_to=parent["message_id"]
+        db,
+        config,
+        sender="assistant",
+        conversation_id=conversation_id,
+        text="reply",
+        reply_to=parent["message_id"],
+        attention=["viewer"],
     )
     tools = Tools(config)
 
@@ -693,7 +687,14 @@ def test_fts_indexes_each_post_once_and_keeps_its_identity_across_vacuum(db, con
 
 def test_9_reads_and_index_commands_consume_nothing(db, config) -> None:
     conversation_id = start(db, config)
-    sent = say(db, config, "reviewer", conversation_id, "wombat news")
+    sent = conversations.send(
+        db,
+        config,
+        sender="reviewer",
+        conversation_id=conversation_id,
+        text="wombat news",
+        attention=["orchestrator", "assistant"],
+    )
     unread_before = {role: messages.unread(db, role) for role in GROUP}
     snapshot = state(db)
     for _ in range(3):

@@ -247,10 +247,10 @@ def test_a_grantee_moves_a_thread_between_covered_topics_and_the_participants_ar
         senders = [
             one["sender"]
             for one in scene.query(
-                "SELECT sender FROM messages WHERE conversation_id = ? AND notice LIKE '%topic_moved%'", moving
+                "SELECT sender FROM posts WHERE conversation_id = ? AND notice LIKE '%topic_moved%'", moving
             )
         ]
-        assert senders == [None, None], "a host notice has no sender"
+        assert senders == [None], "a host notice has no sender"
         assert {
             one["role"] for one in scene.query("SELECT role FROM participants WHERE conversation_id = ?", moving)
         } == {"planner", "worker"}
@@ -351,7 +351,7 @@ def test_a_core_roles_move_writes_no_notice_and_names_no_grant(build_scene):
         row = only(scene.changes("set_topic"), "set_topic history row")
         assert (row["actor"], row["grant_id"]) == ("planner", None)
         assert scene.moved_notices(moving) == []
-        assert scene.query("SELECT 1 FROM messages WHERE conversation_id = ? AND notice IS NOT NULL", moving) == []
+        assert scene.query("SELECT 1 FROM posts WHERE conversation_id = ? AND notice IS NOT NULL", moving) == []
 
     play(scene.host, scenario)
 

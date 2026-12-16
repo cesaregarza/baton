@@ -119,6 +119,7 @@ def test_workspace_identity_messages_and_bindings_survive_restart_without_crossi
             "token": stored["token"],
             "conversation_id": cid,
             "text": "northern canary",
+            "attention": ["planner", "worker"],  # what puts it in the agents' mailboxes
             "request_id": messages.new_request_id(),
         }
         result = await call(client, first, "send_message", request)
@@ -202,8 +203,10 @@ def test_a_guest_naming_an_agent_wakes_that_agent_once_on_its_own_host_and_nobod
         assert not (await call(client, north, "send_message", request))["created"]
         assert woken(north) == [("worker", "message")]
         assert woken(north) == []
-        page = await call(client, north, "read_messages", role="planner")
-        assert [m["text"] for m in page["messages"]][-1] == "worker, please"  # readable, and it woke no one else
+        # Readable by the planner it did not name, which it neither reached nor woke.
+        assert not (await call(client, north, "read_messages", role="planner"))["messages"]
+        page = await call(client, north, "read_history", {"conversation_id": cid}, role="planner")
+        assert [m["text"] for m in page["messages"]][-1] == "worker, please"
         assert page["messages"][-1]["attention"] == ["worker"]
 
     async def elsewhere(client):

@@ -85,7 +85,7 @@ def _retried(tmp_path, monkeypatch, steps: list[dict]):
     monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
     asyncio.run(secretary.activate())
     room = conversation(world)
-    sent = [say(world, room, "worker", f"Retried update {number}") for number in range(2)]
+    sent = [say(world, room, "worker", f"Retried update {number}", attention=["planner"]) for number in range(2)]
     result, error, _ = asyncio.run(_callback(secretary, _trigger(sent[-1])))
     assert result is None and isinstance(error, SecretaryUnavailable)
     _at_next_retry(world, now)
@@ -175,7 +175,7 @@ def test_a_stalled_restore_never_finishes_a_page_that_was_finished_and_invalidat
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
-        sent = [say(world, room, "worker", f"Saved update {number}") for number in range(2)]
+        sent = [say(world, room, "worker", f"Saved update {number}", attention=["planner"]) for number in range(2)]
         trigger = _trigger(sent[-1])
 
         # The engine requires attention and the model is down, so a callback's process saves the engine's notice, with
@@ -301,12 +301,12 @@ def test_a_stalled_scan_never_stores_a_page_beside_the_one_another_scan_stored_s
         monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
         asyncio.run(secretary.activate())
         room = conversation(world)
-        sent = [say(world, room, "worker", f"Scanned update {number}") for number in range(2)]
+        sent = [say(world, room, "worker", f"Scanned update {number}", attention=["planner"]) for number in range(2)]
 
         # Callback A reads the page of two messages and stalls before it stores it. Meanwhile a third message
         # arrives, and its callback scans from the same position: one page of all three, summarized.
         stalled = _Stalled(monkeypatch, world, Backlog, "enqueue", _trigger(sent[-1]))
-        sent.append(say(world, room, "worker", "A later update"))
+        sent.append(say(world, room, "worker", "A later update", attention=["planner"]))
         finished, error, pending = asyncio.run(_callback(secretary, _trigger(sent[-1])))
         assert error is None and finished is not None and finished["kind"] == "summary"
         assert [summary["decision_id"] for summary in pending] == [finished["decision_id"]]
