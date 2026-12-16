@@ -52,6 +52,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Add or change an MCP tool | `app/tools.py`, `app/topic_tools.py`, `app/reference_tools.py`, `app/graph_tools.py`, `app/wiki_tools.py` or `app/for_you_tools.py` | `app/tool_policy.py` declares registration and caller policy; `app/guard.py` enforces it |
 | Change configured capabilities or guest restrictions | `agents/permissions.py` | `Permissions` owns capability checks; the MCP guard supplies authenticated context |
 | Change an agent's thread access | `agents/thread.py` | Binds read, send and membership operations to the agent's role |
+| Change the agent kind in `whoami` | `config/models.py` (`Config.agent_kind`) | `app/guard.py` resolves bindings before `app/tools.py` reports the effective role. |
 | Change who a message is sent as | `agents/agent.py` | Authentication resolves the role before constructing an agent |
 | Change direct send/retry behavior | `messages/direct.py` | `content.py` validates content and `post.py` stores the post |
 | Change inbox delivery or acknowledgment | `messages/inbox.py` | `mailbox.py` owns sequence positions and retiring answered wakes |

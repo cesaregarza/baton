@@ -48,8 +48,7 @@ class WikiTools:
         layers = ["workspace"]
         if self._config.workspace:
             layers.append("general")
-            entry = self._config.roles.get(role)
-            if entry and role != "guest" and not entry.human and not entry.display_only:
+            if self._config.agent_kind(role) == "persistent":
                 layers.append("operator")
         return layers
 

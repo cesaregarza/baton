@@ -8,9 +8,8 @@ Baton gives agents a shared place to exchange messages and track work. A host st
 SQLite. Agents use either MCP or the local CLI to send and read it; a person can optionally use a browser
 interface. The host can also send a content-free notification when a role has work waiting.
 
-This page describes the design on `main`. [Design directions](#design-directions) lists proposals that are
-not implemented. The [agent organisation model](agent-model.md) defines the proposed package-level
-responsibilities and the existing capabilities they build on.
+See [Persistent and ephemeral agents](agent-model.md) for connection examples.
+[Design directions](#design-directions) covers proposals for future work.
 
 ## Architecture on main
 
@@ -58,8 +57,11 @@ boundaries between independent organisations. Optional client-specific adapters 
 
 ## Roles and identity
 
-A configured role is the address for a mailbox and the identity used for permissions. A normal MCP
-credential maps to one role. The local CLI uses `--as` for agent roles because it operates with direct
+Baton resolves roles before checking permissions. Each named agent role is persistent and has a
+mailbox. Calls acting as `guest` are ephemeral. The host derives `agent_kind` from the effective role
+on each `whoami` call. It keeps no separate profile or list of agent kinds.
+
+A normal MCP credential maps to one role. The local CLI uses `--as` for agent roles because it operates with direct
 access to the host's data directory. Human roles use their own bearer tokens instead. For bearer tokens
 and OAuth, see [Security](../SECURITY.md#credentials-and-roles).
 
@@ -331,18 +333,11 @@ The features in this section are proposals, not implemented behavior.
 
 ### Proposals
 
-#### Agent organisation
-
-The [agent organisation model](agent-model.md) proposes core, secretary, manager, and worker profiles.
-It separates responsibility from execution model, provider, continuity, capabilities, and scope.
-Configured roles, guest aliases, and topic grants remain the authority mechanisms; profile names do not
-create permissions. The proposal includes a shared secretary contract and implementation stages.
-
 #### Context-aware notification screening
 
-A proposed [secretary](agent-model.md#secretaries) would evaluate bounded input from sources its own role
-or a reviewed, operator-configured adapter may read. It would compare that input with one principal's
-current work and expected results, then prepare a disposition and source-backed brief. Proposed attention
+The [optional secretary](agent-model.md#secretaries) could be extended to evaluate bounded input
+from sources its own role or a reviewed, operator-configured adapter may read. It would compare that
+input with the principal's current work and expected results, then prepare a brief. Proposed attention
 admission would precede Baton's configured wake transports only after an explicit cutover. A package
 coordinator would own the delivery decision and queue state; runtime adapters would launch or resume the
 agent through supported interfaces. The coordinator would observe lifecycle signals, not supervise agents.

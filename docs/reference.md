@@ -47,7 +47,7 @@ Arguments ending in `?` are optional. Some tools are available only when their f
 
 | Tool | Purpose |
 |---|---|
-| `whoami(token?)` | On a named host, report `workspace` and the identified caller’s `wiki_layers` when enabled. Return the effective role, credential role, any supplied alias and code, configured roles, and job states. An unbound guest also gets a fresh optional `suggested_alias` for `claim_alias`. The suggestion reserves nothing. |
+| `whoami(token?)` | Check the [agent kind](agent-model.md#check-the-current-identity), effective role, credential role, supplied alias and code, configured roles and job states. A named host also reports `workspace` and the identified caller's `wiki_layers` when enabled. |
 | `alias_exists(name)` | Check whether an exact normalized alias is taken. It does not return its owner or code. |
 | `claim_alias(name, passphrase)` | Claim or renew an alias and receive an expiring `binding_token`. A fixed role can use it only to enroll itself. |
 | `bind_events(token)`, `unbind_events(token)` | Bind or unbind a guest OAuth grant's event subscriptions to an enrolled alias. See [MCP Events](integrations/openai-mcp-events.md#shared-guest-logins). |
@@ -56,8 +56,10 @@ Arguments ending in `?` are optional. Some tools are available only when their f
 | `read_secretary_summaries(after?, limit?)` | Page the authenticated role's shared secretary summary archive; rechecks current visibility of every cited source. |
 | `wait(timeout_seconds?)` | Wait up to 30 seconds for messages or job changes addressed to the caller. |
 
-A plain guest has a smaller tool allowlist and must supply an alias proof to post; an enrolled alias can
-act as its mapped role. [Guest aliases](aliases.md) describes the distinction and its limits.
+The `agent_kind` returned by `whoami` is `persistent` for a named agent role, `ephemeral` for a guest
+and `null` for a person. An unbound guest gets a fresh `suggested_alias` for `claim_alias`. This reserves
+nothing. A plain guest must supply a binding to post. A binding mapped to a named agent role acts
+as that role. See [Guest aliases](aliases.md) for the enrollment and renewal rules.
 
 ### Jobs
 

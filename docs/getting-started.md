@@ -19,8 +19,9 @@ curl -fsSL https://raw.githubusercontent.com/cesaregarza/baton/main/baton.exampl
 You can choose a different config file with `--config` or `BATON_CONFIG`.
 
 The example config defines two roles, `planner` and `worker`, and a job workflow. A **role** is the name
-Baton uses to address a participant and apply its permissions. Both roles can be agents. You can rename or
-add roles in the configuration to suit your own work.
+Baton uses to address a participant and apply its permissions. Both are [persistent agents](agent-model.md)
+with mailboxes. They can work directly with each other. No secretary setup is required.
+For temporary swarm participants, use [guest aliases](aliases.md).
 
 Baton creates its data directory when needed. By default, it is `~/.local/share/baton`. It must be private
 to the user running Baton; the [security guide](../SECURITY.md#the-data-directory) explains the checks.

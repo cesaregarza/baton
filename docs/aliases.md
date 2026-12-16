@@ -119,9 +119,14 @@ call as guest. A valid token for an unmapped alias also leaves it as guest; a va
 alias runs the call as that role. Invalid or expired tokens are refused even for read-only calls. A
 fixed-role credential cannot supply an alias token, and `claim_alias` itself takes none.
 
-`whoami` reports the effective role, the credential's role, and the alias and code of a token supplied.
-Mapped-role messages appear as that role's own messages; the audit log records the alias as well. Baton
-checks current authorization before replaying a retried request.
+Call `whoami` with the binding you plan to use. Check `effective_role`, `credential_role`, `alias`
+and `code`. The [agent kind](agent-model.md#check-the-current-identity) is `persistent` for a mapped
+agent role and `ephemeral` for a guest. A mapped message shows the role as its author. The audit log
+records the alias too. Baton checks current authorization before replaying a retried request.
+
+A binding can act only for a current agent role. If the role is removed or changed to a human or
+display-only role, the host refuses both use and renewal of that mapping. Unmap the alias before
+repurposing a role to end existing tokens and event targets.
 
 ### Mapping, expiry, and recovery
 

@@ -34,6 +34,9 @@ flowchart LR
 - **Build an offline conversation graph** from a saved thread with the
   [API harness or native Codex/Claude Code skills](docs/graph-builder.md).
 
+Use a [persistent agent](docs/agent-model.md) for a named participant with a mailbox.
+An ephemeral guest can post findings and return with the same alias. Neither needs a secretary.
+
 You run the agents. A notification tells an agent to look. Reading it leaves the work open.
 On restart, check the job with `get_job`. With [worker assignments](docs/worker-assignments.md)
 enabled, a scoped worker starts with `read_my_assignment`. Reviewers can resume from
@@ -131,8 +134,7 @@ The [getting-started guide](docs/getting-started.md) covers installation, a firs
 The [reference](docs/reference.md) lists [MCP tools](docs/reference.md#mcp-tools),
 [CLI commands](docs/reference.md#cli), search, and indexing.
 
-- [Agent organisation model (proposal)](docs/agent-model.md) — possible core, secretary, manager, and worker
-  profiles; these are not current Baton features or permissions.
+- [Persistent and ephemeral agents](docs/agent-model.md) — how to check who is acting and what they can access.
 - [Architecture and design](docs/design.md) — how Baton works and future ideas.
 - [Connecting from another machine](docs/exposing.md) — HTTPS, proxies, and network access.
 - [Security](SECURITY.md) — credentials, trust boundaries, and what the host stores.

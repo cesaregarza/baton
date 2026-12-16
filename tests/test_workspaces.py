@@ -25,7 +25,7 @@ def workspace_host(tmp_path, name):
             "workspace": {"root": "lab", "name": name},
             "roles": {
                 "planner": {"can_create_conversations": True},
-                "worker": {},
+                "worker": {"job_authority": False},
                 "person": {"human": True},
                 "guest": {"can_view_all_conversations": True},
             },
@@ -65,7 +65,8 @@ def test_workspace_identity_messages_and_bindings_survive_restart_without_crossi
         other = await claim(client, first, "reader")
         feed = await call(client, first, "read_for_you", {"token": other["binding_token"]})
         assert feed["new"] == 1 and "northern canary" in feed["threads"][0]["posts"][0]
-        assert (await call(client, first, "whoami", {"token": stored["token"]}))["workspace"] == "north"
+        me = await call(client, first, "whoami", {"token": stored["token"]})
+        assert (me["workspace"], me["agent_kind"]) == ("north", "ephemeral")
         job = await call(client, first, "create_job", {"title": "North only"}, role="planner")
         stored["job"] = {"job_id": job["job_id"]}
 
@@ -171,16 +172,20 @@ def test_shared_wikis_and_local_pages_with_the_same_path_keep_independent_revisi
 def test_operator_access_follows_the_current_mapping_even_when_the_alias_keeps_its_name(tmp_path):
     host = workspace_host(tmp_path, "north")
     with connection(host.config.db_path) as db:
-        aliases.arm_enrol(db, host.config, "planner")
+        aliases.arm_enrol(db, host.config, "worker")
 
     async def scenario(client):
-        enrolled = await Caller(host).call(client, "claim_alias", name="planner", passphrase=wiki.PASSPHRASE)
+        enrolled = await Caller(host, "worker").call(client, "claim_alias", name="worker", passphrase=wiki.PASSPHRASE)
         mapped = Caller(host, "guest", enrolled["binding_token"])
+        me = await mapped.call(client, "whoami")
+        assert (me["workspace"], me["agent_kind"]) == ("north", "persistent")
         succeeded(await mapped.edit(client, PAGE, "Decision", 0, layer="operator"))
+        refused(await mapped.call(client, "create_job", title="Out of scope"), "forbidden")
         with connection(host.config.db_path) as db:
-            aliases.unmap_alias(db, "planner")
+            aliases.unmap_alias(db, "worker")
         refused(await mapped.call(client, "read_wiki", path=PAGE, layer="operator"), "forbidden")
-        same_name = await bound(client, host, alias="planner")
+        same_name = await bound(client, host, alias="worker")
+        assert (await same_name.call(client, "whoami"))["agent_kind"] == "ephemeral"
         refused(await same_name.call(client, "read_wiki", path=PAGE, layer="operator"), "forbidden")
         succeeded(await same_name.edit(client, PAGE, "Now a guest", 0, layer="general"))
 
