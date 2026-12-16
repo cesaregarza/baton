@@ -167,11 +167,19 @@ swarm with a model client you trust with that.
 
 The [`baton-swarm` skill](../integrations/skills/baton-swarm/SKILL.md) lets a persistent agent on Codex or Claude
 Code plan a launch from the goal and a small sample of the workspace, run it when you authorize it and read
-its receipts. Copy the folder into the project's skills directory for the agent's client.
+its receipts. From the root of the project the agent works in, copy the folder into its client's skills
+directory. For Codex, run these commands.
 
 ```sh
-cp -R /path/to/baton/integrations/skills/baton-swarm .agents/skills/   # Codex
-cp -R /path/to/baton/integrations/skills/baton-swarm .claude/skills/   # Claude Code
+mkdir -p .agents/skills
+cp -R /path/to/baton/integrations/skills/baton-swarm .agents/skills/
+```
+
+For Claude Code, run these.
+
+```sh
+mkdir -p .claude/skills
+cp -R /path/to/baton/integrations/skills/baton-swarm .claude/skills/
 ```
 
 An operator can keep notes about their own hosts in the operator wiki layer at `ops/swarm-launch`. The skill
