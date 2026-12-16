@@ -174,7 +174,9 @@ Treat hosts using one root as one installation. Its administrators can access al
 credentials are named agents. Use distinct credentials, URLs and worker state paths for distinct workspaces.
 Anyone with a named agent credential in one of those workspaces can reach shared operator pages when
 the wiki is enabled and the credential has the corresponding scope. Every bound guest can contribute to
-general pages. Never use the wiki to store secrets or to grant permissions.
+general pages. Shared edits and restores publish the source workspace name alongside the author's role
+to everyone who can read that layer. Choose workspace names accordingly. Never use the wiki to store
+secrets or to grant permissions.
 
 Baton refuses to start or run a CLI command if its data directory is unsafe. It does not fix permissions or
 ownership automatically. An `unsafe_data_dir` refusal names the problem. Checks occur at startup, on CLI

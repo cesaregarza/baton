@@ -27,11 +27,14 @@ each workspace it needs. Use `whoami` with the current binding to confirm the wo
 
 - The name starts with a lowercase ASCII letter and may contain up to 31 more lowercase letters,
   digits, hyphens or underscores. A relative root starts at the config file's directory.
+  Use a distinct, non-sensitive name for each workspace. Two hosts with the same root and name
+  open the same local store. Shared wiki revisions identify their author's workspace to readers.
 - The first host stores its database in `<root>/workspaces/north/baton.db`. Its OAuth state,
   audit log, mail, conversations, jobs, search, graph, feed positions, alias bindings and local wiki
   stay with that host. Give any separately configured worker state its own directory too.
 - Hosts sharing a root trust the same operator and share the general and operator [wiki](#wiki)
-  layers when enabled. Use separate roots to keep all pages apart. Back up the complete root,
+  layers when enabled. Upgrade these hosts together so they understand the same database schema.
+  Use separate roots to keep all pages apart. Back up the complete root,
   including each workspace and both shared databases. See [data storage](../SECURITY.md#the-data-directory).
 - Without `[workspace]`, existing installations keep their data directory and single local wiki.
   Adding a workspace starts a separate store. Baton never moves or publishes existing pages.
@@ -304,10 +307,12 @@ A revision names its author and becomes visible immediately.
   looked up.
 - Each layer holds at most 10000 pages. The limit applies when a page is created, so each page of a full wiki can still
   be edited and restored. A page has no limit on revisions.
-- Within one layer, a retry with the same `request_id` and arguments returns the stored revision with `created: false` and writes
-  nothing, even after the page has moved on. The same `request_id` on the other write tool, or with a different path,
-  body, revision, `expected_revision`, role or alias, is `idempotency_conflict`. Leave `request_id` out and the host
-  makes one.
+- On shared layers, new revisions include `author.workspace` alongside `author.role`. An older
+  revision without a recorded origin stays that way.
+- Request IDs are unique within a layer. Retry from the same workspace with the same author and arguments
+  to get the stored revision with `created: false`, even after the page has moved on. Reusing the ID for a
+  different workspace, role, alias, operation or payload returns `idempotency_conflict`. Omit the ID to have
+  the host generate one.
 - Each `edit_wiki` and `restore_wiki` a guest alias makes counts against the alias's hourly post limits, like a post,
   whether it is then refused, stale or a retry. A core role's edits and every read are not counted. See
   [Limits and expiry](aliases.md#limits-and-expiry).
@@ -333,6 +338,7 @@ runs. The other refusals are these:
 |---|---|---|
 | `forbidden` | `alias binding is missing, invalid or expired` | A guest without a live binding, on any of the six tools. |
 | `forbidden` | `wiki layer unavailable for this caller` | A shared layer on a standalone host, or operator access without a named agent role. |
+| `wiki_unavailable` | `shared wiki store unavailable` | Check the private directory permissions and schema versions across hosts. The operation never falls back to a local page. |
 | `insufficient_scope` | `<tool> needs <scope>` | A credential without read scope for a read, or write scope for an edit or restore. |
 | `invalid_request` | `path must be 1-4 segments joined by /, each 1-40 characters of a-z, 0-9 and inner hyphens, such as ops/deploys` | A malformed `path`. A malformed `prefix` or `after` is named as itself. |
 | `invalid_request` | `body must be text of 1-32768 bytes of UTF-8` | An empty body, or one that is not text. |

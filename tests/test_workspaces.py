@@ -41,6 +41,57 @@ def workspace_host(tmp_path, name):
     return Host(cfg, {role: entry[0] for role, entry in made.items()})
 
 
+def test_shared_edits_and_restores_distinguish_the_same_role_on_two_hosts(tmp_path):
+    north, south = (workspace_host(tmp_path, name) for name in ("north", "south"))
+    edit_id, restore_id = wiki.request_id(), wiki.request_id()
+
+    async def write(client):
+        planner = Caller(north)
+        succeeded(await planner.edit(client, PAGE, "One", 0, layer="general", request_id=edit_id))
+        succeeded(await planner.restore(client, PAGE, 1, 1, layer="general", request_id=restore_id))
+
+    async def other_host(client):
+        planner = Caller(south)
+        refused(
+            await planner.edit(client, PAGE, "One", 0, layer="general", request_id=edit_id),
+            "idempotency_conflict",
+        )
+        refused(
+            await planner.restore(client, PAGE, 1, 1, layer="general", request_id=restore_id),
+            "idempotency_conflict",
+        )
+        edit = succeeded(await planner.edit(client, PAGE, "Two", 2, layer="general"))
+        assert edit["author"] == {"role": "planner", "workspace": "south"}
+
+    async def retry(client):
+        planner = Caller(north)
+        replay = await planner.restore(client, PAGE, 1, 1, layer="general", request_id=restore_id)
+        assert not replay["created"] and replay["revision"] == 2
+        history = await planner.call(client, "wiki_history", path=PAGE, layer="general")
+        assert [r["author"]["workspace"] for r in history["revisions"]] == ["north", "north", "south"]
+
+    dispatch(north, write)
+    dispatch(south, other_host)
+    dispatch(north, retry)
+
+
+def test_unusable_shared_store_is_audited_without_exposing_a_path_or_using_local_data(tmp_path):
+    host = workspace_host(tmp_path, "north")
+    directory = tmp_path / "lab" / "wiki"
+
+    async def scenario(client):
+        directory.mkdir()
+        directory.chmod(0o770)
+        planner = Caller(host)
+        denied = refused(await planner.edit(client, PAGE, "One", 0, layer="general"), "wiki_unavailable")
+        assert str(tmp_path) not in str(denied)
+        audit = json.loads(host.config.audit_path.read_text().splitlines()[-1])
+        assert audit["layer"] == "general" and audit["outcome"] == "wiki_unavailable"
+        refused(await planner.call(client, "read_wiki", path=PAGE), "unknown_wiki_page")
+
+    dispatch(host, scenario)
+
+
 def test_workspace_identity_messages_and_bindings_survive_restart_without_crossing_hosts(tmp_path):
     first, second = (workspace_host(tmp_path, name) for name in ("north", "south"))
     stored = {}
@@ -115,7 +166,7 @@ def test_shared_wikis_and_local_pages_with_the_same_path_keep_independent_revisi
         assert (await guest.call(client, "whoami"))["wiki_layers"] == ["workspace", "general"]
         succeeded(await planner.edit(client, PAGE, "North only", 0, request_id=request))
         edit = succeeded(await guest.edit(client, PAGE, "Shared notes", 0, layer="general", request_id=request))
-        assert edit["author"] == guest.author
+        assert edit["author"] == {**guest.author, "workspace": "north"}
         assert not (await guest.edit(client, PAGE, "Shared notes", 0, layer="general", request_id=request))["created"]
         succeeded(await planner.edit(client, PAGE, "Operator canary", 0, layer="operator", request_id=request))
         succeeded(await planner.edit(client, "decisions", "Second canary", 0, layer="operator"))

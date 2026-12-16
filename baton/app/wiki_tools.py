@@ -5,7 +5,8 @@ the wrapper `Guard` makes, whose namespace is not this module's, so they must al
 is a `StrictInt`, as in the reference tools, so `true`, "1" or 1.0 is refused rather than read as 1.
 """
 
-from contextlib import AbstractContextManager
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, StrictInt
@@ -13,8 +14,9 @@ from pydantic import Field, StrictInt
 from baton import revisions
 from baton import search as keyword
 from baton.config import Config
-from baton.database import Connection, connection
-from baton.errors import Forbidden
+from baton.database import Connection, SchemaMismatch, connection
+from baton.datadir import UnsafeDataDir
+from baton.errors import Forbidden, WikiUnavailable
 from baton.wiki import pages
 from baton.wiki import search as wiki_search
 
@@ -53,14 +55,26 @@ class WikiTools:
                 layers.append("operator")
         return layers
 
-    def _wiki_conn(self, role: str, layer: str) -> AbstractContextManager[Connection]:
+    def _wiki_actor(self, role: str, layer: str) -> str:
+        """The revision and its retry digest must identify the same author across hosts."""
+        workspace = self._config.workspace
+        return f"{role}@{workspace.name}" if workspace and layer != "workspace" else role
+
+    @contextmanager
+    def _wiki_conn(self, role: str, layer: str) -> Generator[Connection]:
         """Guard has already resolved the binding. Check its effective role before opening a shared store."""
         if layer == "workspace":
-            return connection(self._config.db_path)
+            with connection(self._config.db_path) as conn:
+                yield conn
+            return
         workspace = self._config.workspace
         if not workspace or layer not in self._wiki_layers(role):
             raise Forbidden("wiki layer unavailable for this caller")
-        return connection(workspace.root / "wiki" / f"{layer}.db")
+        try:
+            with connection(workspace.root / "wiki" / f"{layer}.db") as conn:
+                yield conn
+        except (UnsafeDataDir, SchemaMismatch) as exc:
+            raise WikiUnavailable("shared wiki store unavailable") from exc
 
     def read_wiki(
         self,
@@ -188,7 +202,7 @@ class WikiTools:
         with self._wiki_conn(role, layer) as conn:
             return pages.edit(
                 conn,
-                actor=role,
+                actor=self._wiki_actor(role, layer),
                 path=path,
                 body=body,
                 expected_revision=expected_revision,
@@ -223,7 +237,7 @@ class WikiTools:
         with self._wiki_conn(role, layer) as conn:
             return pages.restore(
                 conn,
-                actor=role,
+                actor=self._wiki_actor(role, layer),
                 path=path,
                 revision=revision,
                 expected_revision=expected_revision,

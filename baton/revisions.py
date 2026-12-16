@@ -109,7 +109,11 @@ def require_revision(missing: type[BatonError], document: str, revision: int, cu
 
 def author(row: Row) -> dict[str, str]:
     """Who wrote a revision: the role it ran as, and the alias as it was called then if an alias was behind it."""
-    found = {"role": row["author_role"]}
+    # Shared wiki roles are qualified at write time. Neither name can contain @.
+    role, _, workspace = row["author_role"].partition("@")
+    found = {"role": role}
+    if workspace:
+        found["workspace"] = workspace
     if row["author_alias_id"] is not None:
         found.update(alias_id=row["author_alias_id"], alias=row["author_alias_name"], code=row["author_alias_code"])
     return found

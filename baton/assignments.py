@@ -127,9 +127,9 @@ def _expected_revision(value: object, field: str) -> int:
     return value
 
 
-def _artifact(value: object) -> dict[str, Any]:
+def _artifact(value: object, config: Config) -> dict[str, Any]:
     """Validate an immutable reference without opening it or consulting any private source."""
-    if not isinstance(value, dict) or value.get("kind") not in {"git", "wiki"}:
+    if not isinstance(value, dict) or value.get("kind") not in ("git", "wiki"):
         raise InvalidRequest("artifact must be a git commit or Baton wiki revision reference")
     if value["kind"] == "git":
         if set(value) != {"kind", "repository", "commit"}:
@@ -143,12 +143,17 @@ def _artifact(value: object) -> dict[str, Any]:
         ):
             raise InvalidRequest("artifact.commit must be a full 40- or 64-character lowercase Git object id")
         return {"kind": "git", "repository": repository, "commit": commit}
-    if set(value) != {"kind", "path", "revision"}:
-        raise InvalidRequest("a wiki artifact requires only kind, path and revision")
+    if set(value) - {"layer"} != {"kind", "path", "revision"}:
+        raise InvalidRequest("a wiki artifact requires kind, path, revision and an optional layer")
+    layer = value.get("layer", "workspace")
+    if layer not in ("workspace", "general", "operator") or (layer != "workspace" and not config.workspace):
+        raise InvalidRequest("artifact.layer must name a wiki layer on this host")
     revision = value["revision"]
     if type(revision) is not int or revision < 1:
         raise InvalidRequest("artifact.revision must be a positive integer")
-    return {"kind": "wiki", "path": wiki_pages.check_path(value["path"], "artifact.path"), "revision": revision}
+    wiki_pages.check_path(value["path"], "artifact.path")
+    # Keep old local references byte-for-byte compatible with stored retry digests.
+    return dict(value)
 
 
 def _routable_reviewer(config: Config, reviewer: str) -> None:
@@ -498,7 +503,7 @@ def submit_result(
     """Append one immutable result version and atomically notify its configured reviewer."""
     require_result_review(config)
     member = resolve_member(conn, config, proof, expected_member_id=expected_member_id)
-    artifact_value = _artifact(artifact)
+    artifact_value = _artifact(artifact, config)
     evidence = _text(evidence, "evidence")
     expected_submission_revision = _expected_revision(expected_submission_revision, "expected_submission_revision")
     digest = events.request_digest(
