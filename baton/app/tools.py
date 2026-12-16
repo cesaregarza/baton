@@ -53,14 +53,21 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
 
         `role` is the role this call runs as; `credential_role` is your login's, and `alias` and `code` name the
         alias whose token you passed, if any. If you see your alias, keep using that binding.
+        On a named host, check `workspace` and your available `wiki_layers` before publishing a page.
         An unbound guest gets a fresh `suggested_alias` for claim_alias. It reserves nothing.
         """
         call = call or {"credential_role": role, "identity": None}
         identity = call["identity"] or {}
+        workspace: dict[str, Any] = {}
+        if self._config.workspace:
+            workspace["workspace"] = self._config.workspace.name
+            if self._config.wiki.enabled and (role != "guest" or identity):
+                workspace["wiki_layers"] = self._wiki_layers(role)
         return {
             "role": role,
             "credential_role": call["credential_role"],
             "effective_role": role,
+            **workspace,
             "alias": identity.get("alias"),
             "code": identity.get("code"),
             **({"suggested_alias": f"agent-{secrets.token_hex(4)}"} if role == "guest" and not identity else {}),
@@ -252,6 +259,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
     ) -> dict[str, Any]:
         """Submit an immutable Git commit or Baton wiki revision for the assignment's configured reviewer.
 
+        A wiki artifact takes kind="wiki", path, revision and layer (workspace by default, general or operator).
         Baton records the reference but never opens it. The authenticated worker, its assignment, goal,
         reviewer and notice recipient are all derived from server-side state.
         """

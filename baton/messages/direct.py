@@ -7,11 +7,8 @@ from typing import Any
 
 from baton import events
 from baton.database import Connection
-from baton.errors import MailboxFull
 
-from . import limits
 from .content import check, new_request_id, only_in_a_conversation, request_time
-from .mailbox import unread
 from .post import Post
 
 
@@ -62,8 +59,6 @@ class DirectMessage:
                 from baton import jobs  # lazily: jobs imports this module
 
                 jobs.require_exists(conn, self.job_id)
-            if unread(conn, self.recipient) >= limits.MAX_UNREAD:
-                raise MailboxFull(f"{self.recipient} has {limits.MAX_UNREAD} unread messages; retry after it reads")
             post = Post(
                 sender=self.sender,
                 text=self.text,

@@ -55,8 +55,7 @@ MCP clients use `create_conversation`, `send_message`, `read_history`, `add_part
 ## Read and reply
 
 A conversation message reaches the other participants' inboxes. The sender can see it in history.
-If any mailbox is full, Baton refuses the entire send with `conversation_full`. Retry after that
-participant has read its messages.
+An absent participant can catch up later. Their unread count never blocks other participants.
 
 `read_messages` (or `baton read`) delivers a role's unread mailbox messages and advances its delivery
 position. `read_history` (or `baton conversation history`) shows the retained thread without advancing that
@@ -183,8 +182,7 @@ command = ["/usr/local/bin/notify-worker"]
 only_when_addressed = true
 ```
 
-Arrange for a quiet role to read on its own schedule. Otherwise unread messages can accumulate until its
-mailbox is full and later conversation sends are refused.
+A quiet role can read on its own schedule. Reading advances its cursor without deleting messages.
 
 ### Reminders and delivery
 
@@ -208,5 +206,5 @@ its message limit, sends are refused with `conversation_rate_limited`. A configu
 receives a content-free event at most once per hour for that conversation. Host notices do not count toward
 the message limit.
 
-A mailbox can hold 500 unread messages. A full mailbox blocks the entire send with `mailbox_full`
-for a direct message or `conversation_full` for a conversation. Baton keeps read and unread messages.
+There is no unread count limit for direct or conversation messages. Baton keeps read and unread messages.
+Monitor disk space on hosts with sustained traffic.

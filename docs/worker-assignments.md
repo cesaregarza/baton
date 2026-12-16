@@ -135,8 +135,13 @@ immutable artifact reference:
 or:
 
 ```json
-{"kind":"wiki","path":"deliverables/measurement","revision":3}
+{"kind":"wiki","layer":"general","path":"deliverables/measurement","revision":3}
 ```
+
+Use the same layer, path and revision when calling `read_wiki`. The assignment's
+host supplies the workspace. An omitted `layer` always means the local `workspace`
+page, including on older submissions. A named workspace also accepts `general` and
+`operator`. A reference grants no additional access.
 
 Baton stores but never opens the reference. It does not read a private
 repository, read the wiki page, or fetch a URL on the reviewer's behalf. The
@@ -176,5 +181,5 @@ mapped to the role cannot call it.
 The server derives the worker, member, assignment, goal, reviewer, and notice
 recipient from authenticated and stored state. Calls cannot redirect a result
 or notice. Submission, notice delivery, and retry receipt commit in one
-transaction. A full reviewer mailbox rejects the submission without creating
-either a result or a duplicate notice; retry after the reviewer reads.
+transaction. The reviewer can catch up later. Retrying an accepted submission with its original
+request ID returns the same result without a second notice.

@@ -1,4 +1,4 @@
-"""Wiki pages: one set of pages shared across every project, each kept one revision at a time.
+"""Wiki pages in one layer, each kept one revision at a time.
 
 A page is a path of 1 to 4 segments, such as `ops/deploys`, each one a topic segment. A page and pages under it may
 all exist, and nothing ties them together but the path. The wiki is its own part of Baton: nothing here reads or
@@ -8,8 +8,7 @@ Every edit appends the page's next revision and nothing is edited or deleted, wh
 There is no rename, move or delete. A restore writes the next revision with an earlier one's exact text, read here
 from the stored row, so the text never passes back through a caller or a model that could alter it.
 
-Who may call is decided by the guard alone: a core role with the tool's scope, or a guest alias with a live binding
-token. No grant and no role flag is consulted, and there is no acceptance step: every revision names who wrote it.
+The guard resolves the caller. WikiTools checks access and supplies only the selected layer's database.
 An edit or a restore is a compare-and-swap whose retry check, compare and page limit are decided in one write
 transaction, by the rules reference documents share (`baton.revisions`). A refusal for the shape of the arguments
 comes first and needs no database.
@@ -71,7 +70,10 @@ def audit_fields(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """An edit's or a restore's audit line names its page. A refused call's path is whatever the caller sent, so it is
     written only if it is a well-formed path."""
     path = arguments.get("path")
-    return {"page": path} if tool in AUDITED and is_path(path) else {}
+    if tool not in AUDITED or not is_path(path):
+        return {}
+    layer = arguments.get("layer")
+    return {"page": path, "layer": layer} if layer in ("general", "operator") else {"page": path}
 
 
 def _named(path: str) -> str:

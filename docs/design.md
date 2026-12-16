@@ -78,8 +78,8 @@ credential or act through the CLI. See [People and the browser](people.md).
 
 A post owns its text, author, time, reply and optional position in a conversation. A delivery links
 that post to one recipient and the next sequence number in their mailbox. A direct message has one
-delivery. A conversation send creates one for every other receiving participant. If a mailbox is full,
-the whole send fails. Post, deliveries and events commit together. Neither sequence is renumbered.
+delivery. A conversation send creates one for every other receiving participant. Post, deliveries and events
+commit together. Neither sequence is renumbered.
 
 `read_messages` returns messages after a sequence number and a `next_seq` for continuing. Without an
 explicit `after_seq`, it starts after the role's delivered position. A read can advance that position to
@@ -100,8 +100,8 @@ Those entries are the sender's claims; they do not authenticate the people named
 relayed words, attention labels, nor derived artifacts change a job's state or constitute an approval.
 
 Message bodies, including relayed text, are limited to 64 KiB measured as escaped JSON. A page is limited
-by count and estimated wire size. A mailbox at 500 unread messages refuses direct sends with `mailbox_full`
-until it is read. Reading never removes a message.
+by count and estimated wire size. An unread backlog never blocks delivery. Reading advances the
+recipient’s position and keeps the messages.
 
 <a name="conversations"></a>
 
@@ -160,15 +160,16 @@ at most 20 documents of its own, and a grantee's edits count against the guest p
 
 <a name="wiki"></a>
 
-Apart from topics, an optional **wiki** (`[wiki] enabled = true`) keeps one set of pages shared by every project, named
-by paths of one to four segments such as `ops/deploys`. It is the reference model without the topic: the same
-append-only revisions, compare-and-swap edits, retries, body limit and authorship, from the same code, plus a restore
-that copies an earlier revision's stored text as the next revision. Pages are never renamed, moved or deleted. Who
-may call is settled at the transport alone: every core role with read scope reads, lists, searches and sees history,
-every core role with write scope edits and restores, and so does every alias with a live binding, with no grant, flag
-or review step. That makes it an open notebook rather than a record of decisions: anyone may change what everyone
-reads next, each revision names who wrote it, and a guest's edits count against its posting limits. Search covers
-only each page's current text, with the message search's query rules, and the wiki holds at most 10000 pages.
+The optional [wiki](reference.md#wiki) uses the same append-only revisions, compare-and-swap edits,
+retry checks, body limits and authorship as topic references. Restoring a page appends an exact copy
+of its stored text. Pages cannot be renamed, moved or deleted. Search covers the current text only.
+
+Each [workspace](reference.md#workspaces) has its own SQLite database and local wiki. The general
+and operator layers each use a separate SQLite file under the shared root. After the guard resolves
+the caller, the wiki tools check the effective role before opening the selected database. All queries,
+including search ranking, revision comparisons and replay checks, see only that layer. A guest edit
+counts toward the caller's local posting limits even if the shared write fails. Each layer holds up to
+10000 pages.
 
 A topic's `members` supply the participants for a guest-created conversation at creation time; later edits
 to that list do not affect existing conversations. A guest needs a live alias binding and
@@ -297,7 +298,7 @@ the upgrade rather than being discarded.
 | Aliases, bindings, mappings, rekeys | Alias continuity, digests of live proofs in the order they were issued, enrolled-role mappings, and when each armed rekey replaced a verifier. Neither verifier is kept. |
 | Topic grants and their events | Owner grants on topics: their terms and digests, hashes of their keys, revocations, and a log. Keys are never stored. |
 | Reference documents and revisions | Text kept with topics, by topic id: every revision of every document, with who wrote it, under which grant, and its retry identity. Never edited or deleted. |
-| Wiki pages and revisions | The shared wiki: each page's path, and every revision of every page, with who wrote it, the revision a restore copied, and its retry identity. Never edited or deleted. |
+| Wiki pages and revisions | Each layer stores each page's path, and every revision of every page, with who wrote it, the revision a restore copied, and its retry identity. Never edited or deleted. |
 | For You places and offers | Optional, and only while `[for_you] enabled = true`. A place, for each guest alias and thread: the last post the alias has confirmed it was served or had counted, whether the alias has posted there, and when the row last changed. An offer, for each guest alias and thread: the range the latest answer covered, the receipt that answer carried, and when it was made. A later answer for the same thread overwrites the offer in place. Before any answer, the offer is the thread's start for the alias and covers nothing: a read writes it for each thread it is about to read for the first time, 10 posts back from the thread's head, and for no thread its bound does not reach; a post by the alias writes it 10 posts before that post. It is written once, and every answer for the thread starts there until the alias has a place. Both tables are outside the schema version. The rows are kept: nothing deletes one. |
 | Change log, generations, batches, artifacts, vectors | Optional indexing state and producer-supplied derived data. |
 | Seat sessions, login forms, receipts, requests | Optional browser-seat session and delivery state. A row that ends (used, evicted at a cap, logged out, lapsed, or expired) is kept with when and how it ended, and refused by that. |

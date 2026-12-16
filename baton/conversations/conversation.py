@@ -283,10 +283,8 @@ class Conversation:
         `needs_decision` asks the conversation for one; both only draw attention,
         and a role woken only when addressed goes by them.
 
-        Refused whole, so no recipient gets a copy, when the sender isn't a
-        participant, a recipient's mailbox is full (`conversation_full`), or the
-        conversation is over its hourly limit (`conversation_rate_limited`, which
-        also wakes the escalation role, at most once an hour).
+        A failed authorization or an hourly conversation limit refuses the whole send.
+        Hitting the limit wakes the escalation role at most once an hour.
         """
         conn = self.connection
         conversation_id = self.id

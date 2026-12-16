@@ -21,7 +21,6 @@ from baton.config import Config, ConfigError
 from baton.database.store import connect
 from baton.errors import BatonError
 from baton.messages import inbox
-from baton.messages import limits as message_limits
 
 try:
     from baton import conversations
@@ -317,20 +316,19 @@ def test_6_reading_a_conversations_history_does_not_mark_anything_read(db, confi
 # 7 -------------------------------------------------------------------------------------------------------
 
 
-def test_7_one_full_mailbox_refuses_the_whole_send(db, config, monkeypatch) -> None:
-    monkeypatch.setattr(message_limits, "MAX_UNREAD", 2)
+def test_7_one_dormant_recipient_does_not_block_anyone(db, config) -> None:
     conversation_id = start(db, config)
-    for text in ("a", "b"):
-        messages.send(db, sender="outsider", recipient="assistant", text=text)
-    before = (count(db, "messages"), count(db, "events"), count(db, "message_requests"))
-
-    detail = refused("conversation_full", say, db, config, "orchestrator", conversation_id, "to all")
-    assert "assistant" in detail and "reviewer" not in detail
-    assert (count(db, "messages"), count(db, "events"), count(db, "message_requests")) == before
-    assert mailbox(db, "reviewer") == []
-
-    messages.read(db, "assistant")
-    assert say(db, config, "orchestrator", conversation_id, "to all")["seqs"] == {"reviewer": 1, "assistant": 3}
+    with db.transaction():
+        for i in range(500):
+            messages.Post(sender="outsider", text=str(i)).deliver(db, ["assistant"])
+    request = rid("backlog")
+    sent = say(db, config, "orchestrator", conversation_id, "to all", request_id=request)
+    assert sent["seqs"] == {"reviewer": 1, "assistant": 501}
+    again = say(db, config, "orchestrator", conversation_id, "to all", request_id=request)
+    assert again == {**sent, "created": False}
+    assert messages.unread(db, "assistant") == 501
+    assert messages.unread(db, "reviewer") == 1
+    assert conversations.history(db, "assistant", conversation_id)["next_seq"] == 1
 
 
 # 8 -------------------------------------------------------------------------------------------------------

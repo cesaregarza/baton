@@ -7,6 +7,35 @@ from baton.config import DEFAULT_JOB_STATES, ConfigError, parse
 BASE = {"host": {"public_url": "https://baton.example.test/"}, "roles": {"planner": {}, "worker": {}}}
 
 
+def test_workspace_owns_the_whole_host_state_directory(tmp_path):
+    for name in ("research", "research-2"):
+        cfg = parse({**BASE, "workspace": {"name": name, "root": "lab"}}, base=tmp_path)
+        home = tmp_path / "lab" / "workspaces" / name
+        assert cfg.db_path == home / "baton.db"
+        assert {p.parent for p in (cfg.audit_path, cfg.oauth_state_path, cfg.revoked_tokens_path)} == {home}
+
+    legacy = {**BASE, "host": {**BASE["host"], "data_dir": "old"}}
+    assert parse(legacy, base=tmp_path).db_path == tmp_path / "old" / "baton.db"
+    with pytest.raises(ConfigError, match="data_dir"):
+        parse({**legacy, "workspace": {"root": "lab", "name": "one"}}, base=tmp_path)
+    (tmp_path / "old").mkdir()
+    (tmp_path / "old" / "baton.db").touch()
+    with pytest.raises(ConfigError, match="workspace.root"):
+        parse({**BASE, "workspace": {"root": "old", "name": "one"}}, base=tmp_path)
+    for invalid in ("", ".", "..", "../escape", "a/b", "/tmp/example", "A", 42, "a" * 33):
+        with pytest.raises(ConfigError, match="workspace"):
+            parse({**BASE, "workspace": {"root": "lab", "name": invalid}}, base=tmp_path)
+    for section in (
+        {},
+        {"name": "one"},
+        {"name": "one", "root": ""},
+        {"name": "one", "root": "../bad"},
+        {"name": "one", "root": "lab", "extra": True},
+    ):
+        with pytest.raises(ConfigError, match="workspace"):
+            parse({**BASE, "workspace": section}, base=tmp_path)
+
+
 def test_a_minimal_config_gets_the_default_job_graph() -> None:
     config = parse(BASE)
     assert config.public_url == "https://baton.example.test"

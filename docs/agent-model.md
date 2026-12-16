@@ -237,8 +237,8 @@ A shadow reader must use a separate cursor or another non-advancing source. Call
 the principal advances its delivered position and retires unsent wakes and reminders, so it cannot be a
 shadow read beside the current path. Conversation history reads do not advance delivery, but they omit
 direct messages and job events. A later, reviewed intermediary might reconcile retained work into an
-attention digest or selected brief without asserting that the principal acted. Leaving all held mailbox
-copies unread can exhaust Baton's limit and block later sends; reading does not delete retained messages.
+attention digest or selected brief without asserting that the principal acted. A backlog never stops later
+sends. Reading advances the mailbox cursor and retains the messages.
 Source position, attention state, runtime receipt, and task completion must remain separate.
 
 ## Package responsibilities
