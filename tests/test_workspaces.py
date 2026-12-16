@@ -18,7 +18,7 @@ from baton.database import connection
 
 
 def workspace_host(tmp_path, name):
-    made = {role: auth.new_token() for role in ("planner", "worker", "guest")}
+    made = {role: auth.new_token() for role in ("planner", "worker", "guest", "person")}
     cfg = config.parse(
         {
             "host": {"public_url": f"https://{name}.example.test"},
@@ -26,6 +26,7 @@ def workspace_host(tmp_path, name):
             "roles": {
                 "planner": {"can_create_conversations": True},
                 "worker": {},
+                "person": {"human": True},
                 "guest": {"can_view_all_conversations": True},
             },
             "auth": {"tokens": [{"role": role, "sha256": entry[1]} for role, entry in made.items()]},
@@ -65,6 +66,8 @@ def test_workspace_identity_messages_and_bindings_survive_restart_without_crossi
         feed = await call(client, first, "read_for_you", {"token": other["binding_token"]})
         assert feed["new"] == 1 and "northern canary" in feed["threads"][0]["posts"][0]
         assert (await call(client, first, "whoami", {"token": stored["token"]}))["workspace"] == "north"
+        job = await call(client, first, "create_job", {"title": "North only"}, role="planner")
+        stored["job"] = {"job_id": job["job_id"]}
 
     async def isolated(client):
         guest = await claim(client, second)
@@ -74,6 +77,7 @@ def test_workspace_identity_messages_and_bindings_survive_restart_without_crossi
         assert feed == {"new": 0}
         assert not (await call(client, second, "search", {"query": "canary"}))["hits"]
         assert not (await call(client, second, "list_conversations"))["conversations"]
+        refused(await call(client, second, "get_job", stored["job"], role="planner"), "unknown_job")
         assert not (await call(client, second, "read_messages", role="worker"))["messages"]
         assert "error" in await call(client, second, "read_history", {"conversation_id": stored["cid"]})
 
@@ -89,6 +93,7 @@ def test_workspace_identity_messages_and_bindings_survive_restart_without_crossi
             assert page["unread"] == remaining
         assert [m["message_id"] for m in page["messages"]] == [stored["message"]]
         assert (await call(client, first, "read_messages", role="planner"))["messages"][0]["text"] == "northern canary"
+        assert (await call(client, first, "get_job", stored["job"], role="planner"))["title"] == "North only"
 
     dispatch(first, post)
     dispatch(second, isolated)
@@ -120,6 +125,10 @@ def test_shared_wikis_and_local_pages_with_the_same_path_keep_independent_revisi
 
     async def compare(client):
         planner, guest = Caller(south), await bound(client, south)
+        person = Caller(south, "person")
+        refused(await person.call(client, "read_wiki", path=PAGE, layer="operator"), "forbidden")
+        succeeded(await person.call(client, "read_wiki", path=PAGE, layer="general"))
+        refused(await wiki.anonymous(south).call(client, "list_wiki", layer="general"), "forbidden")
         refused(await guest.call(client, "read_wiki", path=PAGE), "unknown_wiki_page")
         succeeded(await guest.edit(client, PAGE, "South only", 0))
         assert (await guest.call(client, "read_wiki", path=PAGE, layer="general"))["body"] == "Shared notes"

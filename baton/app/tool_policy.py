@@ -73,7 +73,7 @@ POLICIES = (
     ToolPolicy("search_graph", group="graph", guest="yes"),
     ToolPolicy("read_graph_entries", group="graph", guest="yes"),
     ToolPolicy("read_secretary_summaries"),
-    # The wiki has no grant: every core role with the scope and every alias with a live binding may read and edit it.
+    # A guest needs a live binding. WikiTools checks the effective role before opening the selected layer.
     # A guest's edit or restore spends post quota before its body runs, as a grantee's reference edit does.
     ToolPolicy("read_wiki", group="wiki", guest="binding", literal=True),
     ToolPolicy("list_wiki", group="wiki", guest="binding", literal=True),

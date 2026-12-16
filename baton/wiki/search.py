@@ -3,7 +3,7 @@
 Only current text is searched. The FTS5 index holds one row per page, replaced in the transaction of every revision
 written (`baton.database.store`), and the scan used without FTS5 joins each page to its highest revision only. A hit
 points at a page and quotes a snippet of it, never the body: older text is reached through wiki_history and read_wiki.
-Nothing here writes, and every page is open to every caller who may search.
+The caller supplies one authorized layer. Its index and scan both cover exactly those pages.
 """
 
 from __future__ import annotations

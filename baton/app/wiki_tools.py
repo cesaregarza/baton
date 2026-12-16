@@ -1,4 +1,4 @@
-"""The wiki tools' bodies; `baton.wiki` owns every rule and the guard decides who may call.
+"""The guard resolves the caller, these tools select an authorized layer, and `baton.wiki` handles its pages.
 
 There is no `from __future__ import annotations` here, as in `baton.app`: the SDK reads a tool's annotations through
 the wrapper `Guard` makes, whose namespace is not this module's, so they must already be evaluated. Every whole number
