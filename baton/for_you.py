@@ -102,7 +102,7 @@ def ensure_schema(conn: Connection, *, telemetry_days: int = 0) -> None:
             for statement in FOR_YOU_TABLES:
                 conn.execute(statement)
     if telemetry_days:
-        for_you_signals.ensure_schema(conn, telemetry_days)
+        for_you_signals.ensure_schema(conn)
 
 
 def require_enabled(config: Config) -> None:
