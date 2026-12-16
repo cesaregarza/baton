@@ -116,6 +116,9 @@ def _page(conn: Connection, path: str, expected: int) -> int:
 # What an edit or a restore writes, decided under the write lock: the page, the revision's number, its text and the
 # revision it restores, if any.
 Plan = Callable[[], tuple[int, int, str, int | None]]
+# Refuses a text about to become a revision, by raising. It runs under the write lock, after the stale compare and
+# never for a retry, which writes nothing.
+Lint = Callable[[str], None]
 
 
 def _write(
@@ -166,6 +169,7 @@ def edit(
     expected_revision: Any,
     request_id: Any = None,
     identity: dict[str, str] | None = None,
+    lint: Lint | None = None,
 ) -> dict[str, Any]:
     """Append a page's next revision, creating the page when `expected_revision` is 0."""
     path = check_path(path)
@@ -175,7 +179,11 @@ def edit(
     digest = revisions.digest("edit_wiki", actor, identity, path=path, body=body, expected_revision=expected_revision)
 
     def plan() -> tuple[int, int, str, int | None]:
-        return _page(conn, path, expected_revision), expected_revision + 1, body, None
+        # A stale edit is refused as stale first, as a restore is. A refused new page is rolled back with the rest.
+        page_id = _page(conn, path, expected_revision)
+        if lint is not None:
+            lint(body)
+        return page_id, expected_revision + 1, body, None
 
     return _write(conn, path=path, actor=actor, identity=identity, request_id=request_id, digest=digest, plan=plan)
 
@@ -189,10 +197,13 @@ def restore(
     expected_revision: Any,
     request_id: Any = None,
     identity: dict[str, str] | None = None,
+    lint: Lint | None = None,
 ) -> dict[str, Any]:
     """Append a page's next revision with the text of its `revision`, which may be the current one or a restore.
 
     The retry identity holds the revision in place of a body, so a request id an edit used is a conflict here.
+    The restored text is checked by `lint` as an edit's is, so a revision older than a rule cannot bring back what
+    the rule refuses.
     """
     path = check_path(path)
     revisions.check_revision(revision)
@@ -208,7 +219,10 @@ def restore(
         page_id, current = _existing(conn, path)
         revisions.require_current(_named(path), current, expected_revision)
         revisions.require_revision(UnknownWikiPage, _named(path), revision, current)
-        return page_id, current + 1, REVISIONS.read(conn, page_id, revision)["body"], revision
+        body = REVISIONS.read(conn, page_id, revision)["body"]
+        if lint is not None:
+            lint(body)
+        return page_id, current + 1, body, revision
 
     return _write(conn, path=path, actor=actor, identity=identity, request_id=request_id, digest=digest, plan=plan)
 

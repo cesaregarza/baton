@@ -173,6 +173,13 @@ including search ranking, revision comparisons and replay checks, see only that 
 counts toward the caller's local posting limits even if the shared write fails. Each layer holds up to
 10000 pages.
 
+A page is composed for its reader, never stored combined. A [composed read](reference.md#one-page-several-sections)
+opens only the layers the caller may read at that moment and returns each layer's section of the path separately,
+so a hidden section cannot appear in the answer or change its refusal. Writes stay per layer. Before a revision is
+committed, its [links](reference.md#links-between-pages) are checked against the audience of the layer it is
+written to: every reader of the linking page must be entitled to read the target. The check uses the layers'
+defined audiences and never looks the target up.
+
 A topic's `members` supply the participants for a guest-created conversation at creation time; later edits
 to that list do not affect existing conversations. A guest needs a live alias binding and
 `can_view_all_conversations` on the guest role to start such a conversation. The guest names a topic, not

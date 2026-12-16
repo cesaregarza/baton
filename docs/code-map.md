@@ -65,6 +65,8 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change how revisions are checked, stored or described | `revisions.py` | Shared by `topics/references.py` and `wiki/pages.py`; a change here changes both |
 | Choose workspace storage or wiki access | `config/parsing.py`, `app/wiki_tools.py` | `app/guard.py` resolves the effective role. Cross-host cases live in `tests/test_workspaces.py`. |
 | Change wiki pages, edits or restores | `wiki/pages.py` | `app/wiki_tools.py` is the MCP adapter; `app/tool_policy.py` says who may call; `[wiki]` is in `config/parsing.py` |
+| Change which sections a composed wiki read returns | `app/wiki_tools.py` (`_wiki_sections`) | Reads each layer in `_wiki_layers` through `wiki/pages.py` `read`; cases live in `tests/test_workspaces.py` |
+| Change wiki link syntax or where a layer may link | `wiki/links.py` | `app/wiki_tools.py` passes it as `lint` to `wiki/pages.py` `edit` and `restore`, which run it before appending |
 | Change what a wiki read since a revision answers | `wiki/delta.py` | `wiki/pages.py` `read` loads both revisions in one snapshot and calls it |
 | Change wiki search | `wiki/search.py` | Takes its query rules, index choice and snippets from `search.py`; `database/store.py` builds the `wiki_fts` index |
 | Change what the For You read serves, counts or remembers | `for_you.py` | Reads threads only through `conversations.list_readable` and the thread history read, and checks a receipt's thread with `board_read.may_read_conversation`; `conversations/conversation.py` calls `start_before_own_post` when a guest alias posts; `app/for_you_tools.py` is the MCP adapter; its two tables are in `database/schema.py`, created by `app/__init__.py` only while `[for_you]` is on |
