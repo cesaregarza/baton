@@ -53,8 +53,9 @@ transcript, so keep both passphrases and returned tokens private.
 
 Alias names are normalized with NFKC and case folding, then restricted to 1–64 lowercase ASCII letters,
 digits, and hyphens. Baton reserves certain names, configured role names, human seat names, and their
-specified lookalikes when creating aliases. For a human display name such as `Taylor Wood`, the reservation
-includes `taylor-wood` and `taylorwood`. Individual words remain available unless separately reserved.
+specified lookalikes when creating aliases. For this comparison Baton decomposes accents, keeps only
+ASCII letters and digits, then checks lookalikes. For example, `Zoë O’Neill` reserves `zoeoneill`,
+`zoe-oneill` and `zoe--oneill`. Individual words remain available unless separately reserved.
 This applies only to new claims. Baton does not inspect documents for names.
 `alias_exists(name)` reports only whether the exact normalized
 name is taken. A wrong passphrase does not create an alias or binding.

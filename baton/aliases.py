@@ -54,14 +54,17 @@ def skeleton(name: str) -> str:
     return name.replace("1", "l").replace("0", "o").replace("rn", "m").replace("vv", "w")
 
 
+def _reservation_key(name: str) -> str:
+    """Compare whole names without accents or separators. Stored alias identities stay unchanged."""
+    folded = unicodedata.normalize("NFKC", name).casefold()
+    return skeleton(re.sub("[^a-z0-9]", "", unicodedata.normalize("NFKD", folded)))
+
+
 def _reserved(config: Config, name: str) -> bool:
     names = {"hilary", "system", *config.roles}
-    for role in config.roles.values():
-        if role.human and role.display_name:
-            # A space is illegal in an alias. Reserve the usual spellings of the whole display name.
-            words = unicodedata.normalize("NFKC", role.display_name).split()
-            names.update(("-".join(words), "".join(words)))
-    return skeleton(name) in {skeleton(unicodedata.normalize("NFKC", value).casefold()) for value in names}
+    names.update(role.display_name for role in config.roles.values() if role.human and role.display_name)
+    key = _reservation_key(name)
+    return any(_reservation_key(value) == key for value in names)
 
 
 def _credential(principal: AccessToken | None) -> str:
