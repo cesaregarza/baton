@@ -1,0 +1,54 @@
+"""`baton swarm launch`: parse the request and hand it to the launcher."""
+
+from __future__ import annotations
+
+import argparse
+import signal
+import threading
+from typing import Any
+
+from baton import remote
+from baton.errors import SwarmIncomplete
+
+
+def add_commands(commands: Any) -> None:
+    swarm = commands.add_parser("swarm", help="ephemeral agents on one workspace").add_subparsers(
+        dest="swarm_command", required=True
+    )
+    launch_parser = swarm.add_parser(
+        "launch", help="give each of several guest agents the same goal on the host's workspace; needs --host"
+    )
+    launch_parser.add_argument("--workspace", required=True, help="the workspace the host must be serving")
+    launch_parser.add_argument("--provider", required=True, help="the model client to run, such as codex")
+    launch_parser.add_argument("--model", required=True)
+    launch_parser.add_argument("--agents", type=int, required=True, help="how many seats to run")
+    launch_parser.add_argument("--goal", required=True, help="the goal every seat is given")
+    launch_parser.add_argument("--concurrency", type=int, help="seats running at once (default: up to 4)")
+    launch_parser.add_argument("--timeout", type=float, help="seconds one seat may run (default: 900)")
+
+
+def launch(args: argparse.Namespace) -> dict[str, Any]:
+    """Run the swarm through `--host` as the guest login in the token; stop its seats on an interrupt."""
+    from baton.swarm import launcher  # the MCP client is slow to import for other commands
+
+    stop = threading.Event()
+    previous = {number: signal.signal(number, lambda *_: stop.set()) for number in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        report = launcher.launch(
+            args.host,
+            remote.token(),
+            workspace=args.workspace,
+            provider=args.provider,
+            model=args.model,
+            agents=args.agents,
+            goal=args.goal,
+            concurrency=args.concurrency,
+            timeout=launcher.DEFAULT_TIMEOUT if args.timeout is None else args.timeout,
+            stop=stop,
+        )
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    if report["completed"] != report["requested"]:
+        raise SwarmIncomplete(report)
+    return report

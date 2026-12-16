@@ -1,0 +1,162 @@
+"""Run one swarm: bind each seat to its own guest alias on the named workspace, give it the goal, account for it.
+
+Every seat gets the same prompt. How the work is divided is the agents' business, on the board. Nothing here
+retries a turn, creates a workspace or acts with anything but the guest login it was handed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from baton import remote
+from baton.errors import BatonError, Forbidden, InvalidRequest
+from baton.graph.failure import TransportError
+from baton.graph.native import run_process
+from baton.swarm.providers import PROVIDERS, Provider
+
+MAX_AGENTS = 32
+MAX_CONCURRENCY = 8
+DEFAULT_CONCURRENCY = 4
+DEFAULT_TIMEOUT = 900.0
+MAX_TIMEOUT = 7200.0
+MAX_GOAL = 20000
+MAX_OUTPUT = 16 * 1024 * 1024
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+PROMPT = """\
+You are one of {agents} independent agents working in the Baton workspace "{workspace}". Each of you has its \
+own identity and the same goal, and nobody has assigned you a part of it. Your only tools are the baton tools. \
+Call whoami first. Read the threads and wiki pages already there before you add anything, so you build on \
+earlier work, and post what you find or decide where the others will see it.
+
+Goal:
+{goal}
+"""
+
+
+def launch(
+    host: str,
+    bearer: str,
+    *,
+    workspace: str,
+    provider: str,
+    model: str,
+    agents: int,
+    goal: str,
+    concurrency: int | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    stop: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Refuse a bad request before anything is bound, then run the seats and return one receipt for each."""
+    if provider not in PROVIDERS:
+        raise InvalidRequest(f"unknown provider {provider!r}; this Baton has {', '.join(sorted(PROVIDERS))}")
+    if type(agents) is not int or not 1 <= agents <= MAX_AGENTS:
+        raise InvalidRequest(f"--agents must be a whole number from 1 to {MAX_AGENTS}")
+    concurrency = min(agents, DEFAULT_CONCURRENCY) if concurrency is None else concurrency
+    if type(concurrency) is not int or not 1 <= concurrency <= MAX_CONCURRENCY:
+        raise InvalidRequest(f"--concurrency must be a whole number from 1 to {MAX_CONCURRENCY}")
+    if not 0 < timeout <= MAX_TIMEOUT:
+        raise InvalidRequest(f"--timeout must be more than 0 and at most {MAX_TIMEOUT:g} seconds")
+    if not MODEL.fullmatch(model):
+        raise InvalidRequest("--model must be a model name of letters, digits and . _ : / -")
+    if not workspace or not goal.strip() or len(goal) > MAX_GOAL:
+        raise InvalidRequest(f"name a workspace and give a goal of 1 to {MAX_GOAL} characters")
+    client = PROVIDERS[provider]
+    client.ready()
+    require_guest_seat(remote.call(host, bearer, "whoami", {}), workspace)
+
+    run = secrets.token_hex(4)
+    stop = stop or threading.Event()
+    prompt = PROMPT.format(agents=agents, workspace=workspace, goal=goal.strip())
+    seen: set[str] = set()
+    lock = threading.Lock()
+
+    def seat(number: int, directory: Path) -> dict[str, Any]:
+        receipt: dict[str, Any] = {"seat": number, "run": run, "workspace": workspace, "alias": None, "code": None}
+        if stop.is_set():
+            return {**receipt, "outcome": "not_started"}
+        try:
+            bound = _bind(host, bearer, workspace, f"swarm-{run}-{number}")
+            with lock:
+                if bound["alias_id"] in seen:
+                    raise Forbidden("this seat's alias is already another seat's")
+                seen.add(bound["alias_id"])
+        except BatonError as error:
+            return {**receipt, "outcome": "refused", "detail": f"{error.code}: {error}"}
+        receipt |= {"alias": bound["alias"], "code": bound["code"]}
+        credentials = directory / f"seat-{number}.json"
+        with os.fdopen(os.open(credentials, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+            json.dump({"url": remote.mcp_url(host), "bearer": bearer, "binding": bound["binding_token"]}, file)
+        return {**receipt, **_turn(client, model, prompt, credentials, timeout, stop)}
+
+    with tempfile.TemporaryDirectory(prefix="baton-swarm-") as made, ThreadPoolExecutor(concurrency) as pool:
+        futures = [pool.submit(seat, number, Path(made)) for number in range(1, agents + 1)]
+        seats = [future.result() for future in futures]
+    return {
+        "run": run,
+        "workspace": workspace,
+        "provider": provider,
+        "model": model,
+        "requested": agents,
+        "completed": sum(seat["outcome"] == "completed" for seat in seats),
+        "seats": seats,
+    }
+
+
+def require_guest_seat(me: dict[str, Any], workspace: str) -> None:
+    """Refuse unless `whoami` shows an ephemeral guest on the named workspace: no role's login, no mapped alias."""
+    if (me.get("credential_role"), me.get("effective_role"), me.get("agent_kind")) != ("guest", "guest", "ephemeral"):
+        raise Forbidden("a swarm seat is an ephemeral guest; this login or alias acts as a configured role")
+    if me.get("workspace") != workspace:
+        serves = f"serves workspace {me['workspace']!r}" if me.get("workspace") else "names no workspace"
+        raise Forbidden(f"this host {serves}, not {workspace!r}")
+
+
+def _bind(host: str, bearer: str, workspace: str, name: str) -> dict[str, Any]:
+    """A new alias for one seat, with the host's own word on who its binding is. Nobody keeps its passphrase."""
+    bound = remote.call(host, bearer, "claim_alias", {"name": name, "passphrase": secrets.token_urlsafe(32)})
+    me = remote.call(host, bearer, "whoami", {"token": bound["binding_token"]})
+    require_guest_seat(me, workspace)
+    if me.get("alias") != name or bound.get("alias") != name:
+        raise Forbidden("the host did not bind this seat's own alias")
+    return bound
+
+
+def _turn(
+    client: Provider, model: str, prompt: str, credentials: Path, timeout: float, stop: threading.Event
+) -> dict[str, Any]:
+    """Run the seat's one turn in an empty directory of its own, and say how it ended."""
+    turn = client.turn(model, prompt, [sys.executable, "-m", "baton.swarm.bridge", str(credentials)])
+    workdir = credentials.with_suffix("")
+    workdir.mkdir()
+    try:
+        result = run_process(
+            turn.argv,
+            stdin=turn.stdin,
+            env=turn.env,
+            cwd=str(workdir),
+            timeout=timeout,
+            max_stdout=MAX_OUTPUT,
+            stop=stop,
+        )
+    except TransportError as error:
+        return {"outcome": "failed", "detail": str(error)}
+    seconds = {"seconds": round(result.elapsed, 1)}
+    if result.cancelled:
+        return {"outcome": "interrupted", **seconds}
+    if result.timed_out:
+        return {"outcome": "timed_out", "detail": f"no result within {timeout:g} seconds", **seconds}
+    if result.truncated:
+        return {"outcome": "failed", "detail": "the client's output passed its bound", **seconds}
+    problem = client.failure(result.returncode, result.stdout)
+    if problem is not None:
+        return {"outcome": "failed", "detail": problem, **seconds}
+    return {"outcome": "completed", **seconds}

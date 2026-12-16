@@ -254,3 +254,13 @@ class CursorExpired(BatonError):
     def __init__(self, detail: str, reset_cursor: str) -> None:
         super().__init__(detail)
         self.extra = {"reset_cursor": reset_cursor, "resync": True}
+
+
+class SwarmIncomplete(BatonError):
+    """A swarm ran, and at least one requested seat did not complete its turn; the receipts say which and why."""
+
+    code = "swarm_incomplete"
+
+    def __init__(self, report: dict) -> None:
+        super().__init__(f"{report['requested'] - report['completed']} of {report['requested']} seats did not complete")
+        self.extra = report

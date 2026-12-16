@@ -633,6 +633,7 @@ configuration problem exits with status 2.
 | `baton alias arm-enrol\|arm-rekey\|map\|unmap` | Manage enrolled aliases on the host. |
 | `baton events status\|unbind` | Inspect event subscriptions and receipts, or unbind a guest grant's event target. |
 | `baton seat logout-all` | End all browser-seat sessions. |
+| `baton --host URL swarm launch --workspace W --provider codex --model M --agents N --goal G` | Run N guest agents with one goal on the host's workspace and print a receipt for each. See [Launching a swarm](swarm.md). |
 | `baton secretary --state FILE --policy FILE decide\|show\|acknowledge` | Run model triage, acknowledge delivered summaries, and inspect private assessments. |
 | `baton secretary --policy FILE summaries [--after N] [--limit N]` | Page the local principal's shared archive; no private `--state` file is required. |
 | `baton --host URL secretary summaries [--after N] [--limit N]` | Page the authenticated token role's archive remotely; no host-side secretary policy file is required. |
@@ -642,6 +643,7 @@ configuration problem exits with status 2.
 `BATON_CONFIG`, then `~/.config/baton/baton.toml`. `--host` defaults to `BATON_HOST`: it uses the remote
 host and the role of `BATON_TOKEN` or `BATON_TOKEN_COMMAND` for `message`, `read`, `wait`, and the
 `conversation new`, `list`, `topic`, and `history` subcommands. Administration commands require local mode.
+`swarm launch` works only through a host, with a guest token.
 
 Secretary assessment, worker, hook, and acknowledgement actions are host-local. `secretary summaries` also supports
 an authenticated remote read through `--host`; the token role selects the archive principal, and this read needs no

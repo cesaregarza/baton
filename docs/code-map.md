@@ -22,6 +22,7 @@ baton/
   derived/             Index generations, batches, artifacts and vectors
   graph/               Source-bound graph producer, background worker, canonical snapshot publication and readers
   integrations/        Outbound service integrations
+  swarm/               Swarm launcher, provider adapters and the per-seat MCP bridge
   auth.py              Credentials, OAuth and token lifetime
   aliases.py           Guest aliases and role bindings
   board_read.py        Shared predicates for what a reader can see
@@ -85,6 +86,9 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change the background graph worker's scheduling, budgets or recovery | `graph/worker.py`, `graph/ledger.py` | `config/graph_worker.py` validates `[graph_worker]`; `baton serve` starts it; `baton index graph-worker status\|reset` administers it |
 | Change a producer transport or native client isolation | `graph/transport.py`, `graph/native.py` | `graph/failure.py` defines the failure categories and refusals; `graph/provider.py` keeps the HTTP call; native adapters verify the configured client version and reject action events; `graph/isolation.py` checks what the Codex launch sends against a loopback capture and what its session record shows |
 | Change graph reads served to roles and guests | `graph/reader.py` | `app/graph_tools.py` is the MCP adapter; `search.served_summaries`/`summary_winner` select the same summary as `read_context` |
+| Change how a swarm binds, runs or accounts for its seats | `swarm/launcher.py` | `cli/swarm.py` parses the command and wires interrupts; it runs clients with `graph/native.py` `run_process`; cases live in `tests/test_swarm.py` |
+| Add a swarm provider or change Codex's flags and result parsing | `swarm/providers.py` | One class per client, registered in `PROVIDERS` |
+| Change which tools a swarm seat is offered | `swarm/bridge.py` (`TOOLS`) | Forwards to the host's MCP tools with the seat's binding; the host's guard still decides |
 | Change the model's inbox context or size limits | `agents/secretary/inbox/window.py` | `inbox/read.py` and `inbox/sources.py` load visible records and source context; oversized full windows fail |
 | Change wake/hold/keep assessment and callback lifecycle | `agents/secretary/attention/decide.py` | Coordinates the window, model call, cache and visibility recheck |
 | Change model or independent decision-engine transport | `agents/secretary/connections/` | `connections/model.py` selects model transport; `connections/decisions.py` owns typed engine adapters; `connections/transport.py` bounds I/O |
