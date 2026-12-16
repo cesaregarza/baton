@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 import wiki_support as wiki
 from conftest import Host
 from test_aliases import dispatch
 from test_guest_posting import board, call, claim
+from test_wakes import Recorder
 from test_wiki_access import PAGE, every_call
 from topic_grant_tools_support import refused, succeeded
 from wiki_support import Caller, bound
 
-from baton import aliases, auth, config, messages, search
+from baton import aliases, auth, config, messages, search, wakes
+from baton.config import Wake
 from baton.database import connection
 
 
@@ -152,6 +155,57 @@ def test_workspace_identity_messages_and_bindings_survive_restart_without_crossi
     dispatch(first, resume)
     dispatch(second, isolated)
     assert not first.config.db_path.samefile(second.config.db_path)
+
+
+def test_a_guest_naming_an_agent_wakes_that_agent_once_on_its_own_host_and_nobody_on_another(tmp_path):
+    north, south = (workspace_host(tmp_path, name) for name in ("north", "south"))
+    for host in (north, south):
+        roles = {
+            name: replace(role, wake=Wake(command=("true",)), display_name="Wren" if name == "worker" else "")
+            for name, role in host.config.roles.items()
+        }
+        host.config = replace(host.config, roles=roles)
+    stored = {}
+
+    def woken(host):
+        recorder = Recorder()
+        wakes.Dispatcher(host.config, recorder).pass_once()
+        return [(c["role"], c["reason"]) for c in recorder.calls]
+
+    async def post(client):
+        cid = await board(client, north)
+        guest = await claim(client, north, "wren")  # an alias that reads like the worker's display name
+        stored.update(cid=cid)
+        base = {"token": guest["binding_token"], "conversation_id": cid}
+        for text in ("plain", "@worker and @Wren, look", '> worker wrote: "planner decides"'):
+            assert (await call(client, north, "send_message", {**base, "text": text}))["created"]
+        assert woken(north) == []
+        # Only an enrolled participant's role name selects anyone; nothing a guest can pick stands in for it.
+        for names in (["Wren"], ["wren"], ["guest"], ["person"]):
+            refusal = await call(client, north, "send_message", {**base, "text": "x", "attention": names})
+            assert refusal["error"] in ("unknown_role", "invalid_request", "not_a_participant"), names
+        refused(await call(client, north, "send_message", {**base, "text": "x", "needs_decision": True}), "forbidden")
+        assert woken(north) == []
+
+        request_id = messages.new_request_id()
+        request = {**base, "text": "worker, please", "attention": ["worker", "worker"], "request_id": request_id}
+        assert (await call(client, north, "send_message", request))["created"]
+        assert not (await call(client, north, "send_message", request))["created"]
+        assert woken(north) == [("worker", "message")]
+        assert woken(north) == []
+        page = await call(client, north, "read_messages", role="planner")
+        assert [m["text"] for m in page["messages"]][-1] == "worker, please"  # readable, and it woke no one else
+        assert page["messages"][-1]["attention"] == ["worker"]
+
+    async def elsewhere(client):
+        assert woken(south) == []
+        assert not (await call(client, south, "read_messages", role="worker"))["messages"]
+        assert "error" in await call(client, south, "read_history", {"conversation_id": stored["cid"]})
+        with connection(south.config.db_path) as db:
+            assert db.execute("SELECT COUNT(*) FROM wakes").fetchone()[0] == 0
+
+    dispatch(north, post)
+    dispatch(south, elsewhere)
 
 
 @pytest.mark.parametrize("scan", [False, True])

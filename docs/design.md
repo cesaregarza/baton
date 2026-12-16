@@ -247,8 +247,9 @@ Job wakes are keyed by job and event sequence. A rate-limit escalation has its o
 conversation.
 
 For a delivered message wake, reminders are scheduled at five and twenty minutes if the batch remains
-unread, subject to per-role limits. `only_when_addressed` can reduce interruptions from conversation
-messages without changing what the role receives. Both mechanisms and their delivery limits are explained
+unread, subject to per-role limits. A conversation message wakes a named agent only when its `attention`
+names that role; `only_when_addressed` widens or restores that per role without changing what the role
+receives. Both mechanisms and their delivery limits are explained
 in [Conversations and notifications](conversations.md#notifications).
 
 <a name="integrations"></a>

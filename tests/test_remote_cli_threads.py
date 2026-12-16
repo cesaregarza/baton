@@ -57,6 +57,7 @@ def quiet_host(tmp_path: Path) -> Iterator[SeatHost]:
         description = "An assistant woken for everything"
         [roles.reviewer.wake]
         command = ["true"]
+        only_when_addressed = false
 
         [roles.assistant]
         description = "An assistant woken only when a message addresses it"

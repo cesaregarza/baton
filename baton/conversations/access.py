@@ -82,10 +82,13 @@ def _check_attention(config: Config, attention: Any) -> list[str] | None:
     """The participants a message asks to look at it: a structured list of roles, never @names in the text.
 
     Checked against the config here and against the conversation's current participants by `send`, so a
-    message can neither single out a role that left nor reach one that was never in.
+    message can neither single out a role that left nor reach one that was never in. Naming a role twice
+    asks it once: repeats collapse here, before the list is stored or enters the send's retry identity.
     """
     if attention is None:
         return None
+    if isinstance(attention, list) and all(isinstance(role, str) for role in attention):
+        attention = list(dict.fromkeys(attention))
     roles = _check_roles(config, attention, "attention")
     if not roles:
         raise InvalidRequest("attention must name at least one participant, or be left out")

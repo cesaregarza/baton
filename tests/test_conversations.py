@@ -28,7 +28,8 @@ except ImportError:  # written before the module: each test then fails on its ow
     conversations = None  # type: ignore[assignment]
 
 GROUP = ["orchestrator", "reviewer", "assistant"]
-WAKE = {"wake": {"command": ["true"]}}
+# These scenarios are about delivery to every participant, so each role opts in to a wake per message.
+WAKE = {"wake": {"command": ["true"], "only_when_addressed": False}}
 
 
 def group_config(tmp_path: Path, **settings: Any) -> Config:

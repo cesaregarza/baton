@@ -396,7 +396,10 @@ def _role(name: str, table: Mapping[str, Any]) -> Role:
         command=tuple(command),
         integration=integration,
         timeout_seconds=_number(wake, "timeout_seconds", 10.0, f"roles.{name}.wake.timeout_seconds", 0.1, 300),
-        only_when_addressed=_boolean(wake, "only_when_addressed", False, f"roles.{name}.wake.only_when_addressed"),
+        # Left out is its own answer, not `false`: see `Config.conversation_wakes`.
+        only_when_addressed=_boolean(wake, "only_when_addressed", False, f"roles.{name}.wake.only_when_addressed")
+        if "only_when_addressed" in wake
+        else None,
     )
     return Role(
         name=name,

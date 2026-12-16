@@ -5,10 +5,11 @@ A wake carries no message text or job body, only what to look at:
 credentials, so a duplicated, late or forged wake is harmless.
 
 Messages coalesce: a role is woken once per unread batch, keyed by its first
-unread seq, and a read supersedes a pending wake. A role configured with
-`only_when_addressed` is woken only by a message that singles it out, and
-then still from its first unread seq, so one wake covers the quiet ones
-already waiting. Every wake is recorded
+unread seq, and a read supersedes a pending wake. Which conversation messages
+wake a role is `Config.conversation_wakes`: a persistent agent is woken only by
+one whose `attention` names it unless its `only_when_addressed` says otherwise.
+Such a role is still woken from its first unread seq, so one wake covers the
+quiet ones already waiting. Every wake is recorded
 before delivery and retried with backoff until it succeeds, is superseded, or
 runs out of attempts.
 
@@ -172,7 +173,8 @@ class Dispatcher:
             return None
         if event["kind"] == "message":
             seq = json.loads(event["data"])["seq"]
-            if role.wake.only_when_addressed and not messages.addressed_to(conn, role.name, seq):
+            scope = self._config.conversation_wakes(role.name)
+            if scope != "every" and not messages.addressed_to(conn, role.name, seq, decisions=scope == "addressed"):
                 return None  # it is in the role's mailbox, waiting; it just does not interrupt it
             first_unread = messages.first_unread_seq(conn, role.name)
             if first_unread is None:

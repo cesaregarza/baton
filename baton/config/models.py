@@ -19,9 +19,11 @@ class ConfigError(ValueError):
 class Wake:
     """How a role is told something is waiting for it: at most one of a webhook, a command or an integration.
 
-    `only_when_addressed` narrows *when*: the role still receives every message, but a conversation
-    message wakes it only if it singles the role out for attention or asks for a decision. Anything else
-    addressed to the role alone -- a direct message, a job change, an escalation -- wakes it either way.
+    `only_when_addressed` narrows *when* a conversation message wakes the role; the role receives every
+    message regardless. `True`: only a message that names the role in `attention` or asks for a decision.
+    `False`: every message. Left out (`None`): `Config.conversation_wakes` chooses, and a persistent agent
+    is then woken only by a message whose `attention` names it. Anything else addressed to the role alone
+    -- a direct message, a job change, an escalation -- wakes it either way.
     """
 
     webhook: str | None = None
@@ -29,7 +31,7 @@ class Wake:
     command: tuple[str, ...] = ()
     integration: str | None = None
     timeout_seconds: float = 10.0
-    only_when_addressed: bool = False
+    only_when_addressed: bool | None = None
 
     @property
     def enabled(self) -> bool:
@@ -333,6 +335,20 @@ class Config:
         if role == "guest":
             return "ephemeral"
         return None if entry.human else "persistent"
+
+    def conversation_wakes(self, role: str) -> Literal["every", "addressed", "direct"]:
+        """Which conversation messages wake `role`. Mailbox delivery and every other kind of wake are unaffected.
+
+        `every`: each message, as `only_when_addressed = false` asks. `addressed`: one whose `attention` names
+        the role, or any decision request, as `only_when_addressed = true` asks. `direct`: only one whose
+        `attention` names the role. With the setting left out a persistent agent gets `direct`, and any other
+        role -- a human seat among them -- keeps `every`.
+        """
+        entry = self.roles.get(role)
+        chosen = entry.wake.only_when_addressed if entry is not None else None
+        if chosen is None:
+            return "direct" if self.agent_kind(role) == "persistent" else "every"
+        return "addressed" if chosen else "every"
 
     def author_kind(self, role: str) -> str:
         """What a message from `role` is recorded as when sent: `human` for a human role, otherwise `agent`."""

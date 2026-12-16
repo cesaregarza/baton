@@ -280,8 +280,8 @@ class Conversation:
 
         `reply_to` is the message_id of a message in this conversation that the
         sender can see. `attention` names the participants it asks to look, and
-        `needs_decision` asks the conversation for one; both only draw attention,
-        and a role woken only when addressed goes by them.
+        `needs_decision` asks the conversation for one; both only draw attention.
+        Which of them wakes a recipient is `Config.conversation_wakes`.
 
         A failed authorization or an hourly conversation limit refuses the whole send.
         Hitting the limit wakes the escalation role at most once an hour.
