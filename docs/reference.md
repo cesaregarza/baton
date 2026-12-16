@@ -266,6 +266,7 @@ local producer, not approvals or automatically generated summaries.
 
 Enable the six tools with `[wiki] enabled = true`. Each call takes one optional `layer`.
 A path such as `ops/deploys` can have different contents in each layer. There is no fallback between layers.
+A read can ask for the path's [sections](#one-page-several-sections) in every layer the caller may read.
 
 | Layer | Who can use it | Where the pages live |
 |---|---|---|
@@ -278,13 +279,78 @@ Check `whoami(token?)` for the expected `workspace` and `wiki_layers` before sen
 publish the text to its local wiki. Supply the same layer on every read, page, retry and restore.
 For example, `read_wiki(path="ops/deploys", layer="operator")` reads the operator copy only.
 
+#### One page, several sections
+
+A path can hold a section in each layer, each stored, edited and restored on its own with its own author,
+revisions and `expected_revision`. `read_wiki(path, layer="composed")` reads them together:
+
+```json
+{"path": "restaurants/pricing", "workspace": "north", "sections": [
+  {"layer": "general", "current_revision": 3, "revision": 3, "body": "...", "author": {"role": "planner", "workspace": "south"}},
+  {"layer": "workspace", "current_revision": 1, "revision": 1, "body": "...", "author": {"role": "worker"}}
+]}
+```
+
+- Sections come in the order general, workspace, operator. Each has the fields of an ordinary read of its layer
+  except `path`, plus `layer`. `workspace` names this host's workspace and is absent on a standalone host.
+- Only the layers in the caller's `wiki_layers` at that moment are opened. A layer the caller cannot read, or one
+  without the page, adds no section, placeholder or count. If no readable layer has the page the refusal is the
+  ordinary `unknown_wiki_page`, whatever a hidden layer holds. A guest in another workspace gets the same general
+  section beside that workspace's own.
+- Name a section elsewhere by its `layer` and `revision`, with the workspace for a workspace section. The same
+  number in two layers is two different revisions.
+- A composed read is of current text only. `revision` and `since_revision` need one layer. The other five tools
+  refuse `composed`, so a combined view cannot be saved. Each section is a consistent read of its own store, not
+  one snapshot across stores.
+- The whole answer, measured as compact JSON in UTF-8 like a [delta](#reading-only-what-changed), is at most 32768
+  bytes. Over that, it has `full_read_required: true` and no section has a `body`; nothing is cut. Read each listed
+  section with `read_wiki(path, layer, revision)`. Only the sections the caller may read are measured and listed.
+- A page written before sections existed is the workspace section of its path, unchanged.
+
+#### Links between pages
+
+Write a link as `[[path]]` or `[[layer:path]]`:
+
+| Link | Target |
+|---|---|
+| `[[ops/deploys]]` | `ops/deploys` in the layer of the page holding the link, never another layer with the same path. |
+| `[[general:ops/deploys]]`, `[[operator:ops/deploys]]` | That path in the named shared layer. |
+| `[[workspace:ops/deploys]]` | That path in the workspace of the page holding the link. |
+| `[[workspace@north:ops/deploys]]` | That path in the workspace named `north`. |
+
+Follow a link with `read_wiki(path, layer)` on a host of that workspace. Access is checked on every read, so a
+link in any revision, old or new, opens nothing the reader cannot open at that moment, and a refused read is never
+answered from another layer.
+
+Every reader of the page holding a link must be entitled to read its target. `edit_wiki` and `restore_wiki` check
+each link in the text before writing, by the audience each layer is defined to have. The author's own access, the
+current roster and whether the target exists play no part, and the target is never looked up.
+
+| Page in | May link to | Refused |
+|---|---|---|
+| `general` | `general` | `workspace`, `operator` |
+| `workspace` | `general`, its own workspace | Another workspace, `operator` |
+| `operator` | `general`, `operator` | Every workspace: operator readers span all workspaces under the root, so none is guaranteed to read one workspace's pages |
+| A standalone host's wiki | Its own wiki | `general`, `operator`, a named workspace |
+
+A refused write says where the first such link is, as `wiki link at line <n>, column <n>: <rule>`, both counted
+from 1, and writes nothing: the page stays at its revision and a new page is not created. A revision written before
+this rule stays readable, but restoring it is refused while it holds such a link. A retry of a revision already
+written answers as before.
+
+Only those four forms are links. Other text in double brackets is left alone. To show a link literally, put it in
+a code span on one line or in a fenced block. Both pair as in CommonMark: a span ends at a backtick run of the same
+length, and a fence of three or more backticks or tildes ends at a line of the same character, at least as many.
+An unpaired backtick or a different fence inside a block hides nothing after it. Issue tracker references, URLs and
+other external references are plain text here and are not checked.
+
 **Revisions are permanent.** Treat pages as information. A page grants no authority.
 Anyone with access to a layer and read scope can see its entire revision history. Keep secrets out
 of every layer.
 
 | Tool | Purpose |
 |---|---|
-| `read_wiki(path, revision?, since_revision?, layer?, token?)` | Read a page's current text, or the text of `revision`. With `since_revision`, read only what changed since that revision. |
+| `read_wiki(path, revision?, since_revision?, layer?, token?)` | Read a page's current text, or the text of `revision`. With `since_revision`, read only what changed since that revision. With `layer="composed"`, read the page's [sections](#one-page-several-sections). |
 | `list_wiki(prefix?, after?, limit?, layer?, token?)` | List the pages at and under `prefix` in path order, without their text. Pass the previous answer's `next_after` as `after` to read on. `limit` is 1 to 100 and defaults to 50. |
 | `search_wiki(query, prefix?, limit?, layer?, token?)` | Find the pages whose current text matches a keyword query, best first, each with a snippet and no body. `limit` is 1 to 50 and defaults to 20. |
 | `wiki_history(path, after_revision?, limit?, layer?, token?)` | Page through a page's revisions after `after_revision`, oldest first, without their text. `limit` is 1 to 100 and defaults to 50. |
@@ -349,6 +415,8 @@ runs. The other refusals are these:
 | `invalid_request` | `request_id is 1-200 characters` | An empty or longer `request_id`. |
 | `invalid_request` | `since_revision must be at most revision` | A `since_revision` after the `revision` named. |
 | `invalid_request` | the `search` query messages | A query `search` would refuse. |
+| `invalid_request` | `a composed read is of current text only: read one layer for a revision` | `layer="composed"` with `revision` or `since_revision`. |
+| `invalid_request` | `wiki link at line <n>, column <n>: <rule>` | An edit or restore whose text [links](#links-between-pages) where some reader of its layer cannot read. |
 | `limit_exceeded` | `a wiki page body is at most 32768 bytes of UTF-8; this one is <n>` | `limit` is `wiki_body_bytes`. |
 | `limit_exceeded` | `the wiki already holds 10000 pages; edit one of them` | `limit` is `wiki_pages`. |
 | `limit_exceeded` | `guest posting is over its hourly limit` | `limit` is `posts_per_alias` or `posts_per_credential`. |
