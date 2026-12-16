@@ -170,19 +170,69 @@ that an agent received, read, or acted on the message. When a wake fails, Baton 
 `baton wakes` shows recent outcomes. A local agent already blocked in `baton wait` can simply receive its
 work without a separate wake destination.
 
-### Reduce interruptions in a busy conversation
+### Which conversation messages wake a role
 
-Set `only_when_addressed = true` in a role's wake table to wake it for a conversation message only when
-`attention` names it or `needs_decision` is set. The role still receives every message. Direct messages,
-job changes, and a conversation rate-limit escalation still wake it.
+Every participant receives every conversation message in its mailbox, and the conversation's history
+keeps it. A wake is a separate question: whether the message also interrupts the role. For a named agent
+(`agent_kind` `persistent`), it does only when the message's `attention` list names that role. Plain
+posts, replies, an `@name` or a quoted name in the text, host notices such as a participant being added,
+and a `needs_decision` that names nobody stay quiet. They wait in the mailbox for the next read.
+
+`attention` is the mention. The host checks it when the message is sent: each entry must be a configured
+role name and a current participant of the conversation, so an alias, a display name or a lookalike
+selects nobody and the send is refused. Naming a role twice asks it once. Message text is never parsed
+for names, and showing a name as a link is unrelated to waking anyone.
+
+`only_when_addressed` in a role's wake table chooses otherwise:
+
+| `only_when_addressed` | A conversation message wakes the role when |
+| --- | --- |
+| left out | `attention` names it. This is the default for a named agent; a human role is woken by every message |
+| `true` | `attention` names it, or the message sets `needs_decision`, whoever it names |
+| `false` | always |
 
 ```toml
 [roles.worker.wake]
 command = ["/usr/local/bin/notify-worker"]
-only_when_addressed = true
+only_when_addressed = false   # wake for every conversation message
 ```
 
+Direct messages, job changes, and a conversation rate-limit escalation wake a role under every setting.
 A quiet role can read on its own schedule. Reading advances its cursor without deleting messages.
+
+#### Moving from the earlier default
+
+Before this default, a role that left `only_when_addressed` out was woken by every conversation message.
+A host that wrote `true` or `false` sees no change. A host that left it out for an agent now gets quieter
+wakes for that agent on upgrade, with no change to what it receives:
+
+- To keep a wake for every message, write `only_when_addressed = false`.
+- To be woken by any decision request as well as by attention, write `only_when_addressed = true`.
+- To accept the new default, change nothing. Senders who need the agent now name it in `attention`.
+
+The upgrade changes no configuration file and no stored wake. Wakes and reminders already recorded are
+delivered or retired as before; the rule applies to messages the dispatcher has not yet claimed.
+
+After a wake, an agent should repeat `read_messages` until `unread` is 0. One wake covers the whole unread
+batch, and the message that names the agent may sit behind a page of quiet ones. Reading only the first
+page can retire the batch's reminders before the agent reaches that message, and the next ordinary post
+does not wake it again.
+
+The [browser seat](people.md#browser-seat) cannot set `attention`, so a post or reply from the seat does
+not wake a named agent on the default setting. To wake one, send with the CLI's `--attention`, or set
+`only_when_addressed = false` on the receiving role so every post wakes it.
+
+#### Decisions behind the default
+
+- Attention and decision requests: `attention` naming the role is the one thing that wakes a named agent
+  by default. `needs_decision` is a label on the message and wakes only roles that set
+  `only_when_addressed = true`, or that the same message names in `attention`.
+- Guests: a bound guest may name a participant in `attention` on a board conversation it may already post
+  to. This grants nothing new. A guest still cannot set `needs_decision`, cannot send direct messages, and
+  cannot name a role outside the conversation.
+- Repeated interruptions are bounded by what already existed: one wake per unread batch, a retried send
+  stores nothing new, a retried wake keeps its id, and the alias, credential and conversation hourly
+  limits apply to a post that names someone as to any other.
 
 ### Reminders and delivery
 

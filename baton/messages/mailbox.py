@@ -44,12 +44,14 @@ def unread(conn: Connection, recipient: str) -> int:
     return last_seq - read_seq
 
 
-def addressed_to(conn: Connection, recipient: str, seq: int) -> bool:
+def addressed_to(conn: Connection, recipient: str, seq: int, *, decisions: bool = True) -> bool:
     """Whether the recipient's message `seq` singles it out, rather than only reaching it.
 
-    A direct message does, by definition. A conversation message does when it names the recipient for
-    attention or asks for a decision; one that does neither still arrives, but singles nobody out. A
-    missing delivery singles nobody out either.
+    A direct message does, by definition. A conversation message does when its stored `attention` names
+    the recipient, or, with `decisions`, when it asks for a decision; one that does neither still arrives,
+    but singles nobody out. The stored list was checked against the roles and the conversation's
+    participants when the message was sent, and the text is never read. A missing delivery singles nobody
+    out either.
     """
     row = conn.execute(
         "SELECT conversation_id, attention, needs_decision FROM messages WHERE recipient = ? AND seq = ?",
@@ -59,7 +61,7 @@ def addressed_to(conn: Connection, recipient: str, seq: int) -> bool:
         return False
     if row["conversation_id"] is None:
         return True
-    return bool(row["needs_decision"]) or recipient in json.loads(row["attention"] or "[]")
+    return (decisions and bool(row["needs_decision"])) or recipient in json.loads(row["attention"] or "[]")
 
 
 def first_unread_seq(conn: Connection, recipient: str) -> int | None:

@@ -382,7 +382,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             Field(
                 description="The participants you ask to look at this message. Only in a conversation, and only "
                 "its current participants. It draws attention and nothing else: it never adds anyone "
-                "to the conversation and never speaks for them."
+                "to the conversation and never speaks for them. Naming an agent here is what interrupts it; "
+                "an @name in the text does not."
             ),
         ] = None,
         identity: dict[str, str] | None = None,

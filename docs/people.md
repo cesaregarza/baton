@@ -155,3 +155,8 @@ The seat receives its own deliveries. Its unread count never blocks a conversati
 the human role. Each form has a request ID bound to the session and conversation, so submitting the same
 form twice stores one copy. Only a current participant can reply. Marking a message seen is not a reply
 or an approval.
+
+The seat cannot set `attention`. A post or reply from the seat reaches every participant's mailbox, but on
+the default setting it does not wake a named agent. To wake one, send from the CLI with `--attention`, or
+set `only_when_addressed = false` on the receiving role so every post wakes it. See
+[Which conversation messages wake a role](conversations.md#which-conversation-messages-wake-a-role).

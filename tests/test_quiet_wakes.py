@@ -1,5 +1,9 @@
 """Quiet wakes: a role woken only by the messages that address it, and the attention that addresses them.
 
+`only_when_addressed = true` is the numbered tests' quiet role; roles there that want a wake per message
+say `false`. Left out, a persistent agent is woken only by attention that names it: see the section
+"With the setting left out".
+
 The numbered tests are the ticket's, in its order: 4, 5, 7 and 8. A quiet role still receives every message
 in its mailbox; what it does not get is a wake for each one. Synthetic and offline: generic roles, a
 temporary data directory, and a recording stand-in for wake delivery.
@@ -12,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_conversations import APPROVAL, GROUP, count, job_states, refused, say, start, woken
+from test_conversations import APPROVAL, GROUP, count, history, job_states, refused, say, start, woken
 from test_messages import rid
 from test_wakes import Recorder
 
@@ -32,7 +36,7 @@ def quiet_config(
     job_states_table: dict[str, Any] | None = None,
     **settings: Any,
 ) -> Config:
-    """Lane A's generic roles. Every role in `hooks` can be woken; `quiet` only when a message addresses it."""
+    """Lane A's generic roles. Every role in `hooks` asks for a wake per message; `quiet` only when addressed."""
     roles: dict[str, Any] = {
         "orchestrator": {"can_create_conversations": True, "can_manage_participants": True},
         "reviewer": {},
@@ -40,7 +44,7 @@ def quiet_config(
         "outsider": {},
     }
     for role in hooks:
-        roles[role] = {**roles[role], "wake": {"command": ["true"]}}
+        roles[role] = {**roles[role], "wake": {"command": ["true"], "only_when_addressed": False}}
     roles[quiet] = {**roles[quiet], "wake": {"command": ["true"], "only_when_addressed": True}}
     raw: dict[str, Any] = {
         "host": {"public_url": "http://127.0.0.1:8765", "data_dir": str(tmp_path / "data")},
@@ -248,7 +252,6 @@ def test_8_attention_naming_a_role_outside_the_conversation_is_refused_and_adds_
         ("not_a_participant", [QUIET, "reviewer"]),
         ("unknown_role", ["nobody"]),
         ("invalid_request", QUIET),
-        ("invalid_request", [QUIET, QUIET]),
         ("invalid_request", [7]),
         ("invalid_request", []),
     ):
@@ -354,10 +357,11 @@ def test_8_attention_is_part_of_a_sends_retry_identity(tmp_path) -> None:
 # The quiet setting itself -----------------------------------------------------------------------------------
 
 
-def test_a_role_is_woken_for_everything_unless_its_config_asks_otherwise(tmp_path) -> None:
+def test_the_setting_is_kept_as_written_and_left_out_is_not_the_same_as_false(tmp_path) -> None:
     config = quiet_config(tmp_path)
     assert config.roles["reviewer"].wake.only_when_addressed is False
     assert config.roles[QUIET].wake.only_when_addressed is True
+    assert config.roles["outsider"].wake.only_when_addressed is None
 
 
 @pytest.mark.parametrize("value", ["true", "false", 1, 0.0])
@@ -368,6 +372,151 @@ def test_only_when_addressed_is_a_checked_boolean(tmp_path, value: Any) -> None:
     }
     with pytest.raises(ConfigError, match="only_when_addressed"):
         config_module.parse(raw)
+
+
+# With the setting left out -----------------------------------------------------------------------------------
+# A persistent agent is interrupted by board discussion only when a message's attention names it. Everything
+# still reaches its mailbox and the conversation's history, and nothing here installs a secretary.
+
+
+def mixed_config(
+    tmp_path: Path,
+    modes: dict[str, bool | None],
+    *,
+    job_states_table: dict[str, Any] | None = None,
+) -> Config:
+    """The generic roles and a human `operator`. Each role in `modes` has a hook, with `only_when_addressed`
+    as given or, for None, left out."""
+    roles: dict[str, Any] = {
+        "orchestrator": {"can_create_conversations": True, "can_manage_participants": True},
+        "reviewer": {},
+        "assistant": {},
+        "outsider": {},
+        "operator": {"human": True},
+    }
+    for role, mode in modes.items():
+        wake = {"command": ["true"]} if mode is None else {"command": ["true"], "only_when_addressed": mode}
+        roles[role] = {**roles[role], "wake": wake}
+    raw: dict[str, Any] = {
+        "host": {"public_url": "http://127.0.0.1:8765", "data_dir": str(tmp_path / "data")},
+        "roles": roles,
+        "conversations": {"enabled": True},
+    }
+    if job_states_table is not None:
+        raw["jobs"] = job_states_table
+    return config_module.parse(raw)
+
+
+def test_by_default_board_discussion_wakes_an_agent_only_when_attention_names_it(tmp_path) -> None:
+    config = mixed_config(tmp_path, {"reviewer": None, QUIET: None, "operator": None})
+    db = connect(config.db_path)
+    conversation_id = start(db, config, ["orchestrator", "reviewer", QUIET, "operator"])
+
+    first = say(db, config, "orchestrator", conversation_id, "plain discussion")
+    assert [c["role"] for c in woken(config)] == ["operator"]  # a human seat is told of everything, as before
+    for sender, text, extra in (
+        ("reviewer", "a reply from an agent that names nobody", {"reply_to": first["message_id"]}),
+        ("orchestrator", f"@{QUIET} and @reviewer, have a look", {}),
+        ("orchestrator", f'> {QUIET} wrote: "reviewer should decide"', {}),
+        ("orchestrator", f"{QUIET.title()}, {QUIET}2 and the-reviewer are names only in the text", {}),
+        ("orchestrator", "which way do we go?", {"needs_decision": True}),
+    ):
+        say(db, config, sender, conversation_id, text, **extra)
+        assert woken(config) == [], text
+    conversations.add(db, config, conversation_id, "outsider", actor="orchestrator")  # a host notice
+    assert woken(config) == []
+    assert queued(db, QUIET) == queued(db, "reviewer") == []
+
+    say(db, config, "orchestrator", conversation_id, "your call", attention=[QUIET])
+    assert [(c["role"], c["reason"], c["first_unread_seq"]) for c in woken(config)] == [(QUIET, "message", 1)]
+    assert queued(db, "reviewer") == []
+    say(db, config, "orchestrator", conversation_id, "and yours", attention=["reviewer"], needs_decision=True)
+    assert [(c["role"], c["first_unread_seq"]) for c in woken(config)] == [("reviewer", 1)]
+    assert queued(db, QUIET) == woken_then_reminded(1)
+
+    # Catch-up: the quiet messages were in the mailbox and the history all along, in order.
+    said = [text for _, text in history(db, QUIET, conversation_id)]
+    assert said[:6] == [
+        "plain discussion",
+        "a reply from an agent that names nobody",
+        f"@{QUIET} and @reviewer, have a look",
+        f'> {QUIET} wrote: "reviewer should decide"',
+        f"{QUIET.title()}, {QUIET}2 and the-reviewer are names only in the text",
+        "which way do we go?",
+    ]
+    page = messages.read(db, QUIET)
+    assert [m["text"] for m in page["messages"] if not m["notice"]] == [*said[:6], "your call", "and yours"]
+    assert [m["notice"]["event"] for m in page["messages"] if m["notice"]] == ["participant_added"]
+
+
+def test_each_written_setting_keeps_its_meaning_beside_the_default(tmp_path) -> None:
+    """false: every message. true: named in attention, or any decision request. Left out: named in attention."""
+    config = mixed_config(tmp_path, {"orchestrator": False, "reviewer": True, QUIET: None})
+    db = connect(config.db_path)
+    conversation_id = start(db, config, ["orchestrator", "reviewer", QUIET, "outsider"])
+    for extra, expected in (
+        ({}, ["orchestrator"]),
+        ({"needs_decision": True}, ["orchestrator", "reviewer"]),
+        ({"attention": [QUIET]}, [QUIET, "orchestrator"]),
+        ({"attention": ["reviewer"]}, ["orchestrator", "reviewer"]),
+        ({"attention": ["outsider"]}, ["orchestrator"]),
+    ):
+        say(db, config, "outsider", conversation_id, "x", **extra)
+        assert sorted(c["role"] for c in woken(config)) == expected, extra
+        for role in ("orchestrator", "reviewer", QUIET):
+            messages.read(db, role)
+
+
+def test_naming_an_agent_twice_asks_it_once_and_a_retried_send_or_wake_adds_nothing(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(wakes, "LEASE_SECONDS", 0.0)
+    config = mixed_config(tmp_path, {"reviewer": None, QUIET: None})
+    db = connect(config.db_path)
+    conversation_id = start(db, config)
+    request_id = rid("named-twice")
+
+    sent = say(db, config, "orchestrator", conversation_id, "you two", attention=[QUIET, QUIET], request_id=request_id)
+    again = say(db, config, "orchestrator", conversation_id, "you two", attention=[QUIET], request_id=request_id)
+    assert (again["created"], again["message_id"]) == (False, sent["message_id"])
+    assert [m["attention"] for m in messages.read(db, "reviewer")["messages"]] == [[QUIET]]
+    assert count(db, "posts") == 1
+
+    recorder = Recorder(False, False)  # two failures, then success
+    dispatcher = wakes.Dispatcher(config, recorder)
+    for _ in range(4):
+        dispatcher.pass_once()
+    assert [(c["role"], c["first_unread_seq"]) for c in recorder.calls] == [(QUIET, 1)] * 3
+    assert len({c["id"] for c in recorder.calls}) == 1
+    assert queued(db, QUIET) == woken_then_reminded(1)
+
+    say(db, config, "orchestrator", conversation_id, "you again", attention=[QUIET])  # the same unread batch
+    dispatcher.pass_once()
+    assert len(recorder.calls) == 3
+    # A repeat is collapsed, never a way past the other checks on the list.
+    for code, attention in (("unknown_role", [QUIET, QUIET, "nobody"]), ("invalid_request", [QUIET, QUIET, 7])):
+        refused(code, say, db, config, "orchestrator", conversation_id, "x", attention=attention)
+    refused(
+        "invalid_request",
+        conversations.create,
+        db,
+        config,
+        actor="orchestrator",
+        title="t",
+        participants=["orchestrator", QUIET, QUIET],
+    )
+
+
+def test_by_default_a_direct_message_and_a_job_change_still_wake_an_agent(tmp_path) -> None:
+    states = {"initial": "open", "states": {"open": {"waiting_on": QUIET, "next": ["done"]}, "done": {}}}
+    config = mixed_config(tmp_path, {QUIET: None}, job_states_table=states)
+    db = connect(config.db_path)
+    conversation_id = start(db, config)
+    say(db, config, "orchestrator", conversation_id, "chatter")
+    assert woken(config) == []
+
+    messages.send(db, sender="orchestrator", recipient=QUIET, text="just for you")
+    assert [(c["role"], c["reason"], c["first_unread_seq"]) for c in woken(config)] == [(QUIET, "message", 1)]
+    job = jobs.create(db, config.jobs, request_id=rid("job-for-an-agent"), actor="orchestrator", title="t")
+    assert [(c["role"], c["reason"], c["job_id"]) for c in woken(config)] == [(QUIET, "job.created", job["job_id"])]
 
 
 # What a quiet role must keep ------------------------------------------------------------------------------
