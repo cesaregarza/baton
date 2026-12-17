@@ -154,10 +154,13 @@ def run_process(
 ) -> ProcessResult:
     """Run argv in its own session with bounded pipes; over-bound output, the deadline or `stop` kills the group.
 
-    Returns only after the group is killed and the client reaped, so no model process outlives the call. An
+    Returns only after the group is killed and the client reaped, so no model process outlives the call. A `stop`
+    already set starts no process and returns a cancelled result with no return code. An
     `executable` runs that file in place of argv[0]'s lookup, with argv[0] passed unchanged.
     """
     started = time.monotonic()
+    if stop is not None and stop.is_set():  # asked to stop before anything ran, so nothing is started
+        return ProcessResult(None, b"", b"", 0.0, False, False, cancelled=True)
     try:
         process = subprocess.Popen(
             argv,

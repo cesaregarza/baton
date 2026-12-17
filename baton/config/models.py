@@ -144,12 +144,22 @@ class Search:
     embeddings: bool = False
 
 
+MAX_SWARM_GOAL = 20000
+
+
+def usable_swarm_goal(goal: object) -> bool:
+    """The one rule for a swarm goal, whether a launch names it or the workspace configures it."""
+    return isinstance(goal, str) and bool(goal.strip()) and len(goal) <= MAX_SWARM_GOAL
+
+
 @dataclass(frozen=True)
 class Workspace:
     """One host serves one workspace. Hosts under the same root share wiki layers."""
 
     name: str
     root: Path
+    # The standing goal a swarm launch gives its agents when the launch names none. Guests can read it.
+    swarm_goal: str | None = None
 
     @property
     def data_dir(self) -> Path:

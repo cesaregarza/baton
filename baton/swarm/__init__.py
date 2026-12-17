@@ -1,0 +1,5 @@
+"""Launch ephemeral agents on one named workspace: seats and receipts, provider adapters and the seat's MCP bridge.
+
+Import from the named modules: `launcher` runs a swarm, `providers` holds the adapters and `bridge` is the
+stdio MCP server each seat's client starts.
+"""

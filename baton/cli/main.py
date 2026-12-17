@@ -8,7 +8,7 @@ import os
 
 from baton import config as config_module
 from baton import datadir, remote, wakes
-from baton.cli import conversations, identity, index, jobs, messages, secretary
+from baton.cli import conversations, identity, index, jobs, messages, secretary, swarm
 from baton.cli import remote as remote_cli
 from baton.cli.common import db, print_json
 from baton.config import ConfigError
@@ -23,10 +23,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "hash-passphrase":
         return identity.hash_passphrase()
     try:
-        if args.command == "secretary" and args.host and args.secretary_command != "summaries":
-            raise ConfigError("secretary commands are host-local; --host is not supported")
+        _require_supported_mode(args)
         if args.host:
-            result = remote_cli.dispatch(args)
+            result = swarm.launch(args) if args.command == "swarm" else remote_cli.dispatch(args)
             print_json(result)
             return 0
         config = config_module.load(args.config)
@@ -61,6 +60,17 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _require_supported_mode(args: argparse.Namespace) -> None:
+    """Refuse the commands that work only on the host, or only through one, when asked the other way."""
+    if args.command == "secretary" and args.host and args.secretary_command != "summaries":
+        raise ConfigError("secretary commands are host-local; --host is not supported")
+    if args.command == "swarm" and not args.host:
+        raise ConfigError(
+            f"swarm launch acts through a host: name it with --host or ${remote.HOST_ENV}, "
+            f"with a guest token in ${remote.TOKEN_ENV}"
+        )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="baton", description="A small MCP host for agent messages and jobs.")
     parser.add_argument(
@@ -80,6 +90,7 @@ def _parser() -> argparse.ArgumentParser:
     identity.add_commands(commands)
     index.add_commands(commands)
     secretary.add_commands(commands)
+    swarm.add_commands(commands)
     commands.add_parser("wakes", help="show recent wakes and how they ended").set_defaults(
         handler=lambda config, args: db(config, wakes.recent)
     )

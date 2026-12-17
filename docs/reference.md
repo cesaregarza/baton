@@ -36,6 +36,8 @@ each workspace it needs. Use `whoami` with the current binding to confirm the wo
   layers when enabled. Upgrade these hosts together so they understand the same database schema.
   Use separate roots to keep all pages apart. Back up the complete root,
   including each workspace and both shared databases. See [data storage](../SECURITY.md#the-data-directory).
+- `swarm_goal` is optional text of up to 20,000 characters. A [swarm launch](swarm.md#the-goal) with no
+  `--goal` gives it to every agent. A guest login can read it, so keep secrets out of it.
 - Without `[workspace]`, existing installations keep their data directory and single local wiki.
   Adding a workspace starts a separate store. Baton never moves or publishes existing pages.
   To return to the old store, stop the new host and use the original configuration with this version.
@@ -50,7 +52,7 @@ Arguments ending in `?` are optional. Some tools are available only when their f
 
 | Tool | Purpose |
 |---|---|
-| `whoami(token?)` | Check the [agent kind](agent-model.md#check-the-current-identity), effective role, credential role, supplied alias and code, configured roles and job states. A named host also reports `workspace` and the identified caller's `wiki_layers` when enabled. |
+| `whoami(swarm_goal_for?, token?)` | Check the [agent kind](agent-model.md#check-the-current-identity), effective role, credential role, supplied alias and code, configured roles and job states. A named host also reports `workspace` and the identified caller's `wiki_layers` when enabled. A guest login that passes this host's workspace name as `swarm_goal_for` also gets the configured `swarm_goal`. Every other call omits it. |
 | `alias_exists(name)` | Check whether an exact normalized alias is taken. It does not return its owner or code. |
 | `claim_alias(name, passphrase)` | Claim or renew an alias and receive an expiring `binding_token`. A fixed role can use it only to enroll itself. |
 | `bind_events(token)`, `unbind_events(token)` | Bind or unbind a guest OAuth grant's event subscriptions to an enrolled alias. See [MCP Events](integrations/openai-mcp-events.md#shared-guest-logins). |
@@ -633,6 +635,7 @@ configuration problem exits with status 2.
 | `baton alias arm-enrol\|arm-rekey\|map\|unmap` | Manage enrolled aliases on the host. |
 | `baton events status\|unbind` | Inspect event subscriptions and receipts, or unbind a guest grant's event target. |
 | `baton seat logout-all` | End all browser-seat sessions. |
+| `baton --host URL swarm launch --workspace W --provider codex --model M --agents N [--goal G]` | Run N guest agents with one goal on the host's workspace and print a receipt for each. `--goal` defaults to the workspace's `swarm_goal`. See [Launching a swarm](swarm.md). |
 | `baton secretary --state FILE --policy FILE decide\|show\|acknowledge` | Run model triage, acknowledge delivered summaries, and inspect private assessments. |
 | `baton secretary --policy FILE summaries [--after N] [--limit N]` | Page the local principal's shared archive; no private `--state` file is required. |
 | `baton --host URL secretary summaries [--after N] [--limit N]` | Page the authenticated token role's archive remotely; no host-side secretary policy file is required. |
@@ -642,6 +645,7 @@ configuration problem exits with status 2.
 `BATON_CONFIG`, then `~/.config/baton/baton.toml`. `--host` defaults to `BATON_HOST`: it uses the remote
 host and the role of `BATON_TOKEN` or `BATON_TOKEN_COMMAND` for `message`, `read`, `wait`, and the
 `conversation new`, `list`, `topic`, and `history` subcommands. Administration commands require local mode.
+`swarm launch` works only through a host, with a guest token.
 
 Secretary assessment, worker, hook, and acknowledgement actions are host-local. `secretary summaries` also supports
 an authenticated remote read through `--host`; the token role selects the archive principal, and this read needs no

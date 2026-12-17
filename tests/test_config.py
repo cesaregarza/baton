@@ -14,6 +14,11 @@ def test_workspace_owns_the_whole_host_state_directory(tmp_path):
         assert cfg.db_path == home / "baton.db"
         assert {p.parent for p in (cfg.audit_path, cfg.oauth_state_path, cfg.revoked_tokens_path)} == {home}
 
+    assert cfg.workspace.swarm_goal is None
+    goal = "g" * 20000
+    with_goal = parse({**BASE, "workspace": {"name": "one", "root": "lab", "swarm_goal": goal}}, base=tmp_path)
+    assert with_goal.workspace.swarm_goal == goal
+
     legacy = {**BASE, "host": {**BASE["host"], "data_dir": "old"}}
     assert parse(legacy, base=tmp_path).db_path == tmp_path / "old" / "baton.db"
     with pytest.raises(ConfigError, match="data_dir"):
@@ -31,6 +36,11 @@ def test_workspace_owns_the_whole_host_state_directory(tmp_path):
         {"name": "one", "root": ""},
         {"name": "one", "root": "../bad"},
         {"name": "one", "root": "lab", "extra": True},
+        {"name": "one", "root": "lab", "swarm_goals": "a misspelt key"},
+        {"name": "one", "root": "lab", "swarm_goal": ""},
+        {"name": "one", "root": "lab", "swarm_goal": " \n"},
+        {"name": "one", "root": "lab", "swarm_goal": 42},
+        {"name": "one", "root": "lab", "swarm_goal": "g" * 20001},
     ):
         with pytest.raises(ConfigError, match="workspace"):
             parse({**BASE, "workspace": section}, base=tmp_path)
