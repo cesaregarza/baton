@@ -312,6 +312,11 @@ def test_a_guest_history_page_ends_at_the_configured_bound_and_paging_returns_ev
             assert len(holding_long["messages"]) == 1, "a post over the bound should arrive alone"
             assert weight(holding_long) > bound, "the long post should be over the bound for this to mean anything"
 
+        # A guest's model reads the tool's description, not the docs, so the description has to give the rule.
+        listed = (await rpc(client, posting_host, "tools/list", {}))["result"]["tools"]
+        [told] = [" ".join(tool["description"].split()) for tool in listed if tool["name"] == "read_history"]
+        assert "A page can end before limit" in told and "until a page comes back empty" in told, told
+
         whole = await read(client, conv, "planner")
         assert [post["text"] for post in whole["messages"]] == texts, "a core role's history page is not bounded"
         inbox = await call(client, posting_host, "read_messages", role="worker")
