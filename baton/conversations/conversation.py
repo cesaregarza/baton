@@ -403,6 +403,7 @@ class Conversation:
         config: Config | None = None,
         *,
         through_seq: int | None = None,
+        page_bytes: int | None = None,
     ) -> dict[str, Any]:
         """A readable conversation page, oldest first, with retained gaps reported explicitly.
 
@@ -411,6 +412,7 @@ class Conversation:
         ``can_view_all_conversations`` sees retained history from before it joined. Reading
         marks nothing read and moves no cursor. ``before_seq`` reads backwards, oldest first.
         ``through_seq`` caps forward reads at a fixed inclusive head; it cannot be combined with backwards reads.
+        ``page_bytes`` ends the page below the ceiling every page has, for a reader whose client holds less.
         """
         conn = self.connection
         conversation_id = self.id
@@ -453,7 +455,7 @@ class Conversation:
                     "limit": limit,
                 },
             ).fetchall()
-            page = messages.as_page_for(conn, role, rows, config=config)
+            page = messages.as_page_for(conn, role, rows, config=config, page_bytes=page_bytes)
             if backwards:
                 page.reverse()
             seqs = [item["seq"] for item in page]

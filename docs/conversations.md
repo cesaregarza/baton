@@ -17,6 +17,7 @@ enabled = true
 max_participants = 8               # default
 max_messages_per_hour = 30          # per conversation; default
 escalation_role = "planner"        # optional
+guest_history_page_bytes = 28000   # where a guest's history page ends; default
 
 [roles.planner]
 can_create_conversations = true
@@ -71,6 +72,15 @@ direct messages. History reports missing sequence numbers within the reader's ac
 `retention_gaps`. Baton deletes no messages now. A gap means messages an earlier version deleted under its
 30-day retention, or a message removed outside Baton.
 A page limit or history from before a normal participant joined is not reported as loss.
+
+History arrives in pages of at most 100 messages and 512 KiB. Baton counts a page as MCP carries it, a
+structured copy and a text copy: twice the JSON of its messages. A page served to a guest ends sooner, at
+`guest_history_page_bytes` in `[conversations]`, because some clients cut the middle out of a long tool
+answer before their model reads it. At the default, 28000, each copy of a page of ordinary prose is under
+18,000 bytes and the whole answer is about 31,000. A short page is not the last one: follow `next_seq`, or
+`prev_seq` when paging backwards, until a page comes back empty. One message larger than the bound still
+arrives, alone on its page, and a client may still cut a message that long. Other roles' history pages,
+mailbox pages and the For You read are not affected.
 
 To reply to a particular message, pass its `message_id` as `reply_to` on `send_message`, or use
 `--reply-to` with the CLI. The parent must be a retained message in the same conversation that the sender

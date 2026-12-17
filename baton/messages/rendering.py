@@ -93,21 +93,34 @@ def as_dict(row: Row, reply_to: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def as_page_for(
-    conn: Connection, reader: str, rows: list[Row], shape: Shape = as_dict, config: Any = None
+    conn: Connection,
+    reader: str,
+    rows: list[Row],
+    shape: Shape = as_dict,
+    config: Any = None,
+    page_bytes: int | None = None,
 ) -> list[dict[str, Any]]:
     """A page of messages as `reader` sees them, with each reply's parent resolved in one query."""
     references = reply_references(conn, reader, rows, config)
-    return as_page(rows, lambda row: shape(row, references.get((row["conversation_id"], row["reply_to"]))))
+    return as_page(rows, lambda row: shape(row, references.get((row["conversation_id"], row["reply_to"]))), page_bytes)
 
 
-def as_page(rows: list[Row], shape: Callable[[Row], dict[str, Any]] = as_dict) -> list[dict[str, Any]]:
+def as_page(
+    rows: list[Row], shape: Callable[[Row], dict[str, Any]] = as_dict, page_bytes: int | None = None
+) -> list[dict[str, Any]]:
+    """The leading rows that fit one page, shaped for their reader.
+
+    A page is sized as MCP carries it, a structured copy and a text copy: twice the JSON of its messages. It
+    ends at `page_bytes` when a caller sets a bound below the ceiling every page has. The first message always
+    arrives, even when it alone is over the bound, so a reader can always page past it.
+    """
+    bound = limits.MAX_PAGE_BYTES if page_bytes is None else min(page_bytes, limits.MAX_PAGE_BYTES)
     page: list[dict[str, Any]] = []
     size = 0
     for row in rows:
         message = shape(row)
         size += 2 * len(json.dumps(message))
-        # Always return at least one message: admission keeps any single message far below the page budget.
-        if page and size > limits.MAX_PAGE_BYTES:
+        if page and size > bound:
             break
         page.append(message)
     return page

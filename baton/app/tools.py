@@ -578,7 +578,13 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             page = (
                 Agent(conn, self._config, role)
                 .thread(conversation_id)
-                .read(after_seq, limit, before_seq=before_seq, through_seq=through_seq)
+                .read(
+                    after_seq,
+                    limit,
+                    before_seq=before_seq,
+                    through_seq=through_seq,
+                    page_bytes=self._history_page_bytes(role),
+                )
             )
             if self._signals:
                 exact = through_seq == after_seq + 1 and before_seq is None
@@ -822,6 +828,11 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         """A job's history after `after_seq`, oldest first, with next_seq to continue from."""
         with self._conn() as conn:
             return Job(conn, job_id).read_events(after_seq, limit)
+
+    def _history_page_bytes(self, role: str) -> int | None:
+        """Where a history page served to `role` ends. A guest's ends at the host's bound, because a guest's
+        client may cut a longer answer in the middle; any other role's ends at the ceiling every page has."""
+        return self._config.conversations.guest_history_page_bytes if role == "guest" else None
 
     def _conn(self) -> AbstractContextManager[Connection]:
         return connection(self._config.db_path)
