@@ -463,7 +463,7 @@ class CodexTransport(NativeClient):
             )
             Path(files.schema).write_text(json.dumps(schema), encoding="utf-8")
             Path(files.instructions).write_text(instructions, encoding="utf-8")
-            self._check_launch(executable, files, scratch, instructions, stop)
+            efforts = self._check_launch(executable, files, scratch, instructions, stop)
             cwd, output_path = os.path.join(scratch, "cwd"), os.path.join(scratch, "last-message.json")
             os.mkdir(cwd, 0o700)
             result = run_process(
@@ -477,7 +477,7 @@ class CodexTransport(NativeClient):
                 stop=stop,
             )
             _check_process(result)
-            usage, turns = self._judge(result, content.decode("utf-8"))
+            usage, turns = self._judge(result, content.decode("utf-8"), efforts)
             candidate = _last_message(output_path, limits.max_response_bytes)
         return {
             "candidate": candidate,
@@ -490,20 +490,21 @@ class CodexTransport(NativeClient):
 
     def _check_launch(
         self, executable: str, files: LaunchFiles, scratch: str, instructions: str, stop: threading.Event | None
-    ) -> None:
+    ) -> frozenset[str]:
         """Run this launch against a loopback capture, from an empty home with the fixed probe; refuse what it sends.
 
         The probe never carries a credential: its home is new and empty and its environment names none. It never
         reaches the network: the endpoint is the capture, every proxy variable points there too and the capture
         refuses tunnels, so a request for any other address ends at 127.0.0.1. The catalog is written from the
-        client's own entry for the model, read in the same environment, with its tool fields cleared.
+        client's own entry for the model, read in the same environment, with its tool fields cleared. Returns the
+        reasoning efforts that entry advertises, the only ones the request and record checks accept.
         """
         home, cwd = os.path.join(scratch, "probe-home"), os.path.join(scratch, "probe-cwd")
         os.mkdir(home, 0o700)
         os.mkdir(cwd, 0o700)
         with LoopbackStub() as stub:
             env = {**self.environment(home), **_proxied_to(stub.url)}
-            _write_catalog(
+            efforts = _write_catalog(
                 files.catalog,
                 self.model,
                 _introspect([*self.command, "debug", "models"], executable, env, CODEX_CATALOG_OUTPUT),
@@ -530,12 +531,13 @@ class CodexTransport(NativeClient):
             relay.join()
         if stop is not None and stop.is_set():
             raise TransportError(Category.CANCELLED, "the launch check was cancelled by shutdown")
-        problems = stub.problems(instructions, CODEX_PROBE)
+        problems = stub.problems(instructions, CODEX_PROBE, efforts)
         if problems:
             more = f" and {len(problems) - 3} more" if len(problems) > 3 else ""
             raise TransportError(Category.UNVERIFIED_CLIENT, f"the launch check found {'; '.join(problems[:3])}{more}")
+        return efforts
 
-    def _judge(self, result: ProcessResult, content: str) -> tuple[Any, int]:
+    def _judge(self, result: ProcessResult, content: str, efforts: frozenset[str]) -> tuple[Any, int]:
         """Classify a finished call from its session record and event stream; returns usage and turn count.
 
         A tool call the record shows outranks every other reading. A failed turn keeps the category its events
@@ -547,7 +549,7 @@ class CodexTransport(NativeClient):
         thread_id = _thread_id(result.stdout)
         record = self._session_record(thread_id)
         text = record.read_text(encoding="utf-8", errors="replace") if record else ""
-        problems = record_problems(text)
+        problems = record_problems(text, efforts)
         if problems:
             raise TransportError(Category.ISOLATION, f"the call's session record holds {problems[0]}")
         try:
@@ -589,8 +591,11 @@ def _first_of(done: threading.Event, *events: threading.Event | None) -> None:
             done.set()
 
 
-def _write_catalog(path: str, model: str, listing: str) -> None:
-    """A one-model catalog: the client's own entry for `model`, with the fields that add tools cleared."""
+def _write_catalog(path: str, model: str, listing: str) -> frozenset[str]:
+    """A one-model catalog: the client's own entry for `model`, with the fields that add tools cleared.
+
+    Returns the reasoning efforts the entry advertises.
+    """
     try:
         models = json.loads(listing)["models"]
         entry = next(m for m in models if isinstance(m, dict) and m.get("slug") == model)
@@ -599,6 +604,18 @@ def _write_catalog(path: str, model: str, listing: str) -> None:
             Category.UNVERIFIED_CLIENT, "the client's model catalog has no entry for the model"
         ) from None
     Path(path).write_text(json.dumps({"models": [{**entry, **CODEX_CATALOG_CLEARED}]}), encoding="utf-8")
+    return _advertised_efforts(entry)
+
+
+def _advertised_efforts(entry: dict[str, Any]) -> frozenset[str]:
+    """The reasoning efforts a model's catalog entry names: each supported level's effort and the default.
+
+    An entry that names none advertises none, so no reasoning setting passes the checks.
+    """
+    levels = entry.get("supported_reasoning_levels")
+    named = [level.get("effort") for level in levels if isinstance(level, dict)] if isinstance(levels, list) else []
+    named.append(entry.get("default_reasoning_level"))
+    return frozenset(effort for effort in named if isinstance(effort, str) and effort)
 
 
 def _thread_id(stdout: bytes) -> str | None:
