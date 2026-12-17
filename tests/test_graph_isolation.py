@@ -21,6 +21,7 @@ def test_only_a_plain_turn_holding_baton_text_once_passes_the_request_check() ->
         ({"tools": []}, "a tools field"),
         ({"input": [DEVELOPER, USER, {"type": "additional_tools", "items": [{"tools": []}]}]}, "of type additional"),
         ({"input": [{**REASONING, "tools": []}, DEVELOPER, USER]}, "a tools field"),
+        ({"input": [{**REASONING, "reasoning": {"effort": "high", "x": 1}}, DEVELOPER, USER]}, "of type configuration"),
         ({"instructions": "more"}, "the request field instructions"),
         ({"input": [DEVELOPER, USER, USER]}, "the content 2 times"),
         ({"input": [other_text, DEVELOPER, USER]}, "a developer message with other text"),
@@ -33,18 +34,26 @@ def test_only_a_plain_turn_holding_baton_text_once_passes_the_request_check() ->
     )
 
 
-def test_a_session_record_passes_only_with_messages_and_reasoning() -> None:
+def test_a_session_record_passes_only_with_messages_reasoning_and_the_reasoning_setting() -> None:
     def line(kind, **payload):
         return json.dumps({"type": kind, "payload": payload}, ensure_ascii=False)
 
     plain = [
         line("session_meta", id="t"),
+        line("response_item", **REASONING),
         line("response_item", type="message", role="assistant", content=[{"type": "output_text", "text": "a\u2028b"}]),
         line("response_item", type="reasoning"),
         line("event_msg", type="item_completed", item={"type": "AgentMessage"}),
         line("event_msg", type="token_count"),
     ]
     assert record_problems("\n".join(plain)) == []
+    for setting in (
+        {**REASONING, "text": "more"},
+        {**REASONING, "reasoning": {"effort": "high", "summary": "concise"}},
+        {**REASONING, "reasoning": {"effort": ["high"]}},
+        {"type": "configuration_update"},
+    ):
+        assert record_problems(line("response_item", **setting)) == ["a configuration_update item at line 1"]
     assert record_problems(line("response_item", type="function_call", name="exec")) == [
         "a function_call item at line 1"
     ]

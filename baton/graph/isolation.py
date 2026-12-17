@@ -67,7 +67,7 @@ def request_problems(request: Any, instructions: str, content: str, *, prewarm: 
     developer = user = 0
     for index, item in enumerate(items):
         kind = item.get("type") if isinstance(item, dict) else None
-        if kind == "configuration_update" and set(item) <= {"type", "reasoning"}:
+        if _reasoning_setting(item):
             continue
         if kind != "message":
             problems.append(f"input item {index} of type {kind}")
@@ -87,14 +87,16 @@ def request_problems(request: Any, instructions: str, content: str, *, prewarm: 
 
 
 def record_problems(text: str) -> list[str]:
-    """Why a session record shows more than messages and reasoning; empty when it shows nothing else."""
+    """Why a session record shows more than messages, reasoning and the reasoning setting; empty when it shows
+    nothing else. The client records the setting it sent with the turn, so this accepts the same item the
+    request check does."""
     problems = []
     for number, kind, payload in _entries(text):
         if kind is None:
             problems.append(f"an unreadable entry at line {number}")
         elif kind not in RECORD_ENTRIES:
             problems.append(f"an entry of type {kind} at line {number}")
-        elif kind == "response_item" and payload.get("type") not in RECORD_ITEMS:
+        elif kind == "response_item" and payload.get("type") not in RECORD_ITEMS and not _reasoning_setting(payload):
             problems.append(f"a {payload.get('type')} item at line {number}")
         elif kind == "event_msg" and "item" in payload:
             item = payload["item"]
@@ -137,6 +139,15 @@ def _entries(text: str) -> list[tuple[int, Any, dict[str, Any]]]:
         kind = entry.get("type") if isinstance(entry, dict) else None
         entries.append((number, kind, payload if isinstance(payload, dict) else {}))
     return entries
+
+
+def _reasoning_setting(item: Any) -> bool:
+    """Whether an item is the client's reasoning setting and nothing more: a configuration update naming only a
+    reasoning effort. Any other field or shape is not this item."""
+    if not isinstance(item, dict) or item.get("type") != "configuration_update" or set(item) != {"type", "reasoning"}:
+        return False
+    reasoning = item["reasoning"]
+    return isinstance(reasoning, dict) and set(reasoning) == {"effort"} and isinstance(reasoning["effort"], str)
 
 
 def _names_key(value: Any, key: str) -> bool:
