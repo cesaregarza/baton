@@ -4,7 +4,11 @@ Usage: python graph_fake_codex.py DUMP_DIR [codex arguments...]. The file DUMP_D
 and DUMP_DIR/version the reported client version. `--version` records the HOME and CODEX_HOME it ran under in
 DUMP_DIR/version-env.json, with what the home held, then writes under it as the installed client does on every
 run (only into a CODEX_HOME it was given). `debug models` prints a catalog whose entry for `m` adds
-tools through its tool fields. An `exec` given a base URL override is the launch check: it records itself in
+tools through its tool fields and advertises two reasoning efforts. Leading `-c` overrides, as in a configured
+command, are read as the installed client reads them. Every request and record carries the reasoning setting
+the installed client sends: the configured `model_reasoning_effort`, or else the entry's default. In
+`unadvertised_effort` mode both name an effort the entry does not advertise; in `record_unadvertised_effort` mode
+only the record does. An `exec` given a base URL override is the launch check: it records itself in
 DUMP_DIR/probe.json, sends what a real client would send there (over a WebSocket, a prewarm and then the turn,
 or in `post_probe` mode one HTTP POST) and exits. That request offers a tool while the catalog entry still adds
 them, or in `offers_tool` mode. Any other `exec` is the call: it records argv, environment, cwd, stdin, the
@@ -43,8 +47,15 @@ NO_TOOL_FIELDS = {
     "experimental_supported_tools": [],
     "apply_patch_tool_type": None,
 }
+EFFORT_FIELDS = {
+    "supported_reasoning_levels": [{"effort": "low", "description": "Fast"}, {"effort": "high", "description": "Deep"}],
+    "default_reasoning_level": "low",
+}
+UNADVERTISED_EFFORT = "any text at all"
+overrides = dict(args[i + 1].split("=", 1) for i, part in enumerate(args) if part == "-c")
+command = [part for i, part in enumerate(args) if part != "-c" and (i == 0 or args[i - 1] != "-c")]
 
-if args == ["--version"]:
+if command == ["--version"]:
     seen = {name: os.environ.get(name) for name in ("HOME", "CODEX_HOME")}
     if seen["CODEX_HOME"]:
         seen.update(entries=os.listdir(seen["CODEX_HOME"]), mode=oct(os.stat(seen["CODEX_HOME"]).st_mode & 0o777))
@@ -52,18 +63,25 @@ if args == ["--version"]:
     (dump / "version-env.json").write_text(json.dumps(seen))
     print(f"codex-cli {version}")
     sys.exit(0)
-if args == ["debug", "models"]:
+if command == ["debug", "models"]:
     slugs = ["other"] if mode == "no_model_entry" else ["m", "other"]
-    print(json.dumps({"models": [{"slug": s, "base_instructions": "Built-in.", **TOOL_FIELDS} for s in slugs]}))
+    entries = [{"slug": s, "base_instructions": "Built-in.", **TOOL_FIELDS, **EFFORT_FIELDS} for s in slugs]
+    print(json.dumps({"models": entries}))
     sys.exit(0)
 
-overrides = dict(args[i + 1].split("=", 1) for i, part in enumerate(args) if part == "-c")
 stdin = sys.stdin.buffer.read().decode("utf-8")
 instructions_file = json.loads(overrides.get("model_instructions_file", "null"))
 instructions = Path(instructions_file).read_text(encoding="utf-8") if instructions_file else None
 catalog_file = json.loads(overrides.get("model_catalog_json", "null"))
 catalog = json.loads(Path(catalog_file).read_text())["models"] if catalog_file else [{}]
 base_url = next((json.loads(value) for key, value in overrides.items() if key.endswith("_base_url")), None)
+configured = overrides.get("model_reasoning_effort")
+effort = json.loads(configured) if configured else catalog[0].get("default_reasoning_level")
+
+
+def reasoning_setting(unadvertised_modes):
+    named = UNADVERTISED_EFFORT if mode in unadvertised_modes else effort
+    return {"type": "configuration_update", "reasoning": {"effort": named}}
 
 
 def frame(message):
@@ -115,7 +133,11 @@ if base_url is not None:  # the launch check: send what a real client would, the
         "tool_choice": "auto",
         "parallel_tool_calls": False,
         "reasoning": {"effort": "low"},
-        "input": [{"type": "message", "role": "developer", "content": [developer]}, user],
+        "input": [
+            reasoning_setting({"unadvertised_effort"}),
+            {"type": "message", "role": "developer", "content": [developer]},
+            user,
+        ],
     }
     if mode == "offers_tool" or any(catalog[0].get(key) != value for key, value in NO_TOOL_FIELDS.items()):
         turn["tools"] = [{"type": "function", "name": "exec"}]
@@ -126,7 +148,7 @@ if base_url is not None:  # the launch check: send what a real client would, the
             post = urllib.request.Request(f"{base_url}/responses", json.dumps(turn).encode(), headers, method="POST")
             urllib.request.build_opener(urllib.request.ProxyHandler({})).open(post, timeout=10)
         else:
-            prewarm = {**turn, "generate": False, "input": turn["input"][:1]}
+            prewarm = {**turn, "generate": False, "input": turn["input"][:-1]}  # all but the user message
             websocket(base_url.replace("http://", "ws://") + "/responses", [prewarm, turn], headers)
     except OSError:
         pass  # the capture answers every turn with an error
@@ -167,6 +189,7 @@ if mode != "no_record":  # the client's own record of the turn, shaped like the 
         entry("session_meta", id=session, cli_version=version),
         entry("event_msg", type="task_started", turn_id="turn-1"),
         entry("turn_context", cwd=os.getcwd()),
+        entry("response_item", **reasoning_setting({"unadvertised_effort", "record_unadvertised_effort"})),
         entry("response_item", type="message", role="user", content=[{"type": "input_text", "text": user}]),
         entry("event_msg", type="item_completed", item={"type": "UserMessage", "id": "u1"}),
         entry("response_item", type="reasoning", summary=[]),

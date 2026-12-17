@@ -6,6 +6,10 @@ that captures requests and never answers with model output, and `request_problem
 request. After each call, `record_problems` judges the client's session record, because the event stream does
 not show every tool call, and `record_gaps` asks whether the record shows this call's finished turn at all.
 Neither check runs a model.
+
+Both checks accept one item that is not a message: the client's reasoning setting, naming only an effort. The
+client takes any nonempty string as an effort, so its shape alone could carry text. The checks accept it only
+with an effort the model's own catalog entry advertises, the set the launch reads from that entry.
 """
 
 from __future__ import annotations
@@ -49,10 +53,13 @@ RECORD_EVENT_ITEMS = frozenset({"UserMessage", "AgentMessage", "Reasoning"})  # 
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
-def request_problems(request: Any, instructions: str, content: str, *, prewarm: bool) -> list[str]:
+def request_problems(
+    request: Any, instructions: str, content: str, *, prewarm: bool, efforts: frozenset[str]
+) -> list[str]:
     """Why a captured request is not a plain turn carrying only Baton's text; empty when it is one.
 
-    A plain turn offers no tools anywhere and holds only message items and reasoning-configuration items.
+    A plain turn offers no tools anywhere and holds only message items and the reasoning setting, with one of
+    `efforts`.
     Every developer message is exactly the instructions, which the client reads trimmed from their file, and
     the content appears exactly once as the user message; a prewarm request carries no user message.
     """
@@ -67,7 +74,7 @@ def request_problems(request: Any, instructions: str, content: str, *, prewarm: 
     developer = user = 0
     for index, item in enumerate(items):
         kind = item.get("type") if isinstance(item, dict) else None
-        if _reasoning_setting(item):
+        if _reasoning_setting(item, efforts):
             continue
         if kind != "message":
             problems.append(f"input item {index} of type {kind}")
@@ -86,17 +93,21 @@ def request_problems(request: Any, instructions: str, content: str, *, prewarm: 
     return problems
 
 
-def record_problems(text: str) -> list[str]:
+def record_problems(text: str, efforts: frozenset[str]) -> list[str]:
     """Why a session record shows more than messages, reasoning and the reasoning setting; empty when it shows
-    nothing else. The client records the setting it sent with the turn, so this accepts the same item the
-    request check does."""
+    nothing else. The client records the setting it sent with the turn, so this accepts the same item, with one
+    of `efforts`, that the request check does."""
     problems = []
     for number, kind, payload in _entries(text):
         if kind is None:
             problems.append(f"an unreadable entry at line {number}")
         elif kind not in RECORD_ENTRIES:
             problems.append(f"an entry of type {kind} at line {number}")
-        elif kind == "response_item" and payload.get("type") not in RECORD_ITEMS and not _reasoning_setting(payload):
+        elif (
+            kind == "response_item"
+            and payload.get("type") not in RECORD_ITEMS
+            and not _reasoning_setting(payload, efforts)
+        ):
             problems.append(f"a {payload.get('type')} item at line {number}")
         elif kind == "event_msg" and "item" in payload:
             item = payload["item"]
@@ -141,13 +152,15 @@ def _entries(text: str) -> list[tuple[int, Any, dict[str, Any]]]:
     return entries
 
 
-def _reasoning_setting(item: Any) -> bool:
-    """Whether an item is the client's reasoning setting and nothing more: a configuration update naming only a
-    reasoning effort. Any other field or shape is not this item."""
+def _reasoning_setting(item: Any, efforts: frozenset[str]) -> bool:
+    """Whether an item is the client's reasoning setting and nothing more: a configuration update naming only one
+    of `efforts`. Any other field, shape or value is not this item."""
     if not isinstance(item, dict) or item.get("type") != "configuration_update" or set(item) != {"type", "reasoning"}:
         return False
     reasoning = item["reasoning"]
-    return isinstance(reasoning, dict) and set(reasoning) == {"effort"} and isinstance(reasoning["effort"], str)
+    if not isinstance(reasoning, dict) or set(reasoning) != {"effort"}:
+        return False
+    return isinstance(reasoning["effort"], str) and reasoning["effort"] in efforts
 
 
 def _names_key(value: Any, key: str) -> bool:
@@ -206,14 +219,16 @@ class LoopbackStub:
         self._server.server_close()
         self._thread.join(timeout=5)
 
-    def problems(self, instructions: str, content: str) -> list[str]:
+    def problems(self, instructions: str, content: str, efforts: frozenset[str]) -> list[str]:
         """Every reason to refuse the launch the captured requests show, or a missing turn request."""
         with self._lock:
             requests = list(self.requests)
         problems = [request.problem for request in requests if request.problem is not None]
         for request in requests:
             if request.problem is None:
-                problems += request_problems(request.body, instructions, content, prewarm=request.prewarm)
+                problems += request_problems(
+                    request.body, instructions, content, prewarm=request.prewarm, efforts=efforts
+                )
         if not any(request.problem is None and not request.prewarm for request in requests):
             problems.append("no turn request")
         return problems

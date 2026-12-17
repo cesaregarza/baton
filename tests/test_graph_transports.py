@@ -31,6 +31,11 @@ FAKE_VERSION = "9.8.7"  # what the fake clients report unless their dump names a
 # A mode in which a fake client no longer passes the checks before its launch: its launch would offer a tool, or
 # its help no longer documents a flag the launch needs.
 FAILS_CHECKS = {"codex": "offers_tool", "claude": "no_tools_flag"}
+# The reasoning efforts the fake event-stream client's catalog entry advertises, as it prints them.
+FAKE_EFFORT_FIELDS = {
+    "supported_reasoning_levels": [{"effort": "low", "description": "Fast"}, {"effort": "high", "description": "Deep"}],
+    "default_reasoning_level": "low",
+}
 LIMITS = Limits(timeout=5, max_input_bytes=200_000, max_response_bytes=100_000, max_output_tokens=400)
 REQUEST = {
     "version": 1,
@@ -308,7 +313,9 @@ def test_a_clean_launch_passes_its_loopback_check_and_runs_from_the_worker_home(
         # the client's own catalog entry for the model with every field that adds tools cleared.
         assert call["env"]["HOME"] == call["env"]["CODEX_HOME"] == home
         assert call["instructions"] == REQUEST["instructions"] and call["stdin"] == content
-        assert call["catalog"] == [{"slug": "m", "base_instructions": "Built-in.", **native.CODEX_CATALOG_CLEARED}]
+        assert call["catalog"] == [
+            {"slug": "m", "base_instructions": "Built-in.", **FAKE_EFFORT_FIELDS, **native.CODEX_CATALOG_CLEARED}
+        ]
         assert not Path(call["cwd"]).parent.exists() and not list(Path(home).rglob("*.jsonl"))
 
 
@@ -342,6 +349,29 @@ def test_a_session_record_holding_a_tool_call_refuses_the_attempt(tmp_path) -> N
     assert len(list(Path(home, "sessions").rglob("rollout-*.jsonl"))) == 1
     (dump / "mode").write_text("no_record")
     assert refusal(transport, REQUEST, LIMITS) == "isolation"
+
+
+def test_the_reasoning_setting_passes_only_with_an_effort_the_models_entry_advertises(tmp_path) -> None:
+    command, dump = fake(tmp_path, "codex")
+    home = worker_home(tmp_path)
+    # An effort set in the configured command, which the entry advertises, reaches the request and the record and
+    # passes both checks; every launch above passes with the entry's default.
+    configured = [*command, "-c", 'model_reasoning_effort="high"']
+    transport = native.CodexTransport(configured, "m", [], home=home)
+    assert transport.produce(REQUEST, SCHEMA, LIMITS)["candidate"] == {"echo": "req-1"}
+    assert 'model_reasoning_effort="high"' in overrides(recorded(dump, "probe")["argv"])
+    # An effort the entry does not advertise is refused at the launch check, before any call...
+    (dump / "call.json").unlink()
+    (dump / "mode").write_text("unadvertised_effort")
+    with pytest.raises(TransportError, match="item 0 of type configuration_update") as requested:
+        transport.produce(REQUEST, SCHEMA, LIMITS)
+    assert requested.value.category == "unverified_client" and not (dump / "call.json").exists()
+    # ...and in the session record, which is kept for the operator.
+    (dump / "mode").write_text("record_unadvertised_effort")
+    with pytest.raises(TransportError, match="holds a configuration_update item") as recorded_setting:
+        transport.produce(REQUEST, SCHEMA, LIMITS)
+    assert recorded_setting.value.category == "isolation"
+    assert len(list(Path(home, "sessions").rglob("rollout-*.jsonl"))) == 1
 
 
 @pytest.mark.parametrize(
