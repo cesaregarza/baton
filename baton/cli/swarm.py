@@ -1,4 +1,4 @@
-"""`baton swarm launch`: parse the request and hand it to the launcher."""
+"""Launch a swarm through a host or inspect the local seat queue."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ def add_commands(commands: Any) -> None:
     swarm = commands.add_parser("swarm", help="ephemeral agents on one workspace").add_subparsers(
         dest="swarm_command", required=True
     )
+    swarm.add_parser("status", help="show local swarm capacity and waiting seats by workspace")
     launch_parser = swarm.add_parser(
         "launch", help="give each of several guest agents the same goal on the host's workspace; needs --host"
     )

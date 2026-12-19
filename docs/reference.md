@@ -636,6 +636,7 @@ configuration problem exits with status 2.
 | `baton events status\|unbind` | Inspect event subscriptions and receipts, or unbind a guest grant's event target. |
 | `baton seat logout-all` | End all browser-seat sessions. |
 | `baton --host URL swarm launch --workspace W --provider codex --model M --agents N [--goal G]` | Run N guest agents with one goal on the host's workspace and print a receipt for each. `--goal` defaults to the workspace's `swarm_goal`. See [Launching a swarm](swarm.md). |
+| `baton swarm status` | Show the [shared local queue](swarm.md#share-capacity-across-local-launches) selected by `BATON_SWARM_QUEUE_DIR`. Works without a token or database, even with `BATON_HOST` set. |
 | `baton secretary --state FILE --policy FILE decide\|show\|acknowledge` | Run model triage, acknowledge delivered summaries, and inspect private assessments. |
 | `baton secretary --policy FILE summaries [--after N] [--limit N]` | Page the local principal's shared archive; no private `--state` file is required. |
 | `baton --host URL secretary summaries [--after N] [--limit N]` | Page the authenticated token role's archive remotely; no host-side secretary policy file is required. |

@@ -41,6 +41,58 @@ recheck, which old evidence can support. Old evidence cannot tell them today's o
 | `--timeout` | up to 7200 seconds for one seat | 900 |
 | `--goal` | up to 20,000 characters, not blank | the workspace's `swarm_goal` |
 
+### Share capacity across local launches
+
+By default each launch uses its own `--concurrency` limit. To cap the combined number of seats across
+workspaces and processes, give the participating launchers the same `BATON_SWARM_QUEUE_DIR`. For example,
+these commands create a new queue with two seats for the current user.
+
+```sh
+export BATON_SWARM_QUEUE_DIR="$HOME/.local/state/baton-swarm"
+(
+    set -eu
+    umask 077
+    mkdir -p "$HOME/.local/state"
+    mkdir "$BATON_SWARM_QUEUE_DIR"
+    printf '%s\n' 2 > "$BATON_SWARM_QUEUE_DIR/limit"
+)
+baton swarm status
+```
+
+Create the directory once. Set the same absolute path in each participating shell or service environment.
+Use a dedicated, owner-only directory with mode 0700 on a local filesystem supporting Unix `flock` on
+directories and regular files. Its path must be free of symlinks and `..` components. Its `limit` file
+must be mode 0600 and contain one positive decimal integer. An empty variable, a missing or unsafe path,
+an invalid limit or unrelated files cause a configuration error. Keep the queue separate from host data.
+Drain all participants before changing the limit, replacing the directory or moving to another queue.
+Unset the variable to opt out.
+
+The limit applies to participating launches on this machine under this user account. Other machines,
+processes without the setting, launches using another path and unrelated host workers operate independently.
+Each launch still respects its own `--concurrency`. As each worker becomes available, it registers a seat
+in the shared queue. Workers enter in registration order. Waiting consumes no alias claim and leaves the
+whole `--timeout` available for the client. Interrupting a queued worker reports `not_started`.
+
+The admitted seat holds capacity from before its alias claim until its turn ends. The client inherits
+one read-only ticket descriptor. If the launcher dies, that descriptor keeps the seat active until the
+client closes it or exits. Use clients that preserve the descriptor for their lifetime. Unlocked ticket
+files consume no capacity. The next admission check clears them. Leave these files in place.
+
+`baton swarm status` reads this local queue even when `BATON_HOST` is set. It uses no token or database.
+An idle queue with two seats gives the following report.
+
+```json
+{"limit":2,"active":0,"waiting":0,"groups":[]}
+```
+
+The limit is null when the queue is disabled. The counts cover registered seats. Agents still waiting for
+a worker in a launch's own thread pool are absent. Each group gives `workspace`, `label`, `active`,
+`waiting` and `oldest_wait_seconds`. The last field is null when nobody in the group is waiting.
+Set the optional `BATON_SWARM_QUEUE_LABEL` per launcher to distinguish groups within one workspace.
+Use a non-sensitive name matching `[a-z][a-z0-9_-]{0,31}`. An invalid or omitted label appears as an
+empty string. While another process changes the queue the command can report that it is busy. Read again
+for a fresh sample.
+
 ### Limits and who sets them
 
 The first five rows are safeguards this version of the launcher chose for itself. They are Baton's own
@@ -113,7 +165,7 @@ The command waits for every seat and prints one receipt for each seat requested.
 | Outcome | Meaning |
 |---|---|
 | `completed` | The client reported a finished turn. |
-| `failed` | The seat did not finish its turn. `reason` is `turn_failed`, `client_exit_status`, `no_completed_turn`, `client_not_started`, `output_limit` or `local_setup`. With `local_setup` the launching machine could not create the seat's private file or directory, and no client started. |
+| `failed` | The seat did not finish its turn. `reason` is `turn_failed`, `client_exit_status`, `no_completed_turn`, `client_not_started`, `output_limit` or `local_setup`. With `local_setup` the queue became unavailable or the launcher could not create the seat's private file or directory. No client started. |
 | `timed_out` | The seat passed `--timeout` and its client was killed. |
 | `interrupted` | The launch was interrupted while the seat's client ran, and the client was killed. |
 | `not_started` | The launch was interrupted before the seat's client started. A receipt with an alias means the host had already bound it. |
