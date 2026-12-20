@@ -89,6 +89,9 @@ POST_LIMITS = ("posts_per_alias", "posts_per_credential")
 # What a newer host's `resolution` argument may ask for.
 RESOLUTIONS = ("open", "resolve", "reopen")
 MESSAGE_ID = re.compile(r"msg_[a-f0-9]{16}")
+REQUEST_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}")  # the format of a request ID the host or a bridge makes
+# Every key the host's receipt for a stored conversation post may hold.
+RECEIPT = frozenset({"message_id", "conversation_id", "seqs", "request_id", "created", "resolution", "references"})
 LOCK_WAIT = 5.0  # seconds a writer waits for another writer's one line before it gives up
 # One seat's own work on an assigned run, under the names every report uses. The supervisor chooses the ID.
 WORK = ("assignment_id", "assignment_version", "targets")
@@ -147,7 +150,7 @@ FIELDS: dict[str, Any] = {
     "send": _matches(re.compile(r"[a-f0-9]{16}")),
     "sends": _whole(0, 10**9),
     "request": _matches(_DIGEST),
-    "request_id": _matches(re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}"), optional=True),
+    "request_id": _matches(REQUEST_ID, optional=True),
     "digest": _matches(_DIGEST),
     "status": _one_of(SEND_STATUSES),
     "stage": _one_of(SEND_STAGES),
@@ -346,6 +349,10 @@ class _Log:
                         raise ValueError(event)
                     _append(fd, *records)
                     self._checked()  # and again after the write and sync, before the caller acts on the line
+                except (OSError, ValueError):
+                    # Still under the lock, so no other writer adds a line after one that may be unsynced.
+                    self.failed()
+                    raise
                 finally:
                     fcntl.flock(fd, fcntl.LOCK_UN)
             except (OSError, ValueError):
@@ -642,43 +649,61 @@ def send_digest(alias_id: str, arguments: dict[str, Any]) -> str:
 def verdict(answer: Any, is_error: bool, sent: dict[str, Any]) -> dict[str, str]:
     """What the host's answer to one send proves. Only a whole, matching answer is evidence either way.
 
-    A stored post is the host's ordinary answer for this request ID and this conversation, with a message ID.
-    If `references` were sent, the answer must give the same list back. If a `resolution` was sent, the
-    answer must name that action and its target: the new post for `open`, the post replied to for `resolve`
-    and `reopen`. A refusal is one of the listed codes in the host's fixed shape. Everything else is
-    `unknown`: the post may or may not be on the board.
+    A stored post is the host's receipt for this send and nothing else (`_receipt`). A refusal is one of the
+    listed codes in the host's fixed shape (`_refusal`). Everything else is `unknown`: the post may or may
+    not be on the board.
     """
     if not isinstance(answer, dict):
         return {"status": "unknown"}
     if "error" in answer:
         refusal = _refusal(answer)
         return {"status": "refused", "refusal": refusal} if refusal else {"status": "unknown"}
-    message_id, created = answer.get("message_id"), answer.get("created")
-    if is_error or type(created) is not bool:
+    if is_error or not _receipt(answer, sent):
         return {"status": "unknown"}
-    if not isinstance(message_id, str) or not MESSAGE_ID.fullmatch(message_id):
-        return {"status": "unknown"}
-    expected = {"conversation_id": sent.get("conversation_id")}
-    if sent.get("request_id"):
-        expected["request_id"] = sent["request_id"]
-    elif not isinstance(answer.get("request_id"), str):  # an unrecorded send may leave the key to the host
-        return {"status": "unknown"}
-    if sent.get("references"):
-        expected["references"] = sent["references"]
-    resolution = sent.get("resolution")
+    return {"status": "confirmed" if answer["created"] else "replayed", "message_id": answer["message_id"]}
+
+
+def _receipt(answer: dict[str, Any], sent: dict[str, Any]) -> bool:
+    """Whether a success-shaped answer is exactly the host's receipt for this send.
+
+    The receipt holds `message_id`, `created`, `request_id` and `conversation_id`, and may hold `seqs`, each
+    mailbox recipient's whole-number seq. Any other key, such as a status or an error's detail, makes it no
+    receipt. The conversation is the one sent. The request ID is the one sent, or with none sent it is one in
+    the format the host makes. `references` is there only if a list was sent, and is that list. `resolution`
+    is there only if one was sent, and names that action and its target: the new post for `open`, the post
+    replied to for `resolve` and `reopen`.
+    """
+    message_id, seqs = answer.get("message_id"), answer.get("seqs", {})
+    if not answer.keys() <= RECEIPT or type(answer.get("created")) is not bool:
+        return False
+    if not _matches(MESSAGE_ID)(message_id):
+        return False
+    if not isinstance(seqs, dict) or not all(type(seq) is int and seq >= 0 for seq in seqs.values()):
+        return False
+    key = sent.get("request_id") or answer.get("request_id")  # with none sent, the host's own
+    made = bool(sent.get("request_id")) or _matches(REQUEST_ID)(key)
+    if not made or not isinstance(key, str) or not isinstance(sent.get("conversation_id"), str):
+        return False
+    resolution, step = sent.get("resolution"), None
     if resolution:
         target = message_id if resolution == "open" else sent.get("reply_to")
-        known = isinstance(resolution, str) and resolution in RESOLUTIONS and isinstance(target, str)
-        expected["resolution"] = {"action": resolution, "message_id": target} if known else None
-    if any(value is None or name not in answer or answer[name] != value for name, value in expected.items()):
-        return {"status": "unknown"}
-    return {"status": "confirmed" if created else "replayed", "message_id": message_id}
+        if not (isinstance(resolution, str) and resolution in RESOLUTIONS and isinstance(target, str)):
+            return False
+        step = {"action": resolution, "message_id": target}
+    expected: dict[str, Any] = {"conversation_id": sent["conversation_id"], "request_id": key}
+    expected |= {"references": sent.get("references") or None, "resolution": step}
+    present = all((name in answer) == (value is not None) for name, value in expected.items())
+    return present and all(answer.get(name) == value for name, value in expected.items())
 
 
 def _refusal(answer: dict[str, Any]) -> str | None:
-    """The listed code of a refusal in the host's fixed shape. `limit_exceeded` names one of the post limits."""
+    """The listed code of a refusal in the host's fixed shape. `limit_exceeded` names one of the post limits.
+
+    The shape is `error` and at most a `detail` of text. A detail that is anything else, such as an object
+    that could be a receipt, makes it no refusal.
+    """
     error = answer["error"]
-    if not isinstance(error, str) or error not in SEND_REFUSALS:
+    if not isinstance(error, str) or error not in SEND_REFUSALS or not isinstance(answer.get("detail", ""), str):
         return None
     beside = {name: value for name, value in answer.items() if name not in ("error", "detail")}
     if error == "limit_exceeded":
@@ -912,6 +937,8 @@ def _sends(run: str, seat: int, log: Read | None) -> tuple[list[dict], str | Non
     if log is None:
         return [], None, False
     records, torn, marked = log
+    if not marked:
+        records = _synced(run, seat, records)
     sends, damaged, closed = _scan(run, seat, records)
     answered = [send.pop("answered") for send in sends]
     if torn or damaged:
@@ -928,6 +955,23 @@ def _sends(run: str, seat: int, log: Read | None) -> tuple[list[dict], str | Non
         else:
             send.setdefault("stage", "unestablished")
     return sends, coverage, coverage == "damaged" or bool(sends)
+
+
+def _synced(run: str, seat: int, records: list[dict]) -> list[dict]:
+    """A failed log's records without the one answer its bridge may never have saved.
+
+    A bridge that cannot save a line removes the seat's marker while it still holds the log's lock, and no
+    bridge writes after that. The line it failed on can still be in the file whole, when the write went
+    through and the sync did not, and the model was then told the answer was not saved. So in a log with no
+    marker the seat's last send line is not evidence when it is a result, and its send reads as unanswered.
+    A result that was saved soundly before another kind of failure is set aside too. Its send is then
+    `unknown`, which `swarm reconcile` can still settle, and never wrongly settled.
+    """
+    for position in range(len(records) - 1, -1, -1):
+        record = records[position]
+        if record["event"] in ("intent", "result") and record["run"] == run and record.get("seat") == seat:
+            return records[:position] + records[position + 1 :] if record["event"] == "result" else records
+    return records
 
 
 def _ran(known: dict[str, dict]) -> bool:

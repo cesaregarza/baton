@@ -7,6 +7,7 @@ Everything is synthetic.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 
@@ -290,10 +291,66 @@ def test_a_lost_reply_stops_the_guest_and_is_reconciled_with_one_host_write_and_
     assert receipts.inspect(record)["seats"][0]["sends"] == sends
 
 
+def test_an_answer_whose_save_failed_after_its_line_was_written_stays_unknown_and_is_reconciled(
+    workspace, tmp_path, monkeypatch, capsys
+):
+    north = workspace("north")
+    record = tmp_path / "run"
+    thread = thread_on(north, "Findings")
+    recorder, log, bound = seated(north, record)
+    host = Through(north, bound["binding_token"])
+    post = {"conversation_id": thread, "text": "synthetic finding"}
+    sync, synced = os.fsync, []
+
+    def fails_on_the_answer(fd: int) -> None:
+        """The intent's line is synced. The answer's line is written whole and its sync fails."""
+        if fd == log._fd:
+            synced.append(fd)
+            if len(synced) == 2:
+                raise OSError("input/output error")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fails_on_the_answer)
+        told = through(host, log, post)
+    # The host stored the post and answered. The model is told the answer was not saved, and to stop.
+    stored = receipts.answer_of(host.results[0])
+    assert stored["created"] is True and told.is_error and told.content[0].text == bridge.UNSAVED
+    assert len(synced) == 2 and b'"status":"confirmed"' in swarm.saved_bytes(record)  # the whole line is in the file
+    unsent = through(host, log, post)
+    assert "no send occurred" in unsent.content[0].text and len(host.sent) == 1  # and nothing is sent after it
+    recorder.settle(1, True)
+    assert not recorder.saved  # the launcher does not close a failed log as a clean one
+    recorder.close()
+
+    # The line whose save failed is not evidence. The send reads as unknown, not as confirmed.
+    board, files = swarm.board_rows(north), swarm.saved_bytes(record)
+    [seat] = receipts.inspect(record)["seats"]
+    [send] = seat["sends"]
+    assert (seat["send_log"], send["status"], send["stage"]) == ("failed", "unknown", "result_unsaved")
+    assert "message_id" not in send and receipts.summary(record)["seats"][0]["sends"]["unknown"] == 1
+    # So a supervisor is still asked about it and finds the one post. Nothing is sent again.
+    report = reconciled(north, record, monkeypatch, capsys)
+    assert (report["observed"], report["host"]["asked"], report["released"]) == ({"committed": 1, "unknown": 0}, 1, 0)
+    [found] = report["seats"][0]["sends"]
+    posts = placed(north)
+    assert (found["send"], found["stage"], found["local_status"]) == (send["send"], "result_unsaved", "unknown")
+    assert found["host"] == {
+        "status": "committed",
+        "message_id": stored["message_id"],
+        "conversation_id": thread,
+        "seq": posts[stored["message_id"]]["conversation_seq"],
+    }
+    assert sum(post["text"] == "synthetic finding" for post in posts.values()) == 1
+    assert swarm.board_rows(north) == board and swarm.saved_bytes(record) == files
+
+
 def test_only_a_whole_reply_settles_a_send_and_any_other_tells_the_guest_to_stop(tmp_path):
     record = tmp_path / "run"
     recorder, log = swarm.started_run(record, seats=1)
     refusal = {"error": "forbidden", "detail": "free words"}
+    limited = {"error": "limit_exceeded", "limit": "posts_per_alias"}
+    link = {"kind": "review", "message_id": swarm.SEEN}
     words = types.TextContent(type="text", text="Error executing tool send_message: private words")
 
     def stored(sent: dict, **changes) -> dict:
@@ -313,6 +370,11 @@ def test_only_a_whole_reply_settles_a_send_and_any_other_tells_the_guest_to_stop
         "a replay": (lambda sent: replied(stored(sent, created=False)), "replayed"),
         "a refusal as a tool error": (lambda sent: replied(refusal, structured_content=None, is_error=True), "refused"),
         "a refusal as an answer": (lambda sent: replied(refusal), "refused"),
+        # The host's whole receipt, an old one with the four keys alone, and its refusals with every field they hold.
+        "a receipt with mailbox seqs": (lambda sent: replied(stored(sent, seqs={"worker": 3})), "confirmed"),
+        "a receipt that reached no mailbox": (lambda sent: replied(stored(sent, seqs={})), "confirmed"),
+        "a refusal with no detail": (lambda sent: replied({"error": "forbidden"}, is_error=True), "refused"),
+        "a post limit": (lambda sent: replied(refusal | limited, structured_content=None, is_error=True), "refused"),
     }
     for name, (make, _) in settled.items():
         host = Replies(make)
@@ -349,6 +411,20 @@ def test_only_a_whole_reply_settles_a_send_and_any_other_tells_the_guest_to_stop
             stored(sent), structured_content={"result": stored(sent)} | refusal
         ),
         "text that holds a result of its own": lambda sent: replied(stored(sent, result=refusal)),
+        # One whole answer that is neither the host's refusal nor its receipt for this send.
+        "a refusal whose detail is a receipt": lambda sent: replied({"error": "forbidden", "detail": stored(sent)}),
+        "an error's refusal whose detail is a receipt": lambda sent: replied(
+            {"error": "forbidden", "detail": stored(sent)}, structured_content=None, is_error=True
+        ),
+        "a refusal whose detail is a list": lambda sent: replied({"error": "forbidden", "detail": ["free words"]}),
+        "a refusal that names a limit it has not": lambda sent: replied(refusal | limited | {"error": "forbidden"}),
+        "a receipt that says it was refused": lambda sent: replied(stored(sent, status="refused")),
+        "a receipt with a detail": lambda sent: replied(stored(sent, detail="free words")),
+        "references nobody sent": lambda sent: replied(stored(sent, references=[link])),
+        "a resolution nobody sent": lambda sent: replied(stored(sent, resolution={"action": "open", **link})),
+        "seqs that are no seqs": lambda sent: replied(stored(sent, seqs=True)),
+        "a seq that is no whole number": lambda sent: replied(stored(sent, seqs={"worker": True})),
+        "a created that is no truth value": lambda sent: replied(stored(sent, created="true")),
     }
     for name, make in unproven.items():
         host = Replies(make)
@@ -409,6 +485,10 @@ def test_an_unrecorded_send_with_no_reply_is_told_the_same_and_any_other_call_fa
     assert relayed(keyless) == replied(made) and keyless.calls == [swarm.POST]
     unkeyed = {name: value for name, value in made.items() if name != "request_id"}
     assert relayed(Replies(lambda sent: replied(unkeyed))).content[0].text == bridge.UNPROVEN
+    # A key that is not in the format the host makes is not the host's own, so it proves nothing.
+    for key in ("", "free words", 7, "20261220T000000Z-chosen-by-a-model"):
+        odd_key = Replies(lambda sent, key=key: replied(made | {"request_id": key}))
+        assert relayed(odd_key).content[0].text == bridge.UNPROVEN, key
     # Either spelling of the references goes on as the model sent it, and is confirmed by the list in the answer.
     links = [{"kind": "review", "message_id": swarm.SEEN}]
     for given in (links, json.dumps(links)):

@@ -419,6 +419,13 @@ nor the limit is saved. A refusal with anything else beside it, a transport fail
 all stay `unknown`. The bridge blanks any echo of the seat's credentials in the answer before it reads it, so
 an echo is never saved or classified.
 
+A stored post counts only as the host's receipt and nothing else. The receipt holds `message_id`, `created`,
+`request_id` and `conversation_id`, and may hold `seqs`, `references` and `resolution`. Any other key leaves
+the send `unknown`, as does a `detail` on a refusal that is not text. `seqs` is an object of whole numbers.
+`references` and `resolution` must be absent unless they were sent. When the model left the request ID to the
+host, as it can on a run without `--record`, the receipt's `request_id` must be in the format the host
+makes, `YYYYMMDDTHHMMSSZ-` and 12 hex digits. An older receipt with the first four keys alone still counts.
+
 The whole reply is read before it counts for anything. A host gives its answer as one text block of JSON, as
 structured content, or as both. Given both, they must hold the same answer, value for value and type for
 type. A second block, a block that is not text, text that is not JSON or that gives a key twice, and two
@@ -437,6 +444,14 @@ host never sees it. `stage` says how far the record shows the send came.
 | `unusable_reply` | A reply came back and proves nothing either way. |
 | `result_unsaved` | The intent is saved, no answer is, and the seat's `send_log` is `failed`. The bridge could not keep its log, so whatever the host answered was not recorded. |
 | `unestablished` | The record cannot say. The intent has no saved answer in a log that did not fail, as when the client was stopped or the bridge died. A record from before stages reads this way for every `unknown` send. |
+
+A save can fail after its line reached the file, when the write goes through and the sync does not. The
+model was then told the answer was not saved, so the line is not evidence. In a log that is `failed`, the
+seat's last send line is set aside when it is an answer, and its send reads `unknown` with `result_unsaved`.
+`swarm reconcile` asks the host about it like any other. This also sets aside a sound last answer when the
+bridge failed on something else, which costs one lookup and never settles a send wrongly. The rule depends
+on the marker: if the sync fails and the marker cannot be removed either, the log does not read as `failed`
+and the line is taken as written.
 
 Every stage but `answered` belongs to an `unknown` send, and none of them means the post is absent. The
 record has no stage for a send that provably never left. A send whose intent could not be saved has no line
