@@ -113,35 +113,37 @@ def for_reader(
     """What `reader` is told about resolution for each of these posts, keyed by message id.
 
     A tracked post gets `state`, and `by` once a reply has moved it: the reply's id, seq, author and time. A
-    reply that carried a step gets its `action`, or an empty entry when the reader cannot see the post it
-    moved, so nothing says that post was tracked. Posts that carried no step are absent, so they read as they
-    always have. Only steps whose post the reader may see are used, and with `through_seq` only steps taken at
-    or before that board position, so a read at a fixed head keeps the state the head had.
+    reply that carried a step gets its `action`. Posts that carried no step are absent, so they read as they
+    always have. Only steps whose post the reader may see on the board are used, and with `through_seq` only
+    steps taken at or before that board position, so a read at a fixed head keeps the state the head had.
+
+    Every one of these posts that carried a step has an entry, and the entry is empty when the board gives
+    the reader nothing to show for it. That is a reply whose tracked post the reader cannot see, and any
+    step-carrying post the reader holds only as a mailbox copy after losing the board. The empty entry is the
+    marker `rendering.as_page_for` needs to drop a parent the reader cannot see.
     """
     ids = sorted({row["id"] for row in rows if row["conversation_id"] is not None})
     if not ids:
         return {}
     places = ", ".join(f":post_{index}" for index in range(len(ids)))
     condition, values = board_read.message_condition(config, reader)
-    head = "" if through_seq is None else " AND m.conversation_seq <= :through_seq"
     steps = conn.execute(
         "SELECT r.post_id, r.step, r.action, r.by_post_id, m.conversation_seq, m.sender, m.alias_id, m.alias,"
-        f" m.alias_code, m.at, {_visible('r.post_id', condition)} AS tracked_seen"
+        f" m.alias_code, m.at, ({condition}) AS by_seen, {_visible('r.post_id', condition)} AS tracked_seen"
         " FROM post_resolutions r JOIN posts m ON m.id = r.by_post_id"
-        f" WHERE (r.post_id IN ({places}) OR r.by_post_id IN ({places})) AND {condition}{head}"
+        f" WHERE r.post_id IN ({places}) OR r.by_post_id IN ({places})"
         " ORDER BY r.post_id, r.step",
-        {
-            **values,
-            **({} if through_seq is None else {"through_seq": through_seq}),
-            **{f"post_{index}": post_id for index, post_id in enumerate(ids)},
-        },
+        {**values, **{f"post_{index}": post_id for index, post_id in enumerate(ids)}},
     ).fetchall()
     wanted = set(ids)
     shown: dict[str, dict[str, Any]] = {}
     for step in steps:
-        if step["by_post_id"] in wanted and step["action"] != OPEN:
-            shown[step["by_post_id"]] = {"action": step["action"]} if step["tracked_seen"] else {}
-        if step["post_id"] in wanted:  # ordered by step, so the last one written here is the latest visible
+        seen = step["by_seen"] and (through_seq is None or step["conversation_seq"] <= through_seq)
+        if step["by_post_id"] in wanted:
+            moved = seen and step["tracked_seen"] and step["action"] != OPEN
+            shown.setdefault(step["by_post_id"], {"action": step["action"]} if moved else {})
+        # Ordered by step, so the last one written here is the latest visible. Step 1 is the post itself.
+        if step["post_id"] in wanted and seen and step["tracked_seen"]:
             shown[step["post_id"]] = {"state": STATE[step["action"]], **_by(step)}
     return shown
 

@@ -65,6 +65,12 @@ def reply_references(
     }
 
 
+def shown_reference(reference: dict[str, Any] | None, carried_step: bool) -> dict[str, Any] | None:
+    """The parent reference a reader is given. A post that opened, resolved or reopened a tracked post names
+    no parent its reader cannot see. An ordinary reply keeps the reference with a null `seq`."""
+    return None if carried_step and reference is not None and reference["seq"] is None else reference
+
+
 def as_dict(row: Row, reply_to: dict[str, Any] | None = None) -> dict[str, Any]:
     """A message as readers see it. `from_role` is the sender's credential role, or None for a host notice.
 
@@ -115,10 +121,8 @@ def as_page_for(
     tracked = resolution.for_reader(conn, reader, rows, config, through_seq)
 
     def shaped(row: Row) -> dict[str, Any]:
-        reference = references.get((row["conversation_id"], row["reply_to"]))
         state = tracked.get(row["id"])
-        if state is not None and reference is not None and reference["seq"] is None:
-            reference = None
+        reference = shown_reference(references.get((row["conversation_id"], row["reply_to"])), state is not None)
         message = shape(row, reference)
         return {**message, "resolution": state} if state else message
 

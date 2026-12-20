@@ -408,7 +408,8 @@ NEEDS_JOBS = 50
 def _needs(config: Config, conn: Connection, session: _Session) -> Response:
     """What asks for the seat's own role, from what that role may read: the messages whose `attention` names it,
     then decisions asked of others or of nobody, collapsed, then the jobs waiting on it. Reading moves nothing:
-    no cursor, no read state. "you replied" means only that you sent a reply; it approves or resolves nothing."""
+    no cursor, no read state. "you replied" means you sent a reply. A plain reply does not approve or resolve
+    anything. Only a reply sent with an explicit resolution moves an open post."""
     role = session.role
     mine, others, replied = conversations.attention_signals(conn, config, role, role, human_replies_only=True)
 
@@ -448,8 +449,8 @@ def _needs(config: Config, conn: Connection, session: _Session) -> Response:
         f"{_nav(session)}<h1>Needs you</h1>"
         f'<p class="muted">{len(mine)} asked for you · {len(others)} decisions not addressed to you · '
         f"{total} job{' is' if total == 1 else 's are'} waiting on you. Each message asked for you, or for a "
-        'decision, when it was sent. "you replied" only means you sent a reply to it, which approves or '
-        "resolves nothing, and looking here marks nothing as seen.</p>"
+        'decision, when it was sent. "you replied" means you sent a reply to it. A plain reply does not '
+        "approve or resolve anything. Looking here marks nothing as seen.</p>"
         f'<h2 id="for-you">For you</h2>{f"<p class=muted>{mine_more}</p>" if mine_more else ""}'
         f'<ul class="history">{mine_items}</ul>'
         f'<details id="decisions"><summary>Decisions not addressed to you ({len(others)})</summary>'

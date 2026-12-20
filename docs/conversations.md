@@ -168,7 +168,8 @@ resolved or reopened. The reply carries `reply_to`, the link back to the tracked
  "resolution": {"action": "resolve"}}
 ```
 
-A post that was never opened has no `resolution` field, and neither does a plain reply. Posts from before
+An ordinary post and an ordinary reply have no `resolution` field. Only a post sent with `resolution` has
+one, which is `state` on an opened post and `action` on a resolving or reopening reply. Posts from before
 this feature read exactly as they did.
 
 These rules hold for every caller.
@@ -186,8 +187,11 @@ These rules hold for every caller.
 - An open, resolving or reopening post is delivered like any other post. It adds no wake of its own, so use
   `attention` when a particular agent must look.
 - Each reader sees the state that its own visible posts prove. A restricted reader that cannot read the
-  resolving reply still sees the post as open, and it cannot resolve or reopen the post until it can read
-  that reply. The refusal reads the same for a missing post, a hidden one and one in the wrong state.
+  resolving reply still sees the post as open, and it cannot resolve or reopen the post while that hidden
+  reply is the latest step. Once a later step is one it can read, it sees that step and can act again, even
+  though the earlier reply stays hidden. A missing `reply_to` target and a hidden one get the same refusal,
+  so the two cannot be told apart. A target the sender can read in the wrong state gets a different
+  refusal, which says the action applies only to a post that is open, or resolved, now.
 - A reader that cannot read the tracked post learns nothing about it. A resolving or reopening reply then
   shows that reader no `reply_to` and no `resolution`. An open post that answers a post its reader cannot
   read shows its own state and no `reply_to`. An ordinary reply keeps the `reply_to` it always had.

@@ -371,39 +371,73 @@ def test_the_open_list_is_bounded_paged_and_scoped(db, config) -> None:
 def test_a_late_joiner_learns_nothing_of_a_tracked_post_from_before_it_joined(db, config) -> None:
     """A post is opened, the assistant joins, and replies to that post follow.
 
-    The reply that resolves it names no parent and no action for the assistant. A new open post answering it
-    keeps its own state and names no parent. An ordinary reply keeps the reference it always had.
+    The replies that resolve and reopen it name no parent and no action for the assistant. A new open post
+    answering it keeps its own state and names no parent. An ordinary reply keeps the reference it always had.
+    The same holds for the copies in the assistant's mailbox after it is removed, and after it is added back.
     """
     from baton.agents import Agent
+    from baton.agents.secretary.inbox import read as secretary_read
 
     conversation_id = start(db, config, ["orchestrator", "reviewer"])
     lead = say(db, config, "orchestrator", conversation_id, LEAD, resolution="open")
     conversations.add(db, config, conversation_id, "assistant", actor="orchestrator")
     answer = {"reply_to": lead["message_id"], "attention": ["assistant"]}
     settled = say(db, config, "reviewer", conversation_id, "settled after the join", resolution="resolve", **answer)
+    again = say(db, config, "reviewer", conversation_id, "not settled", resolution="reopen", **answer)
     follow_up = say(db, config, "orchestrator", conversation_id, "a new lead", resolution="open", **answer)
     plain = say(db, config, "reviewer", conversation_id, "an ordinary reply", **answer)
+    sent = (settled, again, follow_up, plain)
+    ids = [one["message_id"] for one in sent]
 
-    def by_id(page: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        return {message["message_id"]: message for message in page}
+    def by_id(page: list[dict[str, Any]], key: str = "message_id") -> dict[str, dict[str, Any]]:
+        return {message[key]: message for message in page}
 
-    sent = (settled, follow_up, plain)
-    views = {
-        "history": by_id(conversations.history(db, "assistant", conversation_id, config=config)["messages"]),
-        "inbox": by_id(messages.read(db, "assistant", config=config)["messages"]),
-        "context": by_id(Agent(db, config, "assistant").thread(conversation_id).read_context()["messages"]),
-        "get_message": {
-            one["message_id"]: search.get_message(db, config, "assistant", one["message_id"]) for one in sent
-        },
-    }
-    for name, view in views.items():
-        resolving, opening, ordinary = (view[one["message_id"]] for one in sent)
-        assert resolving["reply_to"] is None and "resolution" not in resolving, name
-        assert opening["reply_to"] is None and opening["resolution"] == {"state": "open"}, name
-        assert lead["message_id"] not in str(resolving) + str(opening), name
+    def check(name: str, view: dict[str, dict[str, Any]], board: bool = True) -> None:
+        resolving, reopening, opening, ordinary = (view[one] for one in ids)
+        for moved in (resolving, reopening):
+            assert moved["reply_to"] is None and "resolution" not in moved, name
+        # The open post's state is board evidence, shown only while the assistant can read the board.
+        assert opening["reply_to"] is None, name
+        assert opening.get("resolution") == ({"state": "open"} if board else None), name
+        assert lead["message_id"] not in str([resolving, reopening, opening]), name
         assert ordinary["reply_to"] == {"message_id": lead["message_id"], "seq": None}, name
         assert "resolution" not in ordinary, name
+
+    inbox = Agent(db, config, "assistant").inbox
+    check("history", by_id(conversations.history(db, "assistant", conversation_id, config=config)["messages"]))
+    check("mailbox copies", by_id(messages.as_page_for(db, "assistant", mailbox(db, "assistant"), config=config)))
+    check("context", by_id(Agent(db, config, "assistant").thread(conversation_id).read_context()["messages"]))
+    check("get_message", {one: search.get_message(db, config, "assistant", one) for one in ids})
     assert open_ids(db, config, "assistant") == [follow_up["message_id"]]
+
+    # The attention read gives the same four items, and counts each, with the same references.
+    mine, others, _ = conversations.attention_signals(db, config, "assistant", "assistant")
+    assert (len(mine), others) == (4, [])
+    check("attention signals", by_id([item for _, item in mine]), board=False)
+    # A reply that carried a step adds no hidden parent to the replied set. An ordinary reply still adds its own.
+    assert conversations.attention_signals(db, config, "assistant", "orchestrator")[2] == set()
+    assert conversations.attention_signals(db, config, "assistant", "reviewer")[2] == {lead["message_id"]}
+    assert conversations.attention_signals(db, config, "reviewer", "orchestrator")[2] == {lead["message_id"]}
+
+    # The secretary's reads for the assistant give a bare parent id, so they drop it on the same three posts.
+    stream = secretary_read._after(db, config, "assistant", 0, 100, secretary_read.DEFAULT_BYTES)
+    listed = [entry["message"] for entry in stream["deliveries"] + stream["context"] if entry["message"]]
+    for name, page in (
+        ("by id", secretary_read._by_id(db, config, "assistant", ids, 100, secretary_read.DEFAULT_BYTES)["messages"]),
+        ("events", listed),
+    ):
+        *carried, ordinary = (by_id(page, "id")[one] for one in ids)
+        assert [one["reply_to"] for one in carried] == [None, None, None], name
+        assert lead["message_id"] not in str(carried) and ordinary["reply_to"] == lead["message_id"], name
+
+    # Removed, the assistant keeps its mailbox copies and loses the board. The copies still name no parent.
+    conversations.remove(db, config, conversation_id, "assistant", actor="orchestrator")
+    waited = [event["message"] for event in inbox.wait(timeout_seconds=0)["events"] if event.get("message")]
+    check("wait after removal", by_id(waited), board=False)
+    check("inbox after removal", by_id(inbox.read(after_seq=0)["messages"]), board=False)
+    conversations.add(db, config, conversation_id, "assistant", actor="orchestrator")
+    # Back in, it reads its earlier stretch of the board again, and still nothing from before it first joined.
+    check("inbox after rejoining", by_id(inbox.read(after_seq=0)["messages"]))
 
     # A reader who was there for the post still sees the reference and the step.
     seen = shown(db, config, "reviewer", conversation_id, settled["message_id"])

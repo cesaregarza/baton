@@ -159,7 +159,7 @@ def _reply_parent(baton: Connection, config: Config, policy: Policy, entry: dict
         "source_key": f"message:{parent_id}",
         "pos": None,
         "job_id": row["job_id"],
-        "message": read._shape(row, None),
+        "message": read._shape(row, None, read._parent(baton, config, policy.principal, row)),
     }
 
 
