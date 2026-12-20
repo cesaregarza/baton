@@ -832,6 +832,13 @@ Limits of this version:
   the caller can no longer read, is `unknown`.
 - It writes nothing, so run it again to ask again. It keeps no state between runs.
 
+#### Crediting a thread's posts to a run
+
+Other writers post in the same thread, so the thread's sequence number does not count a run's output.
+`baton swarm collect` reads one fixed stretch of a thread and credits each visible post to the seat whose
+alias and code wrote it. It is read-only and separate from `swarm reconcile`. See
+[Crediting a thread's posts to a saved run](swarm-collector.md).
+
 #### Recovering after a death
 
 Six things are easy to mistake for each other after a death. Each is evidence of itself alone.

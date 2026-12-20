@@ -11,7 +11,7 @@ from typing import Any
 
 from baton import remote
 from baton.config import ConfigError
-from baton.errors import InvalidRequest, SwarmIncomplete, SwarmUnreconciled, SwarmUnrecorded
+from baton.errors import InvalidRequest, SwarmIncomplete, SwarmUncollected, SwarmUnreconciled, SwarmUnrecorded
 
 
 def add_commands(commands: Any) -> None:
@@ -36,6 +36,21 @@ def add_commands(commands: Any) -> None:
         default=0,
         help="skip this many of the run's unknown sends: the next_offset of the page before (default: 0)",
     )
+    collect_parser = swarm.add_parser(
+        "collect",
+        help="credit the visible posts of one fixed stretch of a thread to a saved run's seats; read-only, "
+        "needs --host",
+    )
+    collect_parser.add_argument("record", help="the directory given to --record")
+    collect_parser.add_argument("--workspace", required=True, help="the workspace of the run and of the host")
+    collect_parser.add_argument("--conversation", required=True, help="the thread's conv_ ID")
+    collect_parser.add_argument("--anchor-seq", type=_offset, required=True, help="the seq of a post from before")
+    collect_parser.add_argument("--anchor-id", required=True, help="that post's msg_ ID, checked against the host")
+    collect_parser.add_argument("--through-seq", type=_offset, required=True, help="the fixed last seq to read")
+    collect_parser.add_argument(
+        "--after-seq", type=_offset, help="the next_after_seq of the page before (default: the anchor)"
+    )
+    collect_parser.add_argument("--limit", type=_offset, help="posts to read on this page, 1 to 100 (default: 100)")
     launch_parser = swarm.add_parser(
         "launch",
         help="give each of several guest agents the same goal on the host's workspace, and optionally its own "
@@ -156,5 +171,37 @@ def reconcile(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+def collect(args: argparse.Namespace) -> dict[str, Any]:
+    """Credit one page of a thread's visible posts to a saved run's seats, as the persistent role in the token.
+
+    Each host call is one of the ordinary read tools. A host from before `read_history` took a fixed end, or
+    before `get_message` took a seq, is refused before anything is sent. The token is read at the first call.
+    """
+    from baton.swarm import collector
+
+    needs = {"read_history": ("through_seq",), "get_message": ("conversation_id", "seq")}
+    bearer: list[str] = []
+
+    def call(tool: str, arguments: dict[str, Any]) -> Any:
+        if not bearer:
+            bearer.append(remote.token())
+        return remote.call(args.host, bearer[0], tool, arguments, needs=needs.get(tool, ()))
+
+    report = collector.collect(
+        args.record,
+        call,
+        workspace=args.workspace,
+        conversation_id=args.conversation,
+        anchor_seq=args.anchor_seq,
+        anchor_id=args.anchor_id,
+        through_seq=args.through_seq,
+        after_seq=args.after_seq,
+        limit=collector.PAGE if args.limit is None else args.limit,
+    )
+    if report["coverage"]["status"] == "failed":
+        raise SwarmUncollected(report)
+    return report
+
+
 # Commands that act through `--host`.
-HOSTED = {"launch": launch, "reconcile": reconcile}
+HOSTED = {"launch": launch, "reconcile": reconcile, "collect": collect}
