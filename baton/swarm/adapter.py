@@ -1,0 +1,130 @@
+"""The supported way for a trusted local supervisor to shape and watch an assigned launch.
+
+    class Mine(LaunchAdapter):
+        def seat(self, plan):
+            return Seat(brief="Reply in the thread you were given", policy=Policy("rules-3", tools=[...]))
+
+        def observe(self, event):
+            print(event)
+
+    launcher.launch(host, bearer, ..., assignments="tasks.json", adapter=Mine())
+
+An adapter is code the launching program wrote and runs in its own process. `seat` is called once for each
+seat, before a record is made, the host is asked anything or a prompt is digested. It gives that seat's brief
+and its `Policy`. `observe` is told each step of each seat as the launcher takes it. `docs/swarm-adapters.md`
+is the guide.
+
+The brief is words after the seat's assignment in its prompt. It is never saved or printed. A policy's
+`revision` is saved beside the seat's assignment ID, version and targets, and nothing else of the policy is.
+"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+from typing import Any
+
+from baton.errors import InvalidRequest
+from baton.swarm.assignments import Assignment
+from baton.swarm.bridge import TOOLS
+from baton.swarm.policy import Policy
+
+# Raised when `seat`, `observe`, an event or a `Policy` field changes meaning. An adapter names the one it knows.
+INTERFACE = 1
+MAX_BRIEF = 20_000  # characters of one seat's brief
+BRIEF = "\nYour brief:\n{brief}\n"
+# Every step `observe` is told, in the order a seat can reach them. docs/swarm-adapters.md gives their fields.
+EVENTS = ("planned", "queued", "admitted", "cancelled", "bound", "starting", "outcome")
+
+
+@dataclass(frozen=True)
+class SeatPlan:
+    """What the launcher knows of one seat when it asks the adapter about it."""
+
+    run: str
+    seat: int
+    agents: int
+    workspace: str
+    assignment: Assignment
+
+
+@dataclass(frozen=True)
+class Seat:
+    """What an adapter gives one seat. Both are optional."""
+
+    brief: str | None = None
+    policy: Policy | None = None
+
+    def prompt(self) -> str:
+        """What follows the seat's assignment in its prompt."""
+        return BRIEF.format(brief=self.brief.strip()) if self.brief else ""
+
+    def identity(self) -> dict[str, Any]:
+        """What a receipt says of this seat's policy: the revision alone."""
+        return {"policy_revision": self.policy.revision} if self.policy else {}
+
+
+class LaunchAdapter:
+    """Subclass this and pass an instance to `launcher.launch(adapter=...)`. The defaults change nothing."""
+
+    interface = INTERFACE
+
+    def seat(self, plan: SeatPlan) -> Seat:
+        """The brief and policy of one seat. Called in seat order, before anything is made or asked."""
+        return Seat()
+
+    def observe(self, event: dict[str, Any]) -> None:
+        """Take one lifecycle event. Calls come one at a time. Raise to say the event was not kept.
+
+        A seat's `starting` is told on the thread that then calls the launch's client for that seat's `turn`,
+        before that call. So a provider object of your own can learn which seat a `turn` is for from what
+        `observe` left in a `threading.local`.
+        """
+
+
+def seats(adapter: Any, run: str, workspace: str, work: tuple[Assignment, ...]) -> tuple[Seat, ...]:
+    """Ask a compatible adapter about every seat, and refuse an answer the launcher cannot apply."""
+    known = getattr(adapter, "interface", None) == INTERFACE
+    if not (known and all(callable(getattr(adapter, name, None)) for name in ("seat", "observe"))):
+        raise InvalidRequest(
+            f"this launch adapter is not written for interface {INTERFACE} of baton.swarm.adapter; "
+            "give it `interface`, `seat` and `observe` as LaunchAdapter has them"
+        )
+    made = []
+    for number, assignment in enumerate(work, 1):
+        own = adapter.seat(SeatPlan(run, number, len(work), workspace, assignment))
+        brief, policy = getattr(own, "brief", None), getattr(own, "policy", None)
+        if not isinstance(own, Seat) or not (policy is None or isinstance(policy, Policy)):
+            raise InvalidRequest(f"the launch adapter must return a Seat for seat {number}, with a Policy or none")
+        if brief is not None and not (isinstance(brief, str) and brief.strip() and len(brief) <= MAX_BRIEF):
+            raise InvalidRequest(f"the brief of seat {number} must be 1 to {MAX_BRIEF} characters that are not blank")
+        if policy is not None and policy.tools is not None and not policy.tools <= set(TOOLS):
+            raise InvalidRequest(f"the policy of seat {number} names a tool that no swarm seat is offered")
+        made.append(own)
+    return tuple(made)
+
+
+class Reporter:
+    """Tells the adapter each step, one at a time. After one event is not kept, nothing more is told.
+
+    `tell` returns whether the adapter kept the event. The launcher takes a False before a start as a reason
+    not to start. A False after a start changes nothing that already happened, and the launch reports it.
+    """
+
+    def __init__(self, adapter: Any, run: str) -> None:
+        self.adapter, self.run, self.delivered = adapter, run, True
+        self._lock = threading.Lock()
+
+    def tell(self, event: str, seat: int, **fields: Any) -> bool:
+        if self.adapter is None:
+            return True
+        with self._lock:
+            if self.delivered:
+                try:
+                    self.adapter.observe({"event": event, "run": self.run, "seat": seat, **fields})
+                except Exception:  # whatever the supervisor's code raised, the event was not kept
+                    self.delivered = False
+            return self.delivered
+
+    def report(self) -> dict[str, Any]:
+        return {} if self.adapter is None else {"lifecycle": {"delivered": self.delivered}}

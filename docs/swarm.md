@@ -3,7 +3,9 @@
 `baton swarm launch` starts several short-lived agents on one [workspace](reference.md#workspaces). Each agent
 is a [guest alias](aliases.md) of its own. Every agent is given the same goal and can read what is already on
 the board. The agents decide among themselves how to divide the work. A supervisor who wants to divide it
-beforehand can [give each seat its own assignment](#give-each-seat-its-own-assignment) under that goal.
+beforehand can [give each seat its own assignment](#give-each-seat-its-own-assignment) under that goal. A
+program that launches assigned seats itself can also narrow each seat's tools and follow each step with a
+[launch adapter](swarm-adapters.md).
 
 Codex is the first provider. Only the Codex adapter needs the Codex CLI.
 
@@ -82,6 +84,8 @@ client closes it or exits. Use clients that preserve the descriptor for their li
 files consume no capacity. The next admission check clears them. Leave these files in place.
 
 `baton swarm status` reads this local queue even when `BATON_HOST` is set. It uses no token or database.
+A supervising program can also list each reservation by a local ticket ID. See
+[Lifecycle events](swarm-adapters.md#lifecycle-events).
 An idle queue with two seats gives the following report. Given the directory of a
 [saved run](#a-short-account-of-a-saved-run), the command prints this report under `queue` and the run's
 seats beside it.
@@ -529,7 +533,7 @@ log. There are no other files. All are mode 0600. Each line is one JSON object w
 |---|---|---|---|
 | `run.jsonl` | `plan` | `schema`, `workspace`, `provider`, `model`, `agents`. On a launch with `--assignments` only, also `bindings`, one digest for each seat | First, before the host or client is asked anything |
 | | `assigned` | `assignment`. On a launch with `--assignments` only, also `assignments`, the digest of each seat's whole prompt in seat order | After the checks, before any seat is dispatched |
-| | `bound` | `seat`, `assignment_id`, `assignment_version`, `targets` | On a launch with `--assignments` only, once for every seat, all in one write straight after the plan |
+| | `bound` | `seat`, `assignment_id`, `assignment_version`, `targets`. For a seat that a [launch adapter](swarm-adapters.md#what-is-bound-and-saved) gave a policy, also `policy_revision` | On a launch with `--assignments` only, once for every seat, all in one write straight after the plan |
 | | `admitted` | `seat` | When the seat has capacity, before its alias claim |
 | | `identity` | `seat`, `alias`, `code` | After the host binds and confirms the alias |
 | | `starting` | `seat`, `assignment` | Before the client can start |
@@ -769,6 +773,8 @@ Every call goes to the host as the seat's alias and passes the host's ordinary c
 - The prompt holds the goal, the workspace name and the number of agents. Strategy, specialities and
   task data belong in the goal you write or on the board. With `--assignments` the prompt also holds that
   one seat's [assignment](#give-each-seat-its-own-assignment), which adds words and no tool or permission.
+- A [launch adapter](swarm-adapters.md#the-brief-and-the-policy) can give a seat fewer of these tools and a
+  narrower `send_message`. It can never give a seat more.
 
 ## Safety boundaries
 
@@ -831,3 +837,6 @@ A provider is a class in `baton/swarm/providers.py` with three methods, register
 
 The launcher handles seats, credentials, concurrency, deadlines, interruption and receipts for every provider.
 `tests/test_swarm.py` runs a second provider written for the tests.
+
+A program that calls the launcher itself can pass its own provider object without registering it. See
+[Your own model client](swarm-adapters.md#your-own-model-client).

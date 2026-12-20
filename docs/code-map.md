@@ -22,7 +22,7 @@ baton/
   derived/             Index generations, batches, artifacts and vectors
   graph/               Source-bound graph producer, background worker, canonical snapshot publication and readers
   integrations/        Outbound service integrations
-  swarm/               Swarm launcher, per-seat assignments, shared local queue, provider adapters and the per-seat MCP bridge
+  swarm/               Swarm launcher, per-seat assignments, launch adapters and seat policies, shared local queue, provider adapters and the per-seat MCP bridge
   auth.py              Credentials, OAuth and token lifetime
   aliases.py           Guest aliases and role bindings
   board_read.py        Shared predicates for what a reader can see
@@ -95,6 +95,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change how `swarm reconcile` asks a host about a saved run's unknown sends, or what the host answers | `swarm/recovery.py` | `reconcile` reads the record through `receipts.inspect`. `observe` is the host's read behind the `reconcile_send` tool in `app/tools.py`. `cli/swarm.py` wires the command and the token |
 | Add a swarm provider or change Codex's flags and result parsing | `swarm/providers.py` | One class per client, registered in `PROVIDERS`. Codex takes its feature switches and one-model catalog from `graph/native.py` |
 | Change which tools a swarm seat is offered | `swarm/bridge.py` (`TOOLS`) | Forwards to the host's MCP tools with the seat's binding; the host's guard still decides |
+| Change what a launch adapter gives a seat, what it is told, or how a seat's policy narrows its tools and sends | `swarm/adapter.py`, `swarm/policy.py` | `adapter.py` holds `LaunchAdapter`, `Seat`, the per-seat check and the `Reporter` that tells each step. `policy.py` holds `Policy` and the one narrowed schema that both the offered tool and the forwarded call are held to, for `send_message`, `get_message`, `list_references` and `list_open_posts`. `swarm/launcher.py` asks the adapter before it makes a record and writes the policy into the seat's private file. `swarm/bridge.py` (`restricted`, `permitted`) applies it. `swarm/receipts.py` saves only `policy_revision`, in the seat's `bound` line. `swarm/queue.py` gives each ticket's local ID to `reserve` and `tickets`. The guide is `docs/swarm-adapters.md`, the example is `integrations/swarm-adapter/supervisor.py` and cases live in `tests/test_swarm_adapter.py` |
 | Change the model's inbox context or size limits | `agents/secretary/inbox/window.py` | `inbox/read.py` and `inbox/sources.py` load visible records and source context; oversized full windows fail |
 | Change wake/hold/keep assessment and callback lifecycle | `agents/secretary/attention/decide.py` | Coordinates the window, model call, cache and visibility recheck |
 | Change model or independent decision-engine transport | `agents/secretary/connections/` | `connections/model.py` selects model transport; `connections/decisions.py` owns typed engine adapters; `connections/transport.py` bounds I/O |

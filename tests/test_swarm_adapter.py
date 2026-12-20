@@ -1,0 +1,702 @@
+"""A supervisor's launch adapter: per-seat briefs and policies, restricted seats and lifecycle events.
+
+The launches run against a real local host through `launcher.launch`, with the supported `adapter` and
+`client` arguments and no patched launcher internals. Everything is synthetic.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import anyio
+import pytest
+import test_swarm
+from mcp import types
+from test_swarm import (
+    ASKED,
+    NEW,
+    SEEN,
+    LosesReply,
+    Scripted,
+    alias_count,
+    as_role,
+    assigned_to,
+    assignments_file,
+    board_thread,
+    identities,
+    saved_bytes,
+)
+
+from baton import remote
+from baton.cli.main import main
+from baton.database import connection
+from baton.errors import InvalidRequest
+from baton.swarm import adapter, assignments, bridge, launcher, policy, queue, receipts
+from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan
+from baton.swarm.policy import Policy
+from baton.swarm.providers import ENVIRONMENT, Turn
+
+# The same real host, shared queue and queue isolation as the launcher's own scenarios.
+workspace = test_swarm.workspace
+shared_queue = test_swarm.shared_queue
+isolate_queue = test_swarm.isolate_queue
+
+BRIEF = "synthetic brief for "
+OUTSIDE = "synthetic outside post"
+THREAD = "conv_" + "a" * 16
+EXAMPLE = Path(__file__).parent.parent / "integrations" / "swarm-adapter" / "supervisor.py"
+
+# A model client that is not Codex and is registered nowhere. It lists the tools its seat's bridge offers,
+# makes the calls planned for its seat number in order, and notes what it was given and what came back.
+PROBE = r"""
+import json, sys
+from pathlib import Path
+
+import anyio
+from mcp import Client, StdioServerParameters, stdio_client
+
+notes, plan, server = Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_text()), sys.argv[3:]
+prompt = sys.stdin.read()
+
+
+def said(result):
+    if result.is_error:
+        return {"is_error": result.content[0].text}
+    if result.structured_content is not None:
+        return result.structured_content.get("result", result.structured_content)
+    return json.loads(result.content[0].text)
+
+
+async def work():
+    async with Client(stdio_client(StdioServerParameters(command=server[0], args=server[1:]))) as baton:
+        tools = {tool.name: tool.input_schema for tool in (await baton.list_tools()).tools}
+        alias = said(await baton.call_tool("whoami", {}))["alias"]
+        answers = {}
+        for name, (tool, arguments) in plan[alias.rsplit("-", 1)[1]].items():
+            answers[name] = said(await baton.call_tool(tool, arguments))
+    note = {"alias": alias, "prompt": prompt, "tools": tools, "answers": answers}
+    (notes / (alias + ".json")).write_text(json.dumps(note))
+
+
+anyio.run(work)
+print("ok")
+"""
+
+
+class Probe:
+    """The provider object behind `PROBE`, handed to a launch as its own `client`."""
+
+    def __init__(self, notes: Path, calls: dict[str, dict], before_turn=lambda seat_file: None) -> None:
+        notes.mkdir()
+        self.notes, self.calls, self.before_turn = notes, calls, before_turn
+
+    def prepare(self, model: str, scratch: Path) -> str:
+        (scratch / "probe.json").write_text(json.dumps(self.calls))
+        return str(scratch / "probe.json")
+
+    def turn(self, prepared: str, model: str, prompt: str, mcp_server: list[str]) -> Turn:
+        self.before_turn(Path(mcp_server[-1]))
+        env = {name: os.environ[name] for name in ENVIRONMENT if name in os.environ}
+        return Turn([sys.executable, "-c", PROBE, str(self.notes), prepared, *mcp_server], env, prompt.encode())
+
+    def failure(self, returncode: int | None, stdout: bytes) -> str | None:
+        return None if returncode == 0 and stdout.strip() == b"ok" else "turn_failed"
+
+    def note(self, alias: str) -> dict:
+        return json.loads((self.notes / f"{alias}.json").read_text())
+
+
+class Supervisor(LaunchAdapter):
+    """A trusted supervisor: a brief for every seat, a policy by assignment ID, and every event kept in order."""
+
+    def __init__(self, policies: dict[str, Policy], loses: tuple[str, int] | None = None) -> None:
+        self.policies, self.loses = policies, loses
+        self.plans: list[SeatPlan] = []
+        self.events: list[dict[str, Any]] = []
+        self.local = threading.local()  # the seat whose `starting` this thread was last told
+
+    def seat(self, plan: SeatPlan) -> Seat:
+        self.plans.append(plan)
+        return Seat(brief=BRIEF + plan.assignment.id, policy=self.policies.get(plan.assignment.id))
+
+    def observe(self, event: dict[str, Any]) -> None:
+        if (event["event"], event["seat"]) == self.loses:
+            raise OSError("the supervisor could not keep this event")
+        if event["event"] == "starting":
+            self.local.seat = event["seat"]
+        self.events.append(event)
+
+    def of(self, seat: int) -> list[dict[str, Any]]:
+        return [event for event in self.events if event["seat"] == seat]
+
+    def kinds(self, seat: int) -> list[str]:
+        return [event["event"] for event in self.of(seat)]
+
+
+def test_two_restricted_seats_get_their_own_briefs_and_cannot_send_outside_their_policies(
+    workspace, tmp_path, monkeypatch, capsys
+):
+    north = workspace("north")
+    thread = board_thread(north)
+    other = as_role(north, "planner", "create_conversation", title="Elsewhere", participants=["planner", "worker"])
+    other = other["conversation_id"]
+    parent, stray = (
+        as_role(north, "planner", "send_message", conversation_id=thread, text=text)["message_id"]
+        for text in ("Two places left to check", "An unrelated note")
+    )
+    work = [
+        {"id": "check-7", "version": 2, "task": "Review the bakery hours", "targets": [parent]},
+        {"id": "Menu.3", "version": 1, "task": "Recheck the cafe menu"},
+    ]
+    # The first seat may read, review and reply to its one target, in its one thread. The second has a policy
+    # that narrows nothing.
+    narrow = Policy(
+        "rules-1",
+        tools=["whoami", "get_message", "list_references", "list_open_posts", "send_message"],
+        send_fields=["reply_to", "references"],
+        conversation=thread,
+        parents=[parent],
+        messages=[parent],
+        reviews=[parent],
+    )
+    supervisor = Supervisor({"check-7": narrow, "Menu.3": Policy("rules-open")})
+    reply = {"text": OUTSIDE, "reply_to": parent}
+    review, stray_review = ({"kind": "review", "message_id": one} for one in (parent, stray))
+    refused_calls = {
+        "another conversation": ("send_message", {**reply, "conversation_id": other}),
+        "a direct message": ("send_message", {**reply, "to": "planner"}),
+        "an extra argument": ("send_message", {**reply, "resolution": "open"}),
+        "an extra proof": ("send_message", {**reply, "token": "a guess"}),
+        "no parent": ("send_message", {"text": OUTSIDE}),
+        "another parent": ("send_message", {"text": OUTSIDE, "reply_to": stray}),
+        "no arguments": ("send_message", {}),
+        "a correction": ("send_message", {**reply, "references": [{**review, "kind": "correction"}]}),
+        "a review of another post": ("send_message", {**reply, "references": [stray_review]}),
+        "a mixed review": ("send_message", {**reply, "references": [review, stray_review]}),
+        "a review with another key": ("send_message", {**reply, "references": [{**review, "note": "more"}]}),
+        "another post by ID": ("get_message", {"message_id": stray}),
+        "a post by its place": ("get_message", {"conversation_id": thread, "seq": 2}),
+        "a post named both ways": ("get_message", {"message_id": parent, "conversation_id": thread, "seq": 2}),
+        "a spelling of the target": ("get_message", {"message_id": f" {parent}"}),
+        "no post": ("get_message", {}),
+        "the reviews of another post": ("list_references", {"message_id": stray}),
+        "open posts elsewhere": ("list_open_posts", {"conversation_id": other}),
+        "an unknown key": ("list_open_posts", {"conversation": other}),
+        "a tool the policy leaves out": ("create_conversation", {"title": "From a seat", "topic": "restaurants"}),
+        "a tool no seat has": ("claim_alias", {"name": "x", "passphrase": "y"}),
+    }
+    inside_calls = {
+        "inside": ("send_message", {"text": "synthetic finding", "reply_to": parent, "references": [review]}),
+        "read": ("get_message", {"message_id": parent}),
+        "reviews": ("list_references", {"message_id": parent}),
+        "open": ("list_open_posts", {}),
+    }
+    calls = {
+        "1": {**refused_calls, **inside_calls},
+        "2": {"plain": ("send_message", {"conversation_id": thread, "text": "second finding", "resolution": "open"})},
+    }
+    lost: list[str] = []
+
+    def lose_a_reply(seat_file: Path) -> None:
+        """Before seat 2's client runs, its bridge sends one post whose reply never comes back."""
+        seat = json.loads(seat_file.read_text())
+        assert ("policy" in seat, seat["record"]["seat"]) in ((True, 1), (True, 2))
+        # The seat's `starting` was told on this thread just before, so a provider knows which seat this turn is.
+        assert supervisor.local.seat == seat["record"]["seat"]
+        if seat["record"]["seat"] == 2:
+            log = receipts.SendLog(seat["record"])
+            lossy = LosesReply(north, seat["binding"])
+            post = {"conversation_id": thread, "text": "synthetic lost post"}
+            assert anyio.run(bridge.recorded_send, lossy, log, post, (seat["bearer"], seat["binding"])).is_error
+            log.close()
+            lost.append(lossy.answers[0]["message_id"])
+
+    probe = Probe(tmp_path / "notes", calls, lose_a_reply)
+    goal, record = "Recheck what the old evidence supports", tmp_path / "record"
+
+    report = launcher.launch(
+        north.base,
+        north.tokens["guest"],
+        workspace="north",
+        provider="probe",
+        client=probe,
+        model="m",
+        assignments=assignments_file(tmp_path / "tasks.json", "north", *work),
+        goal=goal,
+        record=str(record),
+        adapter=supervisor,
+    )
+
+    assert (report["requested"], report["completed"], report["provider"]) == (2, 2, "probe")
+    assert report["lifecycle"] == {"delivered": True} and report["record"]["saved"]
+    revisions = ["rules-1", "rules-open"]
+    assert assigned_to(report["seats"]) == identities(work)
+    assert [seat["policy_revision"] for seat in report["seats"]] == revisions
+    # The adapter was asked about each seat once, in order, with that seat's own assignment.
+    assert [(plan.seat, plan.agents, plan.workspace, plan.run) for plan in supervisor.plans] == [
+        (1, 2, "north", report["run"]),
+        (2, 2, "north", report["run"]),
+    ]
+    assert [plan.assignment.task for plan in supervisor.plans] == [one["task"] for one in work]
+    first, second = (probe.note(seat["alias"]) for seat in report["seats"])
+    shared = launcher.PROMPT.format(agents=2, workspace="north", goal=goal)
+    for note, mine, theirs in ((first, *work), (second, *work[::-1])):
+        # One goal, then the seat's own assignment and its own brief. Nothing of the other seat's.
+        assert note["prompt"].startswith(shared) and mine["task"] in note["prompt"]
+        assert note["prompt"].endswith(f"\nYour brief:\n{BRIEF}{mine['id']}\n")
+        assert theirs["task"] not in note["prompt"] and BRIEF + theirs["id"] not in note["prompt"]
+
+    # The restricted seat is offered only its policy's tools, and a send_message that takes only what it may send.
+    offered = ["get_message", "list_open_posts", "list_references", "send_message", "whoami"]
+    assert sorted(first["tools"]) == offered
+    schema = first["tools"]["send_message"]
+    assert set(schema["properties"]) == {"conversation_id", "text", "reply_to", "references"}
+    assert schema["properties"]["conversation_id"]["enum"] == [thread]
+    assert schema["properties"]["reply_to"]["enum"] == [parent]
+    assert schema["properties"]["references"]["items"]["properties"] == {
+        "kind": {"type": "string", "enum": ["review"]},
+        "message_id": {"type": "string", "enum": [parent]},
+    }
+    assert "reply_to" in schema["required"] and "conversation_id" not in schema["required"]
+    # Its reads take the one target the policy names, and no other way to name a post.
+    assert first["tools"]["get_message"]["properties"] == {"message_id": {"type": "string", "enum": [parent]}}
+    assert first["tools"]["list_references"]["properties"]["message_id"]["enum"] == [parent]
+    assert first["tools"]["list_open_posts"]["properties"]["conversation_id"]["enum"] == [thread]
+    # Every call outside the policy is refused. Those inside it reach the host and act where the policy points.
+    for name in refused_calls:
+        assert "is_error" in first["answers"][name], name
+    assert first["answers"]["inside"]["created"] is True
+    assert first["answers"]["read"]["text"] == "Two places left to check"
+    assert [entry["message_id"] for entry in first["answers"]["reviews"]["references"]] == [
+        first["answers"]["inside"]["message_id"]
+    ]
+    assert "posts" in first["answers"]["open"]
+    # What the client was given and what came back hold no login and no binding.
+    assert north.tokens["guest"] not in json.dumps([first, second]) and "binding" not in json.dumps([first, second])
+    # A policy that narrows nothing leaves a seat every tool a seat has, and still none that no seat has.
+    assert set(first["tools"]) < set(second["tools"]) <= set(bridge.TOOLS)
+    assert {"create_conversation", "edit_wiki", "read_history"} <= set(second["tools"])
+    assert {"resolution", "references"} <= set(second["tools"]["send_message"]["properties"])
+    assert not {"token", "grant_token"} & set(second["tools"]["send_message"]["properties"])
+    assert second["answers"]["plain"]["created"] is True
+    made = first["answers"]["inside"]["message_id"]
+    with connection(north.config.db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM posts WHERE text = ?", (OUTSIDE,)).fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM conversations").fetchone()[0] == 2
+        elsewhere = "SELECT COUNT(*) FROM posts WHERE conversation_id = ? AND alias IS NOT NULL"
+        assert db.execute(elsewhere, (other,)).fetchone()[0] == 0
+        stored = db.execute("SELECT conversation_id, reply_to, text FROM posts WHERE id = ?", (made,)).fetchone()
+    assert (stored["conversation_id"], stored["reply_to"], stored["text"]) == (thread, parent, "synthetic finding")
+    history = as_role(north, "planner", "read_history", conversation_id=thread)["messages"]
+    posts = {post["message_id"]: post for post in history}
+    inside = posts[made]
+    assert inside["alias"] == first["alias"]
+
+    # The supervisor heard each step of each seat in order, with what the seat's send log shows at the end.
+    counted = [
+        {"confirmed": 1, "replayed": 0, "refused": 0, "unknown": 0},
+        {"confirmed": 1, "replayed": 0, "refused": 0, "unknown": 1},  # the lost reply is uncertain, never a failure
+    ]
+    for number, (receipt, one, sends) in enumerate(zip(report["seats"], work, counted, strict=True), 1):
+        planned, admitted, bound, starting, outcome = supervisor.of(number)
+        about = {"run": report["run"], "seat": number}
+        assert supervisor.kinds(number) == ["planned", "admitted", "bound", "starting", "outcome"]
+        assert planned == {
+            "event": "planned",
+            **about,
+            **identities([one])[0],
+            "policy_revision": revisions[number - 1],
+        }
+        assert admitted == {"event": "admitted", **about}
+        assert bound == {"event": "bound", **about, "alias": receipt["alias"], "code": receipt["code"]}
+        digest = receipts.prompt_digest(probe.note(receipt["alias"])["prompt"])
+        assert starting == {"event": "starting", **about, "assignment": digest}
+        assert (outcome["outcome"], outcome["send_log"], outcome["sends"]) == ("completed", "complete", sends)
+
+    # The native reads tell the same story offline: each post under its own seat, assignment and policy revision.
+    saved = receipts.inspect(record)
+    assert (saved["run"]["state"], saved["run"]["damaged_records"]) == ("finished", 0)
+    assert assigned_to(saved["seats"]) == identities(work)
+    assert [seat["policy_revision"] for seat in saved["seats"]] == revisions
+    one, two = saved["seats"]
+    assert [one["assignment"], two["assignment"]] == [
+        receipts.prompt_digest(note["prompt"]) for note in (first, second)
+    ]
+    # A send the policy refused was never saved as a send, so the record holds the one that was made.
+    assert [(send["status"], send["message_id"]) for send in one["sends"]] == [("confirmed", inside["message_id"])]
+    assert [send["status"] for send in two["sends"]] == ["unknown", "confirmed"]
+    assert posts[two["sends"][1]["message_id"]]["alias"] == second["alias"]
+    assert main(["swarm", "status", str(record)]) == 0
+    printed = capsys.readouterr().out
+    status = json.loads(printed)
+    assert status["queue"] == dict(limit=None, active=0, waiting=0, groups=[])
+    assert [seat["policy_revision"] for seat in status["record"]["seats"]] == revisions
+    # The native reconcile finds the post whose reply was lost, under the seat and assignment that sent it.
+    monkeypatch.setenv(remote.TOKEN_ENV, north.tokens["planner"])
+    assert main(["--host", north.base, "swarm", "reconcile", str(record)]) == 0
+    reconciled = capsys.readouterr().out
+    [uncertain] = json.loads(reconciled)["seats"]
+    assert (uncertain["seat"], uncertain["assignment_id"], uncertain["alias"]) == (2, "Menu.3", second["alias"])
+    assert [send["host"]["message_id"] for send in uncertain["sends"]] == lost
+    assert posts[lost[0]]["alias"] == second["alias"]
+
+    # Receipts, events and the record hold the revision alone: no brief, task, policy contents or credential.
+    kept = saved_bytes(record) + (json.dumps(report) + json.dumps(supervisor.events) + printed + reconciled).encode()
+    private = [north.tokens["guest"], goal, "synthetic brief", "bakery", "cafe", "send_fields", other, stray]
+    for secret in private:
+        assert secret.encode() not in kept, secret
+    assert thread.encode() not in saved_bytes(record) + (json.dumps(report) + json.dumps(supervisor.events)).encode()
+
+
+def live(read):
+    """One read of the local queue, taken again while a ticket is changing hands."""
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            return read()
+        except queue.Unavailable:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
+def test_a_seat_cancelled_while_it_waits_is_told_by_its_ticket_and_its_plan_stays_untouched(
+    workspace, shared_queue, tmp_path
+):
+    north = workspace("north")
+    (shared_queue / "limit").write_text("1\n")
+    double = Scripted(tmp_path / "runs", "hang", "ok", "ok")
+    work = [{"id": f"part-{number}", "version": number, "task": f"synthetic task {number}"} for number in (1, 2, 3)]
+    supervisor = Supervisor({one["id"]: Policy("rules-4") for one in work})
+    record, stop, seen = tmp_path / "record", threading.Event(), {}
+
+    def interrupt() -> None:
+        """Stop the launch once one client is running and the other two seats are waiting in line."""
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and not stop.is_set():
+            waiting = sum(event["event"] == "queued" for event in list(supervisor.events))
+            if waiting == 3 and (double.directory / "seen-0").exists():
+                seen.update(tickets=live(queue.tickets), snapshot=live(queue.snapshot))
+                break
+            time.sleep(0.02)
+        stop.set()
+
+    watcher = threading.Thread(target=interrupt)
+    watcher.start()
+    try:
+        report = launcher.launch(
+            north.base,
+            north.tokens["guest"],
+            workspace="north",
+            provider="double",
+            client=double,
+            model="m",
+            assignments=assignments_file(tmp_path / "tasks.json", "north", *work),
+            goal="shared synthetic goal",
+            concurrency=3,
+            stop=stop,
+            record=str(record),
+            adapter=supervisor,
+        )
+    finally:
+        stop.set()
+        watcher.join()
+
+    [started] = [event["seat"] for event in supervisor.events if event["event"] == "starting"]
+    cancelled = [number for number in (1, 2, 3) if number != started]
+    outcomes = {seat["seat"]: seat["outcome"] for seat in report["seats"]}
+    assert outcomes == {started: "interrupted", **dict.fromkeys(cancelled, "not_started")}
+    assert report["lifecycle"] == {"delivered": True} and alias_count(north) == 1
+    ticket = {event["seat"]: event["ticket"] for event in supervisor.events if event["event"] == "queued"}
+    assert len(set(ticket.values())) == 3 and all(re.fullmatch(r"[a-f0-9]{16}", name) for name in ticket.values())
+    # The one admitted seat held its capacity from admission, before it had an alias or a client.
+    assert supervisor.kinds(started) == ["planned", "queued", "admitted", "bound", "starting", "outcome"]
+    assert supervisor.of(started)[2] == {"event": "admitted", "run": report["run"], "seat": started} | {
+        "ticket": ticket[started]
+    }
+    for number in cancelled:
+        # A seat stopped in line is told so under the same ticket it entered with, and it claimed nothing.
+        assert supervisor.kinds(number) == ["planned", "queued", "cancelled", "outcome"]
+        assert supervisor.of(number)[2]["ticket"] == ticket[number]
+        assert supervisor.of(number)[3]["outcome"] == "not_started"
+    # While they waited, the local queue listed each reservation by that ticket, and grouped status read as ever.
+    active, *waiting = seen["tickets"]
+    assert active == dict(id=ticket[started], state="active", workspace="north", label="", wait_seconds=None)
+    assert {one["id"] for one in waiting} == {ticket[number] for number in cancelled}
+    assert all(one["state"] == "waiting" and one["wait_seconds"] >= 0 for one in waiting)
+    [group] = seen["snapshot"].pop("groups")
+    assert seen["snapshot"] == dict(limit=1, active=1, waiting=2)
+    assert group.pop("oldest_wait_seconds") >= 0
+    assert group == dict(workspace="north", label="", active=1, waiting=2)
+    assert live(queue.tickets) == []
+
+    # The interrupted run's plan is on record whole: every seat's own work and policy revision, reached or not.
+    saved = receipts.inspect(record)
+    assert (saved["run"]["state"], saved["run"]["damaged_records"]) == ("finished", 0)
+    assert assigned_to(saved["seats"]) == identities(work)
+    assert [seat["policy_revision"] for seat in saved["seats"]] == ["rules-4"] * 3
+    states = {seat["seat"]: (seat["state"], seat["outcome"], seat["alias"] is None) for seat in saved["seats"]}
+    assert states == {
+        started: ("returned", "interrupted", False),
+        **dict.fromkeys(cancelled, ("untouched", "not_started", True)),
+    }
+    kept = saved_bytes(record) + (json.dumps(report) + json.dumps(supervisor.events)).encode()
+    for secret in ("synthetic task", "synthetic brief", "shared synthetic goal", north.tokens["guest"]):
+        assert secret.encode() not in kept, secret
+
+
+@pytest.mark.parametrize("lost", ["starting", "outcome"])
+def test_an_event_the_supervisor_did_not_keep_stops_a_start_before_it_and_undoes_nothing_after_it(
+    workspace, tmp_path, lost
+):
+    north = workspace("north")
+    double = Scripted(tmp_path / "runs", "ok", "ok")
+    work = [{"id": f"part-{number}", "version": 1, "task": f"synthetic task {number}"} for number in (1, 2)]
+    supervisor = Supervisor({}, loses=(lost, 1))
+    record = tmp_path / "record"
+
+    report = launcher.launch(
+        north.base,
+        north.tokens["guest"],
+        workspace="north",
+        provider="double",
+        client=double,
+        model="m",
+        assignments=assignments_file(tmp_path / "tasks.json", "north", *work),
+        goal="g",
+        concurrency=1,
+        record=str(record),
+        adapter=supervisor,
+    )
+
+    ran = sorted(name for name in os.listdir(double.directory) if name.isdigit())
+    first, second = report["seats"]
+    saved = receipts.inspect(record)
+    states = [seat["state"] for seat in saved["seats"]]
+    assert report["lifecycle"] == {"delivered": False} and saved["run"]["damaged_records"] == 0
+    if lost == "starting":  # no client ran for the seat whose possible start was not kept
+        assert ran == [] and (first["outcome"], first["reason"]) == ("failed", "local_setup")
+        assert states == ["admitted", "admitted"] and report["completed"] == 0
+    else:  # the turn that ran still ran, and its receipt and record say so
+        assert ran == ["0"] and first["outcome"] == "completed"
+        assert states == ["returned", "admitted"] and report["completed"] == 1
+    # After the first event that was not kept, nothing more is told and no later seat claims an alias or starts.
+    assert (second["outcome"], second["reason"], second["alias"]) == ("failed", "local_setup", None)
+    assert supervisor.kinds(2) == ["planned"] and alias_count(north) == 1
+    assert not_told(supervisor, lost)
+
+
+def not_told(supervisor: Supervisor, lost: str) -> bool:
+    return lost not in supervisor.kinds(1) and "outcome" not in supervisor.kinds(2)
+
+
+def test_an_incompatible_adapter_client_or_policy_is_refused_before_anything_is_made_or_asked(tmp_path, monkeypatch):
+    monkeypatch.setattr(remote, "call", lambda *args, **kwargs: pytest.fail("the host was asked"))
+    tasks = assignments_file(tmp_path / "tasks.json", "north", {"id": "a", "version": 1, "task": "synthetic task"})
+    extra = {"id": "a", "version": 1, "task": "synthetic task", "tools": ["claim_alias"], "policy": "rules-9"}
+    double = Scripted(tmp_path / "runs", "ok")
+
+    class Newer(LaunchAdapter):
+        interface = adapter.INTERFACE + 1
+
+    class Gives(LaunchAdapter):
+        def __init__(self, given: Any) -> None:
+            self.given = given
+
+        def seat(self, plan: SeatPlan) -> Any:
+            return self.given
+
+    refusals = {
+        "an adapter for another interface": {"adapter": Newer()},
+        "an object that is no adapter": {"adapter": object()},
+        "an adapter on a launch with no assignments": {"assignments": None, "agents": 1},
+        "an answer that is no Seat": {"adapter": Gives({"brief": "words"})},
+        "a blank brief": {"adapter": Gives(Seat(brief="  "))},
+        "a brief that is too long": {"adapter": Gives(Seat(brief="x" * (adapter.MAX_BRIEF + 1)))},
+        "a policy that is no Policy": {"adapter": Gives(Seat(policy={"tools": ["claim_alias"]}))},
+        "a policy with a tool no seat has": {"adapter": Gives(Seat(policy=Policy("r", tools=["claim_alias"])))},
+        "a client without the provider methods": {"client": object()},
+        "a client under a registered name": {"provider": "codex"},
+        "a client under a name that is no safe slug": {"provider": "Not/A Slug"},
+        "a file that tries to set tools": {"assignments": assignments_file(tmp_path / "extra.json", "north", extra)},
+    }
+    for name, change in refusals.items():
+        options: dict[str, Any] = dict(workspace="north", provider="double", client=double, model="m", goal="g")
+        options |= dict(assignments=tasks, record=str(tmp_path / "record"), adapter=Supervisor({})) | change
+        with pytest.raises(InvalidRequest):
+            launcher.launch("https://unreachable.invalid", "synthetic-token", **options)
+        assert not (tmp_path / "record").exists() and not double.prepared, name
+    for bad in (
+        dict(revision="has a space"),
+        dict(revision="r", tools="send_message"),
+        dict(revision="r", tools=["Send"]),
+        dict(revision="r", conversation="north"),
+        dict(revision="r", parents=[]),
+        dict(revision="r", parents=["msg_1"]),
+        dict(revision="r", parents=[SEEN], send_fields=["references"]),
+        dict(revision="r", messages=["msg_1"]),
+        dict(revision="r", messages=[SEEN, SEEN]),
+        dict(revision="r", reviews=SEEN),
+        dict(revision="r", reviews=[SEEN], send_fields=["reply_to"]),
+    ):
+        with pytest.raises(InvalidRequest):
+            Policy(**bad)
+
+    # The documented example stays an adapter this interface accepts, and gives each seat what its guide says.
+    spec = importlib.util.spec_from_file_location("swarm_adapter_example", EXAMPLE)
+    example = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(example)
+    both = [{"id": "a", "version": 1, "task": "t", "targets": [SEEN, ASKED]}, {"id": "b", "version": 1, "task": "t"}]
+    work = assignments.load(assignments_file(tmp_path / "both.json", "north", *both), "north")
+    replies, reads = adapter.seats(example.ReplyOnly(THREAD), "0a1b2c3d", "north", work)
+    assert (replies.policy.conversation, replies.policy.parents) == (THREAD, (SEEN, ASKED))
+    assert replies.policy.messages == (SEEN, ASKED) and {"get_message", "send_message"} <= replies.policy.tools
+    # A seat with no exact targets is not offered the tools that would need them.
+    assert not {"send_message", "get_message", "list_references"} & reads.policy.tools
+    assert replies.policy.revision == reads.policy.revision == example.REVISION
+
+
+def test_a_policy_only_narrows_what_the_bridge_offers_and_lets_through():
+    text = {"type": "string"}
+
+    def tool(name: str, *arguments: str, required: tuple[str, ...] = ()) -> types.Tool:
+        schema = {"type": "object", "properties": dict.fromkeys(arguments, text), "required": list(required)}
+        return types.Tool(name=name, input_schema=schema)
+
+    hosts = (
+        tool("send_message", "text", "to", "conversation_id", "reply_to", "references", "token", required=("text",)),
+        tool("get_message", "message_id", "conversation_id", "seq", "call"),
+        tool("list_references", "message_id", "limit", "after_seq", required=("message_id",)),
+        tool("list_open_posts", "conversation_id", "limit", "cursor"),
+        tool("whoami", "path"),
+        tool("search", "path"),
+    )
+    hosted = {one.name: one for one in hosts}
+    limits = Policy(
+        "rules-1",
+        tools=["send_message", "get_message", "list_references", "list_open_posts", "whoami", "edit_wiki"],
+        send_fields=["reply_to", "references"],
+        conversation=THREAD,
+        parents=[SEEN],
+        messages=[SEEN, ASKED],
+        reviews=[ASKED],
+    )
+
+    def exact(*values: str) -> dict:
+        return {"type": "string", "enum": list(values)}
+
+    shown = bridge.restricted(hosted, limits)
+    # A tool the policy names and the host does not offer stays out. A policy adds nothing.
+    assert list(shown) == ["send_message", "get_message", "list_references", "list_open_posts", "whoami"]
+    sends = shown["send_message"].input_schema
+    assert sends["properties"].keys() == {"text", "conversation_id", "reply_to", "references"}
+    assert (sends["properties"]["conversation_id"], sends["properties"]["reply_to"]) == (exact(THREAD), exact(SEEN))
+    link = sends["properties"]["references"]["items"]
+    assert link["properties"] == {"kind": exact("review"), "message_id": exact(ASKED)}
+    assert (link["required"], link["additionalProperties"]) == (["kind", "message_id"], False)
+    assert (sends["required"], sends["additionalProperties"]) == (["text", "reply_to"], False)
+    # A pinned read keeps its one target argument and its paging. No other way to name a post is left.
+    assert shown["get_message"].input_schema["properties"] == {"message_id": exact(SEEN, ASKED)}
+    assert shown["get_message"].input_schema["required"] == ["message_id"]
+    assert shown["list_references"].input_schema["properties"].keys() == {"message_id", "limit", "after_seq"}
+    assert shown["list_open_posts"].input_schema["properties"] == {
+        "conversation_id": exact(THREAD),
+        "limit": text,
+        "cursor": text,
+    }
+    assert shown["list_open_posts"].input_schema["required"] == []
+    # A tool the policy does not narrow, and every tool of a seat with no policy, is as it was.
+    assert shown["whoami"] == bridge.offered(hosted["whoami"])
+    assert bridge.restricted(hosted, None) == {name: bridge.offered(one) for name, one in hosted.items()}
+    unlimited = bridge.restricted(hosted, Policy("rules-open"))
+    assert unlimited == {name: bridge.offered(one) for name, one in hosted.items()}
+
+    def call(name: str, given, under: Policy | None = limits, seen: dict = shown):
+        return bridge.permitted(under, seen[name], given)
+
+    reply = {"text": "t", "reply_to": SEEN}
+    review = [{"kind": "review", "message_id": ASKED}]
+    assert call("send_message", reply) == {**reply, "conversation_id": THREAD}
+    assert call("send_message", {**reply, "conversation_id": THREAD, "references": review}) == {
+        **reply,
+        "conversation_id": THREAD,
+        "references": review,
+    }
+    assert call("get_message", {"message_id": ASKED}) == {"message_id": ASKED}
+    assert call("list_references", {"message_id": SEEN, "limit": 5}) == {"message_id": SEEN, "limit": 5}
+    assert call("list_open_posts", None) == {"conversation_id": THREAD}
+    assert call("list_open_posts", {"conversation_id": THREAD, "limit": 5}) == {"conversation_id": THREAD, "limit": 5}
+    elsewhere = "conv_" + "b" * 16
+    outside = {
+        "send_message": (
+            None,
+            {},
+            {"text": "t"},
+            {"text": "t", "reply_to": NEW},
+            {"text": "t", "reply_to": [SEEN]},
+            {**reply, "conversation_id": elsewhere},
+            {**reply, "to": "planner"},
+            {**reply, "resolution": "open"},
+            {**reply, "token": "a guess"},
+            {**reply, "references": None},
+            {**reply, "references": []},
+            {**reply, "references": [{"kind": "correction", "message_id": ASKED}]},
+            {**reply, "references": [{"kind": "review", "message_id": SEEN}]},
+            {**reply, "references": [*review, {"kind": "review", "message_id": SEEN}]},
+            {**reply, "references": [*review, *review]},
+            {**reply, "references": [{"kind": "review", "message_id": ASKED, "note": "more"}]},
+            {**reply, "references": [{"kind": "review", "message_id": [ASKED]}]},
+            {**reply, "references": {"kind": "review", "message_id": ASKED}},
+        ),
+        "get_message": (
+            None,
+            {},
+            {"message_id": NEW},
+            {"message_id": ASKED.upper()},
+            {"message_id": f" {ASKED}"},
+            {"message_id": [ASKED]},
+            {"message_id": None},
+            {"message_ids": [ASKED]},
+            {"conversation_id": THREAD, "seq": 1},
+            {"message_id": ASKED, "conversation_id": THREAD, "seq": 1},
+            {"message_id": ASKED, "token": "a guess"},
+        ),
+        "list_references": ({}, {"message_id": NEW}, {"message_id": SEEN, "kind": "review"}),
+        "list_open_posts": ({"conversation_id": elsewhere}, {"conversation": elsewhere}, {"conversation_id": None}),
+    }
+    for name, attempts in outside.items():
+        for given in attempts:
+            with pytest.raises(policy.Refused) as refusal:
+                call(name, given)
+            assert not any(word in str(refusal.value) for word in ("guess", "planner", "msg_", "conv_")), given
+    # A tool the policy does not narrow is not judged, and a seat with no policy is as it was.
+    assert call("whoami", {"anything": 1}) == {"anything": 1}
+    assert call("get_message", {"conversation_id": THREAD, "seq": 1}, None) == {"conversation_id": THREAD, "seq": 1}
+    assert call("get_message", {"seq": 1}, Policy("rules-open"), unlimited) == {"seq": 1}
+    # A pinned conversation alone still refuses a direct message, and lets every other argument through.
+    pinned = Policy("rules-2", conversation=THREAD)
+    only = bridge.restricted(hosted, pinned)
+    assert call("send_message", {"text": "t", "references": review}, pinned, only) == {
+        "text": "t",
+        "references": review,
+        "conversation_id": THREAD,
+    }
+    with pytest.raises(policy.Refused):
+        call("send_message", {"text": "t", "to": "planner"}, pinned, only)
+    assert "to" not in only["send_message"].input_schema["properties"]
+    assert only["get_message"] == bridge.offered(hosted["get_message"])
+
+    # The seat file carries the whole policy to the bridge, which checks it again and refuses a malformed one.
+    assert Policy.read(limits.seat_file()) == limits and Policy.read(None) is None
+    malformed = ({}, "rules-1", {**limits.seat_file(), "grants": ["all"]}, {**limits.seat_file(), "tools": ["No Tool"]})
+    for bad in malformed:
+        with pytest.raises(InvalidRequest):
+            Policy.read(bad)
