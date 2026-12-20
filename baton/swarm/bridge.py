@@ -14,6 +14,11 @@ saved and what an answer proves. This module only forwards, and tells the model 
 
 A `send_message` whose reply is lost or proves nothing may have been stored, on a recorded run or not. The model
 is told so in fixed words and told to stop, since a second call without its own request ID would be a new request.
+
+When a launch adapter gave the seat a policy, the seat file holds it too. The bridge then offers only the
+tools the policy leaves, shows each narrowed tool with only what the policy lets through, and refuses a call
+outside that shown schema before anything is read as a send, saved or forwarded. `baton/swarm/policy.py`
+holds those rules.
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
-from baton.swarm import receipts
+from baton.swarm import policy, receipts
 
 # Identify yourself, find the topics, threads and open posts already there, read them, follow a post to the posts
 # that review or correct it, post or start a thread in a topic, and use the wiki layers a guest may. A seat gets
@@ -63,6 +68,23 @@ def offered(tool: types.Tool) -> types.Tool:
     if "required" in schema:
         schema["required"] = [name for name in schema["required"] if name not in PROOFS]
     return tool.model_copy(update={"input_schema": schema})
+
+
+def restricted(hosted: dict[str, types.Tool], limits: policy.Policy | None) -> dict[str, types.Tool]:
+    """The host's tools a seat is offered under its policy, as the model sees them. A policy only takes away."""
+    shown = {name: offered(tool) for name, tool in hosted.items() if limits is None or limits.offers(name)}
+    if limits is None:
+        return shown
+    narrowed = {name: limits.schema(name, tool.input_schema) for name, tool in shown.items()}
+    return {name: tool.model_copy(update={"input_schema": narrowed[name]}) for name, tool in shown.items()}
+
+
+def permitted(limits: policy.Policy | None, shown: types.Tool, given: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The model's arguments as the seat's policy lets them through, judged by the schema the model was shown.
+
+    A call outside the policy raises `policy.Refused`.
+    """
+    return given if limits is None else limits.call(shown.name, given, shown.input_schema)
 
 
 def forwarded(tool: types.Tool, given: dict[str, Any] | None, binding: str) -> dict[str, Any]:
@@ -153,9 +175,12 @@ async def serve(seat: dict[str, Any]) -> None:
     log = None
     if "record" in seat:  # the launcher's choice, in the seat file. Nothing the model sends reaches it
         log = receipts.SendLog(seat["record"])
+    limits = policy.Policy.read(seat.get("policy"))  # the launcher's choice too. A malformed one starts no bridge
     async with Client(streamable_http_client(seat["url"], http_client=http)) as host:
         hosted = {tool.name: tool for tool in (await host.list_tools()).tools if tool.name in TOOLS}
-        tools = [offered(tool) for tool in hosted.values()]
+        shown = restricted(hosted, limits)
+        hosted = {name: hosted[name] for name in shown}
+        tools = list(shown.values())
         secrets = (seat["bearer"], seat["binding"])
 
         async def list_tools(ctx: Any, params: Any) -> types.ListToolsResult:
@@ -165,7 +190,11 @@ async def serve(seat: dict[str, Any]) -> None:
             if params.name not in hosted:
                 refusal = types.TextContent(type="text", text=f"{params.name} is not offered to a swarm seat")
                 return types.CallToolResult(content=[refusal], is_error=True)
-            arguments = forwarded(hosted[params.name], params.arguments, seat["binding"])
+            try:
+                given = permitted(limits, shown[params.name], params.arguments)
+            except policy.Refused as outside:
+                return _refusal(str(outside))
+            arguments = forwarded(hosted[params.name], given, seat["binding"])
             if log is not None and params.name == "send_message":
                 return await recorded_send(host, log, arguments, secrets)
             return await relay(host, params.name, arguments, secrets)

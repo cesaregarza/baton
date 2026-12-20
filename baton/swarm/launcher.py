@@ -4,6 +4,9 @@ Every seat gets the same prompt, and how the work is divided is then the agents'
 launch with an assignments file instead gives each seat the shared goal and its own assignment after it.
 Nothing here retries a turn, creates a workspace or acts with anything but the guest login it was handed.
 
+A program that calls `launch` itself may pass a launch adapter from `baton.swarm.adapter`. The adapter gives
+each assigned seat a brief and a policy before the seat's prompt is digested, and is told each step.
+
 What a host or a client says when it fails is never copied into an error or a receipt. Each carries a short
 fixed category, so a credential echoed in a failure message stays out of the output.
 """
@@ -17,16 +20,21 @@ import secrets
 import sys
 import tempfile
 import threading
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from baton import remote
+from baton.config import ROLE_NAME
 from baton.config.models import MAX_SWARM_GOAL, usable_swarm_goal
 from baton.errors import BatonError, Forbidden, InvalidRequest
 from baton.graph.failure import TransportError
 from baton.graph.native import run_process
 from baton.swarm import queue, receipts
+from baton.swarm.adapter import LaunchAdapter, Reporter, Seat
+from baton.swarm.adapter import seats as adapter_seats
 from baton.swarm.assignments import Assignment, load
 from baton.swarm.providers import PROVIDERS, Provider
 
@@ -60,15 +68,20 @@ def launch(
     timeout: float = DEFAULT_TIMEOUT,
     stop: threading.Event | None = None,
     record: str | None = None,
+    adapter: LaunchAdapter | None = None,
+    client: Provider | None = None,
 ) -> dict[str, Any]:
     """Refuse a bad request before anything is bound, then run the seats and return one receipt for each.
 
     `agents` seats share one prompt. `assignments` names a file that gives each seat its own work instead,
     and its list sets the seat count. With `record`, each step is also saved in that new private directory
     before the launcher acts on it.
+
+    `adapter` and `client` are for a program that calls this function, and the command line sets neither.
+    `adapter` gives each assigned seat a brief and a policy and is told each step. `client` is a provider
+    object that runs under the name `provider` without being registered. `docs/swarm-adapters.md` says more.
     """
-    if provider not in PROVIDERS:
-        raise InvalidRequest(f"unknown provider {provider!r}; this Baton has {', '.join(sorted(PROVIDERS))}")
+    model_client = _client(provider, client)
     work = None
     if (agents is None) == (assignments is None):
         raise InvalidRequest("give either --agents or --assignments, and not both")
@@ -77,22 +90,45 @@ def launch(
         agents = len(work)
     assert agents is not None
     concurrency = _require_bounds(workspace, model, agents, goal, concurrency, timeout)
-    shared = queue.configured()
     run = secrets.token_hex(4)
+    own: tuple[Seat, ...] = (Seat(),) * len(work or ())
+    if adapter is not None:  # asked here, so its briefs and policies exist before a record, the host or a digest
+        if work is None:
+            raise InvalidRequest("a launch adapter shapes assigned seats, so give it a launch with --assignments")
+        own = adapter_seats(adapter, run, workspace, work)
+    shared = queue.configured()
     plan: dict[str, Any] = {"run": run, "workspace": workspace, "provider": provider, "model": model}
+    # What every receipt says of each assigned seat. Saved with the plan, so a refused launch keeps it.
+    bound = [one.identity() | seat.identity() for one, seat in zip(work or (), own, strict=True)]
     # A record's directory is claimed here, before the host or the client is asked anything.
     recorder = receipts.Unrecorded()
     if record is not None:
         apart_from = shared.path if shared else None
-        bound = [one.identity() for one in work or ()]  # saved with the plan, so a refused launch keeps them
         recorder = receipts.create(record, agents=agents, apart_from=apart_from, work=bound, **plan)
+    reporter = Reporter(adapter, run)
     try:
+        if adapter is not None:
+            for number, one in enumerate(bound, 1):
+                reporter.tell("planned", number, **one)
         seats = _seats(
-            host, bearer, recorder, shared, plan, agents, work, goal, concurrency, timeout, stop or threading.Event()
+            host,
+            bearer,
+            recorder,
+            reporter,
+            shared,
+            plan,
+            model_client,
+            agents,
+            None if work is None else tuple(zip(work, own, bound, strict=True)),
+            goal,
+            concurrency,
+            timeout,
+            stop or threading.Event(),
         )
         recorder.note("finished")
         completed = sum(seat["outcome"] == "completed" for seat in seats)
-        return {**plan, "requested": agents, "completed": completed, "seats": seats, **recorder.report()}
+        report = {**plan, "requested": agents, "completed": completed, "seats": seats}
+        return {**report, **recorder.report(), **reporter.report()}
     except BaseException:
         recorder.note("aborted")
         raise
@@ -100,38 +136,59 @@ def launch(
         recorder.close()
 
 
+def _client(provider: str, client: Provider | None) -> Provider:
+    """The provider a launch runs: a registered one by name, or the caller's own object under a new name."""
+    if client is None:
+        if provider not in PROVIDERS:
+            raise InvalidRequest(f"unknown provider {provider!r}; this Baton has {', '.join(sorted(PROVIDERS))}")
+        return PROVIDERS[provider]
+    if provider in PROVIDERS or not (isinstance(provider, str) and ROLE_NAME.fullmatch(provider)):
+        raise InvalidRequest(
+            "a launch's own client needs a provider name that is not a registered one: a lowercase letter, "
+            "then up to 31 lowercase letters, digits, _ or -"
+        )
+    if not all(callable(getattr(client, name, None)) for name in ("prepare", "turn", "failure")):
+        raise InvalidRequest("a launch's own client needs `prepare`, `turn` and `failure` as a Provider has them")
+    return client
+
+
 def _seats(
     host: str,
     bearer: str,
     recorder: receipts.Recorder,
+    reporter: Reporter,
     shared: queue.Queue | None,
     plan: dict[str, Any],
+    client: Provider,
     agents: int,
-    work: tuple[Assignment, ...] | None,
+    work: tuple[tuple[Assignment, Seat, dict[str, Any]], ...] | None,
     goal: str | None,
     concurrency: int,
     timeout: float,
     stop: threading.Event,
 ) -> list[dict[str, Any]]:
-    """Run every seat of an accepted launch. A step the recorder cannot save is a step not taken."""
+    """Run every seat of an accepted launch. A step the recorder cannot save is a step not taken.
+
+    Neither is a step before a start that the launch adapter did not keep. What it is told after a start is
+    told once, and a failure then changes nothing that happened.
+    """
     run, workspace, model = plan["run"], plan["workspace"], plan["model"]
-    client = PROVIDERS[plan["provider"]]
     seen: set[str] = set()
     lock = threading.Lock()
 
     def seat(number: int) -> dict[str, Any]:
         receipt = attempt(number)
         recorder.outcome(number, receipt)
+        _ended(recorder, reporter, number, receipt)
         return receipt
 
     def attempt(number: int) -> dict[str, Any]:
         receipt: dict[str, Any] = {"seat": number, "run": run, "workspace": workspace, **given[number][2]}
         receipt |= {"alias": None, "code": None}
         try:
-            with queue.reserve(shared, workspace, stop) as descriptors:
-                if descriptors is None or stop.is_set():
+            with _capacity(shared, workspace, stop, recorder, reporter, number) as descriptors:
+                if descriptors is None:
                     return {**receipt, "outcome": "not_started"}
-                recorder.admit(number)
                 return admitted(number, receipt, descriptors)
         except (queue.Unavailable, receipts.Unavailable):
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
@@ -146,15 +203,19 @@ def _seats(
         except BatonError as error:
             return {**receipt, "outcome": "refused", "reason": error.code}
         receipt |= {"alias": bound["alias"], "code": bound["code"]}
-        if not recorder.identity(number, bound["alias"], bound["code"]):
+        told = {"alias": bound["alias"], "code": bound["code"]}
+        if not (recorder.identity(number, **told) and reporter.tell("bound", number, **told)):
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
         if stop.is_set():  # the stop arrived while the host was binding, so the alias exists and gets no turn
             return {**receipt, "outcome": "not_started"}
         seat_file: dict[str, Any] = {"url": remote.mcp_url(host), "bearer": bearer, "binding": bound["binding_token"]}
         seat_file |= recorder.seat_file(number, bound["alias_id"])
+        seat_file |= _limits(work, number)
         credentials = _seat_files(directory / f"seat-{number}.json", seat_file)
         prompt, version, _ = given[number]
-        if credentials is None or not recorder.start(number, version):  # no saved marker, so no client
+        # The adapter hears of a possible start before the marker is saved. No saved marker means no client.
+        ready = credentials is not None and reporter.tell("starting", number, assignment=version)
+        if credentials is None or not (ready and recorder.start(number, version)):
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
         receipt |= _turn(client, prepared, model, prompt, credentials, timeout, stop, descriptors)
         recorder.settle(number, receipt["outcome"] in ("timed_out", "interrupted"))
@@ -172,23 +233,71 @@ def _seats(
             return [future.result() for future in futures]
 
 
+def _limits(work: tuple[tuple[Assignment, Seat, dict[str, Any]], ...] | None, number: int) -> dict[str, Any]:
+    """What the seat's private file tells its bridge of the seat's policy. The model is never shown the file."""
+    policy = work[number - 1][1].policy if work else None
+    return {} if policy is None else {"policy": policy.seat_file()}
+
+
+def _ended(recorder: receipts.Recorder, reporter: Reporter, number: int, receipt: dict[str, Any]) -> None:
+    """Tell the launch adapter how a seat ended, with what its send log shows when the run is recorded."""
+    if reporter.adapter is not None:
+        ended = {name: receipt[name] for name in ("outcome", "reason", "seconds") if name in receipt}
+        reporter.tell("outcome", number, **ended, **recorder.evidence(number))
+
+
+@contextmanager
+def _capacity(
+    shared: queue.Queue | None,
+    workspace: str,
+    stop: threading.Event,
+    recorder: receipts.Recorder,
+    reporter: Reporter,
+    number: int,
+) -> Generator[tuple[int, ...] | None]:
+    """Hold one seat's capacity and save its admission. Yields None for a seat that was stopped before it had any.
+
+    The launch adapter is told the seat's queue entry, then its admission or its cancellation, each with the
+    queue ticket's local ID when there is a queue. An entry or an admission it does not keep admits nothing.
+    """
+    held: dict[str, str] = {}
+
+    def entered(ticket: str) -> None:
+        held["ticket"] = ticket
+        if not reporter.tell("queued", number, **held):
+            raise queue.Unavailable("the launch adapter did not keep this seat's queue entry")
+
+    with queue.reserve(shared, workspace, stop, entered) as descriptors:
+        if descriptors is None or stop.is_set():
+            reporter.tell("cancelled", number, **held)
+            yield None
+            return
+        recorder.admit(number)
+        if not reporter.tell("admitted", number, **held):
+            raise queue.Unavailable("the launch adapter did not keep this seat's admission")
+        yield descriptors
+
+
 def _prompts(
-    recorder: receipts.Recorder, shared_goal: str, agents: int, work: tuple[Assignment, ...] | None
+    recorder: receipts.Recorder,
+    shared_goal: str,
+    agents: int,
+    work: tuple[tuple[Assignment, Seat, dict[str, Any]], ...] | None,
 ) -> dict[int, tuple[str, str, dict[str, Any]]]:
     """Each seat's prompt, the digest of that prompt and what its receipts say of its assignment.
 
-    The digest of the shared prompt is saved for the run. An assigned seat's own prompt adds its assignment.
-    The digest of each such whole prompt is saved with the run's, before any seat is dispatched, and a
-    seat's start marker repeats its own.
+    The digest of the shared prompt is saved for the run. An assigned seat's own prompt adds its assignment,
+    and then the brief a launch adapter gave it. The digest of each such whole prompt is saved with the
+    run's, before any seat is dispatched, and a seat's start marker repeats its own.
     """
     if work is None:
         return dict.fromkeys(range(1, agents + 1), (shared_goal, recorder.assign(shared_goal), {}))
-    prompts = [shared_goal + one.prompt() for one in work]
+    prompts = [shared_goal + one.prompt() + seat.prompt() for one, seat, _ in work]
     digests = [receipts.prompt_digest(own) for own in prompts]
     recorder.assign(shared_goal, digests)
     return {
-        number: (own, digest, one.identity())
-        for number, (own, digest, one) in enumerate(zip(prompts, digests, work, strict=True), 1)
+        number: (own, digest, bound)
+        for number, (own, digest, (_, _, bound)) in enumerate(zip(prompts, digests, work, strict=True), 1)
     }
 
 
@@ -258,6 +367,10 @@ def _bind(host: str, bearer: str, workspace: str, name: str) -> dict[str, Any]:
     require_guest_seat(me, workspace)
     if me.get("alias") != name or bound["alias"] != name:
         raise Forbidden("the host did not bind this seat's own alias")
+    # The code goes into receipts, the record and a launch adapter's events. So it must be a code in shape, and
+    # the one the host itself gives for this binding. Anything else, such as an echoed credential, binds nothing.
+    if not receipts.FIELDS["code"](bound["code"]) or me.get("code") != bound["code"]:
+        raise Forbidden("the host did not confirm a usable code for this seat's alias")
     return bound
 
 

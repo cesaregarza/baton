@@ -4,6 +4,10 @@ The directory lock protects short queue operations. Each seat holds an independe
 read-only lock on its ticket, through the rename from waiting to active. The model
 process inherits that descriptor. Closing the last copy frees the seat even after
 a crash. A reader can ignore abandoned tickets without any recovery writes.
+
+A ticket's name holds a random local ID. `reserve` gives it to its caller when the seat starts to wait, and
+`tickets` lists each live reservation by it. The ID says nothing of a host, an alias or the work. A ticket
+turns active when its seat is admitted, which is before any alias is claimed or client started.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ import secrets
 import stat
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +31,7 @@ from baton.config import ROLE_NAME, ConfigError
 DIRECTORY_ENV = "BATON_SWARM_QUEUE_DIR"
 LABEL_ENV = "BATON_SWARM_QUEUE_LABEL"
 TICKET = re.compile(
-    r"(?P<state>waiting|active)\.(?P<since>[0-9]{20})\.[a-f0-9]{16}\."
+    r"(?P<state>waiting|active)\.(?P<since>[0-9]{20})\.(?P<id>[a-f0-9]{16})\."
     rf"(?P<workspace>{ROLE_NAME.pattern})\.(?P<label>{ROLE_NAME.pattern}|)\.seat"
 )
 
@@ -50,6 +54,14 @@ class Group(TypedDict):
     active: int
     waiting: int
     oldest_wait_seconds: int | None
+
+
+class Ticket(TypedDict):
+    id: str
+    state: str
+    workspace: str
+    label: str
+    wait_seconds: int | None
 
 
 class Snapshot(TypedDict):
@@ -144,10 +156,14 @@ def _register(queue: Queue, directory: int, workspace: str, lease: ExitStack) ->
     return name, fd
 
 
-def _wait(queue: Queue, workspace: str, stop: threading.Event, lease: ExitStack) -> int | None:
+def _wait(
+    queue: Queue, workspace: str, stop: threading.Event, lease: ExitStack, entered: Callable[[str], None] | None
+) -> int | None:
+    """Wait in line for capacity. `entered` is told the new ticket's ID, outside the lock, before it can turn active."""
     registered = None
     with _directory(queue.path) as directory:
         while not stop.is_set():
+            new = False
             if _lock(directory, fcntl.LOCK_EX):
                 try:
                     live = _live(queue, directory, reap=True)
@@ -156,39 +172,76 @@ def _wait(queue: Queue, workspace: str, stop: threading.Event, lease: ExitStack)
                     if registered is None:
                         registered = _register(queue, directory, workspace, lease)
                         waiting.append(registered[0])
+                        new = entered is not None
                     name, fd = registered
                     if name not in waiting:
                         raise Unavailable("a swarm queue ticket disappeared")
-                    if waiting[0] == name and active_count < queue.limit:
+                    if not new and waiting[0] == name and active_count < queue.limit:
                         active = name.replace("waiting.", "active.", 1)
                         os.rename(name, active, src_dir_fd=directory, dst_dir_fd=directory)
                         return fd
                 finally:
                     fcntl.flock(directory, fcntl.LOCK_UN)
+            if new and entered is not None and registered is not None:
+                entered(registered[0].split(".")[2])  # the ticket's ID. An error here gives the ticket up
+                continue
             stop.wait(0.1)
     return None
 
 
 @contextmanager
-def reserve(queue: Queue | None, workspace: str, stop: threading.Event) -> Generator[tuple[int, ...] | None]:
-    """Yield the descriptors to pass to one client, or None if cancelled while waiting."""
+def reserve(
+    queue: Queue | None, workspace: str, stop: threading.Event, entered: Callable[[str], None] | None = None
+) -> Generator[tuple[int, ...] | None]:
+    """Yield the descriptors to pass to one client, or None if cancelled while waiting.
+
+    With a queue, `entered` is called once with the ticket's local ID when the seat starts to wait. If it
+    raises, the ticket is given up and the error is the caller's.
+    """
     if queue is None:
         yield ()
         return
     with ExitStack() as lease:
-        fd = _wait(queue, workspace, stop, lease)
+        fd = _wait(queue, workspace, stop, lease, entered)
         yield None if fd is None else (fd,)
+
+
+def _observed() -> tuple[Queue, list[re.Match[str]]] | None:
+    """The configured queue and its live tickets, read without writing. None when no queue is configured."""
+    queue = configured()
+    if queue is None:
+        return None
+    with _directory(queue.path) as directory:
+        if not _lock(directory, fcntl.LOCK_SH):
+            raise Unavailable("the swarm queue is changing, try again")
+        return queue, _live(queue, directory, reap=False)
+
+
+def tickets() -> list[Ticket]:
+    """Each live reservation by its local ID: the active ones, then the waiting in line order. Read-only.
+
+    An active ticket is capacity a launcher holds. Its seat may have no alias and no client yet.
+    """
+    observed = _observed()
+    now = time.monotonic_ns()
+    return [
+        Ticket(
+            id=ticket["id"],
+            state=ticket["state"],
+            workspace=ticket["workspace"],
+            label=ticket["label"],
+            wait_seconds=(now - int(ticket["since"])) // 1_000_000_000 if ticket["state"] == "waiting" else None,
+        )
+        for ticket in (observed[1] if observed else ())
+    ]
 
 
 def snapshot() -> Snapshot:
     """A read-only local observation, including clients whose launcher has exited."""
-    queue = configured()
-    if queue is None:
+    observed = _observed()
+    if observed is None:
         return Snapshot(limit=None, active=0, waiting=0, groups=[])
-    with _directory(queue.path) as directory:
-        if not _lock(directory, fcntl.LOCK_SH):
-            raise Unavailable("the swarm queue is changing, try again")
-        live = _live(queue, directory, reap=False)
+    queue, live = observed
     groups: dict[tuple[str, str], Group] = {}
     now = time.monotonic_ns()
     active = 0

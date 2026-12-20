@@ -10,6 +10,7 @@ whole under a lock and synced before the step it announces.
 A launch with an assignments file marks its plan with a digest of each seat's binding, and saves one `bound`
 line for each seat straight after the plan, all in one write. Each holds its seat's number and that seat's
 assignment ID, version and targets. Its `assigned` line also holds the digest of each seat's whole prompt.
+A seat that a launch adapter gave a policy also has that policy's revision in its `bound` line and its digest.
 
 Only numbers, digests, identifiers of a checked shape and words from fixed lists are written. A line that is
 not exactly one of the known events, or that does not follow from the lines before it, is counted as damaged
@@ -37,6 +38,7 @@ from typing import Any
 from baton import datadir, events
 from baton.config import ROLE_NAME, ConfigError
 from baton.messages.content import new_request_id
+from baton.swarm.policy import REVISION
 
 SCHEMA = 1
 RUN_LOG = "run.jsonl"
@@ -95,6 +97,8 @@ RECEIPT = frozenset({"message_id", "conversation_id", "seqs", "request_id", "cre
 LOCK_WAIT = 5.0  # seconds a writer waits for another writer's one line before it gives up
 # One seat's own work on an assigned run, under the names every report uses. The supervisor chooses the ID.
 WORK = ("assignment_id", "assignment_version", "targets")
+# The name a launch adapter's supervisor gave the rules one seat ran under. Saved only for a seat that has one.
+POLICY = ("policy_revision",)
 ASSIGNMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 MAX_VERSION = 10**9
 MAX_TARGETS = 20
@@ -140,6 +144,7 @@ FIELDS: dict[str, Any] = {
     "assignment_id": _matches(ASSIGNMENT_ID),
     "assignment_version": _whole(1, MAX_VERSION),
     "targets": _targets,
+    "policy_revision": _matches(REVISION),
     "bindings": _digests,
     "assignments": _digests,
     "alias": _matches(re.compile(r"swarm-[a-f0-9]{8}-[1-9][0-9]{0,2}")),
@@ -163,7 +168,7 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # An assigned run's plan seals each seat's binding, and its `assigned` line holds each seat's prompt digest.
     "plan": (frozenset({"schema", "workspace", "provider", "model", "agents"}), frozenset({"bindings"})),
     "assigned": (frozenset({"assignment"}), frozenset({"assignments"})),
-    "bound": (frozenset({"seat", *WORK}), frozenset()),
+    "bound": (frozenset({"seat", *WORK}), frozenset(POLICY)),
     "admitted": (frozenset({"seat"}), frozenset()),
     "identity": (frozenset({"seat", "alias", "code"}), frozenset()),
     "starting": (frozenset({"seat", "assignment"}), frozenset()),
@@ -470,6 +475,20 @@ class Recorder(_Log):
             known["seconds"] = receipt["seconds"]
         return self.note("outcome", seat=seat, outcome=result, **known)
 
+    def evidence(self, seat: int) -> dict[str, Any]:
+        """What the seat's send log shows now, as `summary` gives it: how far to trust it and its sends by status.
+
+        Read from the files, so it is also given after this recorder has stopped saving. A seat with no
+        readable log has none.
+        """
+        try:
+            with datadir.opened(self.path, create=False) as directory:
+                log = (*_read(directory, f"sends-{seat}.jsonl", self.path), _marked(directory, seat))
+        except (OSError, datadir.UnsafeDataDir, Unavailable):
+            return {}
+        sends, coverage, _ = _sends(self.run, seat, log)
+        return {"send_log": coverage, "sends": _counts(sends)}
+
     def seat_file(self, seat: int, alias_id: str) -> dict[str, Any]:
         """What the seat's bridge is told, in the private seat file. The model never sees or sets any of it."""
         return {"record": {"path": str(self.path), "run": self.run, "seat": seat, "alias_id": alias_id}}
@@ -492,6 +511,9 @@ class Unrecorded(Recorder):
 
     def settle(self, seat: int, killed: bool) -> None:
         pass
+
+    def evidence(self, seat: int) -> dict[str, Any]:
+        return {}
 
     def seat_file(self, seat: int, alias_id: str) -> dict[str, Any]:
         return {}
@@ -516,9 +538,10 @@ def create(
 ) -> Recorder:
     """Make the new private directory for this one run and save its plan.
 
-    `work` is an assigned run's `WORK` values for each seat, in seat order. The plan then holds a digest of
-    each seat's binding, which marks the run as assigned. The values follow as one `bound` line for each
-    seat, in one write, before the host or the client is asked anything.
+    `work` is an assigned run's `WORK` values for each seat, in seat order, with a `policy_revision` for a
+    seat that has one. The plan then holds a digest of each seat's binding, which marks the run as assigned.
+    The values follow as one `bound` line for each seat, in one write, before the host or the client is asked
+    anything.
 
     Only the last directory of the path is made, and only if nothing is there. A path at or under
     `apart_from`, the shared queue's directory, is refused before anything is made. That is judged by the
@@ -556,8 +579,12 @@ def create(
 
 
 def binding_digest(bound: dict[str, Any]) -> str:
-    """What an assigned run's plan saves for one seat: a digest of its number, assignment ID, version and targets."""
-    return prompt_digest(json.dumps([bound.get(name) for name in ("seat", *WORK)], separators=(",", ":")))
+    """What an assigned run's plan saves for one seat: a digest of its number, assignment ID, version and targets.
+
+    A seat with a policy revision has it in the digest too. A seat without one keeps the digest it always had.
+    """
+    sealed = [bound.get(name) for name in ("seat", *WORK)] + [bound[name] for name in POLICY if name in bound]
+    return prompt_digest(json.dumps(sealed, separators=(",", ":")))
 
 
 def prompt_digest(prompt: str) -> str:
@@ -1039,7 +1066,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
                 "seat": number,
                 "run": plan["run"],
                 "assignment": marker["assignment"] if marker else None,
-                **({name: bound[number][name] for name in WORK} if number in bound else {}),
+                **{name: bound[number][name] for name in (*WORK, *POLICY) if name in bound.get(number, ())},
                 "state": state,
                 "alias": identity.get("alias"),
                 "code": identity.get("code"),
@@ -1069,6 +1096,10 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
     }
 
 
+def _counts(sends: list[dict]) -> dict[str, int]:
+    return {status: sum(send["status"] == status for send in sends) for status in SEND_STATUSES}
+
+
 def summary(value: str | Path) -> dict[str, Any]:
     """The compact account of a saved run that `swarm status` prints, from the same reading as `inspect`.
 
@@ -1077,10 +1108,9 @@ def summary(value: str | Path) -> dict[str, Any]:
     whether a client is alive, whether work is done or accepted, or whether anything is safe to run again.
     """
     saved = inspect(value)
-    shown = ("seat", *WORK[:2], "state", "alias", "code", "outcome", "reason", "send_log")
+    shown = ("seat", *WORK[:2], *POLICY, "state", "alias", "code", "outcome", "reason", "send_log")
     seats = []
     for seat in saved["seats"]:
-        counts = {status: sum(send["status"] == status for send in seat["sends"]) for status in SEND_STATUSES}
-        seats.append({**{name: seat[name] for name in shown if name in seat}, "sends": counts})
+        seats.append({**{name: seat[name] for name in shown if name in seat}, "sends": _counts(seat["sends"])})
     run = {name: saved["run"][name] for name in ("id", "state", "damaged_records", "workspace", "agents")}
     return {"run": run, "states": saved["states"], "seats": seats}
