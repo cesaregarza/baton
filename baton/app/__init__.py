@@ -125,7 +125,8 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
             annotations=ToolAnnotations(read_only_hint=read_only, destructive_hint=False, open_world_hint=False),
         )
         # These take every argument as sent: a reference or a page may be named "null". A send takes only its
-        # `references` that way, so the string "null" there is refused and never read as absent.
+        # `references` and `resolution_seen` that way, so the string "null" in either is refused and never read
+        # as absent.
         if name in LITERAL_TOOLS or name == "send_message":
             tool = server._tool_manager.get_tool(name)
             assert tool is not None  # add_tool above registered this exact name.

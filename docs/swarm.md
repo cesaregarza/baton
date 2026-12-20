@@ -520,6 +520,18 @@ is the `reply_to` that was sent. An answer without the echo, or with another act
 send `unknown`. So does an older host that drops the argument and stores the post without it. Sends without
 these arguments are judged exactly as before.
 
+A `resolve` or `reopen` may also carry `resolution_seen`, the
+[step the seat read](conversations.md#decide-on-the-step-you-read). It is part of the digest too, and the
+answer's `resolution` must repeat it as `seen`. An answer without it leaves the send `unknown`, because an
+older host would have taken the step whatever the post's latest step was. A stale condition is the host's
+ordinary `invalid_request` refusal, and nothing is stored.
+
+The digest keeps a `resolution_seen` whenever the model supplied one, whatever its value. Only `null` is the
+same as leaving it out. An empty string, `false`, `0`, an empty list or an empty object is still a
+condition. No receipt confirms such a send, and its digest differs from the unconditional send's. So when
+an older host drops the argument and stores an unconditional step, `swarm reconcile` reports the send
+`unknown` and never `committed`. A current host refuses a malformed condition and stores nothing.
+
 The host takes `references` as a list or as a string that spells that list in JSON, and stores and answers
 with the list either way. The bridge reads the string the same way before it saves anything. The list is
 what it digests, forwards and compares the answer with, so both spellings are one send with one digest, and
@@ -734,6 +746,8 @@ The host answers `committed` only when all of this holds.
 - The saved request ID is in the host's `message_requests` table with the saved digest.
 - That row names a guest post on a board, under the seat's saved alias and code.
 - The digest computed again from the stored post, with its references and resolution, is the saved digest.
+  The host stores no `resolution_seen`. For a resolve or reopen it also computes the digest with the step
+  before the stored one as the condition, since a conditional send is taken only when it names that step.
 - The caller can read that post on the board now, by the same rule as `read_history`.
 
 The answer repeats the evidence it was asked about, and the command accepts only a whole answer that repeats

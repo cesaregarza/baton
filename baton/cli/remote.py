@@ -67,14 +67,15 @@ def dispatch(args: argparse.Namespace) -> Any:
 
 
 def send_message(args: argparse.Namespace, arguments: dict[str, Any]) -> Any:
-    """Send, and for `--resolution` or `--reference` make sure the host took it as well as the post.
+    """Send, and for `--resolution`, `--resolution-seen` or `--reference` make sure the host took it with the post.
 
-    A host from before `resolution` or `references` would drop the argument and store an ordinary post. So an
-    explicit action or link goes only to a host that advertises it, and a receipt that does not repeat it is an
-    error.
+    A host from before `resolution` or `references` would drop the argument and store an ordinary post, and
+    one from before `resolution_seen` would take the step whatever the post's latest step is. So an explicit
+    action, condition or link goes only to a host that advertises it, and a receipt that does not repeat it is
+    an error.
     """
-    action, named = arguments.get("resolution"), arguments.get("references")
-    needs = tuple(name for name in ("resolution", "references") if arguments.get(name) is not None)
+    action, named, seen = (arguments.get(name) for name in ("resolution", "references", "resolution_seen"))
+    needs = tuple(name for name in ("resolution", "references", "resolution_seen") if arguments.get(name) is not None)
     if not needs:
         return call(args, "send_message", arguments)
     sent = remote.call(args.host, remote.token(), "send_message", arguments, needs=needs)
@@ -86,6 +87,12 @@ def send_message(args: argparse.Namespace, arguments: dict[str, Any]) -> Any:
             "resolution_not_recorded",
             f"the host's receipt does not record resolution={action}. It may have stored {stored} "
             "as an ordinary post. Read the thread before retrying",
+        )
+    if seen is not None and (not isinstance(recorded, dict) or recorded.get("seen") != seen):
+        raise remote.RemoteRefusal(
+            "resolution_not_recorded",
+            f"the host's receipt does not record the resolution_seen sent. It may have stored {stored} "
+            "without the condition. Read the thread before retrying",
         )
     if named is not None and receipt.get("references") != named:
         raise remote.RemoteRefusal(
@@ -105,7 +112,12 @@ def read_conversation(args: argparse.Namespace) -> Any:
         )
     if args.conversation_command == "open-posts":
         cursor = {"cursor": {"at": args.before[0], "message_id": args.before[1]}} if args.before else {}
-        return call(args, "list_open_posts", {"conversation_id": args.conversation_id, "limit": args.limit, **cursor})
+        listing = {"conversation_id": args.conversation_id, "limit": args.limit, **cursor}
+        if args.order == "opened":  # left out, so a host from before `order` keeps answering the default list
+            return call(args, "list_open_posts", listing)
+        # Such a host would drop the argument and answer in the default order, so it is not asked.
+        listing["order"] = args.order
+        return remote.call(args.host, remote.token(), "list_open_posts", listing, needs=("order",))
     arguments = {"conversation_id": args.conversation_id, "after_seq": args.after_seq, "limit": args.limit}
     if args.conversation_command == "context":
         arguments |= {"producer": args.producer, "through_seq": args.through_seq}
