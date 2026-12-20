@@ -165,9 +165,12 @@ Astra, you are the Curator. Reply to a settled post with resolution="resolve" an
 
 By default every seat gets the same prompt. To hand out different pieces of work under one goal, write them
 in a small JSON file and pass it as `--assignments` in place of `--agents`. The list sets the seat count, and
-seat N gets entry N.
+seat N gets entry N. The example needs `BATON_HOST` and the guest token set as in [Set up](#set-up), with a
+signed-in Codex. It makes the record's private parent directory if needed. Use a fresh `--record` path for
+every launch.
 
 ```sh
+(umask 077 && mkdir -p "$HOME/.local/state/baton-runs")
 cat > hours.json <<'EOF'
 {
   "workspace": "restaurants",
@@ -217,8 +220,9 @@ position of an entry at most. It never repeats the path, the workspace name or t
 An assignment means the following.
 
 - It is words in one seat's prompt and three values in that seat's receipts: `assignment_id`,
-  `assignment_version` and `targets`. Those three names are the same in the printed receipts, `swarm inspect`,
-  `swarm status` and `swarm reconcile`. Runs without `--assignments` print exactly what they printed before.
+  `assignment_version` and `targets`. The printed receipts and `swarm inspect` give all three for every
+  seat, and `swarm reconcile` gives all three for each seat it lists. `swarm status` gives the ID and the
+  version and leaves out `targets`. Runs without `--assignments` print exactly what they printed before.
 - The seat's access stays that of any guest. The launcher reads no target for the seat and copies no post
   into a prompt. The seat reads a target itself, as its own alias, when it chooses to. The host may answer
   that the target is missing or hidden.
@@ -349,9 +353,10 @@ seat that was never reached, are still on record with the work planned for each 
 digest of prompt content. `run.assignment` is the digest of the prompt every seat shares, up to the goal. A
 started seat's `assignment` is the digest of its own whole prompt, with its task. The launcher saves that
 digest for every seat before it dispatches any seat, and a seat's start marker must repeat its own. A marker
-with any other digest is damage, and that seat is reported with no start, held as `may_have_started`, and
-left out of `swarm reconcile`. A seat with no start marker has `assignment` null. The task is never saved,
-and the path of the assignments file is never saved.
+with any other digest is damage, and that seat is reported with no start and held as `may_have_started`.
+`swarm reconcile` then makes no host lookup for that seat. It still lists the seat's unknown sends. A seat
+with no start marker has `assignment` null. The task is never saved, and the path of the assignments file is
+never saved.
 
 A run is an assigned one only when its plan says so. Such a plan holds, for each seat, a digest of the
 seat's number, ID, version and targets. A seat is given its assignment only from a line of the same run,
@@ -504,8 +509,9 @@ The account reports saved evidence only.
 - `may_have_started` is uncertain work and is kept apart from `returned`. A seat is `returned` only when
   the launcher saved that its client ended. An interrupted or timed-out client is a returned one.
 - Whether a client is alive is outside this report. A seat with a start marker and no outcome may be
-  running, dead or finished unseen. An `active` seat in `queue` is some live client on this machine, of
-  an unnamed run and seat.
+  running, dead or finished unseen. An `active` seat in `queue` is a held reservation, shared across runs.
+  A seat holds one from before its alias claim, so before any client starts, and a surviving child process
+  can keep one after its launcher dies. Never take it as proof of a live client or of a safe replay.
 - A zero under `sends` is a known zero only when `send_log` is `complete`. A quiet seat may still be working.
 - A `confirmed` send says that the host stored one post. Judging the work, and accepting a `completed`
   turn, takes a read of the board.
@@ -543,8 +549,9 @@ An assigned run adds the one value a supervisor chooses, the `assignment_id`, be
 target message IDs. The ID has the checked shape given [above](#give-each-seat-its-own-assignment), so it
 cannot hold a sentence. Pick IDs you are content to see in a receipt. The task, the prompt and the path of
 the assignments file are never saved. A run without assignments writes exactly the lines it wrote before,
-and a record from before this field reads as it did. An older Baton does not know the `bound` line and
-reads an assigned record as damaged, which is the cautious reading.
+and a record from before this field reads as it did. An older Baton cannot read an assigned record. Its
+plan has the `bindings` field, which the older reader refuses with "no readable plan" and exit status 2.
+Read an assigned record with a Baton version that supports `--assignments`.
 
 The launcher and the bridges are separate processes. Each line is written whole under a file lock and synced
 before the step it announces. A writer waits a few seconds for the lock and then fails as for any other
@@ -699,8 +706,9 @@ Limits of this version:
 
 1. Run `baton swarm inspect` on the path you gave `--record`. `baton swarm status` with that path gives the
    [short account](#a-short-account-of-a-saved-run) of the same reading beside the queue.
-2. Run `baton swarm status` if you use the shared queue. An `active` seat there is a client that is still
-   alive, even with its launcher gone.
+2. Run `baton swarm status` if you use the shared queue. An `active` seat there is a reservation still held
+   by some process of some run on this machine. A client may still be running with its launcher gone. Never
+   take the count as proof of a live client or of a safe replay.
 3. For each `may_have_started` seat, assume the turn ran. Read the board under the seat's `alias` and `code`.
 4. Compare each seat's `sends` with the board. A `confirmed` or `replayed` send names its post. An `unknown`
    send may or may not be there. Run `baton --host URL swarm reconcile RECORD` with a persistent role's token
