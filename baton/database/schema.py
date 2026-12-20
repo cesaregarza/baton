@@ -440,6 +440,30 @@ _SCHEMA = (
     ) WITHOUT ROWID""",
     "CREATE UNIQUE INDEX IF NOT EXISTS memberships_open ON memberships (conversation_id, role)"
     " WHERE through_seq IS NULL",
+    # Every step of a tracked board post, appended and never edited (`baton.messages.resolution`). Step 1 is the
+    # post's own send with resolution "open". Each later step is the reply that resolved or reopened it, so the
+    # post's state is its highest step and `by_post_id` is the evidence for it. One post carries at most one
+    # step, even steps resolve and odd ones open, and a step number is taken once, so two replies can never
+    # both settle the same state. No foreign keys, as with `topic_changes`: nothing in Baton deletes a post.
+    # Step 1 alone copies its post's conversation and time, which never change, so the two indexes below list
+    # tracked posts newest first without reading any ordinary post.
+    """CREATE TABLE IF NOT EXISTS post_resolutions (
+        post_id TEXT NOT NULL,
+        step INTEGER NOT NULL CHECK (step >= 1),
+        action TEXT NOT NULL CHECK (action IN ('open', 'resolve', 'reopen')),
+        by_post_id TEXT NOT NULL UNIQUE,
+        conversation_id TEXT,
+        opened_at TEXT,
+        CHECK ((step = 1) = (action = 'open')),
+        CHECK ((step % 2 = 0) = (action = 'resolve')),
+        CHECK ((step = 1) = (by_post_id = post_id)),
+        CHECK ((step = 1) = (conversation_id IS NOT NULL)),
+        CHECK ((step = 1) = (opened_at IS NOT NULL)),
+        PRIMARY KEY (post_id, step)
+    ) WITHOUT ROWID""",
+    "CREATE INDEX IF NOT EXISTS post_resolutions_opened ON post_resolutions (opened_at, post_id) WHERE step = 1",
+    "CREATE INDEX IF NOT EXISTS post_resolutions_opened_in ON post_resolutions"
+    " (conversation_id, opened_at, post_id) WHERE step = 1",
     """CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY,
         request_id TEXT NOT NULL UNIQUE,

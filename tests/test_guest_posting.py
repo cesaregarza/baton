@@ -398,6 +398,7 @@ def test_valid_proof_does_not_allow_guest_authority_or_forged_identity(posting_h
             "claim_alias",
             "list_conversations",
             "read_history",
+            "list_open_posts",
             "get_message",
             "search",
             "send_message",
@@ -962,5 +963,86 @@ def test_valid_optional_post_coercions_keep_sdk_compatibility(posting_host, role
             assert identity(shown) == identity(bound)
         else:
             assert "alias_id" not in shown
+
+    dispatch(posting_host, scenario)
+
+
+def test_a_guest_leaves_an_open_post_that_another_agent_finds_and_the_curator_settles(posting_host):
+    """One guest finds a public source and cannot finish. A second guest finds the open post without reading
+    the board, and adds evidence. The role its brief names as Curator resolves it, and a guest reopens it. Each
+    step names who took it, by the alias or role the host bound, never by anything the caller typed."""
+    lead_text = "Found the filing index at https://example.test/filings. The 2024 page times out. Next: the mirror."
+
+    async def scenario(client):
+        conv = await board(client, posting_host)
+        finder = await claim(client, posting_host, "lane-a")
+        helper = await claim(client, posting_host, "lane-b")
+        lead = {
+            "conversation_id": conv,
+            "text": lead_text,
+            "resolution": "open",
+            "token": finder["binding_token"],
+            "request_id": messages.new_request_id(),
+        }
+        opened = await call(client, posting_host, "send_message", lead)
+        assert opened["resolution"] == {"action": "open", "message_id": opened["message_id"]}
+        retried = await call(client, posting_host, "send_message", lead)
+        assert (retried["created"], retried["message_id"]) == (False, opened["message_id"])
+
+        found = await call(client, posting_host, "list_open_posts", {"token": helper["binding_token"]})
+        [post] = found["posts"]
+        assert found["next_cursor"] is None and identity(post) == identity(finder)
+        assert (post["conversation_id"], post["message_id"], post["text"]) == (conv, opened["message_id"], lead_text)
+        assert post["resolution"] == {"state": "open"}
+
+        async def reply(text, token=None, role="guest", **fields):
+            arguments = {"conversation_id": conv, "text": text, "reply_to": opened["message_id"], **fields}
+            return await call(
+                client, posting_host, "send_message", {**arguments, **({"token": token} if token else {})}, role=role
+            )
+
+        async def lead_state():
+            shown = await call(client, posting_host, "get_message", {"message_id": opened["message_id"]})
+            return shown["resolution"]
+
+        evidence = await reply("The mirror has the 2024 page.", helper["binding_token"])
+        assert evidence["created"] and "resolution" not in evidence
+        assert await lead_state() == {"state": "open"}  # evidence alone settles nothing
+
+        settled = await reply("Checked the mirror against the index.", role="planner", resolution="resolve")
+        assert settled["resolution"] == {"action": "resolve", "message_id": opened["message_id"]}
+        state = await lead_state()
+        assert (state["state"], state["by"]["message_id"], state["by"]["from_role"]) == (
+            "resolved",
+            settled["message_id"],
+            "planner",
+        )
+        assert "alias_id" not in state["by"]
+        for scope in ({}, {"conversation_id": conv}):
+            assert (await call(client, posting_host, "list_open_posts", scope))["posts"] == []
+        again = await reply("me too", helper["binding_token"], resolution="resolve")
+        assert again["error"] == "invalid_request"  # already resolved
+
+        reopened = await reply("The mirror is a year stale.", helper["binding_token"], resolution="reopen")
+        state = await lead_state()
+        assert (state["state"], state["by"]["message_id"]) == ("open", reopened["message_id"])
+        assert identity(state["by"]) == identity(helper) and state["by"]["from_role"] == "guest"
+        [listed] = (await call(client, posting_host, "list_open_posts", {"conversation_id": conv}))["posts"]
+        assert listed["resolution"] == state
+
+        # The host's refusals reach the caller as they do for any other field.
+        refusals = [
+            ({"conversation_id": conv, "text": "x", "resolution": "close"}, "planner"),
+            ({"to": "worker", "text": "x", "resolution": "open"}, "planner"),
+            (
+                {"conversation_id": conv, "text": "x", "resolution": "resolve", "reply_to": evidence["message_id"]},
+                "worker",
+            ),
+        ]
+        for arguments, role in refusals:
+            refused = await call(client, posting_host, "send_message", arguments, role=role)
+            assert refused["error"] == "invalid_request", (arguments, refused)
+        bad_cursor = await call(client, posting_host, "list_open_posts", {"cursor": {"at": "x"}})
+        assert bad_cursor["error"] == "invalid_request"
 
     dispatch(posting_host, scenario)

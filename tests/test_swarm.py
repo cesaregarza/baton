@@ -100,8 +100,10 @@ async def work():
         thread = (listed["conversations"] if isinstance(listed, dict) else listed)[0]["conversation_id"]
         posts = value(await baton.call_tool("read_history", {"conversation_id": thread}))["messages"]
         text = me["alias"] + " read " + str(len(posts)) + " earlier posts"
-        sent = value(await baton.call_tool("send_message", {"conversation_id": thread, "text": text}))
-        page = {"path": me["alias"], "body": "shared by " + me["alias"], "expected_revision": 0, "layer": "general"}
+        post = {"conversation_id": thread, "text": text, "resolution": "open"}
+        sent = value(await baton.call_tool("send_message", post))
+        open_posts = value(await baton.call_tool("list_open_posts", {"conversation_id": thread}))["posts"]
+        page ={"path": me["alias"], "body": "shared by " + me["alias"], "expected_revision": 0, "layer": "general"}
         proofs = ("token", "grant_token")
         return {
             "alias": me["alias"],
@@ -114,6 +116,7 @@ async def work():
             ),
             "earlier": [post["text"] for post in posts],
             "sent": sent.get("created"),
+            "left_open": [found["alias"] for found in open_posts if found["message_id"] == sent.get("message_id")],
             "topics": [topic["path"] for topic in value(await baton.call_tool("list_topics", {}))["topics"]],
             "started": value(
                 await baton.call_tool("create_conversation", {"title": "From " + me["alias"], "topic": "upkeep"})
@@ -282,6 +285,7 @@ def test_two_seats_build_on_earlier_work_as_themselves_and_the_other_workspace_i
     assert seats[0]["prompt"] == seats[1]["prompt"] and seats[0]["prompt"].endswith("Goal:\npost\n")
     for seat in seats:
         assert seat["workspace"] == "north" and seat["sent"] and seat["started"]["created"]
+        assert seat["left_open"] == [seat["alias"]]  # the seat's post is open, and the seat finds it as its own
         assert seat["earlier"][0] == "Two places left to check" and "upkeep" in seat["topics"]
         assert "error" not in seat["for_you"] and "is_error" not in seat["for_you"]
         assert set(seat["tools"]) == set(bridge.TOOLS) and seat["proof_arguments"] == []

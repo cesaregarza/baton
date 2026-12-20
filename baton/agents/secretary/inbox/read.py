@@ -124,7 +124,7 @@ def _message(baton: Connection, config: Config, principal: str, event: Row) -> d
     if not isinstance(message_id, str) or type(seq) is not int:
         raise InvalidRequest("message event has no message_id or seq")
     row = sources._event_message(baton, config, principal, message_id, seq, event["audience"])
-    return None if row is None else _shape(row, event["pos"])
+    return None if row is None else _shape(row, event["pos"], _parent(baton, config, principal, row))
 
 
 def _by_id(baton: Connection, config: Config, principal: str, ids: list[str], limit: int, max_bytes: int) -> dict:
@@ -136,7 +136,7 @@ def _by_id(baton: Connection, config: Config, principal: str, ids: list[str], li
         if row is None:
             missing.append(message_id)
             continue
-        message = _shape(row, None)
+        message = _shape(row, None, _parent(baton, config, principal, row))
         cost = _size(message)
         if len(page) == limit or (page and size + cost > max_bytes):
             return {"messages": page, "missing": missing, "not_read": ids[index:]}
@@ -145,7 +145,21 @@ def _by_id(baton: Connection, config: Config, principal: str, ids: list[str], li
     return {"messages": page, "missing": missing, "not_read": []}
 
 
-def _shape(row: Row, pos: int | None) -> dict:
+def _parent(baton: Connection, config: Config, principal: str, row: Row) -> str | None:
+    """The parent id this message may name to the principal.
+
+    An ordinary reply names its parent as it always has. A post that opened, resolved or reopened a tracked
+    post names its parent only while the principal can read that parent, as in every other read.
+    """
+    parent_id = row["reply_to"]
+    if parent_id is None or row["conversation_id"] is None:
+        return parent_id
+    if messages.resolution.carried(baton, row["id"]) is None:
+        return parent_id
+    return parent_id if sources._visible_message(baton, config, principal, parent_id) is not None else None
+
+
+def _shape(row: Row, pos: int | None, reply_to: str | None) -> dict:
     shaped = messages.as_dict(row)
     return {
         "id": row["id"],
@@ -156,7 +170,7 @@ def _shape(row: Row, pos: int | None) -> dict:
         "from_kind": row["author_kind"],
         "alias": {"name": row["alias"], "code": row["alias_code"]} if row["alias_id"] else None,
         "at": row["at"],
-        "reply_to": row["reply_to"],
+        "reply_to": reply_to,
         "job_id": row["job_id"],
         "attention": shaped["attention"] or [],
         "needs_decision": shaped["needs_decision"],

@@ -59,6 +59,19 @@ def add_commands(commands: Any) -> None:
     )
     history.set_defaults(handler=read_history)
 
+    open_posts = with_role(
+        conversation.add_parser("open-posts", help="the open posts you can read, newest first; marks nothing read")
+    )
+    open_posts.add_argument("conversation_id", nargs="?", help="only this conversation; default: every readable one")
+    open_posts.add_argument("--limit", type=int, default=20)
+    open_posts.add_argument(
+        "--before",
+        nargs=2,
+        metavar=("AT", "MESSAGE_ID"),
+        help="continue after the previous page: its next_cursor's at and message_id",
+    )
+    open_posts.set_defaults(handler=list_open_posts)
+
     context = with_role(
         conversation.add_parser("context", help="an authorized summary and raw tail; marks nothing read")
     )
@@ -84,6 +97,16 @@ def add_commands(commands: Any) -> None:
 def list_conversations(config: Config, args: argparse.Namespace) -> list[dict[str, Any]]:
     conversations.require_enabled(config)
     return db(config, lambda conn: conversations.list_readable(conn, config, args.role, args.topic))
+
+
+def list_open_posts(config: Config, args: argparse.Namespace) -> dict[str, Any]:
+    before = (args.before[0], args.before[1]) if args.before else None
+    return db(
+        config,
+        lambda conn: Agent(conn, config, args.role).open_posts(
+            conversation_id=args.conversation_id, limit=args.limit, before=before
+        ),
+    )
 
 
 def read_history(config: Config, args: argparse.Namespace) -> dict[str, Any]:

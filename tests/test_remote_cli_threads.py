@@ -252,3 +252,132 @@ def test_local_and_remote_context_keep_paired_forward_cursors(quiet_host, capsys
     assert second["continuation"] == {"after_seq": 2, "through_seq": 3}
     code, refused = remote(host, capsys, monkeypatch, "conversation", "context", conversation_id, "--after-seq", "2")
     assert code == 1 and refused["error"] == "invalid_request"
+
+
+def test_remote_resolution_is_refused_before_sending_to_a_host_that_does_not_offer_it(capsys, monkeypatch) -> None:
+    """A host from before `resolution` drops the argument and stores an ordinary post.
+
+    The stand-in below is such a host as an MCP client sees it. An explicit action is never sent to it. An
+    ordinary send still goes through. A host that offers the argument and answers without the action is
+    reported as an error too.
+    """
+    import contextlib
+    from types import SimpleNamespace
+
+    import mcp
+    import mcp.client.streamable_http as transport
+
+    offered = {"text": {}, "conversation_id": {}, "reply_to": {}, "request_id": {}}
+    receipt = {"message_id": "msg_stored", "conversation_id": "conv_x", "seqs": {}, "created": True}
+    sent: list[dict[str, Any]] = []
+
+    class OlderHost:
+        def __init__(self, _transport: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> OlderHost:
+            return self
+
+        async def __aexit__(self, *_error: Any) -> None:
+            return None
+
+        async def list_tools(self) -> Any:
+            tool = SimpleNamespace(name="send_message", input_schema={"properties": offered})
+            return SimpleNamespace(tools=[tool])
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            sent.append(arguments)
+            return SimpleNamespace(content=[], structured_content=dict(receipt), is_error=False)
+
+    monkeypatch.setattr(mcp, "Client", OlderHost)
+    monkeypatch.setattr(transport, "streamable_http_client", lambda *_args, **_kwargs: contextlib.nullcontext())
+    host = SimpleNamespace(base="http://127.0.0.1:9", tokens={"operator": "synthetic-token"})
+    reply = ("message", "--conversation", "conv_x", "--text", "settled", "--reply-to", "msg_lead")
+
+    code, refused = remote(host, capsys, monkeypatch, *reply, "--resolution", "resolve")
+    assert (code, refused["error"]) == (1, "unsupported_by_host") and "Nothing was sent" in refused["detail"], refused
+    assert sent == []
+    code, ordinary = remote(host, capsys, monkeypatch, *reply)
+    assert code == 0 and ordinary == receipt and "resolution" not in sent[0], ordinary
+
+    # A host that offers the argument must also name the action in its receipt, and name the same one.
+    offered["resolution"] = {}
+    for answered in ({}, {"resolution": {"action": "reopen", "message_id": "msg_lead"}}):
+        receipt.pop("resolution", None)
+        receipt.update(answered)
+        code, refused = remote(host, capsys, monkeypatch, *reply, "--resolution", "resolve")
+        assert (code, refused["error"]) == (1, "resolution_not_recorded"), refused
+        assert "msg_stored" in refused["detail"]
+    receipt["resolution"] = {"action": "resolve", "message_id": "msg_lead"}
+    code, settled = remote(host, capsys, monkeypatch, *reply, "--resolution", "resolve")
+    assert code == 0 and settled == receipt and sent[-1]["resolution"] == "resolve", settled
+
+
+def test_local_and_remote_commands_open_find_page_and_resolve_a_post(quiet_host, capsys, monkeypatch) -> None:
+    """`--resolution` and `conversation open-posts` do the same through a local database and through a host."""
+    host = quiet_host
+    code, made = local(host, capsys, "assistant", "conversation", "new", "--title", "Leads", "--with", GROUP)
+    assert code == 0, made
+    conversation_id = made["conversation_id"]
+
+    def post(role: str, text: str, *flags: str) -> dict[str, Any]:
+        code, sent = local(host, capsys, role, "message", "--conversation", conversation_id, "--text", text, *flags)
+        assert code == 0, sent
+        return sent
+
+    lead = post("reviewer", "source found, page two fails", "--resolution", "open")
+    assert lead["resolution"] == {"action": "open", "message_id": lead["message_id"]}
+    later = post("assistant", "a second lead", "--resolution", "open")
+
+    code, first = remote(host, capsys, monkeypatch, "conversation", "open-posts", "--limit", "1")
+    assert code == 0 and [found["message_id"] for found in first["posts"]] == [later["message_id"]], first
+    cursor = first["next_cursor"]
+    code, second = remote(
+        host,
+        capsys,
+        monkeypatch,
+        "conversation",
+        "open-posts",
+        conversation_id,
+        "--limit",
+        "1",
+        "--before",
+        cursor["at"],
+        cursor["message_id"],
+    )
+    assert code == 0 and [found["message_id"] for found in second["posts"]] == [lead["message_id"]], second
+    assert second["next_cursor"] is None
+
+    code, settled = remote(
+        host,
+        capsys,
+        monkeypatch,
+        "message",
+        "--conversation",
+        conversation_id,
+        "--text",
+        "checked against the mirror",
+        "--reply-to",
+        lead["message_id"],
+        "--resolution",
+        "resolve",
+    )
+    assert code == 0 and settled["resolution"] == {"action": "resolve", "message_id": lead["message_id"]}, settled
+    code, left = local(host, capsys, "assistant", "conversation", "open-posts", conversation_id)
+    assert code == 0 and [found["message_id"] for found in left["posts"]] == [later["message_id"]], left
+    code, page = local(host, capsys, "reviewer", "conversation", "history", conversation_id)
+    state = page["messages"][0]["resolution"]
+    assert (state["state"], state["by"]["from_role"], state["by"]["message_id"]) == (
+        "resolved",
+        "operator",
+        settled["message_id"],
+    )
+    # A direct message takes no resolution through either path.
+    code, refused = local(
+        host, capsys, "reviewer", "message", "--to", "assistant", "--text", "x", "--resolution", "open"
+    )
+    assert (code, refused["error"]) == (1, "invalid_request"), refused
+    code, refused = remote(
+        host, capsys, monkeypatch, "message", "--to", "reviewer", "--text", "x", "--resolution", "open"
+    )
+    assert (code, refused["error"]) == (1, "invalid_request"), refused

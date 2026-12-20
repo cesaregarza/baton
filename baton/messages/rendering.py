@@ -65,6 +65,12 @@ def reply_references(
     }
 
 
+def shown_reference(reference: dict[str, Any] | None, carried_step: bool) -> dict[str, Any] | None:
+    """The parent reference a reader is given. A post that opened, resolved or reopened a tracked post names
+    no parent its reader cannot see. An ordinary reply keeps the reference with a null `seq`."""
+    return None if carried_step and reference is not None and reference["seq"] is None else reference
+
+
 def as_dict(row: Row, reply_to: dict[str, Any] | None = None) -> dict[str, Any]:
     """A message as readers see it. `from_role` is the sender's credential role, or None for a host notice.
 
@@ -99,10 +105,28 @@ def as_page_for(
     shape: Shape = as_dict,
     config: Any = None,
     page_bytes: int | None = None,
+    through_seq: int | None = None,
 ) -> list[dict[str, Any]]:
-    """A page of messages as `reader` sees them, with each reply's parent resolved in one query."""
+    """A page of messages as `reader` sees them, with each reply's parent resolved in one query.
+
+    A tracked post, and a reply that resolved or reopened one, also carries `resolution`. Every other message
+    has no such field, so it reads as it did before posts could be tracked. A post that carried a step names
+    no parent its reader cannot see, and says nothing of a step on such a parent. An ordinary reply keeps the
+    reference with a null `seq`, as it always has. `through_seq` is the fixed head of the read, when it has
+    one, and no step taken after it is shown.
+    """
+    from . import resolution  # lazily: resolution imports this module
+
     references = reply_references(conn, reader, rows, config)
-    return as_page(rows, lambda row: shape(row, references.get((row["conversation_id"], row["reply_to"]))), page_bytes)
+    tracked = resolution.for_reader(conn, reader, rows, config, through_seq)
+
+    def shaped(row: Row) -> dict[str, Any]:
+        state = tracked.get(row["id"])
+        reference = shown_reference(references.get((row["conversation_id"], row["reply_to"])), state is not None)
+        message = shape(row, reference)
+        return {**message, "resolution": state} if state else message
+
+    return as_page(rows, shaped, page_bytes)
 
 
 def as_page(

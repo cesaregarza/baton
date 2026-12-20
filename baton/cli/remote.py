@@ -30,7 +30,7 @@ def dispatch(args: argparse.Namespace) -> Any:
         if (args.to is None) == (args.conversation_id is None):
             raise InvalidRequest("name a recipient with --to or a conversation with --conversation")
         arguments = {**messages.message_arguments(args), "to": args.to, "conversation_id": args.conversation_id}
-        return call(args, "send_message", arguments)
+        return send_message(args, arguments)
     if command == "read":
         return call(args, "read_messages", {"after_seq": args.after_seq, "limit": args.limit})
     if command == "wait":
@@ -52,16 +52,40 @@ def dispatch(args: argparse.Namespace) -> Any:
         return call(
             args, "set_topic", {"conversation_id": args.conversation_id, "topic": None if args.clear else args.topic}
         )
-    if command in {"conversation history", "conversation context"}:
+    if command in {"conversation history", "conversation context", "conversation open-posts"}:
         return read_conversation(args)
     raise ConfigError(
         f"`baton {command}` runs on the host only; with --host use message, read, wait, "
         "conversation new, conversation list, conversation topic, conversation history, "
-        "conversation context or secretary summaries"
+        "conversation open-posts, conversation context or secretary summaries"
     )
 
 
+def send_message(args: argparse.Namespace, arguments: dict[str, Any]) -> Any:
+    """Send, and for `--resolution` make sure the host took the action as well as the post.
+
+    A host from before `resolution` would drop the argument and store an ordinary post. So an explicit action
+    goes only to a host that advertises it, and a receipt that does not name the action is an error.
+    """
+    action = arguments.get("resolution")
+    if action is None:
+        return call(args, "send_message", arguments)
+    sent = remote.call(args.host, remote.token(), "send_message", arguments, needs=("resolution",))
+    recorded = sent.get("resolution") if isinstance(sent, dict) else None
+    if not isinstance(recorded, dict) or recorded.get("action") != action:
+        stored = sent.get("message_id") if isinstance(sent, dict) else None
+        raise remote.RemoteRefusal(
+            "resolution_not_recorded",
+            f"the host's receipt does not record resolution={action}. It may have stored {stored or 'the post'} "
+            "as an ordinary post. Read the thread before retrying",
+        )
+    return sent
+
+
 def read_conversation(args: argparse.Namespace) -> Any:
+    if args.conversation_command == "open-posts":
+        cursor = {"cursor": {"at": args.before[0], "message_id": args.before[1]}} if args.before else {}
+        return call(args, "list_open_posts", {"conversation_id": args.conversation_id, "limit": args.limit, **cursor})
     arguments = {"conversation_id": args.conversation_id, "after_seq": args.after_seq, "limit": args.limit}
     if args.conversation_command == "context":
         arguments |= {"producer": args.producer, "through_seq": args.through_seq}

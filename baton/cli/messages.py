@@ -11,6 +11,7 @@ from baton.agents import Agent
 from baton.cli.common import db, with_role
 from baton.config import Config
 from baton.errors import InvalidRequest
+from baton.messages import resolution
 
 
 def add_commands(commands: Any) -> None:
@@ -35,6 +36,11 @@ def add_commands(commands: Any) -> None:
         "--needs-decision",
         action="store_true",
         help="in a conversation: ask for a decision. Attention only, never an approval",
+    )
+    message.add_argument(
+        "--resolution",
+        choices=resolution.ACTIONS,
+        help="in a conversation: open tracks this post as open; resolve or reopen, with --reply-to, moves that post",
     )
     message.add_argument("--request-id", help="reuse a printed request_id to retry safely")
     message.set_defaults(handler=send)
@@ -76,6 +82,8 @@ def message_arguments(args: argparse.Namespace) -> dict[str, Any]:
         "reply_to": args.reply_to,
         "attention": attention(args),
         "needs_decision": args.needs_decision,
+        # Sent only when given, so a remote host from before this argument still takes every ordinary message.
+        **({"resolution": args.resolution} if args.resolution is not None else {}),
     }
 
 

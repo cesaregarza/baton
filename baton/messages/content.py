@@ -106,9 +106,14 @@ def only_in_a_conversation(**fields: Any) -> None:
     Supplied, not merely non-empty: `None` is how each of these arrives when it was left out, so an
     empty `attention` or an empty `reply_to` is refused like any other value. A direct message does not
     carry them at all, which makes naming one a mistake about the API rather than an empty value to drop.
-    A flag is the exception, because `False` is how its absence arrives and there is no emptier value.
+    The `needs_decision` flag is the exception, because `False` is how its absence arrives and there is no
+    emptier value. `resolution` is no flag, so `False` there is refused like any other value.
     """
-    named = sorted(name for name, value in fields.items() if value is not None and value is not False)
+    named = sorted(
+        name
+        for name, value in fields.items()
+        if value is not None and not (value is False and name == "needs_decision")
+    )
     if named:
         raise InvalidRequest(
             f"{', '.join(named)}: only a conversation send carries that. Pass a "

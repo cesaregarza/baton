@@ -29,6 +29,7 @@ from baton.config import Config, ConfigError
 from baton.conversations import delivery
 from baton.database import store
 from baton.database.store import MIGRATES_FROM, SCHEMA_VERSION, SchemaMismatch, connect
+from baton.errors import BatonError
 
 FIXTURES = Path(__file__).parent / "fixtures"
 # Every older schema there is a real fixture for. Deliberately not read off MIGRATES_FROM: a version
@@ -91,6 +92,13 @@ def old_database(config: Config, version: int, request_id: str) -> None:
                 "INSERT INTO participants (conversation_id, role, added_at) VALUES (?, ?, ?)",
                 [(CONVERSATION, role, stamp) for role in GROUP],
             )
+            if version >= 27:
+                # From 27 a participant reads by membership. These open after the two posts below, where the
+                # upgrade to 27 opens them, so every version carries the same thread.
+                raw.executemany(
+                    "INSERT INTO memberships (conversation_id, role, from_seq) VALUES (?, ?, 3)",
+                    [(CONVERSATION, role) for role in GROUP],
+                )
             # One message a role sent, and one notice the host sent, which has no author at all.
             for recipient, seq in (("reviewer", 1), ("assistant", 2)):
                 raw.execute(
@@ -232,6 +240,27 @@ def test_every_older_schema_there_is_a_fixture_for_reaches_the_current_one_whole
         back_topics(db, "project/carried")
         filed = conversations.set_topic(db, config, CONVERSATION, "project/carried", actor="orchestrator")
         assert filed["topic"] == "project/carried"
+        # Schema 28 tracks nothing by upgrade: no carried-over post or reply is open or resolved, an old post
+        # cannot be resolved after the fact, and the thread takes a tracked post straight away.
+        assert db.execute("SELECT COUNT(*) FROM post_resolutions").fetchone()[0] == 0
+        kept = conversations.history(db, "reviewer", CONVERSATION)["messages"]
+        assert len(kept) >= 3 and not any("resolution" in message for message in kept)
+        assert messages.list_open(db, config, "reviewer")["posts"] == []
+        with pytest.raises(BatonError, match="resolution=resolve applies only"):
+            conversations.send(
+                db,
+                config,
+                sender="reviewer",
+                conversation_id=CONVERSATION,
+                text="settling an old post",
+                reply_to="msg_group",
+                resolution="resolve",
+            )
+        opened = conversations.send(
+            db, config, sender="reviewer", conversation_id=CONVERSATION, text="left open", resolution="open"
+        )
+        [listed] = messages.list_open(db, config, "assistant")["posts"]
+        assert (listed["message_id"], listed["resolution"]) == (opened["message_id"], {"state": "open"})
     db.close()
     connect(config.db_path).close()  # a second open changes nothing
 
@@ -438,4 +467,5 @@ WHOLE_TABLES = {
     24: {"wiki_pages", "wiki_revisions"},  # the shared wiki's pages and their revisions
     26: {"posts", "deliveries"},
     27: {"memberships"},  # each participant's stretch of readable board positions
+    28: {"post_resolutions"},  # each step of a tracked board post
 }

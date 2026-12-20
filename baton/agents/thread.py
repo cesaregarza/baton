@@ -94,6 +94,7 @@ class Thread:
         needs_decision: bool = False,
         request_id: str | None = None,
         identity: dict[str, str] | None = None,
+        resolution: Any = None,
     ) -> dict[str, Any]:
         return self.agent.send(
             text,
@@ -105,7 +106,12 @@ class Thread:
             needs_decision=needs_decision,
             request_id=request_id,
             identity=identity,
+            resolution=resolution,
         )
+
+    def open_posts(self, *, limit: int = 20, before: tuple[str, str] | None = None) -> dict[str, Any]:
+        """This thread's open posts as the agent may read them, newest first."""
+        return self.agent.open_posts(conversation_id=self.id, limit=limit, before=before)
 
     def add_participant(self, role: str) -> dict[str, Any]:
         return Conversation(self.agent.connection, self.id).add(self.agent.config, role, actor=self.agent.role)

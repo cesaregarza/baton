@@ -54,8 +54,12 @@ def mcp_url(host: str) -> str:
     return host if host.endswith("/mcp") else host + "/mcp"
 
 
-def call(host: str, bearer: str, tool: str, arguments: dict[str, Any]) -> Any:
-    """Call one tool as the token's role; a refusal raises with the host's code."""
+def call(host: str, bearer: str, tool: str, arguments: dict[str, Any], *, needs: tuple[str, ...] = ()) -> Any:
+    """Call one tool as the token's role; a refusal raises with the host's code.
+
+    `needs` names arguments the host must advertise in the tool's input schema. A host from before one of
+    them would drop it and act on the rest, so the call is refused here and nothing is sent.
+    """
     import anyio  # lazily: the MCP client is slow to import for local commands
     import httpx2
     from mcp import Client
@@ -71,6 +75,11 @@ def call(host: str, bearer: str, tool: str, arguments: dict[str, Any]) -> Any:
             headers={"Authorization": f"Bearer {bearer}"}, timeout=60, event_hooks={"response": [record]}
         )
         async with Client(streamable_http_client(mcp_url(host), http_client=http)) as client:
+            if needs:
+                offered = {found.name: found for found in (await client.list_tools()).tools}
+                known = offered[tool].input_schema.get("properties", {}) if tool in offered else {}
+                if any(name not in known for name in needs):
+                    return None
             return await client.call_tool(tool, arguments)
 
     try:
@@ -79,6 +88,12 @@ def call(host: str, bearer: str, tool: str, arguments: dict[str, Any]) -> Any:
         detail = _innermost(error)
         code = "unauthorized" if 401 in statuses else "host_unreachable"
         raise RemoteRefusal(code, f"{mcp_url(host)}: {detail}") from None
+    if result is None:
+        raise RemoteRefusal(
+            "unsupported_by_host",
+            f"{mcp_url(host)} does not offer {', '.join(needs)} on {tool}. Nothing was sent. Upgrade the host, "
+            f"or repeat the command without {', '.join(needs)}",
+        )
     return _decode_result(result)
 
 

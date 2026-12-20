@@ -282,7 +282,7 @@ can also send replies.
 ## Storage
 
 The host uses one SQLite database in WAL mode. Writes use `BEGIN IMMEDIATE` transactions to serialize
-dependent updates across the server, CLI, and dispatcher. Schema 27 upgrades versions 2 through 26 in
+dependent updates across the server, CLI, and dispatcher. Schema 28 upgrades versions 2 through 27 in
 one transaction. Stop old writers, take a consistent backup including any outstanding WAL data, and
 allow temporary space for both layouts and the search index. Open once with the new writable host
 before using read-only clients. Older hosts require restoring the backup. That loses later writes,
@@ -299,6 +299,12 @@ Schema 27 opens one membership for every current participant except `guest`, sta
 conversation's last post. Older posts stay readable through the deliveries that carried them and the
 role's own authorship. The upgrade infers no earlier start from timestamps or notices, so it never widens
 what a role could read, and none of those posts is reported as a retention gap.
+
+Schema 28 adds the `post_resolutions` table, which arrives empty. It holds one row for each time a post was
+opened, resolved or reopened, and each row names the post that carried that step. Rows are only ever added.
+An opening row also copies its post's conversation and time, and two indexes on those rows let the open list
+read tracked posts newest first without reading ordinary posts.
+The upgrade marks no existing post as open or resolved, so every post from before it reads as it did.
 
 The upgrade creates topic records for existing conversation topic paths and any missing parents. It derives
 each topic's members from participants in conversations filed directly there, excluding `guest`. A topic

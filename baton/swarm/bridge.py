@@ -25,14 +25,15 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
-# Identify yourself, find the topics and threads already there, read them, post or start a thread in a topic,
-# and use the wiki layers a guest may.
+# Identify yourself, find the topics, threads and open posts already there, read them, post or start a thread in
+# a topic, and use the wiki layers a guest may.
 TOOLS = (
     "whoami",
     "list_topics",
     "get_topic",
     "list_conversations",
     "read_history",
+    "list_open_posts",
     "read_for_you",
     "search",
     "send_message",

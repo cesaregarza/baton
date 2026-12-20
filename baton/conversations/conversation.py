@@ -22,6 +22,7 @@ from baton.errors import (
     NotAParticipant,
 )
 from baton.messages import limits as message_limits
+from baton.messages import resolution as post_resolution
 from baton.topics.paths import check_topic
 
 
@@ -285,6 +286,7 @@ class Conversation:
         attention: Any = None,
         needs_decision: bool = False,
         identity: dict[str, str] | None = None,
+        resolution: Any = None,
     ) -> dict[str, Any]:
         """Post to the board for every participant at once; `seqs` gives each mailbox delivery's seq. A retry replays.
 
@@ -294,6 +296,10 @@ class Conversation:
         the sender can see. `attention` names the participants it asks to look, and `needs_decision` asks
         the conversation for one; both only draw attention. Which delivery wakes a recipient is
         `Config.conversation_wakes`.
+
+        `resolution` is `open` to track this post as open, or `resolve` or `reopen` to move the tracked post
+        that `reply_to` names. The step is stored with the post or not at all, and the receipt names it. It
+        adds no delivery and no wake. Left out, the post changes no post's state, whatever it answers.
 
         A failed authorization or an hourly conversation limit refuses the whole send.
         Hitting the limit wakes the escalation role at most once an hour.
@@ -308,6 +314,7 @@ class Conversation:
         created_at = messages.request_time(request_id)
         relayed = messages.check(text, relayed)
         attention = access._check_attention(config, attention)
+        action = post_resolution.check(resolution, reply_to)
         digest = events.request_digest(
             "send",
             {
@@ -320,6 +327,8 @@ class Conversation:
                 **({"reply_to": reply_to} if reply_to else {}),
                 **({"attention": attention} if attention else {}),
                 **({"needs_decision": True} if needs_decision else {}),
+                # Present only when given, like the fields above, so a send from before this field keeps its digest.
+                **({"resolution": action} if action else {}),
             },
         )
         with conn.transaction():
@@ -332,12 +341,15 @@ class Conversation:
                 raise NotAParticipant(f"{sender} is not in {conversation_id}")
             existing = events.replayed(conn, "message_requests", request_id, digest)
             if existing is not None:
+                # A replay answers from what the first send stored, whatever state the tracked post is in now.
+                stored = post_resolution.carried(conn, existing["message_id"])
                 return {
                     "message_id": existing["message_id"],
                     "conversation_id": conversation_id,
                     "seqs": json.loads(existing["seqs"]),
                     "request_id": request_id,
                     "created": False,
+                    **({"resolution": stored} if stored else {}),
                 }
             recipients = [role for role in participants if role not in (sender, "guest")]
             if not recipients:
@@ -349,6 +361,8 @@ class Conversation:
                     "role never adds it to a conversation"
                 )
             access._check_reply_to(conn, config, conversation_id, sender, reply_to)
+            # Checked under this transaction's write lock, so two replies cannot both take the same step.
+            place = post_resolution.admit(conn, config, conversation_id, sender, action, reply_to)
             if job_id is not None:
                 from baton import jobs  # lazily: jobs imports messages, which this module imports
 
@@ -370,6 +384,7 @@ class Conversation:
                 )
                 seqs = delivery._fan_out(conn, config, conversation_id, recipients, post)
                 message_id = post.message_id
+                step = post_resolution.record(conn, place, action, message_id)
                 conn.execute(
                     "INSERT INTO message_requests (request_id, request_digest, message_id, seqs, created_at)"
                     " VALUES (?, ?, ?, ?, ?)",
@@ -392,6 +407,7 @@ class Conversation:
             "seqs": seqs,
             "request_id": request_id,
             "created": True,
+            **({"resolution": step} if step else {}),
         }
 
     def history(
@@ -455,7 +471,7 @@ class Conversation:
                     "limit": limit,
                 },
             ).fetchall()
-            page = messages.as_page_for(conn, role, rows, config=config, page_bytes=page_bytes)
+            page = messages.as_page_for(conn, role, rows, config=config, page_bytes=page_bytes, through_seq=through_seq)
             if backwards:
                 page.reverse()
             seqs = [item["seq"] for item in page]

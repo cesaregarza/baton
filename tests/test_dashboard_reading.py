@@ -440,3 +440,35 @@ def test_paging_the_collapsed_decisions_reloads_with_them_open(tmp_path, monkeyp
     assert "open" in details_tag(reloaded)  # the section the reader asked for stays open
     back = [href for href in links(reloaded) if href.endswith("#decisions") and "others_page" not in href]
     assert back, "a way back to the first page of decisions, landing on them"
+
+
+# 6. A tracked post's state ------------------------------------------------------------------------------------
+
+
+def test_a_thread_page_shows_a_tracked_posts_state_and_links_the_reply_behind_it(tmp_path) -> None:
+    config = page_config(tmp_path)
+    conn = connect(config.db_path)
+
+    def send(sender: str, words: str, **fields: Any) -> str:
+        return conversations.send(conn, config, sender=sender, conversation_id=thread, text=words, **fields)[
+            "message_id"
+        ]
+
+    def meta(page: str, seq: int) -> str:
+        return re.search(rf'id="m-{seq}"><div class="meta">(.*?)</div>', page).group(1)
+
+    try:
+        thread = made(conn, config, "Leads", MINE)
+        lead = send("reviewer", "source found, page two fails", resolution="open")
+        send("reviewer", "an ordinary post")
+        opened = text(get(config, f"/c/{thread}"))
+        assert meta(opened, 1).endswith("#1 · open") and meta(opened, 2).endswith("#2")
+        send("orchestrator", "checked against the mirror", reply_to=lead, resolution="resolve")
+    finally:
+        conn.close()
+    page = text(get(config, f"/c/{thread}"))
+    assert meta(page, 1).endswith(f'#1 · resolved by orchestrator in <a href="/c/{thread}?after_seq=2#m-3">#3</a>')
+    assert meta(page, 3).endswith("#3 · resolved the post it answers") and meta(page, 2).endswith("#2")
+    copied = get(config, f"/c/{thread}/text").body.decode()
+    assert "reviewer · resolved by orchestrator in #3\nsource found, page two fails" in copied
+    assert "in reply to #1 · resolved the post it answers\nchecked against the mirror" in copied

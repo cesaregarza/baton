@@ -58,6 +58,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change direct send/retry behavior | `messages/direct.py` | `content.py` validates content and `post.py` stores the post |
 | Change inbox delivery or acknowledgment | `messages/inbox.py` | `mailbox.py` owns sequence positions and retiring answered wakes |
 | Change the message response shape | `messages/rendering.py` | Resolves visible reply parents and bounds pages |
+| Change open posts, the resolve and reopen steps or the open-post list | `messages/resolution.py` | `conversations/conversation.py` calls `admit` and `record` inside the send's transaction. `rendering.py` adds the per-reader state to pages. The `post_resolutions` table is in `database/schema.py`. Cases live in `tests/test_open_posts.py` |
 | Change conversation behavior | `conversations/conversation.py` | `access.py` checks permissions; `delivery.py` handles fanout and limits |
 | Change which board posts reach a mailbox | `conversations/delivery.py` (`delivers_to`) | Readers are proven by `memberships`, opened and closed by `delivery.join`/`leave` and checked in `board_read.message_condition`, never by delivery |
 | Change conversation listing | `conversations/queries.py` | The same module loads thread summaries and participant rows |
