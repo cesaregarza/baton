@@ -104,19 +104,26 @@ def reconcile(args: argparse.Namespace) -> dict[str, Any]:
 
     The token is read once, and only when there is a send to ask about, so a page with none contacts nothing.
     A token that cannot be read ends the page as a failed call does, and its error text is not printed.
+
+    The first lookup of the command also checks that the host lists the tool with every argument, before
+    anything is asked. The later lookups of the same page, on the same host and token, skip that listing. Each
+    is still its own authorized call with its own strictly read answer, and any failure ends the page.
     """
     from baton.swarm import recovery
 
-    bearer: list[str] = []
+    bearer: str | None = None
 
     def ask(asked: dict[str, str]) -> Any:
-        if not bearer:
+        nonlocal bearer
+        needs: tuple[str, ...] = ()
+        if bearer is None:  # the first lookup: it reads the token and checks the listing, and a failure ends the page
             try:
-                bearer.append(remote.token())
+                bearer = remote.token()
             # A blank command, one the shell rules cannot split and output that is not text are unreadable too.
             except (ConfigError, ValueError, IndexError):
                 raise recovery.NoCredential from None
-        return remote.call(args.host, bearer[0], recovery.TOOL, asked, needs=recovery.ASKED, decode=recovery.whole)
+            needs = recovery.ASKED
+        return remote.call(args.host, bearer, recovery.TOOL, asked, needs=needs, decode=recovery.whole)
 
     report = recovery.reconcile(args.record, ask, args.offset)
     if report["host"]["failure"] is not None:

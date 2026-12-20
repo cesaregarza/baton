@@ -1684,9 +1684,21 @@ def test_a_post_whose_reply_was_lost_is_found_by_a_supervisors_read_and_nothing_
 
     # Long after any retry of these request IDs would be refused as too old, the saved receipt is still read.
     monkeypatch.setattr(message_content, "REQUEST_MAX_AGE", timedelta(0))
-    status, report, printed = reconciled("planner")
-    assert status == 0, printed
-    assert reconciled("planner")[1] == report
+    real_call, lookups = remote.call, []
+
+    def listed_call(host, bearer, tool, arguments, *, needs=(), decode=None):
+        assert (bearer, decode) == (north.tokens["planner"], recovery.whole)
+        lookups.append(needs)
+        return real_call(host, bearer, tool, arguments, needs=needs, decode=decode)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(remote, "call", listed_call)
+        status, report, printed = reconciled("planner")
+        assert status == 0, printed
+        assert reconciled("planner")[1] == report
+    # Each command checks the host's tool listing on its first lookup only. Every lookup is its own call with
+    # the same token and the strict reading, and nothing is carried from one command to the next.
+    assert lookups == [recovery.ASKED, (), (), ()] * 2
     assert report["run"] == {"id": "0a1b2c3d", "state": "unfinished", "damaged_records": 0, "workspace": "north"}
     assert report["host"] == {"asked": 4, "failure": None} and report["released"] == 0
     assert report["observed"] == {"committed": 3, "unknown": 2}
