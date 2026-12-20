@@ -350,8 +350,11 @@ These rules hold for every caller.
 - `referenced_by` changes nothing else. It sends no notification, approves nothing, resolves nothing and
   reads no link out of older posts. A review says that a post reviewed this one, not that it agreed.
 - Each page of history, each search and each exact read makes one lookup for `referenced_by`, whatever the
-  number of posts on it. The lookup takes the newest readable source of each kind and does not read the
-  rest. The field counts toward a guest's page bound like any other part of a message.
+  number of posts on it. The lookup seeks the newest readable source of each kind on an index of target,
+  kind and position, and does not read the rest. A kind the post has no link of ends the seek at once, so
+  many reviews do not slow the search for a correction. The index arrives with
+  [schema 30](design.md#storage). The field counts toward a guest's page bound like any other part of a
+  message.
 - A post that reviews or corrects the post it answers shows no `reply_to` to a reader who is not shown that
   link, so a target is never named as a parent when it is not shown as a target. That covers a hidden post,
   one the reader holds only as a mailbox copy and one that is no longer stored. A reply that references only

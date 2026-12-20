@@ -10,8 +10,9 @@ from collections.abc import Callable
 from baton.config import ConfigError
 
 from .driver import Connection
+from .schema import _REFERENCES_BY_KIND
 
-SCHEMA_VERSION = 29
+SCHEMA_VERSION = 30
 MIGRATES_FROM = tuple(range(2, SCHEMA_VERSION))
 
 # Step 26 replaces the messages table. Keep the v2 uniqueness constraint
@@ -81,6 +82,9 @@ _BACKFILL = {
         "UPDATE generations SET activated_at = created_at WHERE active = 1 AND activated_at IS NULL",
         "UPDATE generations SET last_write_at = created_at WHERE last_write_at IS NULL",
     ),
+    # The newest review or correction of a post is one seek on this index instead of a walk over every link the
+    # post has. It adds no data and changes no row. `_SCHEMA` declares the same index for a fresh database.
+    30: (_REFERENCES_BY_KIND,),
 }
 # Tables a version adds whole. `_SCHEMA` creates them (IF NOT EXISTS) during initialization, so an upgrade needs no
 # statement of its own for them; naming them here makes the version a step, and the tests check each exists.

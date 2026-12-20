@@ -20,13 +20,17 @@ import pytest
 from test_conversations import GROUP, count, group_config, refused, say, start, woken
 from test_dashboard import text
 from test_dashboard_pages import MINE, get, made, page_config
+from test_wiki_search import schema_of
 
 from baton import board_read, conversations, messages, search
 from baton.agents import Agent
 from baton.config import Config, Role
-from baton.database.store import connect
+from baton.database.store import SCHEMA_VERSION, connect
 
 TABLES = ("posts", "post_references", "post_resolutions", "deliveries", "events")
+FIXTURES = Path(__file__).parent / "fixtures"
+# The seek the lookup makes for one kind: the target, the kind and a board position, all from the index.
+BY_KIND = "post_references_by_kind (target_post_id=? AND kind=? AND source_seq<?)"
 
 
 @pytest.fixture
@@ -215,14 +219,11 @@ def test_the_signal_costs_one_query_a_page_and_counts_toward_a_guests_page_bound
     first = search.get_message(db, config, "assistant", targets[0]["message_id"])
     assert [link["kind"] for link in first["referenced_by"]] == ["review", "correction"]
 
-    # The lookup walks each target's key from its newest source and scans no table to find one.
-    condition, values = board_read.board_condition(config, "assistant")
-    sql = messages.references._incoming_query(condition, 3)
-    bound = {**values, "through_seq": 2**63 - 1}
-    bound |= {f"target_{index}": target["message_id"] for index, target in enumerate(targets[:3])}
+    # The lookup seeks each target's newest source of one kind and scans no table to find one.
+    sql, bound = lookup(config, "assistant", [target["message_id"] for target in targets[:3]])
     assert len(db.execute(sql, bound).fetchall()) == 4
     plan = " | ".join(step["detail"] for step in db.execute("EXPLAIN QUERY PLAN " + sql, bound))
-    assert "SEARCH v USING PRIMARY KEY (target_post_id=?" in plan, plan
+    assert f"SEARCH v USING COVERING INDEX {BY_KIND}" in plan, plan
     assert not any(scan in plan for scan in ("SCAN r", "SCAN v", "SCAN t", "TEMP B-TREE")), plan
 
     # A guest's history page ends at its byte bound with the signal counted, and paging loses no post.
@@ -242,6 +243,62 @@ def test_the_signal_costs_one_query_a_page_and_counts_toward_a_guests_page_bound
         walked += bounded
         after = bounded[-1]["seq"]
     assert walked == whole
+
+
+def lookup(config: Config, reader: str, targets: list[str]) -> tuple[str, dict[str, Any]]:
+    """The statement `incoming` runs for these targets, with its parameters."""
+    condition, values = board_read.board_condition(config, reader)
+    bound = {**values, "through_seq": 2**63 - 1}
+    bound |= {f"target_{index}": target for index, target in enumerate(targets)}
+    return messages.references._incoming_query(condition, len(targets)), bound
+
+
+def test_a_kind_a_post_has_no_link_of_costs_one_seek_on_an_upgraded_and_on_a_fresh_database(tmp_path) -> None:
+    """A schema 29 database gains the index a fresh one declares. On both, a post with many reviews and no
+    correction costs the lookup what a post with two reviews costs, counted in SQLite's own steps."""
+    paths = {}
+    for name in ("old", "fresh"):
+        (tmp_path / name).mkdir(mode=0o700)
+        config = group_config(tmp_path / name, max_messages_per_hour=1000)
+        config.data_dir.mkdir(mode=0o700)
+        if name == "old":
+            raw = sqlite3.connect(config.db_path)
+            raw.executescript((FIXTURES / "schema_v29.sql").read_text())
+            raw.close()
+            config.db_path.chmod(0o600)
+        db = connect(config.db_path)
+        try:
+            assert db.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION >= 30
+            indexes = {row["name"] for row in db.execute("PRAGMA index_list(post_references)")}
+            assert "post_references_by_kind" in indexes, name
+            conversation_id = start(db, config)
+            few, many = (say(db, config, "orchestrator", conversation_id, f"claim {size}") for size in (2, 40))
+            for target, size in ((few, 2), (many, 40)):
+                for number in range(size):
+                    say(db, config, "reviewer", conversation_id, f"check {number}", references=[review(target)])
+            shown = messages.references.incoming(db, "assistant", [few["message_id"], many["message_id"]], config)
+            assert [[link["kind"] for link in shown[one["message_id"]]] for one in (few, many)] == [["review"]] * 2
+        finally:
+            db.close()
+
+        raw = sqlite3.connect(config.db_path)
+        try:
+            steps = []
+            for target in (few, many):
+                count = [0]
+                raw.set_progress_handler(lambda count=count: count.__setitem__(0, count[0] + 1), 1)
+                sql, bound = lookup(config, "assistant", [target["message_id"]])
+                assert len(raw.execute(sql, bound).fetchall()) == 1
+                steps.append(count[0])
+            raw.set_progress_handler(None, 1)
+            plan = " | ".join(row[3] for row in raw.execute("EXPLAIN QUERY PLAN " + sql, bound))
+        finally:
+            raw.close()
+        assert f"SEARCH v USING COVERING INDEX {BY_KIND}" in plan, (name, plan)
+        # Walking the 38 extra reviews to learn there is no correction would add a hundred steps or more.
+        assert steps[1] - steps[0] <= 10, (name, steps)
+        paths[name] = config.db_path
+    assert schema_of(paths["old"]) == schema_of(paths["fresh"])
 
 
 def test_the_thread_page_links_a_post_to_the_posts_that_reviewed_and_corrected_it(tmp_path) -> None:

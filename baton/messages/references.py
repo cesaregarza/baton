@@ -162,8 +162,9 @@ def incoming(
     so a hidden source changes nothing here. There is no count. With `through_seq` only sources at or before
     that board position count, so a read at a fixed head keeps what the head had.
 
-    One query serves the whole page. For each target and kind it walks the target's key from its newest
-    source and stops at the first visible one, so it never reads every review of a post.
+    One query serves the whole page. For each target and kind it seeks the newest source of that kind on the
+    `post_references_by_kind` index and stops at the first visible one. A kind the target has no link of ends
+    at once, so a post with many reviews and no correction costs what a post with one review costs.
     """
     ids = sorted({post_id for post_id in post_ids if post_id})
     if not ids:
@@ -183,8 +184,9 @@ def incoming(
 
 def _incoming_query(condition: str, targets: int) -> str:
     """The signal's SQL. `t` is each of the page's posts that the reader can read on the board. `latest` is the
-    position of its newest visible source of one kind, found by walking the target's key backwards. The join
-    reads those one or two links by primary key. `m` is the alias the condition is written for."""
+    position of its newest visible source of one kind. Target, kind and position are the leading columns of
+    `post_references_by_kind`, so that is one seek that passes over no link of the other kind. The join reads
+    those one or two links by primary key. `m` is the alias the condition is written for."""
     places = ", ".join(f":target_{index}" for index in range(targets))
 
     def latest(kind: str) -> str:
