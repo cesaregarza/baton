@@ -1098,6 +1098,12 @@ def test_a_guest_reply_to_one_post_reviews_two_others_and_a_guest_finds_and_fetc
                 ("review", b["message_id"]),
                 ("correction", c["message_id"]),
             ]
+            # The target itself says so on an exact read, with enough to fetch the reply.
+            shown = await call(client, posting_host, "get_message", {"message_id": target["message_id"]})
+            assert shown["referenced_by"] == [{"kind": kind, "message_id": answer["message_id"], "seq": entry["seq"]}]
+        for unreviewed in (a, answer):
+            shown = await call(client, posting_host, "get_message", {"message_id": unreviewed["message_id"]})
+            assert "referenced_by" not in shown
         parent = await call(client, posting_host, "list_references", {"message_id": a["message_id"]})
         assert parent["references"] == []  # answering A is no review of A
         history = (await call(client, posting_host, "read_history", {"conversation_id": conv}))["messages"]

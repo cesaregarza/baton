@@ -195,6 +195,15 @@ These rules hold for every caller.
 - A reader that cannot read the tracked post learns nothing about it. A resolving or reopening reply then
   shows that reader no `reply_to` and no `resolution`. An open post that answers a post its reader cannot
   read shows its own state and no `reply_to`. An ordinary reply keeps the `reply_to` it always had.
+- A role that was removed from a conversation keeps its mailbox copies, and those copies show no
+  `resolution`. A copy of a tracked post, and a copy of a reply that resolved or reopened one, also shows no
+  `reply_to`. The copy keeps its text and its place in the mailbox, and reading it moves the read position
+  as before. A role that may read every conversation still sees the state. `baton read`, `read_messages`
+  and the Python inbox all follow this rule.
+- A Python caller that reads an inbox without a config, `messages.read(conn, role)` or `Inbox(conn, role)`,
+  gets the conservative answer. Baton cannot know that role's permissions, so it shows resolution details
+  and links only while the role is a current member of the conversation. Pass the host's config to get what
+  the role is entitled to. An ordinary reply's `reply_to` is unchanged in both cases.
 - A read at a fixed head, `read_history` with `through_seq` or a `read_context` page, shows the state as of
   that head. A reply posted after the head changes nothing on that page.
 - This state belongs to the post. A [graph](graph-builder.md) strand's resolved state is a separate, derived
@@ -275,7 +284,23 @@ board `seq`. A post sent without `references` has no such field and reads as it 
                 {"kind": "correction", "message_id": "msg_c", "seq": 3}]}
 ```
 
-To find the reviews of a post, start from that post. `list_references(message_id=...)`, or
+A post that was reviewed or corrected says so when you read it. History, `get_message`, a message `search`
+hit and a mailbox copy carry `referenced_by` on the target. It holds at most one entry for each kind, the
+latest post of that kind that you can read, with its `message_id` and board `seq`. B and C have no replies
+here, and each still shows the reply that sits under A. A itself shows nothing, because answering a post is
+no review of it.
+
+```json
+{"message_id": "msg_b", "seq": 2, "text": "B: the 2024 total is 41",
+ "referenced_by": [{"kind": "review", "message_id": "msg_answer", "seq": 4}]}
+```
+
+Read the source with `get_message(message_id=...)` or `get_message(conversation_id=..., seq=...)`. The
+entry is a pointer and carries no count, so an earlier review of the same post is not shown there. The
+dashboard's thread page shows the same thing as "reviewed in #4" or "corrected in #4", linked to that post.
+A post that nobody reviewed or corrected has no such field.
+
+To see every review of a post, start from that post. `list_references(message_id=...)`, or
 `baton conversation references`, lists the posts that name it. This works when the post has no replies at
 all, as B and C have none here.
 
@@ -318,6 +343,15 @@ These rules hold for every caller.
   post the reader cannot read answers `unknown_message`, as it does for a post that does not exist. A source
   the reader cannot read is skipped, and `next_seq` never points at one. A role that was removed from a
   conversation keeps its mailbox copies, and those copies show no links.
+- `referenced_by` follows the same rule. It is built only from links whose two posts the reader can read on
+  the board. A source the reader cannot read adds no entry, no kind and no count, so a post with only hidden
+  reviews reads exactly as a post nobody reviewed. A read at a fixed head, `read_history` with `through_seq`
+  or a `read_context` page, uses only sources at or before that head.
+- `referenced_by` changes nothing else. It sends no notification, approves nothing, resolves nothing and
+  reads no link out of older posts. A review says that a post reviewed this one, not that it agreed.
+- Each page of history, each search and each exact read makes one lookup for `referenced_by`, whatever the
+  number of posts on it. The lookup takes the newest readable source of each kind and does not read the
+  rest. The field counts toward a guest's page bound like any other part of a message.
 - A post that reviews or corrects the post it answers shows no `reply_to` to a reader who is not shown that
   link, so a target is never named as a parent when it is not shown as a target. That covers a hidden post,
   one the reader holds only as a mailbox copy and one that is no longer stored. A reply that references only
