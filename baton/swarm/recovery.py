@@ -76,7 +76,7 @@ def observe(conn: Connection, config: Config, role: str, **asked: Any) -> dict[s
             f" AND {visible}",
             {**values, **evidence},
         ).fetchone()
-        if post is None or _stored_digest(conn, post) != asked["digest"]:
+        if post is None or asked["digest"] not in _stored_digests(conn, post):
             return unknown
     return {
         "status": "committed",
@@ -87,8 +87,12 @@ def observe(conn: Connection, config: Config, role: str, **asked: Any) -> dict[s
     }
 
 
-def _stored_digest(conn: Connection, post: Row) -> str:
-    """The request digest of a stored guest post, from the post itself and the step and links stored with it."""
+def _stored_digests(conn: Connection, post: Row) -> tuple[str, ...]:
+    """The request digests a stored guest post can have, from the post itself and the step and links stored with it.
+
+    A resolve or reopen has two. Its send either named no `resolution_seen`, or named the post behind the step
+    before its own, since no other condition would have been taken.
+    """
     step = post_resolution.carried(conn, post["id"])
     sent = {
         "conversation_id": post["conversation_id"],
@@ -101,7 +105,11 @@ def _stored_digest(conn: Connection, post: Row) -> str:
         "resolution": step["action"] if step else None,
         "references": post_references.carried(conn, post["id"]),
     }
-    return receipts.send_digest(post["alias_id"], sent)
+    before = post_resolution.seen_before(conn, post["id"]) if step else None
+    return tuple(
+        receipts.send_digest(post["alias_id"], sent | {"resolution_seen": seen})
+        for seen in dict.fromkeys((None, before))
+    )
 
 
 def whole(result: Any) -> Any:

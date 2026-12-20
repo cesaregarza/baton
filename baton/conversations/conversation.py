@@ -294,6 +294,7 @@ class Conversation:
         identity: dict[str, str] | None = None,
         resolution: Any = None,
         references: Any = None,
+        resolution_seen: Any = None,
     ) -> dict[str, Any]:
         """Post to the board for every participant at once; `seqs` gives each mailbox delivery's seq. A retry replays.
 
@@ -307,6 +308,8 @@ class Conversation:
         `resolution` is `open` to track this post as open, or `resolve` or `reopen` to move the tracked post
         that `reply_to` names. The step is stored with the post or not at all, and the receipt names it. It
         adds no delivery and no wake. Left out, the post changes no post's state, whatever it answers.
+        `resolution_seen` makes a resolve or reopen conditional. It names the post behind the latest step the
+        sender saw, and the send is refused whole unless that is still the latest step. The receipt repeats it.
 
         `references` is a short list of `{"kind", "message_id"}` naming posts of this conversation that the
         sender can read and that this post reviews or corrects. The links are stored with the post or not at
@@ -326,7 +329,7 @@ class Conversation:
         created_at = messages.request_time(request_id)
         relayed = messages.check(text, relayed)
         attention = access._check_attention(config, attention)
-        action = post_resolution.check(resolution, reply_to)
+        action, seen = post_resolution.check_step(resolution, reply_to, resolution_seen)
         links = post_references.check(references)
         digest = events.request_digest(
             "send",
@@ -343,6 +346,7 @@ class Conversation:
                 # Present only when given, like the fields above, so a send from before this field keeps its digest.
                 **({"resolution": action} if action else {}),
                 **({"references": links} if links else {}),
+                **({"resolution_seen": seen} if seen else {}),
             },
         )
         with conn.transaction():
@@ -358,6 +362,7 @@ class Conversation:
             existing = events.replayed(conn, "message_requests", request_id, digest)
             if existing is not None:
                 # A replay answers from what the first send stored, whatever state the tracked post is in now.
+                # The digest matched, so a condition on this request is the one the first send was taken under.
                 return {
                     "message_id": existing["message_id"],
                     "conversation_id": conversation_id,
@@ -365,7 +370,7 @@ class Conversation:
                     "request_id": request_id,
                     "created": False,
                     **_carried(
-                        post_resolution.carried(conn, existing["message_id"]),
+                        post_resolution.conditional(post_resolution.carried(conn, existing["message_id"]), seen),
                         post_references.carried(conn, existing["message_id"]),
                     ),
                 }
@@ -380,7 +385,7 @@ class Conversation:
                 )
             access._check_reply_to(conn, config, conversation_id, sender, reply_to)
             # Checked under this transaction's write lock, so two replies cannot both take the same step.
-            place = post_resolution.admit(conn, config, conversation_id, sender, action, reply_to)
+            place = post_resolution.admit(conn, config, conversation_id, sender, action, reply_to, seen)
             if job_id is not None:
                 from baton import jobs  # lazily: jobs imports messages, which this module imports
 
@@ -403,7 +408,7 @@ class Conversation:
                 seqs = delivery._fan_out(conn, config, conversation_id, recipients, post)
                 message_id = post.message_id
                 carried = _carried(
-                    post_resolution.record(conn, place, action, message_id),
+                    post_resolution.conditional(post_resolution.record(conn, place, action, message_id), seen),
                     post_references.record(conn, links, message_id),
                 )
                 conn.execute(

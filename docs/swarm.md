@@ -433,6 +433,12 @@ is the `reply_to` that was sent. An answer without the echo, or with another act
 send `unknown`. So does an older host that drops the argument and stores the post without it. Sends without
 these arguments are judged exactly as before.
 
+A `resolve` or `reopen` may also carry `resolution_seen`, the
+[step the seat read](conversations.md#decide-on-the-step-you-read). It is part of the digest too, and the
+answer's `resolution` must repeat it as `seen`. An answer without it leaves the send `unknown`, because an
+older host would have taken the step whatever the post's latest step was. A stale condition is the host's
+ordinary `invalid_request` refusal, and nothing is stored.
+
 The launcher opens each seat's send log before the client can start and closes it, with a count, when the
 turn is over. `send_log` says how far the list can be trusted.
 
@@ -622,6 +628,8 @@ The host answers `committed` only when all of this holds.
 - The saved request ID is in the host's `message_requests` table with the saved digest.
 - That row names a guest post on a board, under the seat's saved alias and code.
 - The digest computed again from the stored post, with its references and resolution, is the saved digest.
+  The host stores no `resolution_seen`. For a resolve or reopen it also computes the digest with the step
+  before the stored one as the condition, since a conditional send is taken only when it names that step.
 - The caller can read that post on the board now, by the same rule as `read_history`.
 
 The answer repeats the evidence it was asked about, and the command accepts only a whole answer that repeats

@@ -70,6 +70,12 @@ def add_commands(commands: Any) -> None:
         metavar=("AT", "MESSAGE_ID"),
         help="continue after the previous page: its next_cursor's at and message_id",
     )
+    open_posts.add_argument(
+        "--order",
+        choices=("opened", "activity"),
+        default="opened",
+        help="opened: by when each post was sent. activity: by its latest resolve or reopen step you can see",
+    )
     open_posts.set_defaults(handler=list_open_posts)
 
     references = with_role(
@@ -121,7 +127,7 @@ def list_open_posts(config: Config, args: argparse.Namespace) -> dict[str, Any]:
     return db(
         config,
         lambda conn: Agent(conn, config, args.role).open_posts(
-            conversation_id=args.conversation_id, limit=args.limit, before=before
+            conversation_id=args.conversation_id, limit=args.limit, before=before, order=args.order
         ),
     )
 

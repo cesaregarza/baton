@@ -11,6 +11,12 @@ notices are never tracked. This state is separate from a graph strand's, which s
 A reader is told only what its own visible posts prove. The state it sees is the latest step whose post it
 may read, and a step it cannot read is neither shown nor counted. A sender may take a step only when it can
 read the post that took the latest one. Every other case gets one refusal that names no hidden post.
+
+A resolve or reopen may also name the step its sender last saw, as `resolution_seen`. That is the visible
+identifier of a step: the `message_id` under the tracked post's `resolution.by`, or the tracked post's own
+`message_id` while nothing has moved it. Such a send is taken only while that step is still the latest one,
+so a decision made on an earlier round cannot land on a later one. Nothing is stored for the condition: the
+step before a stored step is the one it named.
 """
 
 from __future__ import annotations
@@ -31,6 +37,9 @@ NEEDS = {RESOLVE: "open", REOPEN: "resolved"}
 # The most open posts one list call returns, and the most characters of each post's text it carries.
 MAX_OPEN_LISTED = 50
 PREVIEW_CHARS = 280
+# How the open list is ordered: by each post's own time, or by the time of the latest step its reader can see.
+OPENED, ACTIVITY = "opened", "activity"
+ORDERS = (OPENED, ACTIVITY)
 
 
 def check(action: Any, reply_to: Any) -> str | None:
@@ -46,8 +55,26 @@ def check(action: Any, reply_to: Any) -> str | None:
     return action
 
 
+def check_step(action: Any, reply_to: Any, seen: Any) -> tuple[str | None, str | None]:
+    """A conversation send's validated action and `resolution_seen`. The second is None for an unconditional send."""
+    action = check(action, reply_to)
+    if seen is None:
+        return action, None
+    if not isinstance(seen, str) or not seen:
+        raise InvalidRequest("resolution_seen must be the message_id of the latest step you saw, or be left out")
+    if action not in NEEDS:
+        raise InvalidRequest("resolution_seen goes only with resolution=resolve or resolution=reopen")
+    return action, seen
+
+
 def admit(
-    conn: Connection, config: Any, conversation_id: str, sender: str, action: str | None, reply_to: str | None
+    conn: Connection,
+    config: Any,
+    conversation_id: str,
+    sender: str,
+    action: str | None,
+    reply_to: str | None,
+    seen: str | None = None,
 ) -> tuple[str | None, int] | None:
     """Where a send's step goes, checked inside the send's write transaction: (tracked post, step number).
 
@@ -55,6 +82,9 @@ def admit(
     needs its parent to be tracked in this conversation, the parent's latest step to be one whose post the
     sender can read, and that step to leave the state this action starts from. The caller has already checked
     that the sender can read the parent itself.
+
+    With `seen` the latest step must also be the one that post took. The check runs under the same write lock
+    as the insert, so of two sends that saw the same step at most one is taken.
     """
     if action is None:
         return None
@@ -62,12 +92,17 @@ def admit(
         return None, 1
     condition, values = board_read.message_condition(config, sender)
     latest = conn.execute(
-        "SELECT r.step, r.action FROM post_resolutions r JOIN posts root ON root.id = r.post_id"
+        "SELECT r.step, r.action, r.by_post_id FROM post_resolutions r JOIN posts root ON root.id = r.post_id"
         " WHERE r.post_id = :target AND root.conversation_id = :conversation_id"
         f" AND {_visible('r.by_post_id', condition)}"
         " AND NOT EXISTS (SELECT 1 FROM post_resolutions n WHERE n.post_id = r.post_id AND n.step > r.step)",
         {**values, "target": reply_to, "conversation_id": conversation_id},
     ).fetchone()
+    if seen is not None and (latest is None or latest["by_post_id"] != seen):
+        raise InvalidRequest(
+            "resolution_seen is not the latest step this host shows you for the post at reply_to, so nothing "
+            "was sent. Read the post again, then decide on the step you see"
+        )
     if latest is None or STATE[latest["action"]] != NEEDS[action]:
         raise InvalidRequest(
             f"resolution={action} applies only to a post that is {NEEDS[action]} now; this host has no such "
@@ -105,6 +140,21 @@ def carried(conn: Connection, message_id: str) -> dict[str, str] | None:
     """The step a stored post carried, for a send's receipt and its replay: the action and the tracked post."""
     row = conn.execute("SELECT action, post_id FROM post_resolutions WHERE by_post_id = ?", (message_id,)).fetchone()
     return None if row is None else {"action": row["action"], "message_id": row["post_id"]}
+
+
+def seen_before(conn: Connection, message_id: str) -> str | None:
+    """The post behind the step before the one `message_id` carried: the only step a condition on it could name."""
+    row = conn.execute(
+        "SELECT p.by_post_id FROM post_resolutions r JOIN post_resolutions p"
+        " ON p.post_id = r.post_id AND p.step = r.step - 1 WHERE r.by_post_id = ?",
+        (message_id,),
+    ).fetchone()
+    return None if row is None else row["by_post_id"]
+
+
+def conditional(step: dict[str, str] | None, seen: str | None) -> dict[str, str] | None:
+    """A step's receipt, naming the step it was conditional on when the send gave one."""
+    return {**step, "seen": seen} if step and seen else step
 
 
 def for_reader(
@@ -177,6 +227,7 @@ def list_open(
     limit: int = 20,
     before: tuple[str, str] | None = None,
     page_bytes: int | None = None,
+    order: str = OPENED,
 ) -> dict[str, Any]:
     """The open posts `reader` may read in this workspace, newest first, or those of one conversation.
 
@@ -185,22 +236,32 @@ def list_open(
     at most `limit` short entries, and fewer when `page_bytes` ends the page sooner, as a history page ends.
     The first entry always arrives. `next_cursor` is the last listed entry's time and id when more follow, to
     pass back as `before`. An unknown conversation and one the reader cannot read give the same refusal.
+
+    With `order="activity"` the list is ordered by the time of the latest step the reader can see, newest
+    first, so a post reopened today comes before one opened yesterday. Equal times fall back to the post id.
+    The cursor's `at` is then that step's time, and a cursor belongs to the order that made it. This order
+    reads the steps of every tracked post in scope, where the default walks an index.
     """
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_OPEN_LISTED:
         raise InvalidRequest(f"limit must be 1-{MAX_OPEN_LISTED}")
     if before is not None and not (len(before) == 2 and all(isinstance(part, str) and part for part in before)):
         raise InvalidRequest("cursor must carry at and message_id from next_cursor")
+    if not isinstance(order, str) or order not in ORDERS:
+        raise InvalidRequest("order must be opened or activity")
     with conn.snapshot():
         if conversation_id is not None and not _readable(conn, config, reader, conversation_id):
             raise UnknownConversation(conversation_id)
-        sql, params = _open_query(config, reader, conversation_id, before)
+        query = _active_query if order == ACTIVITY else _open_query
+        sql, params = query(config, reader, conversation_id, before)
         rows = conn.execute(sql, {**params, "limit": limit + 1}).fetchall()
         states = for_reader(conn, reader, rows[:limit], config)
     page = as_page(rows[:limit], lambda row: _listed(row, states.get(row["id"])), page_bytes)
     more = len(page) < len(rows)
+    # The cursor is the sort key of the row behind the last listed entry.
+    last = rows[len(page) - 1] if more else None
     return {
         "posts": page,
-        "next_cursor": {"at": page[-1]["at"], "message_id": page[-1]["message_id"]} if more else None,
+        "next_cursor": {"at": last["sorted_at"], "message_id": last["id"]} if last is not None else None,
     }
 
 
@@ -217,11 +278,43 @@ def _open_query(
         where += " AND (o.opened_at, o.post_id) < (:before_at, :before_id)"
         params.update(before_at=before[0], before_id=before[1])
     return (
-        "SELECT m.*, m.conversation_seq AS seq FROM post_resolutions o JOIN posts m ON m.id = o.post_id"
+        "SELECT m.*, m.conversation_seq AS seq, m.at AS sorted_at"
+        " FROM post_resolutions o JOIN posts m ON m.id = o.post_id"
         f" WHERE o.step = 1{where} AND {condition}"
         " AND (SELECT r.action FROM post_resolutions r WHERE r.post_id = o.post_id"
         f" AND {_visible('r.by_post_id', condition)} ORDER BY r.step DESC LIMIT 1) != 'resolve'"
         " ORDER BY o.opened_at DESC, o.post_id DESC LIMIT :limit",
+        params,
+    )
+
+
+def _active_query(
+    config: Any, reader: str, conversation_id: str | None, before: tuple[str, str] | None
+) -> tuple[str, dict[str, Any]]:
+    """The open list's SQL by activity: each readable tracked post with the latest step its reader can see.
+
+    The inner query is the default list's, keeping the post behind that step in place of testing its action.
+    The outer one drops the posts that step resolved and orders the rest by when it was taken. A step the
+    reader cannot see is never chosen, so it changes no sort key, cursor or state.
+    """
+    condition, values = board_read.message_condition(config, reader)
+    where, paged, params = "", "", dict(values)
+    if conversation_id is not None:
+        where = " AND o.conversation_id = :conversation_id"
+        params["conversation_id"] = conversation_id
+    if before is not None:
+        paged = " AND (b.at, t.id) < (:before_at, :before_id)"
+        params.update(before_at=before[0], before_id=before[1])
+    return (
+        "SELECT t.*, b.at AS sorted_at FROM ("
+        "SELECT m.*, m.conversation_seq AS seq, (SELECT r.by_post_id FROM post_resolutions r"
+        f" WHERE r.post_id = o.post_id AND {_visible('r.by_post_id', condition)}"
+        " ORDER BY r.step DESC LIMIT 1) AS latest_by"
+        " FROM post_resolutions o JOIN posts m ON m.id = o.post_id"
+        f" WHERE o.step = 1{where} AND {condition}"
+        ") t JOIN post_resolutions s ON s.by_post_id = t.latest_by JOIN posts b ON b.id = t.latest_by"
+        f" WHERE s.action != 'resolve'{paged}"
+        " ORDER BY b.at DESC, t.id DESC LIMIT :limit",
         params,
     )
 

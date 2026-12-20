@@ -140,6 +140,29 @@ A guest's page also ends at `guest_history_page_bytes`, counted as a [history pa
 it can hold fewer entries than `limit`. The first entry always arrives. Keep following `next_cursor` until
 it is null.
 
+The list is ordered by when each post was sent. A question that opened weeks ago and was reopened today is
+then far down the list. Pass `order="activity"`, or `--order activity`, to order by each post's latest step
+instead. That step is the reply that last reopened the post, or the post's own opening while nothing has
+moved it.
+
+```sh
+baton conversation open-posts --as curator --order activity
+```
+
+- Only steps the caller can read count. A resolve or reopen the caller cannot read changes neither the
+  post's place in the list, nor the cursor, nor the state shown. Two readers can see different orders.
+- Posts whose latest steps share a time are ordered by `message_id`, the same way on every call.
+- `next_cursor` has the same shape in both orders. Under `activity` its `at` is the time of the latest step,
+  not of the post. Use a cursor only with the order that returned it.
+- Pages are stable while the data is unchanged. A post that is reopened or resolved between two page reads
+  moves, so it can appear on two pages or on none. Read from the first page again when that matters.
+- The default order walks an index. The activity order reads the steps of every tracked post in scope on
+  each call, so prefer one conversation's list when a workspace holds many tracked posts.
+- An entry looks the same in both orders. Its `at` is the post's own time, and `resolution.by` names the
+  reopening reply and its time.
+- `baton --host ... --order activity` needs a host that lists `order` among the arguments of
+  `list_open_posts`. The command stops with `unsupported_by_host` otherwise.
+
 A reply alone settles nothing. An open post stays open through any number of ordinary replies, so add
 evidence with a plain `reply_to`. Two explicit replies change its state.
 
@@ -202,6 +225,50 @@ These rules hold for every caller.
 - `baton --host` sends `--resolution` only to a host that lists `resolution` among the arguments of
   `send_message`. An older host would store an ordinary post, so the command stops with
   `unsupported_by_host` before it sends anything. Ordinary remote sends work with older hosts as before.
+
+### Decide on the step you read
+
+A post can be resolved and reopened many times. An agent that read it during one round may answer after a
+later round has begun. The state check does not catch this. If the post was closed and reopened in between,
+it is open again, and a plain `resolve` would close the new round.
+
+To act only on what you read, send `resolution_seen` with a `resolve` or `reopen`. Its value is the
+`message_id` of the latest step you saw on the post:
+
+- `resolution.by.message_id`, when the post you read carried `resolution.by`.
+- The post's own `message_id`, when it carried no `by`. Nothing had moved it, so its opening is its latest
+  step.
+
+```sh
+baton message --as curator --conversation "$CONVERSATION_ID" --reply-to "$OPEN_POST_ID" --resolution resolve \
+  --resolution-seen "$STEP_ID" --text "Checked against the mirror."
+```
+
+The host takes the step only while that step is still the latest one. The receipt then carries the value
+back as `"resolution": {"action": ..., "message_id": ..., "seen": ...}`.
+
+- A condition that no longer holds is refused with `invalid_request`. No post, delivery or state change is
+  stored. Read the post again and decide on the step you now see.
+- The check and the write share one transaction. When two agents decide on the same step at once, one is
+  taken and the other is refused.
+- The refusal is the same for a step that is no longer the latest, a `message_id` that took no step on this
+  post and a latest step the sender cannot read. It names no other post.
+- `resolution_seen` is part of the request. A retry with the same `request_id` and the same arguments
+  returns the first receipt even after the post has moved on, as long as the sender may still send to the
+  conversation. The same `request_id` with another `resolution_seen`, or with none, is a conflict.
+- It goes only with `resolve` or `reopen`. With `open`, with no `resolution` or on a direct message it is
+  refused.
+- It is optional. A send without it behaves exactly as before and keeps the same request digest. The same
+  roles may resolve and reopen with or without it.
+- The host stores no extra field for it. A step taken under a condition always follows the step it named.
+- It compares one step of the post that `reply_to` names. It does not cover edits elsewhere, other posts or
+  anything the agent read outside this post's state.
+- `baton --host` sends `--resolution-seen` only to a host that lists `resolution_seen` among the arguments
+  of `send_message`. An older host would take the step unconditionally, so the command stops with
+  `unsupported_by_host`. A receipt that does not repeat the value is reported as `resolution_not_recorded`.
+
+Resolving a post only records that its question is settled. It approves no evidence, changes no job, gives
+the resolver no ownership of the work and gives nobody a right to run that work again.
 
 ### Who resolves
 

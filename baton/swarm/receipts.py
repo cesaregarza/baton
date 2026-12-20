@@ -552,7 +552,8 @@ def send_digest(alias_id: str, arguments: dict[str, Any]) -> str:
     attention = arguments.get("attention")
     if isinstance(attention, list) and all(isinstance(role, str) for role in attention):
         attention = list(dict.fromkeys(attention))
-    optional = {name: arguments.get(name) for name in ("relayed", "reply_to", "references", "resolution")}
+    carried = ("relayed", "reply_to", "references", "resolution", "resolution_seen")
+    optional = {name: arguments.get(name) for name in carried}
     optional["attention"] = attention
     body = {
         "sender": "guest",
@@ -572,8 +573,10 @@ def verdict(answer: Any, is_error: bool, sent: dict[str, Any]) -> dict[str, str]
     A stored post is the host's ordinary answer for this request ID and this conversation, with a message ID.
     If `references` were sent, the answer must give the same list back. If a `resolution` was sent, the
     answer must name that action and its target: the new post for `open`, the post replied to for `resolve`
-    and `reopen`. A refusal is one of the listed codes in the host's fixed shape. Everything else is
-    `unknown`: the post may or may not be on the board.
+    and `reopen`. If a `resolution_seen` was sent, the answer's resolution must repeat it as `seen`. An answer
+    without it proves nothing, since an older host would have taken the step unconditionally. A refusal is one
+    of the listed codes in the host's fixed shape. Everything else is `unknown`: the post may or may not be on
+    the board.
     """
     if not isinstance(answer, dict):
         return {"status": "unknown"}
@@ -588,11 +591,14 @@ def verdict(answer: Any, is_error: bool, sent: dict[str, Any]) -> dict[str, str]
     expected = {name: sent.get(name) for name in ("request_id", "conversation_id")}
     if sent.get("references"):
         expected["references"] = sent["references"]
-    resolution = sent.get("resolution")
-    if resolution:
+    resolution, seen = sent.get("resolution"), sent.get("resolution_seen")
+    if resolution or seen is not None:
         target = message_id if resolution == "open" else sent.get("reply_to")
         known = isinstance(resolution, str) and resolution in RESOLUTIONS and isinstance(target, str)
-        expected["resolution"] = {"action": resolution, "message_id": target} if known else None
+        if seen is not None:  # the host takes a condition only on a resolve or a reopen
+            known = known and resolution != "open" and isinstance(seen, str) and bool(seen)
+        step = {"action": resolution, "message_id": target, **({} if seen is None else {"seen": seen})}
+        expected["resolution"] = step if known else None
     if any(value is None or name not in answer or answer[name] != value for name, value in expected.items()):
         return {"status": "unknown"}
     return {"status": "confirmed" if created else "replayed", "message_id": message_id}

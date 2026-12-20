@@ -96,6 +96,7 @@ class Thread:
         identity: dict[str, str] | None = None,
         resolution: Any = None,
         references: Any = None,
+        resolution_seen: Any = None,
     ) -> dict[str, Any]:
         return self.agent.send(
             text,
@@ -109,11 +110,14 @@ class Thread:
             identity=identity,
             resolution=resolution,
             references=references,
+            resolution_seen=resolution_seen,
         )
 
-    def open_posts(self, *, limit: int = 20, before: tuple[str, str] | None = None) -> dict[str, Any]:
+    def open_posts(
+        self, *, limit: int = 20, before: tuple[str, str] | None = None, order: str = "opened"
+    ) -> dict[str, Any]:
         """This thread's open posts as the agent may read them, newest first."""
-        return self.agent.open_posts(conversation_id=self.id, limit=limit, before=before)
+        return self.agent.open_posts(conversation_id=self.id, limit=limit, before=before, order=order)
 
     def add_participant(self, role: str) -> dict[str, Any]:
         return Conversation(self.agent.connection, self.id).add(self.agent.config, role, actor=self.agent.role)

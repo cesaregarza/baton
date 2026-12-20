@@ -229,7 +229,7 @@ def test_the_tool_takes_resolution_after_request_id_so_positional_callers_keep_w
     from baton.app.tools import Tools
 
     names = list(inspect.signature(Tools.send_message).parameters)
-    assert names[-3:] == ["request_id", "resolution", "references"]
+    assert names[-4:] == ["request_id", "resolution", "references", "resolution_seen"]
 
 
 def test_a_retried_step_replays_and_a_changed_or_second_one_is_refused(db, config) -> None:
