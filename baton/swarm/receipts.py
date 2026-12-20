@@ -226,7 +226,7 @@ def _parsed(fd: int) -> tuple[list[dict], int]:
     for line in lines:
         try:
             record = json.loads(line, object_pairs_hook=unique_keys)
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested too deep to read: damaged like any other
             continue
         if _valid(record):
             records.append(record)

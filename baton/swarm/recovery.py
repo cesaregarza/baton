@@ -116,12 +116,14 @@ def whole(result: Any) -> Any:
         return None
     try:
         answer = json.loads(blocks[0].text, object_pairs_hook=receipts.unique_keys)
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested too deep to read
         return None
     if not isinstance(answer, dict) or not isinstance(result.structured_content, dict):
         return None
     # Compared as written, since Python holds 1, 1.0 and true to be equal and they are not the same answer.
-    if _written(result.structured_content) != _written(answer):
+    # A copy that cannot be written matches nothing, the other copy included.
+    written = _written(answer)
+    if written is None or _written(result.structured_content) != written:
         return None
     if "error" in answer:
         if answer.keys() != {"error", "detail"} or not all(isinstance(value, str) for value in answer.values()):
@@ -134,7 +136,7 @@ def _written(value: Any) -> str | None:
     """One spelling of a JSON value, with each number and truth value kept as its own kind. None if it has none."""
     try:
         return json.dumps(value, sort_keys=True, allow_nan=False)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
 
 

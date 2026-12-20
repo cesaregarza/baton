@@ -401,7 +401,8 @@ was replaced or opened to others, takes no more lines.
 
 A host can store a post and the reply can be lost before the bridge saves it. The record then holds the
 send's request ID and digest with the status `unknown`. `baton swarm reconcile` asks the host about each such
-send, with the token of a persistent role on that workspace.
+send, with the token of a persistent role on that workspace. The command sends that token and no alias
+binding.
 
 ```sh
 export BATON_HOST=https://baton.example.com
@@ -445,8 +446,11 @@ task as safe to run again. Started work stays excluded until you decide otherwis
 
 The host answers `committed` only when all of this holds.
 
-- The caller is a configured persistent agent. A guest login is refused, with or without an alias binding,
-  and so is a human or display-only role. The tool is not offered to a swarm seat.
+- The call runs as a configured persistent agent. What counts is the effective role. That is the token's own
+  role, or on a guest login the role of an [alias enrolled as a role](aliases.md#enroll-an-alias-as-a-role)
+  whose binding token the call carries. Such a call is judged as that role, with that role's view of the
+  board. A guest login alone is refused, and so is one with an ordinary guest alias, such as a seat's. A
+  human or display-only role is refused too. The tool is not offered to a swarm seat.
 - The host serves the workspace the record names.
 - The saved request ID is in the host's `message_requests` table with the saved digest.
 - That row names a guest post on a board, under the seat's saved alias and code.

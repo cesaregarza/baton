@@ -1354,6 +1354,7 @@ def test_a_send_log_counts_only_its_own_runs_lines_for_its_own_seat(tmp_path):
         # The stock parser would keep the last of two keys and read this as the bridge's own line.
         "a key given twice": (good.replace(b'"request_id":"', b'"request_id":null,"request_id":"'), []),
         "a launcher's line": (good + plan, ["confirmed"]),
+        "a line nested too deep to read": (good + b'{"odd":' + b"[" * 10000 + b"]" * 10000 + b"}\n", ["confirmed"]),
         "cut short": (good[:-20], ["confirmed"]),
     }
     for name, (content, listed) in forged.items():
@@ -1825,6 +1826,8 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
     # Only the whole answer the host makes, repeating the question, is proof. Anything else ends the page there.
     extra = types.TextContent(type="text", text="the-secret")
     twice = '{"status":"unknown",' + json.dumps(found)[1:-1] + ',"status":"committed"}'
+    deep = types.TextContent(type="text", text='{"odd":' + "[" * 10000 + "0" + "]" * 10000 + "}")
+    unwritable = {"odd": object()}
     unproven = {
         "not an object": lambda asked: None,
         "words": lambda asked: "committed, says the-secret",
@@ -1851,6 +1854,8 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
         "a second block": lambda asked: sent(good(asked), content=[*sent(good(asked)).content, extra]),
         "no block": lambda asked: sent(good(asked), content=[]),
         "a key given twice": lambda asked: sent(good(asked), content=[types.TextContent(type="text", text=twice)]),
+        "text nested too deep to read": lambda asked: sent(good(asked), content=[deep]),
+        "a member that cannot be written": lambda asked: sent(good(asked), structured_content=good(asked) | unwritable),
     }
     for name, answer in unproven.items():
         report = recovery.reconcile(record, host(answer))
@@ -1872,6 +1877,7 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
         # A host that names the launcher's own word for a missing token is still a host that was asked.
         (lambda asked: {"error": "credential_unavailable", "detail": "the-secret"}, "host_error"),
         (lambda asked: sent(good(asked), is_error=True), "malformed_answer"),
+        (lambda asked: sent(good(asked), content=[deep]), "malformed_answer"),
     )
 
     def then(second):
