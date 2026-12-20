@@ -46,6 +46,9 @@ MAX_LOG = 64 * 1024 * 1024
 MAX_SEATS = 100  # the launcher's own ceiling
 OUTCOMES = ("completed", "failed", "timed_out", "interrupted", "not_started", "refused")
 SEND_STATUSES = ("confirmed", "replayed", "refused", "unknown")
+# How far an `unknown` send is known to have come, as its bridge saved it: the host was called and no reply
+# came back, or a reply came that proves nothing. Both mean the post may be on the board.
+SEND_STAGES = ("no_reply", "unusable_reply")
 # The only words a record gives as a reason. Anything else a host or a client says is replaced by one of them.
 FAILURES = frozenset(
     {
@@ -147,6 +150,7 @@ FIELDS: dict[str, Any] = {
     "request_id": _matches(re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}"), optional=True),
     "digest": _matches(_DIGEST),
     "status": _one_of(SEND_STATUSES),
+    "stage": _one_of(SEND_STAGES),
     "message_id": _matches(MESSAGE_ID),
     "refusal": _one_of(SEND_REFUSALS),
 }
@@ -164,7 +168,8 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "aborted": (frozenset(), frozenset()),
     "opened": (frozenset({"seat"}), frozenset()),
     "intent": (frozenset({"seat", "send", "request", "request_id", "digest"}), frozenset()),
-    "result": (frozenset({"seat", "send", "status"}), frozenset({"message_id", "refusal"})),
+    # A record from before `stage` has none, and its unknown sends read as `unestablished`.
+    "result": (frozenset({"seat", "send", "status"}), frozenset({"message_id", "refusal", "stage"})),
     "closed": (frozenset({"seat", "sends"}), frozenset()),
 }
 SEND_EVENTS = ("opened", "intent", "result", "closed")
@@ -198,6 +203,8 @@ def _coherent(record: dict[str, Any]) -> bool:
         return record.get("reason") in reasons if reasons else "reason" not in record
     if record["event"] == "result":
         stored = record["status"] in ("confirmed", "replayed")
+        if "stage" in record and record["status"] != "unknown":
+            return False
         return ("message_id" in record) == stored and ("refusal" in record) == (record["status"] == "refused")
     if record["event"] == "plan":
         return len(record.get("bindings", ())) in (0, record["agents"])
@@ -212,12 +219,24 @@ def request_hash(request_id: str) -> str:
     return hashlib.sha256(request_id.encode()).hexdigest()
 
 
+class RepeatedKey(ValueError):
+    """A JSON object gives a key twice, so it has no one reading."""
+
+
 def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """A JSON object's pairs as a dict. A key given twice is refused, where the stock parser keeps the last."""
     made = dict(pairs)
     if len(made) != len(pairs):
-        raise ValueError("an object gives a key twice")
+        raise RepeatedKey("an object gives a key twice")
     return made
+
+
+def written(value: Any) -> str | None:
+    """One spelling of a JSON value, with each number and truth value kept as its own kind. None if it has none."""
+    try:
+        return json.dumps(value, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return None
 
 
 def _lock(fd: int, mode: int, wait: float = LOCK_WAIT) -> bool:
@@ -547,6 +566,60 @@ def _same(place: Path, other: Path) -> bool:
         return False
 
 
+def as_sent(arguments: dict[str, Any]) -> dict[str, Any]:
+    """The arguments as the host reads them: a `references` string that spells a JSON list is that list.
+
+    The host's `send_message` takes the list in either spelling, and stores, digests and answers with the
+    list. So the list is what a bridge saves a digest of, forwards and compares the answer with. Any other
+    string stays the string it was sent as, for the host to refuse. Nothing is checked, dropped or repaired.
+
+    A string that gives a key twice raises `RepeatedKey`. The stock parser would keep the last of the two and
+    make a list the caller never plainly named, so the bridge sends nothing for it.
+    """
+    given = arguments.get("references")
+    if not isinstance(given, str):
+        return arguments
+    try:
+        spelled = json.loads(given, object_pairs_hook=unique_keys)
+    except RepeatedKey:
+        raise
+    except (ValueError, RecursionError):
+        return arguments
+    return {**arguments, "references": spelled} if isinstance(spelled, list) else arguments
+
+
+def answer_of(reply: Any) -> Any:
+    """The host's one JSON answer in an MCP tool result. None unless the whole result says one thing.
+
+    A host gives its answer as one text block of JSON, as structured content, or as both. Given both, they
+    must hold the same answer, value for value and kind for kind. A second block, a block that is not text,
+    text that is not JSON or that gives a key twice, and two parts that differ are all None. So no one part
+    of a mixed result is ever read alone.
+
+    Structured content may wrap the answer as `{"result": answer}` and nothing else. Beside text it must be
+    the text's answer, bare or wrapped so. An object that holds `result` beside any other key is no envelope
+    and no answer, since it could be read either way, and is None wherever it appears.
+    """
+    blocks, structured = reply.content, reply.structured_content
+    if len(blocks) > 1 or not (structured is None or isinstance(structured, dict)):
+        return None
+    if not blocks:
+        wrapped = structured is not None and structured.keys() == {"result"}
+        answer = structured["result"] if wrapped else structured
+    elif getattr(blocks[0], "type", None) != "text":
+        return None
+    else:
+        try:
+            answer = json.loads(blocks[0].text, object_pairs_hook=unique_keys)
+        except (ValueError, RecursionError):  # not JSON, or nested too deep to read
+            return None
+        if structured is not None:
+            same = written(answer)
+            if same is None or written(structured) not in (same, written({"result": answer})):
+                return None
+    return None if isinstance(answer, dict) and "result" in answer else answer
+
+
 def send_digest(alias_id: str, arguments: dict[str, Any]) -> str:
     """The digest the host keeps in `message_requests` for this guest post, from the same fields."""
     attention = arguments.get("attention")
@@ -585,7 +658,11 @@ def verdict(answer: Any, is_error: bool, sent: dict[str, Any]) -> dict[str, str]
         return {"status": "unknown"}
     if not isinstance(message_id, str) or not MESSAGE_ID.fullmatch(message_id):
         return {"status": "unknown"}
-    expected = {name: sent.get(name) for name in ("request_id", "conversation_id")}
+    expected = {"conversation_id": sent.get("conversation_id")}
+    if sent.get("request_id"):
+        expected["request_id"] = sent["request_id"]
+    elif not isinstance(answer.get("request_id"), str):  # an unrecorded send may leave the key to the host
+        return {"status": "unknown"}
     if sent.get("references"):
         expected["references"] = sent["references"]
     resolution = sent.get("resolution")
@@ -624,9 +701,10 @@ def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]
         placed = ours and not closed and (event == "opened") == (position == 0)
         if placed and event == "intent" and key not in listed:
             kept = {name: record[name] for name in ("at", "request_id", "request", "digest")}
-            listed[key] = {"status": "unknown", **kept, "answered": False}
+            listed[key] = {"send": key, "status": "unknown", **kept, "answered": False}
         elif placed and event == "result" and key in listed and not listed[key]["answered"]:
-            listed[key] |= {name: record[name] for name in ("status", "message_id", "refusal") if name in record}
+            shown = ("status", "message_id", "refusal", "stage")
+            listed[key] |= {name: record[name] for name in shown if name in record}
             listed[key]["answered"] = True
         elif placed and event == "closed" and record["sends"] == len(listed):
             closed = True
@@ -677,11 +755,13 @@ class SendLog(_Log):
 
         A request ID the model chose is forwarded unchanged, so its retry still replays on the host. It is
         saved only as a digest. Otherwise the bridge makes one in the host's own format and saves it whole.
+        `references` goes on as the host reads it (`as_sent`), so the digest, the call and the later
+        comparison with the answer all use one value.
         """
         given = arguments.get("request_id")
         explicit = isinstance(given, str) and bool(given)
         request_id = given if explicit else new_request_id()
-        forwarded = {**arguments, "request_id": request_id}
+        forwarded = {**as_sent(arguments), "request_id": request_id}
         send = secrets.token_hex(8)
         fields = {
             "seat": self.seat,
@@ -692,9 +772,20 @@ class SendLog(_Log):
         }
         return forwarded, send if self._save("intent", fields, self._open) else None
 
-    def result(self, send: str, answer: Any, is_error: bool, sent: dict[str, Any]) -> bool:
-        fields = {"seat": self.seat, "send": send, **verdict(answer, is_error, sent)}
-        return self._save("result", fields, self._open)
+    def result(self, send: str, reply: Any, sent: dict[str, Any]) -> str | None:
+        """Save what the host's reply to one send proves, and give that status. None means it was not saved.
+
+        `reply` is the MCP result as it came, or None when none came. The whole result is read before it
+        counts for anything. An `unknown` send keeps how far it is known to have come as its `stage`.
+        """
+        if reply is None:
+            found = {"status": "unknown", "stage": "no_reply"}
+        else:
+            found = verdict(answer_of(reply), bool(reply.is_error), sent)
+            if found["status"] == "unknown":
+                found["stage"] = "unusable_reply"
+        saved = self._save("result", {"seat": self.seat, "send": send, **found}, self._open)
+        return found["status"] if saved else None
 
 
 def _read(directory: int, name: str, path: Path) -> tuple[list[dict], int]:
@@ -813,6 +904,10 @@ def _sends(run: str, seat: int, log: Read | None) -> tuple[list[dict], str | Non
 
     An intent with no saved answer stays `unknown`. The log is `complete` only when the launcher opened it,
     every send in it has its answer, the launcher closed it with the right count and nothing is out of place.
+
+    Each send's `stage` is how far the record shows it came. A settled send is `answered`. An `unknown` one
+    keeps the stage its bridge saved. With no saved answer it is `result_unsaved` where the bridge is known
+    to have failed to keep its log. Otherwise, as in a record from before stages, it is `unestablished`.
     """
     if log is None:
         return [], None, False
@@ -825,6 +920,13 @@ def _sends(run: str, seat: int, log: Read | None) -> tuple[list[dict], str | Non
         coverage = "failed"
     else:
         coverage = "complete" if closed and all(answered) else "incomplete"
+    for send, saved in zip(sends, answered, strict=True):
+        if send["status"] != "unknown":
+            send["stage"] = "answered"
+        elif not saved:
+            send["stage"] = "result_unsaved" if coverage == "failed" else "unestablished"
+        else:
+            send.setdefault("stage", "unestablished")
     return sends, coverage, coverage == "damaged" or bool(sends)
 
 

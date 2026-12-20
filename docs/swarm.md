@@ -320,8 +320,9 @@ client, sends nothing and changes no file. It reports what this machine saved. I
   "seats": [
     {"seat": 1, "run": "5f0c2a9e", "assignment": "9d1c...", "state": "may_have_started",
      "alias": "swarm-5f0c2a9e-1", "code": "a41c", "outcome": null, "send_log": "incomplete",
-     "sends": [{"status": "confirmed", "at": "20261220T101512Z", "request_id": "20261220T101512Z-3f9a0c21d7be",
-                "request": "41b7...", "digest": "c02e...", "message_id": "msg_0123456789abcdef"}]},
+     "sends": [{"send": "9c1e5a7b3d2f4a60", "status": "confirmed", "at": "20261220T101512Z",
+                "request_id": "20261220T101512Z-3f9a0c21d7be", "request": "41b7...", "digest": "c02e...",
+                "message_id": "msg_0123456789abcdef", "stage": "answered"}]},
     {"seat": 2, "run": "5f0c2a9e", "assignment": null, "state": "admitted", "alias": "swarm-5f0c2a9e-2",
      "code": "09be", "outcome": null, "send_log": null, "sends": []},
     {"seat": 3, "run": "5f0c2a9e", "assignment": null, "state": "untouched", "alias": null, "code": null,
@@ -418,6 +419,42 @@ nor the limit is saved. A refusal with anything else beside it, a transport fail
 all stay `unknown`. The bridge blanks any echo of the seat's credentials in the answer before it reads it, so
 an echo is never saved or classified.
 
+The whole reply is read before it counts for anything. A host gives its answer as one text block of JSON, as
+structured content, or as both. Given both, they must hold the same answer, value for value and type for
+type. A second block, a block that is not text, text that is not JSON or that gives a key twice, and two
+parts that disagree all leave the send `unknown`. No one part of a mixed reply is read alone. Structured
+content may wrap the answer as `{"result": answer}` and nothing else. An object that holds `result` beside
+any other key could be read either way, so it is no answer wherever it appears.
+
+Each send also has a `send`, the record's own 16-character key for it, and a `stage`. The key ties the saved
+intent to its saved answer and to what `swarm reconcile` later lists for it. It is not the request ID and the
+host never sees it. `stage` says how far the record shows the send came.
+
+| `stage` | Meaning |
+|---|---|
+| `answered` | The send is `confirmed`, `replayed` or `refused`. |
+| `no_reply` | The bridge called the host and no reply came back. The host may have stored the post. |
+| `unusable_reply` | A reply came back and proves nothing either way. |
+| `result_unsaved` | The intent is saved, no answer is, and the seat's `send_log` is `failed`. The bridge could not keep its log, so whatever the host answered was not recorded. |
+| `unestablished` | The record cannot say. The intent has no saved answer in a log that did not fail, as when the client was stopped or the bridge died. A record from before stages reads this way for every `unknown` send. |
+
+Every stage but `answered` belongs to an `unknown` send, and none of them means the post is absent. The
+record has no stage for a send that provably never left. A send whose intent could not be saved has no line
+at all, and the bridge never claims that a failed call did not reach the host.
+
+What the model is told follows the record. A stored post and a host refusal are passed on as the host gave
+them. For a send that is `unknown` while the client is still connected, the model gets a tool error in fixed
+words in place of the host's reply. It says the post may already be on the board and tells the model to stop
+and not send it again, under this or any other request ID, until a supervisor has reconciled the send. That
+covers a lost reply, a reply that proves nothing and an answer that could not be saved. The words are fixed.
+Nothing the host, the transport or an exception said is put into them, so an unfamiliar error shows no
+credential and no message text. The model is told that no send occurred in two cases only, both before
+anything leaves: the intent could not be saved, or `references` is a string that gives a key twice. On a run
+without `--record` the bridge keeps nothing and judges each `send_message` reply by the same rules. A stored
+post and a host refusal are passed on as before, and a lost reply or one that proves nothing gets the same
+warning. The bridge never sends a message a second time on its own. A model that calls again without a
+request ID of its own makes a new request, which is why it is told to stop.
+
 The bridge gives each send a request ID in the host's own format and saves it as `request_id`. `digest` is
 the digest the host keeps for that request in its `message_requests` table, which stays the authority on
 what was stored. When the model supplies its own request ID the bridge forwards it unchanged, so the model's
@@ -432,6 +469,16 @@ and the right target. For `open` the target is the new post's own `message_id`. 
 is the `reply_to` that was sent. An answer without the echo, or with another action or target, leaves the
 send `unknown`. So does an older host that drops the argument and stores the post without it. Sends without
 these arguments are judged exactly as before.
+
+The host takes `references` as a list or as a string that spells that list in JSON, and stores and answers
+with the list either way. The bridge reads the string the same way before it saves anything. The list is
+what it digests, forwards and compares the answer with, so both spellings are one send with one digest, and
+a retry under the same request ID in the other spelling replays. A string that spells no list is forwarded
+as the string it was and the host refuses it. The bridge does not check, drop or repair a target. The one
+string it will not forward is one that gives a key twice. A parser would keep the last of the two and send a
+list the model never plainly named, so the bridge sends nothing and says so. A record
+made before this rule holds the digest of the string as it was sent. That digest matches no stored post, so
+such a send stays `unknown` under `swarm reconcile`. Old lines are never rewritten.
 
 The launcher opens each seat's send log before the client can start and closes it, with a count, when the
 turn is over. `send_log` says how far the list can be trusted.
@@ -591,12 +638,13 @@ each call as it audits any tool call.
     {"seat": 1, "alias": "swarm-5f0c2a9e-1", "code": "a41c", "state": "may_have_started", "outcome": null,
      "send_log": "incomplete",
      "sends": [
-       {"at": "20261220T101512Z", "request": "41b7...", "request_id": "20261220T101512Z-3f9a0c21d7be",
-        "digest": "c02e...", "local_status": "unknown",
+       {"send": "9c1e5a7b3d2f4a60", "stage": "no_reply", "at": "20261220T101512Z", "request": "41b7...",
+        "request_id": "20261220T101512Z-3f9a0c21d7be", "digest": "c02e...", "local_status": "unknown",
         "host": {"status": "committed", "message_id": "msg_0123456789abcdef",
                  "conversation_id": "conv_0123456789abcdef", "seq": 12}},
-       {"at": "20261220T101530Z", "request": "77aa...", "request_id": null, "digest": "5be1...",
-        "local_status": "unknown", "host": {"status": "unknown", "reason": "explicit_request_id"}}
+       {"send": "0b7d2e94c1a5f38e", "stage": "no_reply", "at": "20261220T101530Z", "request": "77aa...",
+        "request_id": null, "digest": "5be1...", "local_status": "unknown",
+        "host": {"status": "unknown", "reason": "explicit_request_id"}}
      ]}
   ]
 }
@@ -605,7 +653,8 @@ each call as it audits any tool call.
 Only sends the record left `unknown` are listed, under their seats. A seat of an assigned run also carries
 its `assignment_id`, `assignment_version` and `targets` from the record, so a post the host confirms is
 attributed to its assignment without anyone naming it in the post. The host is not sent these values and
-does not check them. Each entry keeps four things apart.
+does not check them. `send` is the record's key for the send and `stage` is how far the record shows it
+came, both as [`swarm inspect` gives them](#sends). Each entry keeps four things apart.
 `local_status` is what the run saved, and it stays `unknown`. `host` is what the host showed now. The seat's
 `outcome` is how its client ended, and `state` is how far the seat came. A `committed` post does not mean the
 turn finished or the work was accepted. `released` is always 0, because this command never marks a seat or a

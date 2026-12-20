@@ -1186,7 +1186,7 @@ def test_an_interrupted_or_damaged_record_is_read_conservatively_and_an_unsaved_
     log, other = receipts.SendLog(seat_file), receipts.SendLog(seat_file)
     lost = RecordedHost()
     answer = bridge_send(lost, log)
-    assert answer.is_error and "ConnectionError" in answer.content[0].text and "binding" not in answer.content[0].text
+    assert answer.is_error and answer.content[0].text == bridge.LOST and "binding" not in bridge.LOST
     assert len(lost.calls) == 1 and re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{12}", lost.calls[0]["request_id"])
     unproven = (
         RecordedHost(stored, is_error=True),  # an MCP error around a success-shaped body
@@ -1204,8 +1204,8 @@ def test_an_interrupted_or_damaged_record_is_read_conservatively_and_an_unsaved_
     assert "the-binding" not in bridge_send(refusing, log).model_dump_json()
     # Optional arguments a newer host takes. An answer without them does not confirm the send that used them.
     cited = POST | {"reply_to": ASKED, "resolution": "resolve", "references": [{"kind": "review", "message_id": SEEN}]}
-    assert not bridge_send(RecordedHost(stored), log, cited).is_error
-    bridge_send(RecordedHost(echoed), log, cited)
+    assert "The post may already be on the board" in bridge_send(RecordedHost(stored), log, cited).content[0].text
+    assert not bridge_send(RecordedHost(echoed), log, cited).is_error
     echo = RecordedHost(stored)
     with ThreadPoolExecutor(2) as pool:  # two writers on one log lose nothing and tear nothing
         list(pool.map(lambda own: [bridge_send(echo, own) for _ in range(20)], (log, other)))
