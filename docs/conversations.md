@@ -307,8 +307,10 @@ These rules hold for every caller.
 - The post and its links are stored together. A retry with the same `request_id` and the same arguments
   returns the first receipt and changes nothing, as long as the sender can still read every target. A retry
   is checked like a new send, so a sender that has lost access to a target is refused and gets no receipt
-  naming it. The same `request_id` with different `references` is a conflict.
-- `references` is read as sent. A string in its place, such as `"null"`, is refused and stores nothing.
+  naming it. The same `request_id` with different `references` is a conflict, as long as the sender can
+  still read every target the retry names.
+- Send `references` as a list. Through MCP, a string that holds a valid JSON list is also accepted and is
+  checked by the same rules as a list. Any other string, such as `"null"`, is refused and stores nothing.
 - Baton stores only the links a sender gives. It reads none out of a post's text or its `reply_to`, and
   posts from before this feature have none.
 - A reader is shown a link only while it can read both posts on the board. A link to a post the reader
