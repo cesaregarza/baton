@@ -174,8 +174,21 @@ def _coherent(record: dict[str, Any]) -> bool:
         return ("message_id" in record) == stored and ("refusal" in record) == (record["status"] == "refused")
     if record["event"] == "intent":  # a request ID the bridge made is saved beside its own digest
         made = record["request_id"]
-        return made is None or hashlib.sha256(made.encode()).hexdigest() == record["request"]
+        return made is None or request_hash(made) == record["request"]
     return True
+
+
+def request_hash(request_id: str) -> str:
+    """What a record saves as `request` for a request ID. A made ID is trusted only beside this hash of itself."""
+    return hashlib.sha256(request_id.encode()).hexdigest()
+
+
+def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object's pairs as a dict. A key given twice is refused, where the stock parser keeps the last."""
+    made = dict(pairs)
+    if len(made) != len(pairs):
+        raise ValueError("an object gives a key twice")
+    return made
 
 
 def _lock(fd: int, mode: int, wait: float = LOCK_WAIT) -> bool:
@@ -212,7 +225,7 @@ def _parsed(fd: int) -> tuple[list[dict], int]:
     records: list[dict] = []
     for line in lines:
         try:
-            record = json.loads(line)
+            record = json.loads(line, object_pairs_hook=unique_keys)
         except ValueError:
             continue
         if _valid(record):
@@ -618,7 +631,7 @@ class SendLog(_Log):
         fields = {
             "seat": self.seat,
             "send": send,
-            "request": hashlib.sha256(request_id.encode()).hexdigest(),
+            "request": request_hash(request_id),
             "request_id": None if explicit else request_id,
             "digest": send_digest(self.alias_id, forwarded),
         }

@@ -45,6 +45,8 @@ POLICIES = (
     ToolPolicy("list_open_posts", group="conversation", guest="yes"),
     # A read under the same board rule too. It lists only sources the caller may read, from a target it may read.
     ToolPolicy("list_references", group="conversation", guest="yes"),
+    # A persistent supervisor's exact check of one send a saved swarm run left unknown. Never a guest's tool.
+    ToolPolicy("reconcile_send", group="conversation"),
     ToolPolicy("read_context", group="conversation"),
     ToolPolicy("add_participant", SCOPE_WRITE, False, "conversation"),
     ToolPolicy("remove_participant", SCOPE_WRITE, False, "conversation"),

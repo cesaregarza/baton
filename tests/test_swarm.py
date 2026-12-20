@@ -17,6 +17,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from datetime import timedelta
 from pathlib import Path
 
 import anyio
@@ -34,7 +35,8 @@ from baton.database import connection
 from baton.errors import BatonError, Forbidden
 from baton.graph import native
 from baton.graph.native import CODEX_CATALOG_CLEARED
-from baton.swarm import bridge, launcher, queue, receipts
+from baton.messages import content as message_content
+from baton.swarm import bridge, launcher, queue, receipts, recovery
 from baton.swarm.providers import PROVIDERS, Codex, Turn
 
 # A stand-in for the Codex CLI. It lists a model catalog whose entries add tools, as the real client's do. For
@@ -210,7 +212,7 @@ def workspace(tmp_path):
 
     def start(name: str, swarm_goal: str | None = None, **aliases: int) -> Host:
         port = free_port()
-        made = {role: auth.new_token() for role in ("planner", "worker", "guest")}
+        made = {role: auth.new_token() for role in ("planner", "worker", "auditor", "guest")}
         cfg = config.parse(
             {
                 "host": {"public_url": f"http://127.0.0.1:{port}", "listen_port": port},
@@ -218,6 +220,7 @@ def workspace(tmp_path):
                 "roles": {
                     "planner": {"can_create_conversations": True},
                     "worker": {},
+                    "auditor": {},  # a persistent agent that is in no thread
                     "guest": {"can_view_all_conversations": True},
                 },
                 "auth": {"tokens": [{"role": role, "sha256": entry[1]} for role, entry in made.items()]},
@@ -1348,6 +1351,8 @@ def test_a_send_log_counts_only_its_own_runs_lines_for_its_own_seat(tmp_path):
         "another run's lines": (good.replace(b"0a1b2c3d", b"11111111"), []),
         "another seat's lines": (good.replace(b'"seat":1', b'"seat":2'), []),
         "another request ID": (good.replace(intent["request"].encode(), b"0" * 64), []),
+        # The stock parser would keep the last of two keys and read this as the bridge's own line.
+        "a key given twice": (good.replace(b'"request_id":"', b'"request_id":null,"request_id":"'), []),
         "a launcher's line": (good + plan, ["confirmed"]),
         "cut short": (good[:-20], ["confirmed"]),
     }
@@ -1606,3 +1611,376 @@ def test_a_record_that_cannot_be_saved_starts_no_client_and_is_never_reported_as
     assert (saved["run"]["state"], saved["run"]["assignment"], saved["states"]["untouched"]) == ("aborted", None, 1)
     assert alias_count(north) == 5
     assert sorted(name for name in os.listdir(double.directory) if name.isdigit()) == ["0", "1", "2", "3"]
+
+
+class LosesReply:
+    """The real host behind a seat's bridge. It stores each send, and the reply never reaches the bridge."""
+
+    def __init__(self, host: Host, binding: str) -> None:
+        self.host, self.binding, self.answers = host, binding, []
+
+    async def call_tool(self, name: str, arguments: dict) -> types.CallToolResult:
+        sent = {**arguments, "token": self.binding}
+        self.answers.append(await anyio.to_thread.run_sync(lambda: as_role(self.host, "guest", name, **sent)))
+        raise ConnectionError("the reply was lost")
+
+
+def board_rows(host: Host) -> dict[str, list]:
+    tables = ("posts", "message_requests", "deliveries", "events", "aliases", "post_resolutions", "post_references")
+    with connection(host.config.db_path) as db:
+        return {
+            table: [[row[key] for key in row.keys()] for row in db.execute(f"SELECT * FROM {table}")]
+            for table in tables
+        }
+
+
+def test_a_post_whose_reply_was_lost_is_found_by_a_supervisors_read_and_nothing_is_sent_or_released(
+    workspace, tmp_path, monkeypatch, capsys
+):
+    north = workspace("north")
+    made = as_role(north, "planner", "create_conversation", title="Open?", participants=["planner", "worker"])
+    thread = made["conversation_id"]
+    record = tmp_path / "run"
+    recorder = receipts.create(record, agents=2, **PLAN)
+    version = recorder.assign("the prompt")
+    seats = {}
+    for number in (1, 2):
+        bound = as_role(north, "guest", "claim_alias", name=f"swarm-0a1b2c3d-{number}", passphrase="synthetic words")
+        recorder.admit(number)
+        assert recorder.identity(number, bound["alias"], bound["code"]) and recorder.start(number, version)
+        log = receipts.SendLog(recorder.seat_file(number, bound["alias_id"])["record"])
+        seats[number] = (bound, log, LosesReply(north, bound["binding_token"]))
+    bound, log, lossy = seats[1]
+    post = {"conversation_id": thread, "text": "synthetic post body"}
+    assert bridge_send(lossy, log, post).is_error
+    review = [{"kind": "review", "message_id": lossy.answers[0]["message_id"]}]
+    cited = post | {"resolution": "open", "references": review}
+    chosen = post | {"request_id": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-chosen-by-the-model"}
+    assert bridge_send(lossy, log, cited).is_error and bridge_send(lossy, log, chosen).is_error
+    # The host stored all three, on the board and in nobody's mailbox.
+    assert [(answer["created"], answer["seqs"]) for answer in lossy.answers] == [(True, {})] * 3
+    assert lossy.answers[1]["resolution"]["action"] == "open" and lossy.answers[1]["references"] == review
+    assert bridge_send(RecordedHost(), log, post).is_error  # this one never reached the host
+    bridge_send(RecordedHost(lambda sent: {"error": "unknown_conversation"}), log, post)
+    assert not bridge_send(RecordedHost(stored), log, post).is_error
+    recorder.settle(1, True)
+    recorder.outcome(1, {"outcome": "interrupted"})
+    assert bridge_send(seats[2][2], seats[2][1], post).is_error  # seat 2's launcher died with the client running
+    recorder.close()
+
+    stored_rows, saved_files = board_rows(north), saved_bytes(record)
+    offline = receipts.inspect(record)
+    statuses = [send["status"] for send in offline["seats"][0]["sends"]]
+    assert statuses == ["unknown", "unknown", "unknown", "unknown", "refused", "confirmed"]
+    with connection(north.config.db_path) as db:
+        placed = {row["id"]: row["conversation_seq"] for row in db.execute("SELECT id, conversation_seq FROM posts")}
+
+    def reconciled(role: str, base: str = north.base) -> tuple[int, dict, str]:
+        monkeypatch.setenv(remote.TOKEN_ENV, north.tokens[role])
+        status = main(["--host", base, "swarm", "reconcile", str(record)])
+        printed = capsys.readouterr().out
+        return status, json.loads(printed), printed
+
+    # Long after any retry of these request IDs would be refused as too old, the saved receipt is still read.
+    monkeypatch.setattr(message_content, "REQUEST_MAX_AGE", timedelta(0))
+    status, report, printed = reconciled("planner")
+    assert status == 0, printed
+    assert reconciled("planner")[1] == report
+    assert report["run"] == {"id": "0a1b2c3d", "state": "unfinished", "damaged_records": 0, "workspace": "north"}
+    assert report["host"] == {"asked": 4, "failure": None} and report["released"] == 0
+    assert report["observed"] == {"committed": 3, "unknown": 2}
+    assert report["page"] == {"offset": 0, "unknown_sends": 5, "next_offset": None, "remaining": 0}
+    first, second = report["seats"]
+    assert (first["seat"], first["alias"], first["code"]) == (1, bound["alias"], bound["code"])
+    # What the host shows now is beside what the run saved, how the client ended and how far the seat came.
+    assert (first["state"], first["outcome"], second["state"], second["outcome"]) == (
+        "returned",
+        "interrupted",
+        "may_have_started",
+        None,
+    )
+    plain, reviewed, explicit, unsent = first["sends"]
+    assert all(send["local_status"] == "unknown" for send in (*first["sends"], *second["sends"]))
+    stored_ids = (lossy.answers[0]["message_id"], lossy.answers[1]["message_id"], seats[2][2].answers[0]["message_id"])
+    for send, message_id in zip((plain, reviewed, second["sends"][0]), stored_ids, strict=True):
+        assert send["host"] == {
+            "status": "committed",
+            "message_id": message_id,
+            "conversation_id": thread,
+            "seq": placed[message_id],
+        }
+    # The post under the model's own request ID is on the board, and its saved digest of that ID proves nothing.
+    assert explicit["request_id"] is None
+    assert explicit["host"] == {"status": "unknown", "reason": "explicit_request_id"}
+    assert unsent["host"] == {"status": "unknown", "reason": "not_proven"}
+    private = [bound["alias_id"], bound["binding_token"], "synthetic post body", "chosen-by-the-model"]
+    for secret in (*private, *north.tokens.values(), north.base):
+        assert secret not in printed, secret
+    # Only reads happened: the board, the record and its offline reading are as they were. The calls are audited.
+    assert board_rows(north) == stored_rows and saved_bytes(record) == saved_files
+    assert receipts.inspect(record) == offline
+    audited = [json.loads(line) for line in north.config.audit_path.read_text().splitlines()]
+    assert sum(line["tool"] == recovery.TOOL and line["outcome"] == "ok" for line in audited) == 8
+
+    # One exact question. Evidence that is not all this one post's gets the same bare answer as no post at all.
+    asked = {"workspace": "north", "seat_alias": first["alias"], "seat_code": first["code"]}
+    asked |= {name: plain[name] for name in ("request_id", "digest")}
+    assert as_role(north, "planner", recovery.TOOL, **asked) == {**asked, **plain["host"]}
+    # The host still refuses a bare `alias` or `code` on any tool, this one included.
+    with pytest.raises(BatonError) as named:
+        as_role(north, "planner", recovery.TOOL, **asked, alias=first["alias"], code=first["code"])
+    assert named.value.code == "forbidden_field"
+    changes = (
+        {"workspace": "south"},
+        {"seat_alias": second["alias"]},
+        {"seat_code": "0000" if asked["seat_code"] != "0000" else "1111"},
+        {"digest": reviewed["digest"]},
+        {"request_id": reviewed["request_id"]},
+        {"request_id": unsent["request_id"]},
+        {"seat_alias": "not an alias"},
+    )
+    for change in changes:
+        assert as_role(north, "planner", recovery.TOOL, **(asked | change)) == {"status": "unknown"}, change
+    # A persistent agent that cannot read the thread learns nothing. A guest, bound or not, may not ask.
+    assert as_role(north, "auditor", recovery.TOOL, **asked) == {"status": "unknown"}
+    status, hidden, _ = reconciled("auditor")
+    assert status == 0 and hidden["observed"] == {"committed": 0, "unknown": 5}
+    assert {send["host"]["reason"] for seat in hidden["seats"] for send in seat["sends"]} == {
+        "not_proven",
+        "explicit_request_id",
+    }
+    for proof in ({}, {"token": bound["binding_token"]}):
+        with pytest.raises(BatonError) as refusal:
+            as_role(north, "guest", recovery.TOOL, **asked, **proof)
+        assert refusal.value.code == "forbidden"
+    assert recovery.TOOL not in bridge.TOOLS
+    status, refused, printed = reconciled("guest")
+    assert (status, refused["error"]) == (1, "swarm_unreconciled")
+    assert refused["host"] == {"asked": 1, "failure": "forbidden"}
+    # The page ends at the refused send and nothing more is asked.
+    assert [send["host"] for seat in refused["seats"] for send in seat["sends"]] == [
+        {"status": "unknown", "reason": "forbidden"}
+    ]
+    assert refused["page"] == {"offset": 0, "unknown_sends": 5, "next_offset": 0, "remaining": 5}
+    # A host that cannot be reached is asked once, and the command says so.
+    status, away, printed = reconciled("planner", f"http://127.0.0.1:{free_port()}")
+    assert (status, away["host"]) == (1, {"asked": 1, "failure": "host_unreachable"})
+    assert away["observed"] == {"committed": 0, "unknown": 1}
+    monkeypatch.delenv(remote.HOST_ENV, raising=False)
+    assert main(["swarm", "reconcile", str(record)]) == 2
+    assert "acts through a host" in json.loads(capsys.readouterr().out)["detail"]
+    assert board_rows(north) == stored_rows and saved_bytes(record) == saved_files
+
+
+def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_cannot_prove(
+    tmp_path, monkeypatch, capsys
+):
+    record = tmp_path / "run"
+    recorder, log = started_run(record, seats=1)
+    chosen = POST | {"request_id": "20261220T000000Z-chosen-by-the-model"}
+    for arguments in (POST, chosen, POST, POST):  # the second is saved only as a hash of the model's own ID
+        bridge_send(RecordedHost(), log, arguments)
+    recorder.close()
+    asked_of_host: list[dict] = []
+    found = {"message_id": NEW, "conversation_id": "conv_" + "12" * 8, "seq": 7}
+    committed = {"status": "committed", **found}
+    explicit = {"status": "unknown", "reason": "explicit_request_id"}
+
+    def sent(answer, **shape) -> types.CallToolResult:
+        """The MCP result the host makes for an answer: one text block of JSON and the same object beside it."""
+        text = types.TextContent(type="text", text=json.dumps(answer))
+        made = {"content": [text], "structured_content": answer if isinstance(answer, dict) else None}
+        return types.CallToolResult(**(made | {"is_error": False} | shape))
+
+    def host(answer):
+        """An `ask` that reads each answer off the wire as the command does."""
+
+        def ask(asked: dict) -> object:
+            asked_of_host.append(asked)
+            made = answer(asked)
+            return recovery.whole(made if isinstance(made, types.CallToolResult) else sent(made))
+
+        return ask
+
+    def good(asked: dict) -> dict:
+        return {"status": "committed", **asked, **found}
+
+    def beside(asked: dict, text, structured) -> types.CallToolResult:
+        """Proof whose text block gives one `seq` and whose structured content gives another."""
+        return sent(good(asked) | {"seq": text}, structured_content=good(asked) | {"seq": structured})
+
+    def hosts(report: dict) -> list[dict]:
+        return [send["host"] for seat in report["seats"] for send in seat["sends"]]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a page with nothing to ask about reached for the host or a token")
+
+    report = recovery.reconcile(record, host(good))
+    assert hosts(report) == [committed, explicit, committed, committed]
+    assert report["host"] == {"asked": 3, "failure": None}
+    assert report["page"] == {"offset": 0, "unknown_sends": 4, "next_offset": None, "remaining": 0}
+    identity = {"workspace": "north", "seat_alias": "swarm-0a1b2c3d-1", "seat_code": "a41c"}
+    assert all(asked.keys() == set(recovery.ASKED) and asked == asked | identity for asked in asked_of_host)
+
+    # Only the whole answer the host makes, repeating the question, is proof. Anything else ends the page there.
+    extra = types.TextContent(type="text", text="the-secret")
+    twice = '{"status":"unknown",' + json.dumps(found)[1:-1] + ',"status":"committed"}'
+    unproven = {
+        "not an object": lambda asked: None,
+        "words": lambda asked: "committed, says the-secret",
+        "no echo": lambda asked: committed,
+        "a surplus field": lambda asked: good(asked) | {"note": "the-secret"},
+        "another digest": lambda asked: good(asked) | {"digest": "0" * 64},
+        "another seat": lambda asked: good(asked) | {"seat_alias": "swarm-0a1b2c3d-2"},
+        "another status": lambda asked: good(asked) | {"status": "confirmed"},
+        "a free message ID": lambda asked: good(asked) | {"message_id": "msg_the-secret"},
+        "a free conversation ID": lambda asked: good(asked) | {"conversation_id": "the-secret"},
+        "a true seq": lambda asked: good(asked) | {"seq": True},
+        "seq 0": lambda asked: good(asked) | {"seq": 0},
+        "unknown with words": lambda asked: {"status": "unknown", "detail": "the-secret"},
+        "proof beside an error": lambda asked: good(asked) | {"error": "the-secret"},
+        "an MCP error around proof": lambda asked: sent(good(asked), is_error=True),
+        "unknown beside proof": lambda asked: sent(good(asked), structured_content={"status": "unknown"}),
+        "proof beside unknown": lambda asked: sent({"status": "unknown"}, structured_content=good(asked)),
+        "proof in text only": lambda asked: sent(good(asked), structured_content=None),
+        # Equal in Python, and not the same answer: a whole number beside a true or a fraction, either way round.
+        "a true seq beside 1": lambda asked: beside(asked, 1, True),
+        "seq 1 beside a true": lambda asked: beside(asked, True, 1),
+        "seq 7.0 beside 7": lambda asked: beside(asked, 7, 7.0),
+        "seq 7 beside 7.0": lambda asked: beside(asked, 7.0, 7),
+        "a second block": lambda asked: sent(good(asked), content=[*sent(good(asked)).content, extra]),
+        "no block": lambda asked: sent(good(asked), content=[]),
+        "a key given twice": lambda asked: sent(good(asked), content=[types.TextContent(type="text", text=twice)]),
+    }
+    for name, answer in unproven.items():
+        report = recovery.reconcile(record, host(answer))
+        assert hosts(report) == [{"status": "unknown", "reason": "malformed_answer"}], name
+        assert report["host"] == {"asked": 1, "failure": "malformed_answer"}, name
+        assert report["page"]["next_offset"] == 0 and "the-secret" not in json.dumps(report), name
+
+    # A failed call ends the page too. What was shown before it is kept, and the host's own words are not.
+    def raises(code: str):
+        def fail(asked: dict):
+            raise remote.RemoteRefusal(code, "the-secret")
+
+        return fail
+
+    failing = (
+        (raises("storage_timeout"), "host_error"),
+        (raises("unsupported_by_host"), "unsupported_by_host"),
+        (lambda asked: {"error": "forbidden", "detail": "the-secret"}, "forbidden"),
+        # A host that names the launcher's own word for a missing token is still a host that was asked.
+        (lambda asked: {"error": "credential_unavailable", "detail": "the-secret"}, "host_error"),
+        (lambda asked: sent(good(asked), is_error=True), "malformed_answer"),
+    )
+
+    def then(second):
+        calls = iter((good, second))
+        return host(lambda asked: next(calls)(asked))
+
+    for second, word in failing:
+        report = recovery.reconcile(record, then(second))
+        assert report["host"] == {"asked": 2, "failure": word} and "the-secret" not in json.dumps(report)
+        assert hosts(report) == [committed, explicit, {"status": "unknown", "reason": word}]
+        # The page says where to ask again: at the send that got no answer, with it and one more still to go.
+        assert report["page"] == {"offset": 0, "unknown_sends": 4, "next_offset": 2, "remaining": 2}
+    assert hosts(recovery.reconcile(record, host(good), 2)) == [committed, committed]
+
+    # A token command that fails is run once. Its words are not printed, nothing is sent and the exit says so.
+    # So is one that prints bytes that are not text, and one that cannot be read as a command at all.
+    runs, command, binary = tmp_path / "token-runs", tmp_path / "token-command", tmp_path / "token-bytes"
+    command.write_text(f"#!{sys.executable}\nimport sys\nopen({str(runs)!r}, 'a').write('x')\nsys.exit('the-secret')\n")
+    binary.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'\\xff\\xfe the-secret')\n")
+    command.chmod(0o700)
+    binary.chmod(0o700)
+    real_token, lookups = remote.token, []
+
+    def counted_token() -> str:
+        lookups.append(os.environ[remote.TOKEN_COMMAND_ENV])
+        return real_token()
+
+    for unreadable in (str(command), str(binary), "   ", "'the-secret", "the-secret\\"):
+        lookups.clear()
+        with monkeypatch.context() as patch:
+            patch.delenv(remote.TOKEN_ENV, raising=False)
+            patch.setenv(remote.TOKEN_COMMAND_ENV, unreadable)
+            patch.setattr(remote, "call", forbidden)
+            patch.setattr(remote, "token", counted_token)
+            assert main(["--host", "https://unreachable.invalid", "swarm", "reconcile", str(record)]) == 1
+        printed = capsys.readouterr().out
+        unread = json.loads(printed)
+        assert unread["error"] == "swarm_unreconciled" and lookups == [unreadable]
+        assert unread["host"] == {"asked": 0, "failure": "credential_unavailable"}, unreadable
+        assert hosts(unread) == [{"status": "unknown", "reason": "credential_unavailable"}]
+        assert unread["page"]["next_offset"] == 0
+        assert "the-secret" not in printed and str(command) not in printed
+    assert runs.read_text() == "x"
+    # One command lists one page of the unknown sends, in the record's order whether or not each can be asked
+    # about. Following next_offset reaches every one of them once, and a skipped send costs no call.
+    unknown = [send["request"] for send in receipts.inspect(record)["seats"][0]["sends"]]
+    pages, offset = [], 0
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "PAGE", 2)
+        while offset is not None:
+            asked_of_host.clear()
+            pages.append(recovery.reconcile(record, host(good), offset))
+            assert len(asked_of_host) == pages[-1]["host"]["asked"]
+            offset = pages[-1]["page"]["next_offset"]
+        patch.setattr(recovery, "PAGE", 1)
+        assert hosts(recovery.reconcile(record, forbidden, 1)) == [explicit]  # past the one before it, with no call
+    assert [page["page"] for page in pages] == [
+        {"offset": 0, "unknown_sends": 4, "next_offset": 2, "remaining": 2},
+        {"offset": 2, "unknown_sends": 4, "next_offset": None, "remaining": 0},
+    ]
+    assert [hosts(page) for page in pages] == [[committed, explicit], [committed, committed]]
+    listed = [send["request"] for page in pages for seat in page["seats"] for send in seat["sends"]]
+    assert listed == unknown and len(set(listed)) == 4
+    past = recovery.reconcile(record, forbidden, 9)
+    assert (past["seats"], past["page"]["next_offset"], past["page"]["remaining"]) == ([], None, 0)
+    # An offset that is not a whole number from 0 is refused before the record or the host is read.
+    with monkeypatch.context() as patch:
+        for owner, name in ((remote, "call"), (remote, "token"), (receipts, "inspect")):
+            patch.setattr(owner, name, forbidden)
+        for bad in (-1, True, "1"):
+            with pytest.raises(BatonError):
+                recovery.reconcile(record, forbidden, bad)
+        for bad in ("-1", "1.5", "next"):
+            with pytest.raises(SystemExit):
+                main(["--host", "https://unreachable.invalid", "swarm", "reconcile", str(record), f"--offset={bad}"])
+    capsys.readouterr()
+
+    # A torn log is still read line by line. A forged line with a request ID that is not its digest is not asked.
+    intent = json.loads((record / "sends-1.jsonl").read_bytes().splitlines()[1])
+    forged = intent | {"send": "f" * 16, "request_id": "20261220T000000Z-0123456789ab"}
+    with open(record / "sends-1.jsonl", "ab") as file:
+        file.write(json.dumps(forged).encode() + b'\n{"at":"2026')
+    asked_of_host.clear()
+    torn = recovery.reconcile(record, host(good))
+    assert (torn["seats"][0]["send_log"], torn["host"]["asked"], len(hosts(torn))) == ("damaged", 3, 4)
+    assert forged["request_id"] not in json.dumps([torn, asked_of_host])
+
+    # The launcher's word that no client ran contradicts a send beside it, so that send is not asked about.
+    recorder, log = started_run(tmp_path / "never", seats=1)
+    bridge_send(RecordedHost(), log)
+    assert recorder.outcome(1, {"outcome": "failed", "reason": "client_not_started"})
+    recorder.close()
+    assert hosts(recovery.reconcile(tmp_path / "never", forbidden)) == [
+        {"status": "unknown", "reason": "unusable_record"}
+    ]
+    # A seat whose saved alias is not this run's own has no identity to ask about, so no host or token is used.
+    other = tmp_path / "other"
+    recorder = receipts.create(other, agents=1, **PLAN)
+    version = recorder.assign("the prompt")
+    recorder.admit(1)
+    assert recorder.identity(1, "swarm-ffffffff-1", "a41c") and recorder.start(1, version)
+    bridge_send(RecordedHost(), receipts.SendLog(recorder.seat_file(1, "synthetic-alias-id")["record"]))
+    recorder.close()
+    for owner, name in ((remote, "call"), (remote, "token")):
+        monkeypatch.setattr(owner, name, forbidden)
+    assert main(["--host", "https://unreachable.invalid", "swarm", "reconcile", str(other)]) == 0
+    nameless = json.loads(capsys.readouterr().out)
+    assert (nameless["host"], nameless["run"]["state"]) == ({"asked": 0, "failure": None}, "damaged")
+    assert hosts(nameless) == [{"status": "unknown", "reason": "unusable_record"}]
+    # A directory that is not a run's record is refused before anything else.
+    assert main(["--host", "https://unreachable.invalid", "swarm", "reconcile", str(tmp_path / "missing")]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == "config"

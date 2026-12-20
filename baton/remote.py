@@ -12,6 +12,7 @@ import json
 import os
 import shlex
 import subprocess
+from collections.abc import Callable
 from typing import Any
 
 from baton.config import ConfigError
@@ -54,11 +55,21 @@ def mcp_url(host: str) -> str:
     return host if host.endswith("/mcp") else host + "/mcp"
 
 
-def call(host: str, bearer: str, tool: str, arguments: dict[str, Any], *, needs: tuple[str, ...] = ()) -> Any:
+def call(
+    host: str,
+    bearer: str,
+    tool: str,
+    arguments: dict[str, Any],
+    *,
+    needs: tuple[str, ...] = (),
+    decode: Callable[[Any], Any] | None = None,
+) -> Any:
     """Call one tool as the token's role; a refusal raises with the host's code.
 
     `needs` names arguments the host must advertise in the tool's input schema. A host from before one of
     them would drop it and act on the rest, so the call is refused here and nothing is sent.
+
+    `decode` reads the MCP result in place of the ordinary lenient reading, for a caller that must be strict.
     """
     import anyio  # lazily: the MCP client is slow to import for local commands
     import httpx2
@@ -94,7 +105,7 @@ def call(host: str, bearer: str, tool: str, arguments: dict[str, Any], *, needs:
             f"{mcp_url(host)} does not offer {', '.join(needs)} on {tool}. Nothing was sent. Upgrade the host, "
             f"or repeat the command without {', '.join(needs)}",
         )
-    return _decode_result(result)
+    return (decode or _decode_result)(result)
 
 
 def _decode_result(result: Any) -> Any:

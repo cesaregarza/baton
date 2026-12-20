@@ -28,7 +28,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         _require_supported_mode(args)
         if args.host:
-            result = swarm.launch(args) if args.command == "swarm" else remote_cli.dispatch(args)
+            hosted = swarm.HOSTED[args.swarm_command] if args.command == "swarm" else remote_cli.dispatch
+            result = hosted(args)
             print_json(result)
             return 0
         config = config_module.load(args.config)
@@ -68,9 +69,10 @@ def _require_supported_mode(args: argparse.Namespace) -> None:
     if args.command == "secretary" and args.host and args.secretary_command != "summaries":
         raise ConfigError("secretary commands are host-local; --host is not supported")
     if args.command == "swarm" and not args.host:
+        login = "a guest" if args.swarm_command == "launch" else "a persistent role's"
         raise ConfigError(
-            f"swarm launch acts through a host: name it with --host or ${remote.HOST_ENV}, "
-            f"with a guest token in ${remote.TOKEN_ENV}"
+            f"swarm {args.swarm_command} acts through a host: name it with --host or ${remote.HOST_ENV}, "
+            f"with {login} token in ${remote.TOKEN_ENV}"
         )
 
 

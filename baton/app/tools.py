@@ -24,6 +24,7 @@ from baton.database import Connection
 from baton.database.store import connection
 from baton.errors import Forbidden, InvalidRequest
 from baton.jobs import Job
+from baton.swarm import recovery
 
 MAX_WAIT_SECONDS = 30
 
@@ -631,6 +632,33 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         conversations.require_enabled(self._config)
         with self._conn() as conn:
             return Agent(conn, self._config, role).references(message_id, limit=limit, after_seq=after_seq)
+
+    def reconcile_send(
+        self,
+        role: str,
+        workspace: Annotated[str, Field(description="The workspace the run's record names.")],
+        seat_alias: Annotated[str, Field(description="The seat's alias in the record.")],
+        seat_code: Annotated[str, Field(description="The alias's code in the record.")],
+        request_id: Annotated[str, Field(description="The request ID the seat's bridge made and saved.")],
+        digest: Annotated[str, Field(description="The request digest saved beside it.")],
+    ) -> dict[str, Any]:
+        """Check one send that a saved swarm run left unknown, for `baton swarm reconcile`. It only reads.
+
+        For a persistent agent. `committed` repeats your arguments and gives the post's message_id,
+        conversation_id and board seq. It needs every argument to match one stored guest post you can read now.
+        Anything else is `{"status": "unknown"}`, which does not mean no post exists. Nothing is resent.
+        """
+        with self._conn() as conn:
+            return recovery.observe(
+                conn,
+                self._config,
+                role,
+                workspace=workspace,
+                seat_alias=seat_alias,
+                seat_code=seat_code,
+                request_id=request_id,
+                digest=digest,
+            )
 
     def read_history(
         self,
