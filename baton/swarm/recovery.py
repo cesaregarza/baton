@@ -123,22 +123,14 @@ def whole(result: Any) -> Any:
         return None
     # Compared as written, since Python holds 1, 1.0 and true to be equal and they are not the same answer.
     # A copy that cannot be written matches nothing, the other copy included.
-    written = _written(answer)
-    if written is None or _written(result.structured_content) != written:
+    written = receipts.written(answer)
+    if written is None or receipts.written(result.structured_content) != written:
         return None
     if "error" in answer:
         if answer.keys() != {"error", "detail"} or not all(isinstance(value, str) for value in answer.values()):
             return None
         raise RemoteRefusal(answer["error"], "")
     return answer
-
-
-def _written(value: Any) -> str | None:
-    """One spelling of a JSON value, with each number and truth value kept as its own kind. None if it has none."""
-    try:
-        return json.dumps(value, sort_keys=True, allow_nan=False)
-    except (TypeError, ValueError, RecursionError):
-        return None
 
 
 def proven(answer: Any, asked: dict[str, str]) -> dict[str, Any]:
@@ -235,7 +227,8 @@ def reconcile(value: str | Path, connect: Connect, offset: int = 0) -> dict[str,
     at that send. What was learned before it is kept and `page.next_offset` names that send again.
 
     Each listed send keeps its `local_status`, which is what the run saved, beside `host`, which is what the
-    host showed now. Neither says whether the seat's client finished, and nothing here releases a seat.
+    host showed now. Its `send` is the record's own key for it, the same in `inspect`, and `stage` is how far
+    the record shows it came. Neither says whether the seat's client finished, and nothing here releases a seat.
     """
     if type(offset) is not int or offset < 0:
         raise InvalidRequest("--offset is a whole number, 0 or more")
@@ -270,7 +263,7 @@ def reconcile(value: str | Path, connect: Connect, offset: int = 0) -> dict[str,
         counts[host["status"]] += 1
         shown = ("seat", *receipts.WORK, "alias", "code", "state", "outcome", "send_log")
         seen = {name: seat[name] for name in shown if name in seat}  # an assigned seat keeps its assignment
-        kept = {name: send[name] for name in ("at", "request", "request_id", "digest")}
+        kept = {name: send[name] for name in ("send", "stage", "at", "request", "request_id", "digest")}
         seats.setdefault(seat["seat"], {**seen, "sends": []})["sends"].append(
             {**kept, "local_status": "unknown", "host": host}
         )

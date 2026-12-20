@@ -9,11 +9,16 @@ model sent, and goes through the host's ordinary checks, which decide what a bou
 tool the host has switched off is not offered.
 
 When the launcher records the run, the seat file also names the seat's send log. Each `send_message` is then
-saved there before it goes to the host, and the host's answer after it.
+saved there before it goes to the host, and the host's answer after it. `baton.swarm.receipts` decides what is
+saved and what an answer proves. This module only forwards, and tells the model what the log found.
+
+A `send_message` whose reply is lost or proves nothing may have been stored, on a recorded run or not. The model
+is told so in fixed words and told to stop, since a second call without its own request ID would be a new request.
 
 When a launch adapter gave the seat a policy, the seat file holds it too. The bridge then offers only the
 tools the policy leaves, shows each narrowed tool with only what the policy lets through, and refuses a call
-outside that shown schema before anything is saved or forwarded. `baton/swarm/policy.py` holds those rules.
+outside that shown schema before anything is read as a send, saved or forwarded. `baton/swarm/policy.py`
+holds those rules.
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
-from baton.swarm import policy
+from baton.swarm import policy, receipts
 
 # Identify yourself, find the topics, threads and open posts already there, read them, follow a post to the posts
 # that review or correct it, post or start a thread in a topic, and use the wiki layers a guest may. A seat gets
@@ -104,15 +109,37 @@ def _refusal(text: str) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=True)
 
 
-def _answer(result: types.CallToolResult) -> Any:
-    """The host's own JSON answer to a tool call, or None when it gave none that can be read."""
-    if result.structured_content is not None:
-        return result.structured_content.get("result", result.structured_content)
-    first = result.content[0] if result.content else None
+# What a seat is told about a send that nothing here can settle. Every one is fixed words. Nothing the host,
+# the transport or an exception said is put into them.
+MAY_EXIST = (
+    "The post may already be on the board. Stop here. Do not send this again, with this or any other "
+    "request_id, until a supervisor has reconciled this send"
+)
+LOST = f"the host's reply to this send was lost. {MAY_EXIST}"
+UNPROVEN = f"the host's reply to this send does not show whether it stored the post. {MAY_EXIST}"
+UNSAVED = f"the host answered, but this run's record of it could not be saved. {MAY_EXIST}"
+UNREADABLE = "no send occurred: references gives a key twice, so it has no one reading and nothing was sent"
+
+
+async def relay(host: Any, name: str, arguments: dict[str, Any], secrets: tuple[str, ...]) -> types.CallToolResult:
+    """Forward one call that no record covers. The model reads a transport or protocol failure as a tool error.
+
+    A `send_message` is judged as on a recorded run, though nothing is saved. A stored post and a host
+    refusal are passed on as the host gave them, scrubbed. A reply that is lost or that proves nothing gets
+    the same fixed warning as a recorded one, in place of whatever came back. The arguments go on as sent.
+    """
+    send = name == "send_message"
     try:
-        return json.loads(first.text) if isinstance(first, types.TextContent) else None
-    except ValueError:
-        return None
+        sent = receipts.as_sent(arguments) if send else arguments
+    except receipts.RepeatedKey:
+        return _refusal(UNREADABLE)
+    try:
+        result = scrubbed(await host.call_tool(name, arguments), secrets)
+    except Exception as error:
+        return _refusal(LOST if send else f"the host call failed ({type(error).__name__})")
+    if send and receipts.verdict(receipts.answer_of(result), bool(result.is_error), sent)["status"] == "unknown":
+        return _refusal(UNPROVEN)
+    return result
 
 
 async def recorded_send(
@@ -120,30 +147,34 @@ async def recorded_send(
 ) -> types.CallToolResult:
     """Forward one `send_message` on a recorded run: the intent is saved first and the host's answer after.
 
-    A send whose intent cannot be saved is not sent. A send whose answer is lost or cannot be saved stays
-    unknown in the record, and the model is told so in place of a success. The answer is scrubbed of the
-    seat's credentials before it is read, so an echo of one is never classified, saved or passed on.
+    A send whose intent cannot be saved is not sent, and the model is told that no send occurred. The log
+    judges the host's whole reply. A refusal and a stored post are passed on as the host gave them. A reply
+    that is lost, that proves nothing or that cannot be saved leaves the send unknown in the record, and the
+    model is told the post may exist and to stop. The reply is scrubbed of the seat's credentials before it
+    is read, so an echo of one is never classified, saved or passed on.
     """
-    arguments, send = log.intent(arguments)
+    try:
+        arguments, send = log.intent(arguments)
+    except receipts.RepeatedKey:  # before anything is saved or sent
+        return _refusal(UNREADABLE)
     if send is None:
-        return _refusal("this run's record could not be saved, so the message was not sent")
+        return _refusal("no send occurred: this run's record could not be saved, so the message was not sent")
     try:
         result = scrubbed(await host.call_tool("send_message", arguments), secrets)
-    except Exception as error:  # no answer: the host may or may not have stored the post
-        log.result(send, None, True, arguments)
-        return _refusal(f"the host call failed ({type(error).__name__})")
-    if not log.result(send, _answer(result), bool(result.is_error), arguments):
-        return _refusal("the host answered, but this run's record could not be saved. Do not send this again")
-    return result
+    except Exception:  # no answer: the host may or may not have stored the post
+        log.result(send, None, arguments)
+        return _refusal(LOST)
+    status = log.result(send, result, arguments)
+    if status is None:
+        return _refusal(UNSAVED)
+    return _refusal(UNPROVEN) if status == "unknown" else result
 
 
 async def serve(seat: dict[str, Any]) -> None:
     http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {seat['bearer']}"}, timeout=60)
     log = None
     if "record" in seat:  # the launcher's choice, in the seat file. Nothing the model sends reaches it
-        from baton.swarm.receipts import SendLog
-
-        log = SendLog(seat["record"])
+        log = receipts.SendLog(seat["record"])
     limits = policy.Policy.read(seat.get("policy"))  # the launcher's choice too. A malformed one starts no bridge
     async with Client(streamable_http_client(seat["url"], http_client=http)) as host:
         hosted = {tool.name: tool for tool in (await host.list_tools()).tools if tool.name in TOOLS}
@@ -166,12 +197,7 @@ async def serve(seat: dict[str, Any]) -> None:
             arguments = forwarded(hosted[params.name], given, seat["binding"])
             if log is not None and params.name == "send_message":
                 return await recorded_send(host, log, arguments, secrets)
-            try:
-                result = await host.call_tool(params.name, arguments)
-            except Exception as error:  # the model reads a transport or protocol failure as a tool error
-                failure = types.TextContent(type="text", text=f"the host call failed ({type(error).__name__})")
-                return types.CallToolResult(content=[failure], is_error=True)
-            return scrubbed(result, secrets)
+            return await relay(host, params.name, arguments, secrets)
 
         server = Server("baton", on_list_tools=list_tools, on_call_tool=call_tool)
         async with stdio_server() as (read, write):

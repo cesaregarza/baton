@@ -703,6 +703,9 @@ def test_a_policy_only_narrows_what_the_bridge_offers_and_lets_through():
             {**reply, "references": [{"kind": "review", "message_id": ASKED, "note": "more"}]},
             {**reply, "references": [{"kind": "review", "message_id": [ASKED]}]},
             {**reply, "references": {"kind": "review", "message_id": ASKED}},
+            # The host also reads a string that spells a list. Under a policy that spelling is never let through.
+            {**reply, "references": json.dumps(review)},
+            {**reply, "references": '[{"kind": "review", "kind": "correction", "message_id": "' + ASKED + '"}]'},
         ),
         "get_message": (
             None,
