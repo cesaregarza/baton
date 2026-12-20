@@ -261,6 +261,22 @@ def test_every_older_schema_there_is_a_fixture_for_reaches_the_current_one_whole
         )
         [listed] = messages.list_open(db, config, "assistant")["posts"]
         assert (listed["message_id"], listed["resolution"]) == (opened["message_id"], {"state": "open"})
+        # Schema 29 links nothing by upgrade: no carried-over post or reply gains a reference, whatever it
+        # answers, and the thread takes an explicit one to an old post straight away.
+        assert db.execute("SELECT COUNT(*) FROM post_references").fetchone()[0] == 0
+        kept = conversations.history(db, "reviewer", CONVERSATION)["messages"]
+        assert not any("references" in message for message in kept)
+        assert messages.list_references(db, config, "reviewer", "msg_group")["references"] == []
+        review = conversations.send(
+            db,
+            config,
+            sender="reviewer",
+            conversation_id=CONVERSATION,
+            text="checked the old post",
+            references=[{"kind": "review", "message_id": "msg_group"}],
+        )
+        [found] = messages.list_references(db, config, "assistant", "msg_group")["references"]
+        assert (found["kind"], found["message_id"]) == ("review", review["message_id"])
     db.close()
     connect(config.db_path).close()  # a second open changes nothing
 
@@ -468,4 +484,5 @@ WHOLE_TABLES = {
     26: {"posts", "deliveries"},
     27: {"memberships"},  # each participant's stretch of readable board positions
     28: {"post_resolutions"},  # each step of a tracked board post
+    29: {"post_references"},  # each explicit link from a post to one it reviews or corrects
 }

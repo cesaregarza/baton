@@ -33,6 +33,20 @@ class LiteralArguments(FuncMetadata):
         return data
 
 
+class RawReferences(FuncMetadata):
+    """`send_message`'s argument metadata. A `references` string that spells no list stays the string it was sent as.
+
+    The SDK would read the string "null" as no references at all, and the host would store an ordinary post.
+    Left as a string, the schema refuses it. Every other argument is read as before.
+    """
+
+    def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
+        parsed = super().pre_parse_json(data)
+        if isinstance(data.get("references"), str) and not isinstance(parsed.get("references"), list):
+            parsed["references"] = data["references"]
+        return parsed
+
+
 TOPIC = Annotated[str, Field(description="1-2 lowercase slug segments, such as project or project/subtopic.")]
 NAME = Annotated[
     str, Field(description=f"1-{references.MAX_NAME} characters of a-z, 0-9 and inner hyphens, such as job-board.")

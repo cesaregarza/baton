@@ -95,6 +95,7 @@ class Thread:
         request_id: str | None = None,
         identity: dict[str, str] | None = None,
         resolution: Any = None,
+        references: Any = None,
     ) -> dict[str, Any]:
         return self.agent.send(
             text,
@@ -107,6 +108,7 @@ class Thread:
             request_id=request_id,
             identity=identity,
             resolution=resolution,
+            references=references,
         )
 
     def open_posts(self, *, limit: int = 20, before: tuple[str, str] | None = None) -> dict[str, Any]:

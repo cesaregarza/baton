@@ -95,6 +95,25 @@ class Agent:
             page_bytes=settings.guest_history_page_bytes if self.role == "guest" else None,
         )
 
+    def references(self, message_id: str, *, limit: int = 20, after_seq: int = 0) -> dict[str, Any]:
+        """The posts this role may read that review or correct the board post `message_id`, oldest first.
+
+        A guest's page ends at the host's guest history page bound, as its history pages do.
+        """
+        from baton.conversations import require_enabled
+        from baton.messages import references as post_references
+
+        settings = require_enabled(self.config)
+        return post_references.list_references(
+            self.connection,
+            self.config,
+            self.role,
+            message_id,
+            limit=limit,
+            after_seq=after_seq,
+            page_bytes=settings.guest_history_page_bytes if self.role == "guest" else None,
+        )
+
     def send(
         self,
         text: str,
@@ -109,6 +128,7 @@ class Agent:
         request_id: str | None = None,
         identity: dict[str, str] | None = None,
         resolution: Any = None,
+        references: Any = None,
     ) -> dict[str, Any]:
         """Send as this role, checking permission, destination and authorship."""
         from baton.messages.content import only_in_a_conversation
@@ -137,11 +157,16 @@ class Agent:
                 needs_decision=needs_decision,
                 identity=identity,
                 resolution=resolution,
+                references=references,
             )
         if to not in self.config.roles:
             raise UnknownRole(f"no role {to!r}; call whoami for the list")
         only_in_a_conversation(
-            reply_to=reply_to, attention=attention, needs_decision=needs_decision, resolution=resolution
+            reply_to=reply_to,
+            attention=attention,
+            needs_decision=needs_decision,
+            resolution=resolution,
+            references=references,
         )
         message = DirectMessage(
             sender=self.role,

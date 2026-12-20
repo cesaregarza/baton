@@ -312,6 +312,22 @@ def test_remote_resolution_is_refused_before_sending_to_a_host_that_does_not_off
     code, settled = remote(host, capsys, monkeypatch, *reply, "--resolution", "resolve")
     assert code == 0 and settled == receipt and sent[-1]["resolution"] == "resolve", settled
 
+    # `--reference` is held to the same two checks: never sent to a host that does not offer it, and refused as
+    # an error when the receipt does not repeat the links sent.
+    link, calls = ("--reference", "review:msg_lead"), len(sent)
+    code, refused = remote(host, capsys, monkeypatch, *reply, *link)
+    assert (code, refused["error"]) == (1, "unsupported_by_host") and "references" in refused["detail"], refused
+    assert len(sent) == calls
+    offered["references"] = {}
+    for answered in (None, [{"kind": "correction", "message_id": "msg_lead"}]):
+        receipt["references"] = answered
+        code, refused = remote(host, capsys, monkeypatch, *reply, *link)
+        assert (code, refused["error"]) == (1, "references_not_recorded"), refused
+        assert "msg_stored" in refused["detail"]
+    receipt["references"] = [{"kind": "review", "message_id": "msg_lead"}]
+    code, linked = remote(host, capsys, monkeypatch, *reply, *link)
+    assert code == 0 and linked == receipt and sent[-1]["references"] == receipt["references"], linked
+
 
 def test_local_and_remote_commands_open_find_page_and_resolve_a_post(quiet_host, capsys, monkeypatch) -> None:
     """`--resolution` and `conversation open-posts` do the same through a local database and through a host."""
@@ -381,3 +397,73 @@ def test_local_and_remote_commands_open_find_page_and_resolve_a_post(quiet_host,
         host, capsys, monkeypatch, "message", "--to", "reviewer", "--text", "x", "--resolution", "open"
     )
     assert (code, refused["error"]) == (1, "invalid_request"), refused
+
+
+def test_local_and_remote_commands_send_references_and_list_them_from_a_target(quiet_host, capsys, monkeypatch) -> None:
+    """`--reference` and `conversation references` do the same through a local database and through a host."""
+    host = quiet_host
+    code, made = local(host, capsys, "assistant", "conversation", "new", "--title", "Totals", "--with", GROUP)
+    assert code == 0, made
+    conversation_id = made["conversation_id"]
+
+    def post(role: str, text: str, *flags: str) -> dict[str, Any]:
+        code, sent = local(host, capsys, role, "message", "--conversation", conversation_id, "--text", text, *flags)
+        assert code == 0, sent
+        return sent
+
+    a = post("assistant", "A: which year?")
+    b = post("assistant", "B: the 2024 total is 41")
+    c = post("assistant", "C: the 2023 total is 38")
+    links = [{"kind": "review", "message_id": b["message_id"]}, {"kind": "correction", "message_id": c["message_id"]}]
+    flags = ("--reference", f"review:{b['message_id']}", "--reference", f"correction:{c['message_id']}")
+
+    code, answer = remote(
+        host,
+        capsys,
+        monkeypatch,
+        "message",
+        "--conversation",
+        conversation_id,
+        "--text",
+        "2024. B matches. C should read 39.",
+        "--reply-to",
+        a["message_id"],
+        *flags,
+    )
+    assert code == 0 and answer["references"] == links, answer
+    direct = post("reviewer", "B matches the mirror too", "--reference", f"review:{b['message_id']}")
+    assert direct["references"] == links[:1]
+
+    code, first = remote(host, capsys, monkeypatch, "conversation", "references", b["message_id"], "--limit", "1")
+    assert code == 0 and [found["message_id"] for found in first["references"]] == [answer["message_id"]], first
+    code, second = local(
+        host,
+        capsys,
+        "assistant",
+        "conversation",
+        "references",
+        b["message_id"],
+        "--limit",
+        "1",
+        "--after-seq",
+        str(first["next_seq"]),
+    )
+    assert code == 0 and [found["message_id"] for found in second["references"]] == [direct["message_id"]], second
+    assert second["next_seq"] is None
+    code, corrected = local(host, capsys, "reviewer", "conversation", "references", c["message_id"])
+    assert [(found["kind"], found["from_role"]) for found in corrected["references"]] == [("correction", "operator")]
+    code, page = local(host, capsys, "reviewer", "conversation", "history", conversation_id)
+    assert [link["seq"] for link in page["messages"][3]["references"]] == [2, 3]
+
+    # A malformed flag, a refused target and a direct message fail the same way through either path.
+    for bad in ("approval:" + b["message_id"], b["message_id"], "review:", "review:msg_0000000000000000"):
+        flags = ("message", "--conversation", conversation_id, "--text", "x", "--reference", bad)
+        code, refused = local(host, capsys, "reviewer", *flags)
+        assert (code, refused["error"]) == (1, "invalid_request"), (bad, refused)
+        code, refused = remote(host, capsys, monkeypatch, *flags)
+        assert (code, refused["error"]) == (1, "invalid_request"), (bad, refused)
+    direct_flags = ("message", "--to", "reviewer", "--text", "x", "--reference", f"review:{b['message_id']}")
+    code, refused = remote(host, capsys, monkeypatch, *direct_flags)
+    assert (code, refused["error"]) == (1, "invalid_request"), refused
+    code, page = local(host, capsys, "reviewer", "conversation", "history", conversation_id)
+    assert len(page["messages"]) == 5

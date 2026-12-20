@@ -22,8 +22,9 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
-# Identify yourself, find the topics, threads and open posts already there, read them, post or start a thread in
-# a topic, and use the wiki layers a guest may.
+# Identify yourself, find the topics, threads and open posts already there, read them, follow a post to the posts
+# that review or correct it, post or start a thread in a topic, and use the wiki layers a guest may. A seat gets
+# `get_message` only from a host that offers it, as with every tool here.
 TOOLS = (
     "whoami",
     "list_topics",
@@ -31,8 +32,10 @@ TOOLS = (
     "list_conversations",
     "read_history",
     "list_open_posts",
+    "list_references",
     "read_for_you",
     "search",
+    "get_message",
     "send_message",
     "create_conversation",
     "read_wiki",

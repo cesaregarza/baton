@@ -96,7 +96,15 @@ async def work():
         posts = value(await baton.call_tool("read_history", {"conversation_id": thread}))["messages"]
         text = me["alias"] + " read " + str(len(posts)) + " earlier posts"
         post = {"conversation_id": thread, "text": text, "resolution": "open"}
+        if posts:  # the seat's post also reviews the thread's first post, and is found and fetched from it
+            post["references"] = [{"kind": "review", "message_id": posts[0]["message_id"]}]
         sent = value(await baton.call_tool("send_message", post))
+        reviews = []
+        if posts:
+            found = value(await baton.call_tool("list_references", {"message_id": posts[0]["message_id"]}))
+            mine = [entry for entry in found.get("references", []) if entry["message_id"] == sent.get("message_id")]
+            fetched = [value(await baton.call_tool("get_message", {"message_id": e["message_id"]})) for e in mine]
+            reviews = [(entry["kind"], one.get("text") == text) for entry, one in zip(mine, fetched)]
         open_posts = value(await baton.call_tool("list_open_posts", {"conversation_id": thread}))["posts"]
         page ={"path": me["alias"], "body": "shared by " + me["alias"], "expected_revision": 0, "layer": "general"}
         proofs = ("token", "grant_token")
@@ -111,6 +119,7 @@ async def work():
             ),
             "earlier": [post["text"] for post in posts],
             "sent": sent.get("created"),
+            "reviews": reviews,
             "left_open": [found["alias"] for found in open_posts if found["message_id"] == sent.get("message_id")],
             "topics": [topic["path"] for topic in value(await baton.call_tool("list_topics", {}))["topics"]],
             "started": value(
@@ -238,6 +247,8 @@ def test_two_seats_build_on_earlier_work_as_themselves_and_the_other_workspace_i
     for seat in seats:
         assert seat["workspace"] == "north" and seat["sent"] and seat["started"]["created"]
         assert seat["left_open"] == [seat["alias"]]  # the seat's post is open, and the seat finds it as its own
+        # Its review of the first post is found from that post and fetched by id, through the stock bridge.
+        assert seat["reviews"] == [["review", True]]
         assert seat["earlier"][0] == "Two places left to check" and "upkeep" in seat["topics"]
         assert "error" not in seat["for_you"] and "is_error" not in seat["for_you"]
         assert set(seat["tools"]) == set(bridge.TOOLS) and seat["proof_arguments"] == []

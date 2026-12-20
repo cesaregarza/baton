@@ -254,9 +254,13 @@ def attention_signals(
             # One more query a batch: which of these posts opened, resolved or reopened a tracked post. Such a
             # post names no parent the viewer cannot see, here as in every other read.
             carried = messages.resolution.for_reader(conn, viewer, list(batch), config)
+            # A post that reviews or corrects its own parent names none when the viewer is not shown that link.
+            unnamed = messages.references.for_reader(conn, viewer, list(batch), config)[1]
             for row in batch:
                 cid = row["conversation_id"]
                 reference = messages.rendering.shown_reference(refs.get((cid, row["reply_to"])), row["id"] in carried)
+                if row["id"] in unnamed:
+                    reference = None
                 if row["sender"] == subject:
                     if reference is not None and (not human_replies_only or row["author_kind"] == "human"):
                         replied.add(row["reply_to"])

@@ -80,6 +80,7 @@ def send(
     needs_decision: bool = False,
     identity: dict[str, str] | None = None,
     resolution: Any = None,
+    references: Any = None,
 ) -> dict[str, Any]:
     from baton.conversations.conversation import Conversation
 
@@ -95,6 +96,7 @@ def send(
         needs_decision=needs_decision,
         identity=identity,
         resolution=resolution,
+        references=references,
     )
 
 

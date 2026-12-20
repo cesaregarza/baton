@@ -31,6 +31,9 @@ from .mailbox import read_seq as read_seq
 from .mailbox import unread as unread
 from .post import Post as Post
 from .post import new_message_id as new_message_id
+from .references import MAX_REFERENCES as MAX_REFERENCES
+from .references import MAX_REFERENCES_LISTED as MAX_REFERENCES_LISTED
+from .references import list_references as list_references
 from .rendering import Shape as Shape
 from .rendering import as_dict as as_dict
 from .rendering import as_page as as_page
