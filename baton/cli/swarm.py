@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import signal
 import threading
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from baton import remote
@@ -105,27 +107,27 @@ def reconcile(args: argparse.Namespace) -> dict[str, Any]:
     The token is read once, and only when there is a send to ask about, so a page with none contacts nothing.
     A token that cannot be read ends the page as a failed call does, and its error text is not printed.
 
-    The first lookup of the command also checks that the host lists the tool with every argument, before
-    anything is asked. The later lookups of the same page, on the same host and token, skip that listing. Each
-    is still its own authorized call with its own strictly read answer, and any failure ends the page.
+    One MCP session serves the page. It lists the host's tools once and refuses a host without the tool and
+    every argument before anything is asked. Each lookup is its own authorized call with its own strictly
+    read answer, and any failure ends the page.
     """
     from baton.swarm import recovery
 
-    bearer: str | None = None
+    @asynccontextmanager
+    async def connect() -> AsyncGenerator[Any]:
+        try:
+            bearer = remote.token()
+        # A blank command, one the shell rules cannot split and output that is not text are unreadable too.
+        except (ConfigError, ValueError, IndexError):
+            raise recovery.NoCredential from None
+        async with remote.session(args.host, bearer, recovery.TOOL, needs=recovery.ASKED) as send:
 
-    def ask(asked: dict[str, str]) -> Any:
-        nonlocal bearer
-        needs: tuple[str, ...] = ()
-        if bearer is None:  # the first lookup: it reads the token and checks the listing, and a failure ends the page
-            try:
-                bearer = remote.token()
-            # A blank command, one the shell rules cannot split and output that is not text are unreadable too.
-            except (ConfigError, ValueError, IndexError):
-                raise recovery.NoCredential from None
-            needs = recovery.ASKED
-        return remote.call(args.host, bearer, recovery.TOOL, asked, needs=needs, decode=recovery.whole)
+            async def ask(asked: dict[str, str]) -> Any:
+                return recovery.whole(await send(asked))
 
-    report = recovery.reconcile(args.record, ask, args.offset)
+            yield ask
+
+    report = recovery.reconcile(args.record, connect, args.offset)
     if report["host"]["failure"] is not None:
         raise SwarmUnreconciled(report)
     return report

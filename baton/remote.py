@@ -12,7 +12,8 @@ import json
 import os
 import shlex
 import subprocess
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 from baton.config import ConfigError
@@ -55,24 +56,33 @@ def mcp_url(host: str) -> str:
     return host if host.endswith("/mcp") else host + "/mcp"
 
 
-def call(
-    host: str,
-    bearer: str,
-    tool: str,
-    arguments: dict[str, Any],
-    *,
-    needs: tuple[str, ...] = (),
-    decode: Callable[[Any], Any] | None = None,
-) -> Any:
+def call(host: str, bearer: str, tool: str, arguments: dict[str, Any], *, needs: tuple[str, ...] = ()) -> Any:
     """Call one tool as the token's role; a refusal raises with the host's code.
 
     `needs` names arguments the host must advertise in the tool's input schema. A host from before one of
     them would drop it and act on the rest, so the call is refused here and nothing is sent.
-
-    `decode` reads the MCP result in place of the ordinary lenient reading, for a caller that must be strict.
     """
     import anyio  # lazily: the MCP client is slow to import for local commands
-    import httpx2
+
+    async def run() -> Any:
+        async with session(host, bearer, tool, needs=needs) as send:
+            return await send(arguments)
+
+    return _decode_result(anyio.run(run))  # read once the session has closed, outside the transport's task group
+
+
+@asynccontextmanager
+async def session(
+    host: str, bearer: str, tool: str, *, needs: tuple[str, ...] = ()
+) -> AsyncGenerator[Callable[[dict[str, Any]], Awaitable[Any]]]:
+    """One MCP session as the token's role, for one call of a tool or several. `call` is one of these.
+
+    It yields `send(arguments)`, which calls the tool and returns the MCP result as it came, for the caller
+    to read. With `needs` the host's tools are listed once, when the session opens, and a host that does not
+    offer them is refused then, before anything is sent. Every `send` is its own authorized request. A
+    connection that cannot be opened, or that fails under a call or at the close, raises `RemoteRefusal`.
+    """
+    import httpx2  # lazily: the MCP client is slow to import for local commands
     from mcp import Client
     from mcp.client.streamable_http import streamable_http_client
 
@@ -81,7 +91,8 @@ def call(
     async def record(response: Any) -> None:
         statuses.append(response.status_code)
 
-    async def run() -> Any:
+    supported = True
+    try:
         http = httpx2.AsyncClient(
             headers={"Authorization": f"Bearer {bearer}"}, timeout=60, event_hooks={"response": [record]}
         )
@@ -89,23 +100,20 @@ def call(
             if needs:
                 offered = {found.name: found for found in (await client.list_tools()).tools}
                 known = offered[tool].input_schema.get("properties", {}) if tool in offered else {}
-                if any(name not in known for name in needs):
-                    return None
-            return await client.call_tool(tool, arguments)
-
-    try:
-        result = anyio.run(run)
+                supported = all(name in known for name in needs)
+            if supported:
+                yield lambda arguments: client.call_tool(tool, arguments)
     except Exception as error:  # the transport raises inside task groups; report it plainly
         detail = _innermost(error)
         code = "unauthorized" if 401 in statuses else "host_unreachable"
         raise RemoteRefusal(code, f"{mcp_url(host)}: {detail}") from None
-    if result is None:
+    # Raised only once the session has closed, so the transport's task group cannot wrap it on the way out.
+    if not supported:
         raise RemoteRefusal(
             "unsupported_by_host",
             f"{mcp_url(host)} does not offer {', '.join(needs)} on {tool}. Nothing was sent. Upgrade the host, "
             f"or repeat the command without {', '.join(needs)}",
         )
-    return (decode or _decode_result)(result)
 
 
 def _decode_result(result: Any) -> Any:

@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -25,6 +25,7 @@ import pytest
 import uvicorn
 from conftest import Host, free_port
 from mcp import types
+from mcp.client.session import ClientSession
 from server_support import running_server
 from topic_backing import back_topics
 
@@ -1684,21 +1685,26 @@ def test_a_post_whose_reply_was_lost_is_found_by_a_supervisors_read_and_nothing_
 
     # Long after any retry of these request IDs would be refused as too old, the saved receipt is still read.
     monkeypatch.setattr(message_content, "REQUEST_MAX_AGE", timedelta(0))
-    real_call, lookups = remote.call, []
+    requests: list[str] = []
 
-    def listed_call(host, bearer, tool, arguments, *, needs=(), decode=None):
-        assert (bearer, decode) == (north.tokens["planner"], recovery.whole)
-        lookups.append(needs)
-        return real_call(host, bearer, tool, arguments, needs=needs, decode=decode)
+    def counted(name: str):
+        real = getattr(ClientSession, name)
+
+        async def method(self, *args, **kwargs):
+            requests.append(name)
+            return await real(self, *args, **kwargs)
+
+        return method
 
     with monkeypatch.context() as patch:
-        patch.setattr(remote, "call", listed_call)
+        for name in ("list_tools", "call_tool"):  # every tools/list the MCP client sends, its own included
+            patch.setattr(ClientSession, name, counted(name))
         status, report, printed = reconciled("planner")
         assert status == 0, printed
         assert reconciled("planner")[1] == report
-    # Each command checks the host's tool listing on its first lookup only. Every lookup is its own call with
-    # the same token and the strict reading, and nothing is carried from one command to the next.
-    assert lookups == [recovery.ASKED, (), (), ()] * 2
+    # Each command lists the host's tools once and then makes one call for each send it asks about. Nothing is
+    # carried from one command to the next.
+    assert requests == ["list_tools", "call_tool", "call_tool", "call_tool", "call_tool"] * 2
     assert report["run"] == {"id": "0a1b2c3d", "state": "unfinished", "damaged_records": 0, "workspace": "north"}
     assert report["host"] == {"asked": 4, "failure": None} and report["released"] == 0
     assert report["observed"] == {"committed": 3, "unknown": 2}
@@ -1795,6 +1801,7 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
         bridge_send(RecordedHost(), log, arguments)
     recorder.close()
     asked_of_host: list[dict] = []
+    opened: list[int] = []
     found = {"message_id": NEW, "conversation_id": "conv_" + "12" * 8, "seq": 7}
     committed = {"status": "committed", **found}
     explicit = {"status": "unknown", "reason": "explicit_request_id"}
@@ -1806,14 +1813,22 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
         return types.CallToolResult(**(made | {"is_error": False} | shape))
 
     def host(answer):
-        """An `ask` that reads each answer off the wire as the command does."""
+        """A connection whose `ask` reads each answer off the wire as the command does, and that can break."""
 
-        def ask(asked: dict) -> object:
+        async def ask(asked: dict) -> object:
             asked_of_host.append(asked)
             made = answer(asked)
             return recovery.whole(made if isinstance(made, types.CallToolResult) else sent(made))
 
-        return ask
+        @asynccontextmanager
+        async def connect():
+            opened.append(1)
+            try:
+                yield ask
+            except ConnectionError:  # as the real session reports a transport that failed under a call
+                raise remote.RemoteRefusal("host_unreachable", "the-secret") from None
+
+        return connect
 
     def good(asked: dict) -> dict:
         return {"status": "committed", **asked, **found}
@@ -1882,7 +1897,11 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
 
         return fail
 
+    def breaks(asked: dict):
+        raise ConnectionError("the-secret")
+
     failing = (
+        (breaks, "host_unreachable"),  # the connection fails under the second lookup
         (raises("storage_timeout"), "host_error"),
         (raises("unsupported_by_host"), "unsupported_by_host"),
         (lambda asked: {"error": "forbidden", "detail": "the-secret"}, "forbidden"),
@@ -1897,12 +1916,24 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
         return host(lambda asked: next(calls)(asked))
 
     for second, word in failing:
+        opened.clear()
         report = recovery.reconcile(record, then(second))
         assert report["host"] == {"asked": 2, "failure": word} and "the-secret" not in json.dumps(report)
+        assert len(opened) == 1  # one connection for the page, and none opened again after the failure
         assert hosts(report) == [committed, explicit, {"status": "unknown", "reason": word}]
         # The page says where to ask again: at the send that got no answer, with it and one more still to go.
         assert report["page"] == {"offset": 0, "unknown_sends": 4, "next_offset": 2, "remaining": 2}
     assert hosts(recovery.reconcile(record, host(good), 2)) == [committed, committed]
+
+    # A connection that cannot be opened, as to a host without the tool, is the first lookup's failure.
+    @asynccontextmanager
+    async def closed():
+        raise remote.RemoteRefusal("unsupported_by_host", "the-secret")
+        yield
+
+    report = recovery.reconcile(record, closed)
+    assert report["host"] == {"asked": 1, "failure": "unsupported_by_host"} and report["page"]["next_offset"] == 0
+    assert hosts(report) == [{"status": "unknown", "reason": "unsupported_by_host"}]
 
     # A token command that fails is run once. Its words are not printed, nothing is sent and the exit says so.
     # So is one that prints bytes that are not text, and one that cannot be read as a command at all.
@@ -1922,7 +1953,7 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
         with monkeypatch.context() as patch:
             patch.delenv(remote.TOKEN_ENV, raising=False)
             patch.setenv(remote.TOKEN_COMMAND_ENV, unreadable)
-            patch.setattr(remote, "call", forbidden)
+            patch.setattr(remote, "session", forbidden)
             patch.setattr(remote, "token", counted_token)
             assert main(["--host", "https://unreachable.invalid", "swarm", "reconcile", str(record)]) == 1
         printed = capsys.readouterr().out
@@ -1957,7 +1988,7 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
     assert (past["seats"], past["page"]["next_offset"], past["page"]["remaining"]) == ([], None, 0)
     # An offset that is not a whole number from 0 is refused before the record or the host is read.
     with monkeypatch.context() as patch:
-        for owner, name in ((remote, "call"), (remote, "token"), (receipts, "inspect")):
+        for owner, name in ((remote, "session"), (remote, "token"), (receipts, "inspect")):
             patch.setattr(owner, name, forbidden)
         for bad in (-1, True, "1"):
             with pytest.raises(BatonError):
@@ -1993,7 +2024,7 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
     assert recorder.identity(1, "swarm-ffffffff-1", "a41c") and recorder.start(1, version)
     bridge_send(RecordedHost(), receipts.SendLog(recorder.seat_file(1, "synthetic-alias-id")["record"]))
     recorder.close()
-    for owner, name in ((remote, "call"), (remote, "token")):
+    for owner, name in ((remote, "session"), (remote, "call"), (remote, "token")):
         monkeypatch.setattr(owner, name, forbidden)
     assert main(["--host", "https://unreachable.invalid", "swarm", "reconcile", str(other)]) == 0
     nameless = json.loads(capsys.readouterr().out)

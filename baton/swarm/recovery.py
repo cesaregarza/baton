@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 
@@ -171,18 +172,64 @@ def _usable(seat: dict[str, Any], send: dict[str, Any], asked: dict[str, Any]) -
     return keyed and started and (seat["outcome"], seat.get("reason")) not in receipts.NEVER_RAN
 
 
-def reconcile(value: str | Path, ask: Callable[[dict[str, str]], Any], offset: int = 0) -> dict[str, Any]:
-    """Read a saved run and ask the host about one page of the sends it left `unknown`, through `ask`.
+Connect = Callable[[], AbstractAsyncContextManager[Callable[[dict[str, str]], Awaitable[Any]]]]
+
+
+def _stops(host: dict[str, Any]) -> bool:
+    """Whether what one lookup showed ends the page: anything but proof or the host's bare `unknown`."""
+    return host.get("reason", "not_proven") != "not_proven"
+
+
+def _failed(refusal: RemoteRefusal) -> dict[str, Any]:
+    return {"status": "unknown", "reason": refusal.code if refusal.code in HOST_FAILURES else "host_error"}
+
+
+async def _ask_each(connect: Connect, questions: list[dict[str, str]], hosts: list[dict[str, Any]]) -> None:
+    """Ask the questions in order over one connection. What each showed is added to `hosts`, up to the first stop."""
+    async with connect() as ask:
+        for asked in questions:
+            try:
+                host = proven(await ask(asked), asked)
+            except RemoteRefusal as refusal:
+                host = _failed(refusal)
+            hosts.append(host)
+            if _stops(host):
+                return
+
+
+def _lookups(connect: Connect, questions: list[dict[str, str]]) -> tuple[list[dict[str, Any]], int]:
+    """What the host showed for the questions up to the first that stops, and how many lookups were tried.
+
+    One connection serves the whole page, so the host's tools are listed once. A connection that cannot be
+    opened, or that breaks under a lookup, is that lookup's failure, and the answers before it are kept.
+    """
+    import anyio  # lazily, with the MCP client
+
+    hosts: list[dict[str, Any]] = []
+    try:
+        anyio.run(_ask_each, connect, questions, hosts)
+    except NoCredential:  # local, before any lookup, so it is not counted
+        return [{"status": "unknown", "reason": "credential_unavailable"}], 0
+    except RemoteRefusal as refusal:
+        # Past the last answer there is nothing left that the failure, such as one at the close, can have lost.
+        if len(hosts) < len(questions) and not (hosts and _stops(hosts[-1])):
+            hosts.append(_failed(refusal))
+    return hosts, len(hosts)
+
+
+def reconcile(value: str | Path, connect: Connect, offset: int = 0) -> dict[str, Any]:
+    """Read a saved run and ask the host about one page of the sends it left `unknown`, through `connect`.
 
     The run's unknown sends are taken in the record's order, by seat and then by send. The page is the `PAGE`
     of them from `offset`, and `page.next_offset` is where the next page starts, or null at the end. Sends
     before `offset` are skipped without a call.
 
-    `ask` sends one question and returns the host's answer, or raises `RemoteRefusal`. It raises `NoCredential`
-    when it has no token to send one with. `host.asked` counts the lookups it tried. It is not called when
-    the page holds nothing to ask about. A send whose request ID the model chose is saved only as a hash of
-    that ID, so it is listed in its place and never asked about. So is a send the record gives no consistent
-    identity for.
+    `connect()` is an async context that opens one connection for the page and gives `ask`. `ask` sends one
+    question and returns the host's answer, or raises `RemoteRefusal`, as `connect` does when the connection
+    fails. `connect` raises `NoCredential` when it has no token to open one with. `host.asked` counts the
+    lookups that were tried. `connect` is not called when the page holds nothing to ask about. A send whose
+    request ID the model chose is saved only as a hash of that ID, so it is listed in its place and never
+    asked about. So is a send the record gives no consistent identity for.
 
     An answer that is neither whole proof nor the host's bare `unknown`, and a call that fails, end the page
     at that send. What was learned before it is kept and `page.next_offset` names that send again.
@@ -195,10 +242,8 @@ def reconcile(value: str | Path, ask: Callable[[dict[str, str]], Any], offset: i
     saved = receipts.inspect(value)
     run = saved["run"]
     unknown = [(seat, send) for seat in saved["seats"] for send in seat["sends"] if send["status"] == "unknown"]
-    seats: dict[int, dict[str, Any]] = {}
-    failure: str | None = None
-    asked_of_host = listed = 0
-    counts = {"committed": 0, "unknown": 0}
+    page: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]] = []
+    questions: list[dict[str, str]] = []
     for seat, send in unknown[offset : offset + PAGE]:
         asked = {
             "workspace": run["workspace"],
@@ -208,27 +253,28 @@ def reconcile(value: str | Path, ask: Callable[[dict[str, str]], Any], offset: i
             "digest": send["digest"],
         }
         if send["request_id"] is None:
-            host = {"status": "unknown", "reason": "explicit_request_id"}
+            page.append((seat, send, {"status": "unknown", "reason": "explicit_request_id"}))
         elif not _usable(seat, send, asked):
-            host = {"status": "unknown", "reason": "unusable_record"}
+            page.append((seat, send, {"status": "unknown", "reason": "unusable_record"}))
         else:
-            try:
-                host = proven(ask(asked), asked)
-                asked_of_host += 1
-            except NoCredential:  # local, before any lookup, so it is not counted
-                host = {"status": "unknown", "reason": "credential_unavailable"}
-            except RemoteRefusal as refusal:
-                asked_of_host += 1
-                host = {"status": "unknown", "reason": refusal.code if refusal.code in HOST_FAILURES else "host_error"}
-            if host.get("reason", "not_proven") != "not_proven":
-                failure = host["reason"]
+            page.append((seat, send, None))  # to be asked about
+            questions.append(asked)
+    shown, asked_of_host = _lookups(connect, questions) if questions else ([], 0)
+    answers = iter(shown)
+    seats: dict[int, dict[str, Any]] = {}
+    failure: str | None = None
+    listed = 0
+    counts = {"committed": 0, "unknown": 0}
+    for seat, send, local in page:
+        host = local or next(answers)  # the answers run out only at the page's end or at a failure, which ends this
         counts[host["status"]] += 1
         seen = {name: seat[name] for name in ("seat", "alias", "code", "state", "outcome", "send_log")}
         kept = {name: send[name] for name in ("at", "request", "request_id", "digest")}
         seats.setdefault(seat["seat"], {**seen, "sends": []})["sends"].append(
             {**kept, "local_status": "unknown", "host": host}
         )
-        if failure is not None:
+        if local is None and _stops(host):
+            failure = host["reason"]
             break
         listed += 1
     following = offset + listed
