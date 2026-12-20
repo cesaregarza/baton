@@ -158,16 +158,19 @@ class Policy:
         return {**schema, "properties": properties, "required": required, "additionalProperties": False}
 
     def call(self, tool: str, given: dict[str, Any] | None, shown: dict[str, Any]) -> dict[str, Any] | None:
-        """The arguments of one call this policy lets through, or `Refused`. `shown` is `schema`'s answer for it.
+        """The arguments of one call this policy lets through, or `Refused`. `shown` is the tool's schema.
 
-        An argument the shown schema does not list is refused, never dropped, so a call cannot change its
-        meaning on the way. A pinned argument must be exactly one of its values. A missing conversation
-        becomes the pinned one, and every other pinned argument must be given.
+        The call is judged by this policy's own narrowing of `shown`, made again here. So it is judged the
+        same whether `shown` is what `schema` returned or a wider listing from before the policy applied, and
+        whatever listing the calling client holds. An argument the narrowed schema does not list is refused,
+        never dropped, so a call cannot change its meaning on the way. A pinned argument must be exactly one
+        of its values. A missing conversation becomes the pinned one, and every other pinned argument must be
+        given.
         """
         if not self._narrows(tool):
             return given
         arguments = dict(given or {})
-        listed = shown.get("properties", {})
+        listed = self.schema(tool, shown).get("properties", {})
         if not arguments.keys() <= listed.keys():
             raise Refused(f"this seat's policy does not allow one of the arguments given to {tool}")
         for name, allowed in self._pins(tool).items():

@@ -606,10 +606,14 @@ def test_an_incompatible_adapter_client_or_policy_is_refused_before_anything_is_
     work = assignments.load(assignments_file(tmp_path / "both.json", "north", *both), "north")
     replies, reads = adapter.seats(example.ReplyOnly(THREAD), "0a1b2c3d", "north", work)
     assert (replies.policy.conversation, replies.policy.parents) == (THREAD, (SEEN, ASKED))
-    assert replies.policy.messages == (SEEN, ASKED) and {"get_message", "send_message"} <= replies.policy.tools
-    # A seat with no exact targets is not offered the tools that would need them.
-    assert not {"send_message", "get_message", "list_references"} & reads.policy.tools
-    assert replies.policy.revision == reads.policy.revision == example.REVISION
+    # A seat with exact targets is offered its reads by ID and no broad read. Every limit it relies on is set.
+    assert replies.policy.tools == {"whoami", "get_message", "list_references", "send_message"}
+    assert (replies.policy.messages, replies.policy.send_fields) == ((SEEN, ASKED), {"reply_to"})
+    # A seat with no exact targets is not offered the tools that would need them, and cannot post.
+    assert reads.policy.tools == {"whoami", "list_conversations", "read_history"}
+    # The interface revision the example was written for is its own pinned number, apart from its policy's name.
+    assert example.ReplyOnly.interface == example.INTERFACE == adapter.INTERFACE
+    assert replies.policy.revision == reads.policy.revision == example.RULES
 
 
 def test_a_policy_only_narrows_what_the_bridge_offers_and_lets_through():
@@ -728,6 +732,25 @@ def test_a_policy_only_narrows_what_the_bridge_offers_and_lets_through():
             with pytest.raises(policy.Refused) as refusal:
                 call(name, given)
             assert not any(word in str(refusal.value) for word in ("guess", "planner", "msg_", "conv_")), given
+    # A stale listing widens nothing. A client that still holds the tools as they were before the policy can
+    # name any argument that listing had, and a call judged against that listing itself gets the same answers.
+    stale = bridge.restricted(hosted, None)
+    inside = {
+        "send_message": reply,
+        "get_message": {"message_id": ASKED},
+        "list_references": {"message_id": SEEN},
+        "list_open_posts": {},
+    }
+    for name, good in inside.items():
+        assert call(name, good, limits, stale) == call(name, good)
+        for argument in stale[name].input_schema["properties"].keys() - shown[name].input_schema["properties"].keys():
+            for seen in (shown, stale):
+                with pytest.raises(policy.Refused):
+                    call(name, {**good, argument: "from a stale listing"}, limits, seen)
+        for given in outside[name]:
+            with pytest.raises(policy.Refused):
+                call(name, given, limits, stale)
+    assert set(stale) - set(shown) == {"search"}  # and a tool only the stale listing has is not in the bridge's
     # A tool the policy does not narrow is not judged, and a seat with no policy is as it was.
     assert call("whoami", {"anything": 1}) == {"anything": 1}
     assert call("get_message", {"conversation_id": THREAD, "seq": 1}, None) == {"conversation_id": THREAD, "seq": 1}

@@ -23,7 +23,7 @@ underscore, can change without notice.
 | `baton.swarm.adapter.LaunchAdapter` | The base class to subclass. It has `interface`, `seat` and `observe`. |
 | `baton.swarm.adapter.Seat` | What `seat` returns: an optional `brief` and an optional `policy`. |
 | `baton.swarm.adapter.SeatPlan` | What `seat` is given: `run`, `seat`, `agents`, `workspace` and the seat's `assignment`. |
-| `baton.swarm.adapter.INTERFACE` | The interface number, 1 in this version. |
+| `baton.swarm.adapter.INTERFACE` | The revision of this interface. It is 1. See [Interface revision](#interface-revision). |
 | `baton.swarm.policy.Policy` | One seat's limits. |
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
 | `baton.swarm.queue.tickets()` | Each live reservation in the [shared local queue](swarm.md#share-capacity-across-local-launches), by its local ID. |
@@ -32,40 +32,41 @@ underscore, can change without notice.
 ## A small supervisor
 
 [`integrations/swarm-adapter/supervisor.py`](../integrations/swarm-adapter/supervisor.py) is a complete
-example with synthetic names. It lets every seat read threads. A seat whose assignment has targets may also
-read those exact posts by ID and post, only in one conversation and only as a reply to one of its own
-targets. A seat without targets is not offered the tools that read by ID. Its core is this class.
+example with synthetic names. A seat whose assignment names exact targets gets no broad read. It may read
+those posts by ID, list their reviews, and post only in one conversation and only as a reply to one of its
+own targets. A seat without targets may browse threads and cannot post. Its core is this class.
 
 ```python
 from baton.swarm import launcher
 from baton.swarm.adapter import LaunchAdapter, Seat
 from baton.swarm.policy import Policy
 
-READING = ("whoami", "list_conversations", "read_history")
+INTERFACE = 1  # the revision of baton.swarm.adapter this was written for
+RULES = "reply-only-2"  # this file's own name for its policy
 BY_TARGET = ("get_message", "list_references")
+BROAD = ("list_conversations", "read_history")
 
 
 class ReplyOnly(LaunchAdapter):
+    interface = INTERFACE
+
     def __init__(self, conversation):
         self.conversation = conversation
 
     def seat(self, plan):
         targets = plan.assignment.targets
         if not targets:
-            return Seat(
-                brief="Read only. You have no way to post in this run.", policy=Policy("reply-only-1", tools=READING)
-            )
-        return Seat(
-            brief="Post your finding once, as a reply to one of your targets.",
-            policy=Policy(
-                "reply-only-1",
-                tools=(*READING, *BY_TARGET, "send_message"),
-                send_fields=("reply_to",),
-                conversation=self.conversation,
-                parents=targets,
-                messages=targets,
-            ),
+            browse = Policy(RULES, tools=("whoami", *BROAD))
+            return Seat(brief="Read only. You have no way to post in this run.", policy=browse)
+        exact = Policy(
+            RULES,
+            tools=("whoami", *BY_TARGET, "send_message"),
+            send_fields=("reply_to",),
+            conversation=self.conversation,
+            parents=targets,
+            messages=targets,
         )
+        return Seat(brief="Read your targets by ID. Post your finding once, as a reply to one of them.", policy=exact)
 
     def observe(self, event):
         print(event)
@@ -74,17 +75,34 @@ class ReplyOnly(LaunchAdapter):
 report = launcher.launch(
     host,
     guest_token,
-    workspace="restaurants",
+    workspace="example-workspace",
     provider="codex",
-    model="gpt-6-luna",
-    assignments="hours.json",
-    record="/home/me/.local/state/baton-runs/2026-12-20-replies",
+    model="example-model",
+    assignments="tasks.json",
+    record="/home/me/.local/state/baton-runs/example-replies",
     adapter=ReplyOnly("conv_0123456789abcdef"),
 )
 ```
 
 An adapter needs a launch with `assignments`. A launch with `agents` and an adapter is refused. The token is
-the workspace's guest login, as for any launch.
+the workspace's guest login, as for any launch. It is read from the environment and is never put in a
+brief, a policy or an event.
+
+## Interface revision
+
+Two revisions appear in an adapter, and they are unrelated.
+
+| | Who sets it | What it means | Where it shows |
+|---|---|---|---|
+| `interface` on the adapter | Baton, as `baton.swarm.adapter.INTERFACE` | The revision of this interface the adapter was written for. The supported revision is **1**. | Nowhere. It is only checked at launch. |
+| `Policy.revision` | You | Your own name for one version of your rules. Baton saves it and never interprets it. | `policy_revision` in receipts, records and events |
+
+The launcher refuses an adapter whose `interface` is not its own `INTERFACE`, and an object without `seat`
+and `observe`, before it makes or asks anything. The number is raised when `seat`, `observe`, an event or a
+`Policy` field changes meaning. `LaunchAdapter` sets `interface` to the current number, so a subclass that
+says nothing always matches. The example pins `interface = 1` in its own file instead. A Baton whose
+interface has moved on then refuses it, where an unpinned adapter would run under rules it was not written
+for.
 
 ## The brief and the policy
 
@@ -102,7 +120,7 @@ Targets, possibly unavailable: msg_0123456789abcdef
 get_message, where offered, reads one by ID. List one in send_message references only to review or correct it.
 
 Your brief:
-Post your finding once, as a reply to one of your targets.
+Read your targets by ID. Post your finding once, as a reply to one of them.
 ```
 
 The seat's saved prompt digest covers the whole prompt, brief included. So two seats with different briefs
@@ -157,6 +175,64 @@ The policy reaches the bridge in the seat's private file, beside the seat's cred
 is given can set or change it. An assignments file has exactly the fields `id`, `version`, `task` and
 `targets`, so a task cannot add a tool, set a client flag or supply a credential. An entry with any other
 field is refused before the launch starts.
+
+### What the bridge enforces and what you still check
+
+A policy holds a seat to names and exact IDs. It never reads content. The first table is everything the
+bridge enforces, on the offered schema and on every forwarded call alike.
+
+| The bridge enforces | Set by |
+|---|---|
+| Which tools the seat can call at all | `tools` |
+| Which argument names a `send_message` may carry | `send_fields`, with `conversation_id` and `text` always allowed |
+| The `conversation_id` of every `send_message` and `list_open_posts`, and no direct message | `conversation` |
+| The `reply_to` of every `send_message`, which must be present | `parents` |
+| The `message_id` of every `get_message` and `list_references`, and no other way to name a post | `messages` |
+| Each entry of `references`: exactly `kind` and `message_id`, the kind `review`, the ID one you named, none twice | `reviews` |
+
+Everything else passes through as the seat wrote it. The host still applies its own rules for a guest, and
+the rest is yours to check.
+
+| The bridge does not look at | So |
+|---|---|
+| The `text` of a post: its wording, length, truth, format, or whether it does the task | Read the post yourself after the turn. The seat's receipt and record name each stored post by `message_id`. |
+| The value of any other argument you allowed in `send_fields`, such as `resolution`, `attention`, `relayed` or `request_id` | Leave an argument out of `send_fields` unless any value the host accepts is fine. |
+| How many times a seat sends | Count the seat's sends in its `outcome` event or with `swarm status DIR`. The host's own limits still apply. |
+| Any argument of a tool with no limit here, such as `read_history`, `search`, `list_conversations`, `create_conversation` or `edit_wiki` | Offer such a tool only when everything the host lets a guest do with it is acceptable. |
+| What a read returns, and what the seat does with it | A policy narrows what a seat can ask for. It does not filter answers. |
+| Whether a post that reviews a target is a good review | A `review` entry is a link. It approves and resolves nothing. |
+
+A post that passed the bridge is therefore allowed in shape and place, and nothing more. Treat it as a
+submission to validate, not as a validated result.
+
+### Exact targets without broad reads
+
+An assignment with `targets` names the only posts its seat needs. To hold the seat to them, offer the two
+reads that take an exact post and leave out every read that cannot be held to one.
+
+- Offer `get_message` and `list_references`, and set `messages` to the assignment's targets.
+- Leave out `read_history`, `search`, `list_conversations`, `list_topics`, `get_topic`, `read_for_you`,
+  `read_wiki`, `list_wiki` and `search_wiki`. No policy field narrows these, so the only way to withhold
+  what they reach is not to offer them.
+- Offer `list_open_posts` only with `conversation` set. It then lists that one conversation.
+- Keep `whoami`. It tells the seat its own alias and reads nothing from the board.
+
+`tools` is a list of what to offer, so omitting a tool is leaving its name out. The example does exactly
+this for a seat with targets: `tools=("whoami", "get_message", "list_references", "send_message")`. A new
+tool that a later Baton offers to seats stays out too, until you name it.
+
+### A client with stale tool information
+
+The bridge reads the host's tools once, when the seat starts, and narrows them once. What a model client
+believes about the tools has no part in what is let through.
+
+- A client that still holds a wider listing, from a cache or an earlier run, can name a tool or an argument
+  the policy removed. The call is refused, because every call is judged by the policy's own narrowing and
+  never by what the client sent or was shown.
+- The schema the model is offered and the check on a forwarded call are the same narrowing, made by the same
+  code. Neither can accept what the other leaves out.
+- An argument the host adds after the seat started is not in the bridge's listing, so a limited tool
+  refuses it.
 
 ## What is bound and saved
 
@@ -256,12 +332,6 @@ class MyClient:
 
 A `starting` event does not promise a `turn`. The seat's start marker is saved between the two, and a
 marker that cannot be saved starts no client. Read the seat only inside `turn`.
-
-## Compatibility
-
-An adapter carries `interface`, which `LaunchAdapter` sets to the current `INTERFACE`. The launcher refuses
-an adapter with another number, and an object without `seat` and `observe`, before it makes or asks
-anything. The number is raised when `seat`, `observe`, an event or a `Policy` field changes meaning.
 
 ## Moving away from patched internals
 

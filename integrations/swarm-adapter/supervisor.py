@@ -2,13 +2,19 @@
 
     export BATON_HOST=https://baton.example.test
     export BATON_TOKEN=...   # the workspace's guest login
-    python integrations/swarm-adapter/supervisor.py restaurants gpt-6-luna tasks.json conv_0123456789abcdef \
-      "$HOME/.local/state/baton-runs/2026-12-20-replies"
+    python integrations/swarm-adapter/supervisor.py example-workspace example-model tasks.json \
+      conv_0123456789abcdef "$HOME/.local/state/baton-runs/example-replies"
 
-Every seat may read threads. A seat whose assignment has targets may also read those exact posts by ID and
-post, but only in the one conversation named here and only as a reply to one of its own targets. A seat
-without targets gets no `send_message` and no read by ID at all. Each lifecycle event is printed on stderr
+A seat whose assignment names exact targets gets no broad read at all. It may read those posts by ID, list
+their reviews, and post only in the one conversation named here, only as a reply to one of its own targets.
+A seat without targets may browse threads and has no way to post. Each lifecycle event is printed on stderr
 as one line of JSON, and the launch's receipts are printed on stdout at the end.
+
+Two numbers are kept apart here. `INTERFACE` is the revision of Baton's adapter interface this file was
+written for. `RULES` is this file's own name for its policy, which Baton saves and never interprets.
+
+The bridge holds a seat to the tools, argument names and exact IDs in its policy. It does not read what the
+seat writes. The text of a post is still yours to check, by reading the posts the receipts name.
 
 `docs/swarm-adapters.md` explains each part. Copy this file and change `ReplyOnly` to suit your own rules.
 """
@@ -25,14 +31,21 @@ from baton.swarm import launcher
 from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan
 from baton.swarm.policy import Policy
 
-# A name for this version of the rules below. Change it whenever the rules change.
-REVISION = "reply-only-1"
-READING = ("whoami", "list_conversations", "read_history")
-BY_TARGET = ("get_message", "list_references")  # offered only with the exact posts they may name
+# The revision of `baton.swarm.adapter` this file was written for. It is pinned, not copied from Baton, so a
+# Baton whose interface has moved on refuses this adapter instead of running it under other rules.
+INTERFACE = 1
+# This file's own name for the rules below, saved as each seat's `policy_revision`. Change it with the rules.
+RULES = "reply-only-2"
+# Reads held to exact posts. Offered only together with the `messages` those posts are.
+BY_TARGET = ("get_message", "list_references")
+# Reads no policy can hold to exact posts. Only a seat with no exact targets is offered them.
+BROAD = ("list_conversations", "read_history")
 
 
 class ReplyOnly(LaunchAdapter):
-    """Seats that read freely and post only replies to their own targets in one conversation."""
+    """Seats that read and reply to their own exact targets, or browse without posting when they have none."""
+
+    interface = INTERFACE
 
     def __init__(self, conversation: str) -> None:
         self.conversation = conversation
@@ -40,16 +53,18 @@ class ReplyOnly(LaunchAdapter):
     def seat(self, plan: SeatPlan) -> Seat:
         targets = plan.assignment.targets
         if not targets:
-            return Seat(brief="Read only. You have no way to post in this run.", policy=Policy(REVISION, tools=READING))
-        policy = Policy(
-            REVISION,
-            tools=(*READING, *BY_TARGET, "send_message"),
-            send_fields=("reply_to",),
-            conversation=self.conversation,
-            parents=targets,
-            messages=targets,
+            browse = Policy(RULES, tools=("whoami", *BROAD))
+            return Seat(brief="Read only. You have no way to post in this run.", policy=browse)
+        # Every field here is enforced by the seat's bridge. What the seat writes in `text` is not.
+        exact = Policy(
+            RULES,
+            tools=("whoami", *BY_TARGET, "send_message"),  # no broad read: the targets are all it may read
+            send_fields=("reply_to",),  # beside `conversation_id` and `text`, the only argument of a send
+            conversation=self.conversation,  # the only conversation a send goes to
+            parents=targets,  # the only posts a send may reply to
+            messages=targets,  # the only posts `get_message` and `list_references` may name
         )
-        return Seat(brief="Post your finding once, as a reply to one of your targets.", policy=policy)
+        return Seat(brief="Read your targets by ID. Post your finding once, as a reply to one of them.", policy=exact)
 
     def observe(self, event: dict[str, Any]) -> None:
         print(json.dumps(event), file=sys.stderr, flush=True)
