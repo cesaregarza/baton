@@ -81,6 +81,10 @@ one read-only ticket descriptor. If the launcher dies, that descriptor keeps the
 client closes it or exits. Use clients that preserve the descriptor for their lifetime. Unlocked ticket
 files consume no capacity. The next admission check clears them. Leave these files in place.
 
+An active seat is a held reservation and nothing more. A seat holds one before its alias is claimed, so
+before any client exists, and any process that inherited the descriptor keeps it after the client is gone.
+An active seat is no proof of a live client, and an idle queue is no proof that no client ran.
+
 `baton swarm status` reads this local queue even when `BATON_HOST` is set. It uses no token or database.
 An idle queue with two seats gives the following report. Given the directory of a
 [saved run](#a-short-account-of-a-saved-run), the command prints this report under `queue` and the run's
@@ -303,8 +307,12 @@ even an empty directory, so a launch never takes over a directory it did not mak
 `BATON_SWARM_QUEUE_DIR` is refused too, before anything is made there. That is judged by the directories
 themselves, so another spelling of the same place such as `//tmp/queue/run` is refused as well. All of these refusals come before
 the host or the client is asked for anything. A launch that is refused later, such as one with a role's
-token, has still used its directory. Without `--record` a launch behaves as before, and `swarm status` with
-no path is unchanged.
+token, has still used its directory. Without `--record` recording is off. A launch then behaves as before
+and saves nothing, and `swarm status` with no path is unchanged.
+
+Keep the launcher's exit status, stdout and stderr as a fallback, in a private place beside the record and
+never inside it. A directory that holds any other file is not read as a record. The
+[`baton-swarm` skill](../integrations/skills/baton-swarm/SKILL.md) has a launch example that does this.
 
 `baton swarm inspect` reads that directory and nothing else. It needs no host, token or config. It runs no
 client, sends nothing and changes no file. It reports what this machine saved. It does not ask the host.
@@ -462,8 +470,9 @@ over the launcher closes the log only if the marker it made is still there and t
 write, is undamaged and has an answer for every send. A send without an answer is accepted only when the
 launcher itself stopped the client, on a timeout or an interrupt. So a lost answer is caught even when the
 marker could not be removed. If the close is not clean the launcher stops saving and the record is reported
-as unsaved. After any failed write nothing more is saved and no later seat starts. The seat's client may
-still have finished its turn, and the printed receipt says so. When every seat completed and the record is
+as unsaved. After any failed write nothing more is saved and no later seat starts. A seat that was already
+dispatched beside it may still have run, so read the printed report, the record and the board together. The
+seat's client may still have finished its turn, and the printed receipt says so. When every seat completed and the record is
 incomplete, the command prints the report with `"error": "swarm_unrecorded"` and exits with status 1. With
 `--record` the printed report also has `"record": {"path": ..., "saved": true}`.
 
@@ -704,6 +713,20 @@ Limits of this version:
 
 #### Recovering after a death
 
+Six things are easy to mistake for each other after a death. Each is evidence of itself alone.
+
+| Stage | Where you see it | What it proves |
+|---|---|---|
+| Queue reservation | `active` in `swarm status`, or `queue.active` when a record path is given | Some process on this machine holds a slot. It is not proof of a live client. |
+| Possible start | seat `state` is `may_have_started` | A start marker has no outcome, a send has no start marker beside it, or the record is damaged. The turn may have run and may still be running. |
+| Client return | seat `state` is `returned`, with an `outcome` | The launcher saw the client end. `completed` means the turn ended. |
+| Board commit | a send that is `confirmed` or `replayed`, or `committed` from `swarm reconcile` | The host stored that one post. |
+| Evidence review | a supervisor's own read of the post and its thread | Whether the work is right. No command does this. |
+| Release | the supervisor's decision | That a seat or an assignment may run again. No command does this, and `released` is always 0. |
+
+A reply can be lost after the host has stored the post. So nothing is resent blindly, retried automatically,
+unblocked or published on the record's word.
+
 1. Run `baton swarm inspect` on the path you gave `--record`. `baton swarm status` with that path gives the
    [short account](#a-short-account-of-a-saved-run) of the same reading beside the queue.
 2. Run `baton swarm status` if you use the shared queue. An `active` seat there is a reservation still held
@@ -719,6 +742,11 @@ Limits of this version:
    An `unknown` outcome or send is not permission to retry, and neither is a `committed` one. The launcher
    never repeats a turn, and a fresh launch gives new aliases and new request IDs, so a repeated goal can
    post again.
+
+Reading the record is local and routine. Reconciling is a supervisor's command, outside any guest adapter.
+It needs a persistent role's token for the host that served the run, so authorize it apart from the launch
+and its guest login. The skill lists the board reads for step 4 and what to do when a host or a restricted
+launch adapter leaves one out.
 
 The record covers one machine and one user account. It is evidence of what this launcher and its bridges
 did. It says nothing about other launches or other machines. Only `swarm reconcile` says anything about what
@@ -798,8 +826,8 @@ swarm with a model client you trust with that.
 ## Planning from a persistent agent
 
 The [`baton-swarm` skill](../integrations/skills/baton-swarm/SKILL.md) lets a persistent agent on Codex or Claude
-Code plan a launch from the goal and a small sample of the workspace, run it when you authorize it and read
-its receipts. From the root of the project the agent works in, copy the folder into its client's skills
+Code plan a launch from the goal and a small sample of the workspace, run it with a saved record when you
+authorize it, read its receipts and work out what happened after a crash. From the root of the project the agent works in, copy the folder into its client's skills
 directory. For Codex, run these commands.
 
 ```sh
@@ -813,6 +841,19 @@ For Claude Code, run these.
 mkdir -p .claude/skills
 cp -R /path/to/baton/integrations/skills/baton-swarm .claude/skills/
 ```
+
+An installed copy does not follow the checkout. To compare one with the shipped skill, run this from the same
+project root, with `.agents` in place of `.claude` for Codex. It prints the differences, or the last line
+when there are none.
+
+```sh
+diff -r /path/to/baton/integrations/skills/baton-swarm .claude/skills/baton-swarm && echo "matches the checkout"
+```
+
+`git -C /path/to/baton log -1 --format=%h -- integrations/skills/baton-swarm` names the shipped revision the
+checkout holds. Refreshing a copy is an install on that machine. Authorize it separately, then run the copy
+command again and repeat the comparison. The skill never refreshes itself, and an agent that finds its copy
+out of date reports that and waits.
 
 An operator can keep notes about their own hosts in the operator wiki layer at `ops/swarm-launch`. The skill
 reads that page when it is present and works without it.
