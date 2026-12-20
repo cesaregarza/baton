@@ -114,12 +114,19 @@ def as_page_for(
     has no such field, so it reads as it did before posts could be tracked. A post that carried a step names
     no parent its reader cannot see, and says nothing of a step on such a parent. An ordinary reply keeps the
     reference with a null `seq`, as it always has. `through_seq` is the fixed head of the read, when it has
-    one, and no step taken after it is shown.
+    one, and no step taken after it is shown. A post that carried a step the board does not show its reader
+    names no parent at all. That covers a mailbox copy read after its reader left the conversation, with or
+    without a config, where an ordinary reply still keeps the parent it always had.
 
     A post sent with explicit references carries `references`: the kind, id and board seq of each target the
     reader can read, in one more query for the page. A link with an end the reader cannot read on the board is
     left out, and a post left with none has no such field. A post that references its own reply parent names no
     parent to a reader who is not shown that link, whatever the reply lookup found for the parent.
+
+    A post that other posts review or correct carries `referenced_by`, from `references.incoming`: the latest
+    source of each kind among the links whose two ends the reader can read on the board, in one more query
+    for the page. With `through_seq` a source posted after that head is not used. A post with no such link
+    has no such field.
     """
     from . import references as post_references  # lazily: both import this module
     from . import resolution
@@ -127,15 +134,20 @@ def as_page_for(
     references = reply_references(conn, reader, rows, config)
     tracked = resolution.for_reader(conn, reader, rows, config, through_seq)
     linked, unnamed = post_references.for_reader(conn, reader, rows, config)
+    incoming = post_references.incoming(conn, reader, [row["id"] for row in rows], config, through_seq)
 
     def shaped(row: Row) -> dict[str, Any]:
         state = tracked.get(row["id"])
         reference = shown_reference(references.get((row["conversation_id"], row["reply_to"])), state is not None)
-        if row["id"] in unnamed:  # its parent is a target the reader is not shown, so it is no parent either
+        # Its parent is a target the reader is not shown, or it carried a step the board does not show the
+        # reader. Either way a copy of the parent in the reader's mailbox does not make it a parent here.
+        if row["id"] in unnamed or state == {}:
             reference = None
         message = shape(row, reference)
         if row["id"] in linked:
             message = {**message, "references": linked[row["id"]]}
+        if row["id"] in incoming:
+            message = {**message, "referenced_by": incoming[row["id"]]}
         return {**message, "resolution": state} if state else message
 
     return as_page(rows, shaped, page_bytes)

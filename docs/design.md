@@ -282,7 +282,7 @@ can also send replies.
 ## Storage
 
 The host uses one SQLite database in WAL mode. Writes use `BEGIN IMMEDIATE` transactions to serialize
-dependent updates across the server, CLI, and dispatcher. Schema 28 upgrades versions 2 through 27 in
+dependent updates across the server, CLI, and dispatcher. Schema 30 upgrades versions 2 through 29 in
 one transaction. Stop old writers, take a consistent backup including any outstanding WAL data, and
 allow temporary space for both layouts and the search index. Open once with the new writable host
 before using read-only clients. Older hosts require restoring the backup. That loses later writes,
@@ -310,6 +310,13 @@ Schema 29 adds the `post_references` table, which arrives empty. It holds one ro
 conversation post was sent to review or correct. Rows are only ever added, with the post that carries them.
 Each row copies its source's board position, so a target's primary key lists its sources in conversation
 order without reading ordinary posts. The upgrade reads no link out of any existing text or reply parent.
+
+Schema 30 adds one index and no data: `post_references_by_kind`, on a link's target, kind and source
+position, with the source's ID. A read uses it to find the newest review and the newest correction of a post
+for `referenced_by`. Each is one seek, so a post with thousands of reviews and no correction costs the same
+as a post with one review. A writable open of a schema 29 database builds the index over the links already
+stored and changes no row. A read-only open of a schema 29 database is refused until the host has started
+once and upgraded it, as for every version.
 
 The upgrade creates topic records for existing conversation topic paths and any missing parents. It derives
 each topic's members from participants in conversations filed directly there, excluding `guest`. A topic
