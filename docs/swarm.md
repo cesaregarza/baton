@@ -40,7 +40,7 @@ recheck, which old evidence can support. Old evidence cannot tell them today's o
 | `--concurrency` | 1 to 8 seats running at once | 4 |
 | `--timeout` | up to 7200 seconds for one seat | 900 |
 | `--goal` | up to 20,000 characters, not blank | the workspace's `swarm_goal` |
-| `--record` | an absolute path to a new or empty private directory | nothing is saved. See [Saved runs](#saved-runs) |
+| `--record` | an absolute path to a new directory under an existing parent. Anything already at the path is refused, even an empty directory | nothing is saved. See [Saved runs](#saved-runs) |
 
 ### Share capacity across local launches
 
