@@ -42,7 +42,8 @@ def message_condition(config: Config | None, role: str, *, delivery: bool = Fals
 
 
 def board_condition(config: Config | None, role: str) -> tuple[str, dict[str, Any]]:
-    """Visibility for a post `m` as board evidence, such as either end of an explicit reference.
+    """Visibility for a post `m` as board evidence: either end of an explicit reference, and a tracked post
+    or the reply that resolved or reopened it.
 
     The same rule as `message_condition` with a config. Without one the caller's role flags are unknown, so a
     retained mailbox copy is not enough and the reader must also be a current member. A participant reading

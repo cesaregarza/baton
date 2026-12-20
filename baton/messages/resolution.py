@@ -120,13 +120,17 @@ def for_reader(
     Every one of these posts that carried a step has an entry, and the entry is empty when the board gives
     the reader nothing to show for it. That is a reply whose tracked post the reader cannot see, and any
     step-carrying post the reader holds only as a mailbox copy after losing the board. The empty entry is the
-    marker `rendering.as_page_for` needs to drop a parent the reader cannot see.
+    marker `rendering.as_page_for` needs to drop the parent of such a post.
+
+    The rule is `board_read.board_condition`, the one explicit references use. A caller that passes no config
+    gets the conservative reading: its role flags are unknown, so a retained mailbox copy proves nothing here
+    and only a current member is shown a state, a step, the reply behind it or its author.
     """
     ids = sorted({row["id"] for row in rows if row["conversation_id"] is not None})
     if not ids:
         return {}
     places = ", ".join(f":post_{index}" for index in range(len(ids)))
-    condition, values = board_read.message_condition(config, reader)
+    condition, values = board_read.board_condition(config, reader)
     steps = conn.execute(
         "SELECT r.post_id, r.step, r.action, r.by_post_id, m.conversation_seq, m.sender, m.alias_id, m.alias,"
         f" m.alias_code, m.at, ({condition}) AS by_seen, {_visible('r.post_id', condition)} AS tracked_seen"
