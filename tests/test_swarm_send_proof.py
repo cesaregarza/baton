@@ -300,7 +300,7 @@ def test_an_answer_whose_save_failed_after_its_line_was_written_stays_unknown_an
     recorder, log, bound = seated(north, record)
     host = Through(north, bound["binding_token"])
     post = {"conversation_id": thread, "text": "synthetic finding"}
-    sync, synced = os.fsync, []
+    sync, unlink, synced = os.fsync, os.unlink, []
 
     def fails_on_the_answer(fd: int) -> None:
         """The intent's line is synced. The answer's line is written whole and its sync fails."""
@@ -310,24 +310,33 @@ def test_an_answer_whose_save_failed_after_its_line_was_written_stays_unknown_an
                 raise OSError("input/output error")
         sync(fd)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "fsync", fails_on_the_answer)
-        told = through(host, log, post)
+    def keeps_the_marker(name, *args, **where) -> None:
+        """As on a filesystem that has gone read-only: the seat's marker cannot be removed either."""
+        if str(name).startswith("intact-"):
+            raise OSError("read-only file system")
+        unlink(name, *args, **where)
+
+    monkeypatch.setattr(os, "fsync", fails_on_the_answer)
+    monkeypatch.setattr(os, "unlink", keeps_the_marker)
+    told = through(host, log, post)
     # The host stored the post and answered. The model is told the answer was not saved, and to stop.
     stored = receipts.answer_of(host.results[0])
     assert stored["created"] is True and told.is_error and told.content[0].text == bridge.UNSAVED
-    assert len(synced) == 2 and b'"status":"confirmed"' in swarm.saved_bytes(record)  # the whole line is in the file
+    # The whole line is in the file with the marker still beside it, and no `saved` line follows it.
+    kept_bytes = swarm.saved_bytes(record)
+    assert len(synced) == 2 and b'"status":"confirmed"' in kept_bytes and b'"event":"saved"' not in kept_bytes
+    assert (record / "intact-1").exists()
     unsent = through(host, log, post)
     assert "no send occurred" in unsent.content[0].text and len(host.sent) == 1  # and nothing is sent after it
-    recorder.settle(1, True)
-    assert not recorder.saved  # the launcher does not close a failed log as a clean one
+    recorder.settle(1, False)
+    assert not recorder.saved  # the launcher does not close a log with an unsaved answer as a clean one
     recorder.close()
 
     # The line whose save failed is not evidence. The send reads as unknown, not as confirmed.
     board, files = swarm.board_rows(north), swarm.saved_bytes(record)
     [seat] = receipts.inspect(record)["seats"]
     [send] = seat["sends"]
-    assert (seat["send_log"], send["status"], send["stage"]) == ("failed", "unknown", "result_unsaved")
+    assert (seat["send_log"], send["status"], send["stage"]) == ("incomplete", "unknown", "result_unsaved")
     assert "message_id" not in send and receipts.summary(record)["seats"][0]["sends"]["unknown"] == 1
     # So a supervisor is still asked about it and finds the one post. Nothing is sent again.
     report = reconciled(north, record, monkeypatch, capsys)
@@ -343,6 +352,73 @@ def test_an_answer_whose_save_failed_after_its_line_was_written_stays_unknown_an
     }
     assert sum(post["text"] == "synthetic finding" for post in posts.values()) == 1
     assert swarm.board_rows(north) == board and swarm.saved_bytes(record) == files
+
+
+def test_a_settling_answer_counts_only_with_its_saved_line_and_an_older_log_reads_as_it_did(tmp_path, monkeypatch):
+    def read(record) -> tuple:
+        [seat] = receipts.inspect(record)["seats"]
+        return seat["send_log"], [(send["status"], send["stage"]) for send in seat["sends"]]
+
+    def sent(log: receipts.SendLog) -> types.CallToolResult:
+        return swarm.bridge_send(swarm.RecordedHost(swarm.stored), log)
+
+    def unsent(log: receipts.SendLog) -> bool:
+        host = swarm.RecordedHost(swarm.stored)
+        return "no send occurred" in swarm.bridge_send(host, log).content[0].text and not host.calls
+
+    # The answer is written and synced, and then its `saved` line cannot be synced. The answer is kept, so
+    # the model gets the host's own result, and the line that reached the file is true to it.
+    sync, synced = os.fsync, []
+    recorder, log = swarm.started_run(tmp_path / "late", seats=1)
+
+    def fails_on_the_third(fd: int) -> None:
+        if fd == log._fd:
+            synced.append(fd)
+            if len(synced) == 3:
+                raise OSError("input/output error")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fails_on_the_third)
+        assert not sent(log).is_error and len(synced) == 3
+    assert read(tmp_path / "late") == ("failed", [("confirmed", "answered")]) and unsent(log)
+    recorder.close()
+
+    # The `saved` line cannot be written at all. The model still gets the result, and the record does not
+    # count an answer with no `saved` line, so the send is one a supervisor is asked about.
+    recorder, log = swarm.started_run(tmp_path / "unmarked", seats=1)
+    append = receipts._append
+
+    def no_saved_line(fd: int, *records: dict) -> None:
+        if records[0]["event"] == "saved":
+            raise OSError("no space left on device")
+        append(fd, *records)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(receipts, "_append", no_saved_line)
+        assert not sent(log).is_error
+    assert read(tmp_path / "unmarked") == ("failed", [("unknown", "result_unsaved")]) and unsent(log)
+    recorder.settle(1, False)
+    assert not recorder.saved
+    recorder.close()
+
+    # Two sound sends, and then their log with lines taken out. An answer with no `saved` line is not counted.
+    recorder, log = swarm.started_run(tmp_path / "sound", seats=1)
+    assert not sent(log).is_error and not sent(log).is_error
+    path = tmp_path / "sound" / "sends-1.jsonl"
+    opened, *lines = path.read_bytes().splitlines(keepends=True)
+    assert [json.loads(line)["event"] for line in lines] == ["intent", "result", "saved"] * 2
+    assert json.loads(opened)["saves"] is True and read(tmp_path / "sound")[1] == [("confirmed", "answered")] * 2
+    path.write_bytes(opened + b"".join(lines[:5]))
+    assert read(tmp_path / "sound") == ("incomplete", [("confirmed", "answered"), ("unknown", "result_unsaved")])
+    path.write_bytes(opened + b"".join([*lines, lines[5]]))  # a second `saved` line for one answer is out of place
+    assert read(tmp_path / "sound")[0] == "damaged"
+    # A log from before `saved` lines says nothing of them on its opening line, and its answers count as before.
+    legacy = opened.replace(b',"saves":true', b"")
+    assert legacy != opened and b"saves" not in legacy
+    path.write_bytes(legacy + b"".join(line for line in lines if b'"event":"saved"' not in line))
+    assert read(tmp_path / "sound") == ("incomplete", [("confirmed", "answered")] * 2)
+    recorder.close()
 
 
 def test_only_a_whole_reply_settles_a_send_and_any_other_tells_the_guest_to_stop(tmp_path):

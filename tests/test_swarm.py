@@ -1336,7 +1336,7 @@ def test_a_record_reads_as_clean_only_when_every_line_is_there_and_follows_from_
 
     assert clean()
     files = {name: (record / name).read_bytes().splitlines(keepends=True) for name in ("run.jsonl", "sends-1.jsonl")}
-    assert (len(files["run.jsonl"]), len(files["sends-1.jsonl"])) == (11, 4)
+    assert (len(files["run.jsonl"]), len(files["sends-1.jsonl"])) == (11, 5)  # a settling result has its `saved` line
 
     def reading(name: str, lines: list) -> dict | None:
         """What inspection says with one file rewritten. The file is put back afterwards."""
@@ -1400,7 +1400,8 @@ def test_a_record_reads_as_clean_only_when_every_line_is_there_and_follows_from_
     # A send line without what its status needs is not a confirmed send.
     result = json.loads(files["sends-1.jsonl"][2])
     del result["message_id"]
-    bare = reading("sends-1.jsonl", [*files["sends-1.jsonl"][:2], json.dumps(result) + "\n", files["sends-1.jsonl"][3]])
+    sent = files["sends-1.jsonl"]
+    bare = reading("sends-1.jsonl", [*sent[:2], json.dumps(result) + "\n", *sent[3:]])
     assert bare and (bare["seats"][0]["send_log"], bare["seats"][0]["sends"][0]["status"]) == ("damaged", "unknown")
 
 

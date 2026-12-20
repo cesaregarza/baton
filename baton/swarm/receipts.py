@@ -154,6 +154,7 @@ FIELDS: dict[str, Any] = {
     "digest": _matches(_DIGEST),
     "status": _one_of(SEND_STATUSES),
     "stage": _one_of(SEND_STAGES),
+    "saves": lambda value: value is True,
     "message_id": _matches(MESSAGE_ID),
     "refusal": _one_of(SEND_REFUSALS),
 }
@@ -169,13 +170,15 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "outcome": (frozenset({"seat", "outcome"}), frozenset({"reason", "seconds"})),
     "finished": (frozenset(), frozenset()),
     "aborted": (frozenset(), frozenset()),
-    "opened": (frozenset({"seat"}), frozenset()),
+    # `saves` on the opening line says each settling result in this log counts only with a `saved` line after it.
+    "opened": (frozenset({"seat"}), frozenset({"saves"})),
+    "saved": (frozenset({"seat", "send"}), frozenset()),
     "intent": (frozenset({"seat", "send", "request", "request_id", "digest"}), frozenset()),
     # A record from before `stage` has none, and its unknown sends read as `unestablished`.
     "result": (frozenset({"seat", "send", "status"}), frozenset({"message_id", "refusal", "stage"})),
     "closed": (frozenset({"seat", "sends"}), frozenset()),
 }
-SEND_EVENTS = ("opened", "intent", "result", "closed")
+SEND_EVENTS = ("opened", "intent", "result", "saved", "closed")
 RUN_EVENTS = tuple(name for name in EVENTS if name not in SEND_EVENTS)
 # How far a seat has come, by the last of these the launcher saved for it.
 STAGES = {"admitted": 1, "identity": 2, "starting": 3}
@@ -349,10 +352,6 @@ class _Log:
                         raise ValueError(event)
                     _append(fd, *records)
                     self._checked()  # and again after the write and sync, before the caller acts on the line
-                except (OSError, ValueError):
-                    # Still under the lock, so no other writer adds a line after one that may be unsynced.
-                    self.failed()
-                    raise
                 finally:
                     fcntl.flock(fd, fcntl.LOCK_UN)
             except (OSError, ValueError):
@@ -425,7 +424,7 @@ class Recorder(_Log):
                 self.close()
                 return False
             log = _Log(self.path, f"sends-{seat}.jsonl", self.run, os.O_CREAT | os.O_EXCL)
-            opened = log.note("opened", seat=seat)
+            opened = log.note("opened", seat=seat, saves=True)
             log.close()
             if not opened:
                 self.close()
@@ -734,25 +733,40 @@ def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]
 
     A line belongs only if it is a send log's event for this run and this seat, after the launcher's opening
     line and before its closing one. A send is `answered` once its one result follows its intent.
+
+    In a log opened with `saves`, a result that settles a send is only held until its `saved` line follows.
+    The bridge writes that line once the result is written and synced, so a result whose save failed has
+    none, whatever reached the file. Its send stays unanswered and `unknown`, with the stage
+    `result_unsaved`. A log from before `saves` has no such lines, and its results count as they always did.
     """
     listed: dict[str, dict[str, Any]] = {}
     closed = False
     damaged = int(not records)
+    sealed = bool(records) and records[0].get("saves", False)
     for position, record in enumerate(records):
         event, key = record["event"], str(record.get("send"))
         ours = event in SEND_EVENTS and record["run"] == run and record.get("seat") == seat
         placed = ours and not closed and (event == "opened") == (position == 0)
+        entry = listed.get(key) if placed else None
         if placed and event == "intent" and key not in listed:
             kept = {name: record[name] for name in ("at", "request_id", "request", "digest")}
             listed[key] = {"send": key, "status": "unknown", **kept, "answered": False}
-        elif placed and event == "result" and key in listed and not listed[key]["answered"]:
+        elif entry and event == "result" and not (entry["answered"] or "held" in entry):
             shown = ("status", "message_id", "refusal", "stage")
-            listed[key] |= {name: record[name] for name in shown if name in record}
-            listed[key]["answered"] = True
+            found = {name: record[name] for name in shown if name in record}
+            if sealed and record["status"] != "unknown":
+                entry["held"] = found
+            else:
+                entry |= {**found, "answered": True}
+        elif entry and event == "saved" and ("held" in entry or not sealed):
+            entry |= {**entry.pop("held", {}), "answered": sealed or entry["answered"]}
         elif placed and event == "closed" and record["sends"] == len(listed):
             closed = True
         elif not (placed and event == "opened"):
             damaged += 1
+    for entry in listed.values():
+        if entry.pop("held", None):
+            entry["stage"] = "result_unsaved"
     return list(listed.values()), damaged, closed
 
 
@@ -820,6 +834,13 @@ class SendLog(_Log):
 
         `reply` is the MCP result as it came, or None when none came. The whole result is read before it
         counts for anything. An `unknown` send keeps how far it is known to have come as its `stage`.
+
+        A result that settles the send takes two lines. The result is written and synced first. Only then is
+        its `saved` line written, and a reader counts the result only with that line after it. So a result
+        whose own save failed, here None, is never read as settled, even when its bytes reached the file and
+        the seat's marker could not be removed. If the `saved` line fails instead, the result is already
+        kept and is still returned. The record then reads the send as settled or as `unknown`, by whether
+        that line reached the file, and both are true to what the host answered.
         """
         if reply is None:
             found = {"status": "unknown", "stage": "no_reply"}
@@ -827,8 +848,11 @@ class SendLog(_Log):
             found = verdict(answer_of(reply), bool(reply.is_error), sent)
             if found["status"] == "unknown":
                 found["stage"] = "unusable_reply"
-        saved = self._save("result", {"seat": self.seat, "send": send, **found}, self._open)
-        return found["status"] if saved else None
+        if not self._save("result", {"seat": self.seat, "send": send, **found}, self._open):
+            return None
+        if found["status"] != "unknown":
+            self._save("saved", {"seat": self.seat, "send": send}, self._open)
+        return found["status"]
 
 
 def _read(directory: int, name: str, path: Path) -> tuple[list[dict], int]:
@@ -955,8 +979,6 @@ def _sends(run: str, seat: int, log: Read | None) -> tuple[list[dict], str | Non
     if log is None:
         return [], None, False
     records, torn, marked = log
-    if not marked:
-        records = _synced(run, seat, records)
     sends, damaged, closed = _scan(run, seat, records)
     answered = [send.pop("answered") for send in sends]
     if torn or damaged:
@@ -968,28 +990,11 @@ def _sends(run: str, seat: int, log: Read | None) -> tuple[list[dict], str | Non
     for send, saved in zip(sends, answered, strict=True):
         if send["status"] != "unknown":
             send["stage"] = "answered"
-        elif not saved:
-            send["stage"] = "result_unsaved" if coverage == "failed" else "unestablished"
+        elif not saved:  # a result with no `saved` line already has its stage
+            send.setdefault("stage", "result_unsaved" if coverage == "failed" else "unestablished")
         else:
             send.setdefault("stage", "unestablished")
     return sends, coverage, coverage == "damaged" or bool(sends)
-
-
-def _synced(run: str, seat: int, records: list[dict]) -> list[dict]:
-    """A failed log's records without the one answer its bridge may never have saved.
-
-    A bridge that cannot save a line removes the seat's marker while it still holds the log's lock, and no
-    bridge writes after that. The line it failed on can still be in the file whole, when the write went
-    through and the sync did not, and the model was then told the answer was not saved. So in a log with no
-    marker the seat's last send line is not evidence when it is a result, and its send reads as unanswered.
-    A result that was saved soundly before another kind of failure is set aside too. Its send is then
-    `unknown`, which `swarm reconcile` can still settle, and never wrongly settled.
-    """
-    for position in range(len(records) - 1, -1, -1):
-        record = records[position]
-        if record["event"] in ("intent", "result") and record["run"] == run and record.get("seat") == seat:
-            return records[:position] + records[position + 1 :] if record["event"] == "result" else records
-    return records
 
 
 def _ran(known: dict[str, dict]) -> bool:
