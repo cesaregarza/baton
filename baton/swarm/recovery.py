@@ -268,7 +268,8 @@ def reconcile(value: str | Path, connect: Connect, offset: int = 0) -> dict[str,
     for seat, send, local in page:
         host = local or next(answers)  # the answers run out only at the page's end or at a failure, which ends this
         counts[host["status"]] += 1
-        seen = {name: seat[name] for name in ("seat", "alias", "code", "state", "outcome", "send_log")}
+        shown = ("seat", *receipts.WORK, "alias", "code", "state", "outcome", "send_log")
+        seen = {name: seat[name] for name in shown if name in seat}  # an assigned seat keeps its assignment
         kept = {name: send[name] for name in ("at", "request", "request_id", "digest")}
         seats.setdefault(seat["seat"], {**seen, "sends": []})["sends"].append(
             {**kept, "local_status": "unknown", "host": host}

@@ -7,6 +7,10 @@ empty `intact-<seat>`. A bridge that cannot keep its log removes that marker, wh
 disk, and the launcher and the reader take its absence as failure. Every line is one JSON object, written
 whole under a lock and synced before the step it announces.
 
+A launch with an assignments file marks its plan with a digest of each seat's binding, and saves one `bound`
+line for each seat straight after the plan, all in one write. Each holds its seat's number and that seat's
+assignment ID, version and targets. Its `assigned` line also holds the digest of each seat's whole prompt.
+
 Only numbers, digests, identifiers of a checked shape and words from fixed lists are written. A line that is
 not exactly one of the known events, or that does not follow from the lines before it, is counted as damaged
 on the way back in and is never echoed. A record holds no prompt, message text, login, binding, host address
@@ -83,6 +87,11 @@ POST_LIMITS = ("posts_per_alias", "posts_per_credential")
 RESOLUTIONS = ("open", "resolve", "reopen")
 MESSAGE_ID = re.compile(r"msg_[a-f0-9]{16}")
 LOCK_WAIT = 5.0  # seconds a writer waits for another writer's one line before it gives up
+# One seat's own work on an assigned run, under the names every report uses. The supervisor chooses the ID.
+WORK = ("assignment_id", "assignment_version", "targets")
+ASSIGNMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+MAX_VERSION = 10**9
+MAX_TARGETS = 20
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")  # the launcher's rule for --model
 
@@ -99,6 +108,17 @@ def _one_of(words: Any) -> Any:
     return lambda value: isinstance(value, str) and value in words
 
 
+def _targets(value: Any) -> bool:
+    """A short list of distinct message IDs. It may be empty."""
+    listed = isinstance(value, list) and len(value) <= MAX_TARGETS
+    return listed and all(_matches(MESSAGE_ID)(target) for target in value) and len(set(value)) == len(value)
+
+
+def _digests(value: Any) -> bool:
+    """One digest for each seat of an assigned run, in seat order."""
+    return isinstance(value, list) and 1 <= len(value) <= MAX_SEATS and all(map(_matches(_DIGEST), value))
+
+
 # Every field a line may hold, with the only shapes it may take.
 FIELDS: dict[str, Any] = {
     "at": _matches(re.compile(r"[0-9]{8}T[0-9]{6}Z")),
@@ -111,6 +131,11 @@ FIELDS: dict[str, Any] = {
     "agents": _whole(1, MAX_SEATS),
     "seat": _whole(1, MAX_SEATS),
     "assignment": _matches(_DIGEST),
+    "assignment_id": _matches(ASSIGNMENT_ID),
+    "assignment_version": _whole(1, MAX_VERSION),
+    "targets": _targets,
+    "bindings": _digests,
+    "assignments": _digests,
     "alias": _matches(re.compile(r"swarm-[a-f0-9]{8}-[1-9][0-9]{0,2}")),
     "code": _matches(re.compile(r"[a-f0-9]{4}"), optional=True),
     "outcome": _one_of(OUTCOMES),
@@ -127,8 +152,10 @@ FIELDS: dict[str, Any] = {
 }
 # Each event's required fields, then its optional ones. Every line also has `at`, `run` and `event`.
 EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
-    "plan": (frozenset({"schema", "workspace", "provider", "model", "agents"}), frozenset()),
-    "assigned": (frozenset({"assignment"}), frozenset()),
+    # An assigned run's plan seals each seat's binding, and its `assigned` line holds each seat's prompt digest.
+    "plan": (frozenset({"schema", "workspace", "provider", "model", "agents"}), frozenset({"bindings"})),
+    "assigned": (frozenset({"assignment"}), frozenset({"assignments"})),
+    "bound": (frozenset({"seat", *WORK}), frozenset()),
     "admitted": (frozenset({"seat"}), frozenset()),
     "identity": (frozenset({"seat", "alias", "code"}), frozenset()),
     "starting": (frozenset({"seat", "assignment"}), frozenset()),
@@ -172,6 +199,8 @@ def _coherent(record: dict[str, Any]) -> bool:
     if record["event"] == "result":
         stored = record["status"] in ("confirmed", "replayed")
         return ("message_id" in record) == stored and ("refusal" in record) == (record["status"] == "refused")
+    if record["event"] == "plan":
+        return len(record.get("bindings", ())) in (0, record["agents"])
     if record["event"] == "intent":  # a request ID the bridge made is saved beside its own digest
         made = record["request_id"]
         return made is None or request_hash(made) == record["request"]
@@ -204,9 +233,9 @@ def _lock(fd: int, mode: int, wait: float = LOCK_WAIT) -> bool:
             time.sleep(0.01)
 
 
-def _append(fd: int, record: dict[str, Any]) -> None:
-    """Write one whole line and sync it, under the file's lock. A line torn by an earlier death is closed off."""
-    line = json.dumps(record, separators=(",", ":")).encode() + b"\n"
+def _append(fd: int, *records: dict[str, Any]) -> None:
+    """Write whole lines at once and sync once, under the file's lock. A line torn by an earlier death is closed off."""
+    line = b"".join(json.dumps(record, separators=(",", ":")).encode() + b"\n" for record in records)
     size = os.fstat(fd).st_size
     if size and os.pread(fd, 1, size - 1) != b"\n":
         line = b"\n" + line
@@ -274,12 +303,14 @@ class _Log:
         """Save one event before the caller acts on it. False means it is not saved and the caller must not act."""
         return self._save(event, fields)
 
-    def _save(self, event: str, fields: dict[str, Any], given: Any = None) -> bool:
+    def _save(self, event: str, fields: dict[str, Any] | list[dict[str, Any]], given: Any = None) -> bool:
         """Append one line. `given` reads the log under the same lock as the append and so decides with it.
 
         It returns more fields for the line, or None to leave the line unwritten with the log still good.
-        An error from it, like any failed write, ends this writer.
+        An error from it, like any failed write, ends this writer. A list of `fields` is saved as that many
+        lines of the one event, in one write with one sync, and all of them or none.
         """
+        rows = fields if isinstance(fields, list) else [fields]
         with self._lock:
             try:
                 fd = self._fd
@@ -291,10 +322,10 @@ class _Log:
                     if more is None:
                         return False
                     stamp = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
-                    record = {"at": stamp, "run": self.run, "event": event, **fields, **more}
-                    if not _valid(record):
+                    records = [{"at": stamp, "run": self.run, "event": event, **row, **more} for row in rows]
+                    if not all(map(_valid, records)):
                         raise ValueError(event)
-                    _append(fd, record)
+                    _append(fd, *records)
                     self._checked()  # and again after the write and sync, before the caller acts on the line
                 finally:
                     fcntl.flock(fd, fcntl.LOCK_UN)
@@ -334,10 +365,14 @@ class Recorder(_Log):
         self._markers: dict[int, tuple[int, int]] = {}
         super().__init__(path, RUN_LOG, run, os.O_CREAT | os.O_EXCL)
 
-    def assign(self, prompt: str) -> str:
-        """Save the version of the work every seat is given, before any seat is dispatched: a digest, no prompt."""
-        version = hashlib.sha256(prompt.encode()).hexdigest()
-        if not self.note("assigned", assignment=version):
+    def assign(self, prompt: str, own: list[str] | None = None) -> str:
+        """Save the version of the work every seat is given, before any seat is dispatched: a digest, no prompt.
+
+        `own` is an assigned run's digest of each seat's whole prompt, in seat order. A seat's start marker is
+        later read against its entry here.
+        """
+        version = prompt_digest(prompt)
+        if not self.note("assigned", assignment=version, **({"assignments": own} if own else {})):
             raise Unavailable("the run's assignment could not be saved under --record")
         return version
 
@@ -452,8 +487,13 @@ def create(
     model: str,
     agents: int,
     apart_from: Path | None = None,
+    work: list[dict[str, Any]] | None = None,
 ) -> Recorder:
     """Make the new private directory for this one run and save its plan.
+
+    `work` is an assigned run's `WORK` values for each seat, in seat order. The plan then holds a digest of
+    each seat's binding, which marks the run as assigned. The values follow as one `bound` line for each
+    seat, in one write, before the host or the client is asked anything.
 
     Only the last directory of the path is made, and only if nothing is there. A path at or under
     `apart_from`, the shared queue's directory, is refused before anything is made. That is judged by the
@@ -480,9 +520,24 @@ def create(
         "model": model,
         "agents": agents,
     }
+    bound = [{"seat": seat, **one} for seat, one in enumerate(work or (), 1)]
+    if bound:
+        plan["bindings"] = [binding_digest(one) for one in bound]
     if not recorder.note("plan", **plan):
         raise Unavailable("the run's plan could not be saved under --record")
+    if bound and not recorder._save("bound", bound):
+        raise Unavailable("the run's assignments could not be saved under --record")
     return recorder
+
+
+def binding_digest(bound: dict[str, Any]) -> str:
+    """What an assigned run's plan saves for one seat: a digest of its number, assignment ID, version and targets."""
+    return prompt_digest(json.dumps([bound.get(name) for name in ("seat", *WORK)], separators=(",", ":")))
+
+
+def prompt_digest(prompt: str) -> str:
+    """What a record saves as `assignment` for a prompt."""
+    return hashlib.sha256(prompt.encode()).hexdigest()
 
 
 def _same(place: Path, other: Path) -> bool:
@@ -676,11 +731,35 @@ def inspect(value: str | Path) -> dict[str, Any]:
     return _report(records[0], records[1:], damaged, logs)
 
 
+def _bound(plan: dict, records: list[dict]) -> tuple[dict[int, dict], int]:
+    """Each seat's binding on an assigned run, and how many problems the bindings have.
+
+    Only a plan with `bindings` makes a run an assigned one. A seat keeps a binding only from a line of this
+    run, saved straight after the plan, whose seat, ID, version and targets have the digest the plan holds
+    for that seat. Every other `bound` line is a problem and is evidence of nothing, for its seat or any
+    other. So is each seat of an assigned plan left with no binding. The other lines are read as they are.
+    """
+    seals = plan.get("bindings", ())
+    kept: dict[int, dict] = {}
+    lines, placed = 0, True
+    for record in records:
+        if record["event"] != "bound":
+            placed = False
+            continue
+        lines += 1
+        seat = record["seat"]
+        ours = placed and record["run"] == plan["run"] and seat <= len(seals) and seat not in kept
+        if ours and binding_digest(record) == seals[seat - 1]:
+            kept[seat] = record
+    return kept, lines + len(seals) - 2 * len(kept)
+
+
 def _replay(plan: dict, records: list[dict]) -> tuple[dict[str, dict], dict[int, dict[str, dict]], int]:
     """The launcher's lines that follow from the ones before them, for the run and each seat, and how many do not."""
     run: dict[str, dict] = {}
     seats: dict[int, dict[str, dict]] = {number: {} for number in range(1, plan["agents"] + 1)}
     damaged = 0
+    records = [record for record in records if record["event"] != "bound"]  # read apart, by `_bound`
     for record in records:
         event, seat = record["event"], record.get("seat")
         known = run if seat is None else seats.get(seat)
@@ -694,6 +773,8 @@ def _replay(plan: dict, records: list[dict]) -> tuple[dict[str, dict], dict[int,
         )
         if follows and seat is not None:
             follows = "assigned" in run and "outcome" not in seats[seat] and _next(plan, run, seats[seat], record)
+        if follows and event == "assigned":  # an assigned plan, and only one, has a prompt digest for each seat
+            follows = len(record.get("assignments", ())) == len(plan.get("bindings", ()))
         if follows and event == "finished":
             follows = all("outcome" in each for each in seats.values())
         if follows and known is not None:
@@ -704,16 +785,22 @@ def _replay(plan: dict, records: list[dict]) -> tuple[dict[str, dict], dict[int,
 
 
 def _next(plan: dict, run: dict[str, dict], known: dict[str, dict], record: dict) -> bool:
-    """Whether a seat's line is the launcher's next step for it, about this run's own alias and assignment."""
-    stage = sum(name in known for name in STAGES)
+    """Whether a seat's line is the launcher's next step for it, about this run's own alias and assignment.
+
+    Every seat of an unassigned run starts on the prompt the run saved a digest of. A seat of an assigned run
+    starts on a prompt of its own, and its marker must carry the digest the run saved for that seat beforehand.
+    """
     event = record["event"]
+    own = run["assigned"].get("assignments")
+    expected = own[record["seat"] - 1] if own else run["assigned"]["assignment"]
+    stage = sum(name in known for name in STAGES)
     if event == "outcome":
         if record["outcome"] == "failed":
             return stage == 3 if record["reason"] != "local_setup" else stage < 3
         return stage in ENDS[record["outcome"]]
     if event == "identity" and record["alias"] != f"swarm-{plan['run']}-{record['seat']}":
         return False
-    if event == "starting" and record["assignment"] != run["assigned"]["assignment"]:
+    if event == "starting" and record["assignment"] != expected:
         return False
     return STAGES[event] == stage + 1
 
@@ -750,7 +837,9 @@ def _ran(known: dict[str, dict]) -> bool:
 
 
 def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]) -> dict[str, Any]:
+    bound, unbound = _bound(plan, records)
     run, seats, broken = _replay(plan, records)
+    damaged += unbound
     read = {number: _sends(plan["run"], number, logs.pop(number, None)) for number in seats}
     # Sends where the launcher's lines say no client ran, and files for seats the plan lacks, are damage too.
     written = [known for number, known in seats.items() if read[number][2]]
@@ -772,6 +861,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
                 "seat": number,
                 "run": plan["run"],
                 "assignment": marker["assignment"] if marker else None,
+                **({name: bound[number][name] for name in WORK} if number in bound else {}),
                 "state": state,
                 "alias": identity.get("alias"),
                 "code": identity.get("code"),
@@ -799,3 +889,20 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
         },
         "seats": listed,
     }
+
+
+def summary(value: str | Path) -> dict[str, Any]:
+    """The compact account of a saved run that `swarm status` prints, from the same reading as `inspect`.
+
+    Each seat keeps how far it came, how it ended and how far its send log can be trusted. Its sends are
+    counted by status and not listed, so the account is bounded by the run's seat count. Nothing here says
+    whether a client is alive, whether work is done or accepted, or whether anything is safe to run again.
+    """
+    saved = inspect(value)
+    shown = ("seat", *WORK[:2], "state", "alias", "code", "outcome", "reason", "send_log")
+    seats = []
+    for seat in saved["seats"]:
+        counts = {status: sum(send["status"] == status for send in seat["sends"]) for status in SEND_STATUSES}
+        seats.append({**{name: seat[name] for name in shown if name in seat}, "sends": counts})
+    run = {name: saved["run"][name] for name in ("id", "state", "damaged_records", "workspace", "agents")}
+    return {"run": run, "states": saved["states"], "seats": seats}

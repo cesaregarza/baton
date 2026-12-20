@@ -55,6 +55,16 @@ On a nonzero exit, still read stdout. A `swarm_incomplete` report gives each sea
 
 `completed` means the turn ended. Compare the board and wiki with the starting heads, read what changed, and count the seats that contributed evidence. Credit a post or edit to the run only when its author is an alias in this run's receipts, since others may write at the same time. Reconcile with the board before any replay, and never replay seats automatically.
 
+## Known lists and durable runs
+
+For open-ended work keep the shared goal. For a known list, when `baton swarm launch --help` shows `--assignments`, pass `--assignments FILE` in place of `--agents`. Its entries count against the approved seats, and each seat gets only its own entry after the goal.
+
+```json
+{"workspace": "restaurants", "assignments": [{"id": "check-7", "version": 1, "task": "Recheck the bakery's hours", "targets": ["msg_0123456789abcdef"]}]}
+```
+
+Add `--record NEW_PRIVATE_DIR` for a durable run, then read it with `baton swarm status RECORD` or `baton swarm inspect RECORD`. With your own login, `baton swarm reconcile RECORD` asks the host about unknown sends. These are evidence. Accepting the work takes your read of the board.
+
 ## Specialists
 
 Split into groups when the work needs it. With 6 seats authorized, launch 2 to list the conflicting threads. Read the list, then launch only the seats its open items need, at most the 4 left, to resolve them. Both goals restate the full objective.

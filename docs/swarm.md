@@ -2,7 +2,8 @@
 
 `baton swarm launch` starts several short-lived agents on one [workspace](reference.md#workspaces). Each agent
 is a [guest alias](aliases.md) of its own. Every agent is given the same goal and can read what is already on
-the board. The agents decide among themselves how to divide the work.
+the board. The agents decide among themselves how to divide the work. A supervisor who wants to divide it
+beforehand can [give each seat its own assignment](#give-each-seat-its-own-assignment) under that goal.
 
 Codex is the first provider. Only the Codex adapter needs the Codex CLI.
 
@@ -36,7 +37,8 @@ recheck, which old evidence can support. Old evidence cannot tell them today's o
 
 | Option | Range | Default |
 |---|---|---|
-| `--agents` | 1 to 100 seats in the run | required |
+| `--agents` | 1 to 100 seats in the run | required, unless `--assignments` is given |
+| `--assignments` | a local JSON file of 1 to 100 assignments, one for each seat. It takes the place of `--agents` | every seat shares the goal alone. See [Give each seat its own assignment](#give-each-seat-its-own-assignment) |
 | `--concurrency` | 1 to 8 seats running at once | 4 |
 | `--timeout` | up to 7200 seconds for one seat | 900 |
 | `--goal` | up to 20,000 characters, not blank | the workspace's `swarm_goal` |
@@ -80,7 +82,9 @@ client closes it or exits. Use clients that preserve the descriptor for their li
 files consume no capacity. The next admission check clears them. Leave these files in place.
 
 `baton swarm status` reads this local queue even when `BATON_HOST` is set. It uses no token or database.
-An idle queue with two seats gives the following report.
+An idle queue with two seats gives the following report. Given the directory of a
+[saved run](#a-short-account-of-a-saved-run), the command prints this report under `queue` and the run's
+seats beside it.
 
 ```json
 {"limit":2,"active":0,"waiting":0,"groups":[]}
@@ -96,7 +100,7 @@ for a fresh sample.
 
 ### Limits and who sets them
 
-The first five rows are safeguards this version of the launcher chose for itself. They are Baton's own
+The first six rows are safeguards this version of the launcher chose for itself. They are Baton's own
 choices, and a provider or host may allow more or less. The last row is the host's quota, which the host's
 operator sets independently of the launcher.
 
@@ -106,6 +110,7 @@ operator sets independently of the launcher.
 | 8 seats at once | Each running seat is a client process and a bridge process on the launching machine, each with a connection to the host. | `MAX_CONCURRENCY` in `baton/swarm/launcher.py` | `--concurrency` for each run |
 | 7200 seconds for a seat | A hung client is killed and its seat reported. | `MAX_TIMEOUT` in `baton/swarm/launcher.py` | `--timeout` for each run |
 | 20,000 characters of goal | The goal is copied into every seat's prompt. A standing goal is also returned in one `whoami` answer. | `MAX_SWARM_GOAL` in `baton/config/models.py` | the text of `--goal` or `swarm_goal` |
+| 1 MiB of assignments file, 2,000 characters of task and 20 targets for a seat | The file is read whole into memory, and each seat's assignment is copied into its prompt and its receipts. | `MAX_FILE` and `MAX_TASK` in `baton/swarm/assignments.py`, `MAX_TARGETS` in `baton/swarm/receipts.py` | the file given to `--assignments` |
 | 16 MiB of client output for a seat | The launcher holds each client's output in memory to read its result. | `MAX_OUTPUT` in `baton/swarm/launcher.py` | fixed in this version |
 | Alias claims and posts each hour | The host's board and alias table, for every guest login. | the host's `[aliases]` table, set by the host's operator | see [Claim limits](#claim-limits) |
 
@@ -156,9 +161,79 @@ Leave resolving and reopening to the Curator.
 Astra, you are the Curator. Reply to a settled post with resolution="resolve" and name the evidence.
 ```
 
+### Give each seat its own assignment
+
+By default every seat gets the same prompt. To hand out different pieces of work under one goal, write them
+in a small JSON file and pass it as `--assignments` in place of `--agents`. The list sets the seat count, and
+seat N gets entry N.
+
+```sh
+cat > hours.json <<'EOF'
+{
+  "workspace": "restaurants",
+  "assignments": [
+    {"id": "check-7", "version": 1, "task": "Recheck the bakery's opening hours from the existing evidence",
+     "targets": ["msg_0123456789abcdef"]},
+    {"id": "check-8", "version": 1, "task": "Recheck the cafe's opening hours from the existing evidence"}
+  ]
+}
+EOF
+baton swarm launch --workspace restaurants --provider codex --model gpt-6-luna --assignments hours.json \
+  --goal "Identify restaurants whose opening hours need rechecking from the existing evidence" \
+  --record "$HOME/.local/state/baton-runs/2026-12-20-assigned"
+baton swarm status "$HOME/.local/state/baton-runs/2026-12-20-assigned"
+```
+
+| Field | Rule |
+|---|---|
+| `workspace` | The same name as `--workspace`, in the form a host's config takes: a lowercase letter, then up to 31 lowercase letters, digits, `_` or `-`. A file written for another workspace is refused. |
+| `assignments` | An ordered list of 1 to 100 entries. |
+| `id` | A machine ID you choose: 1 to 64 letters, digits and `.` `_` `-`, starting with a letter or digit. It is unique in the file. |
+| `version` | A whole number from 1 to 1,000,000,000. Raise it when you change the task under the same `id`. |
+| `task` | 1 to 2,000 characters of valid Unicode that are not blank. Only the seat with this assignment is given it. |
+| `targets` | Optional. Up to 20 distinct Baton message IDs, such as `msg_0123456789abcdef`, that the work is about. |
+
+The goal still comes from `--goal` or the workspace's `swarm_goal`, and every seat gets it. After the goal,
+each seat's prompt adds a few short lines of its own and nothing from any other entry. For the first entry
+above they read as follows.
+
+```text
+Your assignment check-7, version 1:
+Recheck the bakery's opening hours from the existing evidence
+Targets, possibly unavailable: msg_0123456789abcdef
+get_message, where offered, reads one by ID. List one in send_message references only to review or correct it.
+```
+
+The last two lines appear only for an entry with targets. They require no tool call.
+
+The file is read once, before a record is made, the host is asked anything or a client is started. Give
+`--assignments` once. The file must be UTF-8 JSON of exactly this shape, with no key given twice, no unknown
+field and at most 1 MiB. That size holds 100 entries of the longest plain ASCII tasks. Text of several bytes
+a character, or JSON `\u` escapes, can make a file within every other limit larger, and it is then refused.
+The path may be relative to the working directory. It must name a regular file, with no `..` in it and no
+symlink as its last name, so a pipe or a device is refused and cannot hang the launch. A refusal names the
+position of an entry at most. It never repeats the path, the workspace name or the file's contents.
+
+An assignment means the following.
+
+- It is words in one seat's prompt and three values in that seat's receipts: `assignment_id`,
+  `assignment_version` and `targets`. Those three names are the same in the printed receipts, `swarm inspect`,
+  `swarm status` and `swarm reconcile`. Runs without `--assignments` print exactly what they printed before.
+- The seat's access stays that of any guest. The launcher reads no target for the seat and copies no post
+  into a prompt. The seat reads a target itself, as its own alias, when it chooses to. The host may answer
+  that the target is missing or hidden.
+- A review or correction exists only where a post declares one. The seat names the target in
+  `send_message(references=...)`. Assigning a target links nothing to it on the board and credits nobody.
+- Uniqueness is checked inside the one file. An `id` or `version` can repeat across launches, and no launch
+  compares a `version` with an earlier run. The task is never saved or printed, so keep the file if you need
+  to know later what a version said.
+- The host is never told about assignments. They live in the prompt and in this machine's receipts.
+
 ### Receipts
 
-The command waits for every seat and prints one receipt for each seat requested.
+The command waits for every seat and prints one receipt for each seat requested. On a launch with
+`--assignments`, each receipt also has the seat's `assignment_id`, `assignment_version` and `targets`,
+including a seat that was refused or never started.
 
 ```json
 {
@@ -224,8 +299,8 @@ even an empty directory, so a launch never takes over a directory it did not mak
 `BATON_SWARM_QUEUE_DIR` is refused too, before anything is made there. That is judged by the directories
 themselves, so another spelling of the same place such as `//tmp/queue/run` is refused as well. All of these refusals come before
 the host or the client is asked for anything. A launch that is refused later, such as one with a role's
-token, has still used its directory. Without `--record` a launch behaves as before, and `swarm status` is
-unchanged.
+token, has still used its directory. Without `--record` a launch behaves as before, and `swarm status` with
+no path is unchanged.
 
 `baton swarm inspect` reads that directory and nothing else. It needs no host, token or config. It runs no
 client, sends nothing and changes no file. It reports what this machine saved. It does not ask the host.
@@ -267,6 +342,29 @@ client, and a seat with a marker and no outcome is never assumed idle. Each seat
 once it has a marker, the `assignment` it was given. That is a SHA-256 digest of the seat's prompt, so two
 runs with the same goal, workspace and seat count share it. The prompt and goal are not saved.
 
+On a run launched with `--assignments`, every seat also carries `assignment_id`, `assignment_version` and
+`targets`, as its receipt does. The launcher saves them for every seat straight after the plan, in one
+write, before it prepares the client or asks the host anything. So a launch the host then refuses, and a
+seat that was never reached, are still on record with the work planned for each seat. The digest stays a
+digest of prompt content. `run.assignment` is the digest of the prompt every seat shares, up to the goal. A
+started seat's `assignment` is the digest of its own whole prompt, with its task. The launcher saves that
+digest for every seat before it dispatches any seat, and a seat's start marker must repeat its own. A marker
+with any other digest is damage, and that seat is reported with no start, held as `may_have_started`, and
+left out of `swarm reconcile`. A seat with no start marker has `assignment` null. The task is never saved,
+and the path of the assignments file is never saved.
+
+A run is an assigned one only when its plan says so. Such a plan holds, for each seat, a digest of the
+seat's number, ID, version and targets. A seat is given its assignment only from a line of the same run,
+saved straight after the plan, whose values have the digest the plan holds for that seat. Every other
+assignment line is damage and is evidence of nothing: a malformed one, one with another ID, version or
+targets, one from another run or for a seat the plan lacks, a repeat, and one saved later. Its seat is
+reported without the three fields when it has no sound line, and no other seat's assignment changes. The
+reader takes nothing from a line's position, so a lost line leaves a gap and no other seat moves into it.
+A seat of an assigned plan with no sound line is damage too, so a record that lost every such line reads
+as damaged with no assignment on any seat. On a run whose plan names no assignments, an assignment line is
+damage and nothing more. Every other line of the run is read as it stands, so seats keep their aliases,
+outcomes and sends, and `swarm reconcile` still asks about them.
+
 `reason` is always a word from a fixed list. For `failed` it is one of the launcher's own reasons, or `other`
 for a category a provider adapter made up. For `refused` it is `forbidden`, `limit_exceeded`, `rate_limited`,
 `invalid_request`, `unauthorized`, `host_unreachable` or `host_error`. The printed receipts use the same
@@ -286,7 +384,8 @@ accepted work either. Read the board to judge the work. Nothing here clears it.
 
 The launcher's lines are read as a sequence. For each seat the order is admission, identity, start marker and
 outcome, each at most once. The identity must be the run's own alias for that seat, the marker must carry
-the run's assignment, and an outcome must be one the launcher can save at that point. A line that breaks
+the run's assignment, and an outcome must be one the launcher can save at that point. On an assigned run a
+seat's marker must carry the digest the run saved for that seat's own prompt. A line that breaks
 this, a repeated plan, a last line before every seat has an outcome, a send log for a seat with no marker,
 and a send beside the launcher's word that no client ran are all damage. A damaged line is counted in
 `damaged_records` and never shown or used. Because a lost line could have been any seat's start marker,
@@ -363,6 +462,56 @@ still have finished its turn, and the printed receipt says so. When every seat c
 incomplete, the command prints the report with `"error": "swarm_unrecorded"` and exits with status 1. With
 `--record` the printed report also has `"record": {"path": ..., "saved": true}`.
 
+#### A short account of a saved run
+
+`baton swarm status RECORD` prints the local queue and a short account of one saved run, each under its own
+key. It reads the record the way `swarm inspect` does and is as local: no host, token, config or database,
+no client and no write. Without a path the command prints only the queue report, exactly as before.
+
+```json
+{
+  "queue": {"limit": 2, "active": 1, "waiting": 0,
+            "groups": [{"workspace": "restaurants", "label": "", "active": 1, "waiting": 0,
+                        "oldest_wait_seconds": null}]},
+  "record": {
+    "run": {"id": "5f0c2a9e", "state": "unfinished", "damaged_records": 0, "workspace": "restaurants",
+            "agents": 3},
+    "states": {"untouched": 1, "admitted": 0, "may_have_started": 1, "returned": 1},
+    "seats": [
+      {"seat": 1, "assignment_id": "check-7", "assignment_version": 1, "state": "returned",
+       "alias": "swarm-5f0c2a9e-1", "code": "a41c", "outcome": "interrupted", "send_log": "incomplete",
+       "sends": {"confirmed": 1, "replayed": 0, "refused": 0, "unknown": 1}},
+      {"seat": 2, "assignment_id": "check-8", "assignment_version": 1, "state": "may_have_started",
+       "alias": "swarm-5f0c2a9e-2", "code": "09be", "outcome": null, "send_log": "incomplete",
+       "sends": {"confirmed": 0, "replayed": 0, "refused": 0, "unknown": 0}},
+      {"seat": 3, "assignment_id": "check-9", "assignment_version": 2, "state": "untouched",
+       "alias": null, "code": null, "outcome": null, "send_log": null,
+       "sends": {"confirmed": 0, "replayed": 0, "refused": 0, "unknown": 0}}
+    ]
+  }
+}
+```
+
+`queue` is the shared capacity on this machine, across every launch that uses the queue. `record` is one
+run. Neither is derived from the other. Each seat has its `state`, which is the admission and start evidence
+described [above](#saved-runs), its `outcome` and `reason` when the launcher saved one, and `send_log`, which
+says how far its sends can be trusted. `sends` counts the seat's saved sends by status and does not list
+them, so the account stays at one short entry for each of at most 100 seats. `assignment_id` and
+`assignment_version` are there on an assigned run. Use `swarm inspect` for `targets`, digests and each send.
+
+The account reports saved evidence only.
+
+- `may_have_started` is uncertain work and is kept apart from `returned`. A seat is `returned` only when
+  the launcher saved that its client ended. An interrupted or timed-out client is a returned one.
+- Whether a client is alive is outside this report. A seat with a start marker and no outcome may be
+  running, dead or finished unseen. An `active` seat in `queue` is some live client on this machine, of
+  an unnamed run and seat.
+- A zero under `sends` is a known zero only when `send_log` is `complete`. A quiet seat may still be working.
+- A `confirmed` send says that the host stored one post. Judging the work, and accepting a `completed`
+  turn, takes a read of the board.
+- Whether a seat or an assignment is safe to run again stays your decision, as in
+  [Recovering after a death](#recovering-after-a-death).
+
 #### What is saved
 
 The directory holds `run.jsonl`, written by the launcher, and one `sends-<seat>.jsonl` for each seat that
@@ -372,8 +521,9 @@ log. There are no other files. All are mode 0600. Each line is one JSON object w
 
 | File | `event` | Other fields | Saved |
 |---|---|---|---|
-| `run.jsonl` | `plan` | `schema`, `workspace`, `provider`, `model`, `agents` | First, before the host or client is asked anything |
-| | `assigned` | `assignment` | After the checks, before any seat is dispatched |
+| `run.jsonl` | `plan` | `schema`, `workspace`, `provider`, `model`, `agents`. On a launch with `--assignments` only, also `bindings`, one digest for each seat | First, before the host or client is asked anything |
+| | `assigned` | `assignment`. On a launch with `--assignments` only, also `assignments`, the digest of each seat's whole prompt in seat order | After the checks, before any seat is dispatched |
+| | `bound` | `seat`, `assignment_id`, `assignment_version`, `targets` | On a launch with `--assignments` only, once for every seat, all in one write straight after the plan |
 | | `admitted` | `seat` | When the seat has capacity, before its alias claim |
 | | `identity` | `seat`, `alias`, `code` | After the host binds and confirms the alias |
 | | `starting` | `seat`, `assignment` | Before the client can start |
@@ -388,6 +538,13 @@ Every value is a number, a digest, an identifier of a checked shape, or a word f
 text, prompt, goal, token, binding, passphrase, host address or conversation ID is saved, and no word chosen
 by a host or a client. A line that does not fit is not written, and one found on disk is counted as damaged.
 The model cannot choose the directory or its seat. The launcher puts both in the private seat file.
+
+An assigned run adds the one value a supervisor chooses, the `assignment_id`, beside the version and the
+target message IDs. The ID has the checked shape given [above](#give-each-seat-its-own-assignment), so it
+cannot hold a sentence. Pick IDs you are content to see in a receipt. The task, the prompt and the path of
+the assignments file are never saved. A run without assignments writes exactly the lines it wrote before,
+and a record from before this field reads as it did. An older Baton does not know the `bound` line and
+reads an assigned record as damaged, which is the cautious reading.
 
 The launcher and the bridges are separate processes. Each line is written whole under a file lock and synced
 before the step it announces. A writer waits a few seconds for the lock and then fails as for any other
@@ -438,7 +595,10 @@ each call as it audits any tool call.
 }
 ```
 
-Only sends the record left `unknown` are listed, under their seats. Each entry keeps four things apart.
+Only sends the record left `unknown` are listed, under their seats. A seat of an assigned run also carries
+its `assignment_id`, `assignment_version` and `targets` from the record, so a post the host confirms is
+attributed to its assignment without anyone naming it in the post. The host is not sent these values and
+does not check them. Each entry keeps four things apart.
 `local_status` is what the run saved, and it stays `unknown`. `host` is what the host showed now. The seat's
 `outcome` is how its client ended, and `state` is how far the seat came. A `committed` post does not mean the
 turn finished or the work was accepted. `released` is always 0, because this command never marks a seat or a
@@ -537,7 +697,8 @@ Limits of this version:
 
 #### Recovering after a death
 
-1. Run `baton swarm inspect` on the path you gave `--record`.
+1. Run `baton swarm inspect` on the path you gave `--record`. `baton swarm status` with that path gives the
+   [short account](#a-short-account-of-a-saved-run) of the same reading beside the queue.
 2. Run `baton swarm status` if you use the shared queue. An `active` seat there is a client that is still
    alive, even with its launcher gone.
 3. For each `may_have_started` seat, assume the turn ran. Read the board under the seat's `alias` and `code`.
@@ -598,7 +759,8 @@ Every call goes to the host as the seat's alias and passes the host's ordinary c
 - The workspace wiki stays with that workspace. Sibling workspaces under the same root share the general wiki.
   The host refuses the operator layer, as it does for any guest.
 - The prompt holds the goal, the workspace name and the number of agents. Strategy, specialities and
-  task data belong in the goal you write or on the board.
+  task data belong in the goal you write or on the board. With `--assignments` the prompt also holds that
+  one seat's [assignment](#give-each-seat-its-own-assignment), which adds words and no tool or permission.
 
 ## Safety boundaries
 

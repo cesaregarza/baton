@@ -37,7 +37,7 @@ from baton.errors import BatonError, Forbidden
 from baton.graph import native
 from baton.graph.native import CODEX_CATALOG_CLEARED
 from baton.messages import content as message_content
-from baton.swarm import bridge, launcher, queue, receipts, recovery
+from baton.swarm import assignments, bridge, launcher, queue, receipts, recovery
 from baton.swarm.providers import PROVIDERS, Codex, Turn
 
 # A stand-in for the Codex CLI. It lists a model catalog whose entries add tools, as the real client's do. For
@@ -163,6 +163,44 @@ async def steps(plan):
                 time.sleep(600)
 
 
+async def assigned():
+    # A seat with an assignment waits until two seats have begun, reads each target by its exact ID and posts
+    # once. Its post names no assignment, and reviews its first readable target only when its task says Review.
+    import re
+
+    name, version, task = re.search(r"\nYour assignment (\S+), version (\d+):\n(.*)\n", prompt).groups()
+    targets = re.findall(r"msg_[a-f0-9]{16}", prompt.partition("\nTargets")[2])
+    async with Client(stdio_client(StdioServerParameters(command=command, args=args))) as baton:
+        alias = value(await baton.call_tool("whoami", {}))["alias"]
+        (here / ("began-" + alias)).touch()
+        deadline = time.monotonic() + 60
+        while len(list(here.glob("began-*"))) < 2 and time.monotonic() < deadline:
+            await anyio.sleep(0.05)
+        listed = value(await baton.call_tool("list_conversations", {"topic": "restaurants"}))
+        thread = (listed["conversations"] if isinstance(listed, dict) else listed)[0]["conversation_id"]
+        read = [value(await baton.call_tool("get_message", {"message_id": target})).get("text") for target in targets]
+        post = {"conversation_id": thread, "text": "synthetic finding"}
+        readable = [target for target, text in zip(targets, read) if text is not None]
+        if "Review" in task and readable:
+            post["references"] = [{"kind": "review", "message_id": readable[0]}]
+        sent = value(await baton.call_tool("send_message", post))
+    note = {
+        "id": name,
+        "version": version,
+        "alias": alias,
+        "prompt": prompt,
+        "read": read,
+        "together": len(list(here.glob("began-*"))),
+        "message_id": sent.get("message_id"),
+    }
+    with open(here / "assigned.jsonl", "a") as log:
+        log.write(json.dumps(note) + "\n")
+
+
+if "\nYour assignment " in prompt:
+    anyio.run(assigned)
+    emit(type="turn.completed", usage={})
+    sys.exit(0)
 if goal.startswith("receipts "):
     anyio.run(steps, dict(part.split("=") for part in goal.split()[1:]))
     emit(type="turn.completed", usage={})
@@ -356,6 +394,83 @@ def test_a_bad_request_is_refused_before_any_seat_is_bound_or_any_client_runs(
             launcher.launch(north.base, north.tokens.get(role, "not-a-token"), **{**good, **change})
         assert getattr(refused.value, "code", "config") == code, name
     assert alias_count(north) == 0 and os.listdir(fake_codex) == ["codex"]
+
+    # An assignments file is read whole before a record is made, the host is asked or a client is started. A
+    # refusal says which entry at most. It repeats neither the path nor a word of the file.
+    monkeypatch.setenv(remote.TOKEN_ENV, north.tokens["guest"])
+    folder = fake_codex.parent
+    tasks, record = folder / "tasks-file.json", folder / "never-made"
+    one = {"id": "check-7", "version": 1, "task": "private task words"}
+    command = ["--host", north.base, "swarm", "launch", "--workspace", "north", "--provider", "codex"]
+    command += ["--model", "gpt-6-luna", "--goal", "post", "--record", str(record)]
+
+    def document(*entries, **changes) -> bytes:
+        return json.dumps({"workspace": "north", "assignments": list(entries)} | changes).encode()
+
+    def turned_away(name: str, *flags) -> None:
+        assert main([*command, *map(str, flags)]) == 1, name
+        printed = capsys.readouterr().out
+        assert json.loads(printed)["error"] == "invalid_request", name
+        assert not any(word in printed for word in ("private", "sentinel", "tasks-file", str(folder))), name
+        assert not record.exists(), name
+
+    files = {
+        "not JSON": b"{private task words",
+        "not UTF-8": b"\xff\xfe" + document(one),
+        "nested too deep to read": b"[" * 100000,
+        "a key given twice": document(one)[:-1] + b',"workspace":"north"}',
+        "another workspace": document(one, workspace="south"),
+        "a surplus key": document(one, note="private task words"),
+        "no assignments": document(),
+        "too many assignments": document(*[one | {"id": f"check-{n}"} for n in range(launcher.MAX_AGENTS + 1)]),
+        "a repeated id": document(one, one | {"version": 2}),
+        "a free-text id": document(one | {"id": "private task words"}),
+        "a blank task": document(one | {"task": " "}),
+        "too long a task": document(one | {"task": "t" * (assignments.MAX_TASK + 1)}),
+        "a task that cannot be encoded": document(one | {"task": "private \ud800"}),  # half of a surrogate pair
+        "a surplus field": document(one | {"owner": "private task words"}),
+        "a target that is no message ID": document(one | {"targets": ["private task words"]}),
+        "a target given twice": document(one | {"targets": [SEEN, SEEN]}),
+        "too many targets": document(one | {"targets": [f"msg_{n:016x}" for n in range(receipts.MAX_TARGETS + 1)]}),
+        "too large a file": document(one) + b" " * assignments.MAX_FILE,
+    }
+    for version in (0, True, 1.0):
+        files[f"version {version!r}"] = document(one | {"version": version})
+    for name, content in files.items():
+        tasks.write_bytes(content)
+        turned_away(name, "--assignments", tasks)
+    # A good file is still refused through a path that is not a plain one, and a pipe does not hang the launch.
+    tasks.write_bytes(document(one))
+    os.mkfifo(folder / "pipe")
+    (folder / "link").symlink_to(tasks)
+    for path in (folder / "pipe", folder / "link", folder, "/dev/zero", fake_codex / ".." / tasks.name):
+        turned_away(str(path).rsplit("/", 1)[-1], "--assignments", path)
+    # The file is named once. A second one is refused, where the last would otherwise quietly win.
+    other = folder / "tasks-file-2.json"
+    other.write_bytes(document(one, workspace="south"))
+    turned_away("two files", "--assignments", other, "--assignments", tasks)
+    # A workspace name the config would not take is refused here, even when the file agrees with it.
+    other.write_bytes(document(one, workspace="Bad Workspace sentinel"))
+    turned_away("a bad name", "--assignments", other, "--workspace", "Bad Workspace sentinel")
+    # A launch names its seats one way: a count or a file.
+    with pytest.raises(SystemExit):
+        main([*command, "--assignments", str(tasks), "--agents", "1"])
+    capsys.readouterr()
+    for seats in ({}, {"agents": 1, "assignments": tasks}):
+        with pytest.raises(BatonError):
+            launcher.launch(north.base, north.tokens["guest"], **{**good, "agents": None, **seats})
+    assert alias_count(north) == 0 and os.listdir(fake_codex) == ["codex"] and not record.exists()
+    # A launch the host refuses after the plan is saved keeps each seat's assignment on record, in order. No
+    # seat has a start or a prompt digest, and the task is not saved.
+    tasks.write_bytes(document(one, one | {"id": "check-8", "version": 3}))
+    with pytest.raises(BatonError):
+        launcher.launch(
+            north.base, north.tokens["planner"], **{**good, "agents": None}, assignments=tasks, record=str(record)
+        )
+    saved = receipts.inspect(record)
+    assert (saved["run"]["state"], saved["states"]["untouched"], alias_count(north)) == ("aborted", 2, 0)
+    kept = [(seat["assignment_id"], seat["assignment_version"], seat["assignment"]) for seat in saved["seats"]]
+    assert kept == [("check-7", 1, None), ("check-8", 3, None)] and b"private" not in saved_bytes(record)
 
     # Without a host there is no local board to fall back to, and without the client there is nothing to run.
     monkeypatch.delenv(remote.HOST_ENV, raising=False)
@@ -625,6 +740,7 @@ def test_every_requested_seat_gets_an_honest_receipt_and_no_turn_is_retried(work
     assert [seat["outcome"] for seat in report["seats"]] == ["completed", "failed", "timed_out", "refused"]
     assert (report["requested"], report["completed"]) == (4, 1)
     assert [seat.get("reason") for seat in report["seats"]] == [None, "withheld", None, "limit_exceeded"]
+    assert not any(name in seat for seat in report["seats"] for name in receipts.WORK)  # no assignment, no new key
     assert north.tokens["guest"] not in json.dumps(report)
     assert all(seat["alias"] and seat["code"] for seat in report["seats"][:3]) and not report["seats"][3]["alias"]
     assert sorted(name for name in os.listdir(double.directory) if name.isdigit()) == ["0", "1", "2"]
@@ -895,6 +1011,8 @@ def test_a_recorded_run_is_read_back_offline_with_each_seats_sends_and_no_text_o
     prompt = launcher.PROMPT.format(agents=3, workspace="north", goal=goal)
     assert run["assignment"] == hashlib.sha256(prompt.encode()).hexdigest()
     assert first["states"] == {"untouched": 0, "admitted": 0, "may_have_started": 0, "returned": 3}
+    shared = {"seat", "run", "assignment", "state", "alias", "code", "outcome", "seconds", "send_log", "sends"}
+    assert all(set(seat) == shared for seat in first["seats"])  # a run with no assignments reads as it always did
     for seat, receipt in zip(first["seats"], report["seats"], strict=True):
         assert (seat["run"], seat["assignment"], seat["send_log"]) == (run["id"], run["assignment"], "complete")
         assert (seat["alias"], seat["code"], seat["outcome"]) == (receipt["alias"], receipt["code"], "completed")
@@ -1270,6 +1388,15 @@ def test_a_record_reads_as_clean_only_when_every_line_is_there_and_follows_from_
     quiet = changed(never_started(2))
     assert quiet and (quiet["run"]["state"], quiet["seats"][1]["state"]) == ("finished", "admitted")
     assert damaged(never_started(1))["seats"][0]["state"] == "may_have_started"
+    # Only a plan that says so makes a run an assigned one. A well-shaped binding line on this run is damage
+    # wherever it sits and whoever wrote it. It gives no seat an assignment and takes no start, outcome or send.
+    stray = {"at": run[0]["at"], "run": run[0]["run"], "event": "bound", "seat": 1}
+    stray |= {"assignment_id": "part-1", "assignment_version": 1, "targets": []}
+    for place, change in ((1, {}), (len(run), {}), (1, {"run": "11111111"}), (1, {"seat": 9})):
+        strayed = damaged(lambda lines, place=place, line=stray | change: lines.insert(place, line))
+        assert strayed["states"]["returned"] == 2 and strayed["run"]["damaged_records"] == 1, (place, change)
+        assert not any(set(receipts.WORK) & set(seat) for seat in strayed["seats"]), (place, change)
+        assert strayed["seats"][0]["sends"][0]["status"] == "confirmed", (place, change)
     # A send line without what its status needs is not a confirmed send.
     result = json.loads(files["sends-1.jsonl"][2])
     del result["message_id"]
@@ -1643,13 +1770,16 @@ def test_a_post_whose_reply_was_lost_is_found_by_a_supervisors_read_and_nothing_
     made = as_role(north, "planner", "create_conversation", title="Open?", participants=["planner", "worker"])
     thread = made["conversation_id"]
     record = tmp_path / "run"
-    recorder = receipts.create(record, agents=2, **PLAN)
-    version = recorder.assign("the prompt")
+    # Each seat has its own assignment, which the host is never told and the report still carries.
+    work = identities([{"id": "part-1", "version": 1}, {"id": "part-2", "version": 2}])
+    recorder = receipts.create(record, agents=2, work=work, **PLAN)
+    versions = {number: receipts.prompt_digest(f"the prompt of seat {number}") for number in (1, 2)}
+    recorder.assign("the prompt", list(versions.values()))
     seats = {}
     for number in (1, 2):
         bound = as_role(north, "guest", "claim_alias", name=f"swarm-0a1b2c3d-{number}", passphrase="synthetic words")
         recorder.admit(number)
-        assert recorder.identity(number, bound["alias"], bound["code"]) and recorder.start(number, version)
+        assert recorder.identity(number, bound["alias"], bound["code"]) and recorder.start(number, versions[number])
         log = receipts.SendLog(recorder.seat_file(number, bound["alias_id"])["record"])
         seats[number] = (bound, log, LosesReply(north, bound["binding_token"]))
     bound, log, lossy = seats[1]
@@ -1711,6 +1841,7 @@ def test_a_post_whose_reply_was_lost_is_found_by_a_supervisors_read_and_nothing_
     assert report["page"] == {"offset": 0, "unknown_sends": 5, "next_offset": None, "remaining": 0}
     first, second = report["seats"]
     assert (first["seat"], first["alias"], first["code"]) == (1, bound["alias"], bound["code"])
+    assert assigned_to([first, second]) == work
     # What the host shows now is beside what the run saved, how the client ended and how far the seat came.
     assert (first["state"], first["outcome"], second["state"], second["outcome"]) == (
         "returned",
@@ -1845,6 +1976,7 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
 
     report = recovery.reconcile(record, host(good))
     assert hosts(report) == [committed, explicit, committed, committed]
+    assert not set(receipts.WORK) & set(report["seats"][0])  # a run with no assignments reports none
     assert report["host"] == {"asked": 3, "failure": None}
     assert report["page"] == {"offset": 0, "unknown_sends": 4, "next_offset": None, "remaining": 0}
     identity = {"workspace": "north", "seat_alias": "swarm-0a1b2c3d-1", "seat_code": "a41c"}
@@ -2033,3 +2165,320 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
     # A directory that is not a run's record is refused before anything else.
     assert main(["--host", "https://unreachable.invalid", "swarm", "reconcile", str(tmp_path / "missing")]) == 2
     assert json.loads(capsys.readouterr().out)["error"] == "config"
+
+
+def assignments_file(path: Path, workspace: str, *entries: dict) -> Path:
+    path.write_text(json.dumps({"workspace": workspace, "assignments": list(entries)}))
+    return path
+
+
+def identities(work: list[dict]) -> list[dict]:
+    """What every report says of each assignment in a file: its ID, version and targets, and never its task."""
+    return [
+        {"assignment_id": one["id"], "assignment_version": one["version"], "targets": one.get("targets", [])}
+        for one in work
+    ]
+
+
+def assigned_to(seats: list[dict]) -> list[dict]:
+    return [{name: seat[name] for name in receipts.WORK} for seat in seats]
+
+
+def unchanged(record: Path) -> dict:
+    return {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in record.iterdir()}
+
+
+def offline(monkeypatch) -> None:
+    """From here on, any use of a host, a token, a config or a client fails the test."""
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a local read tried to use the host, a token, a config or a client")
+
+    monkeypatch.delenv(remote.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(remote.HOST_ENV, "https://unreachable.invalid")
+    for owner, name in ((remote, "call"), (remote, "token"), (config, "load"), (subprocess, "Popen")):
+        monkeypatch.setattr(owner, name, forbidden)
+
+
+def test_two_assigned_seats_share_a_goal_and_each_post_is_traced_to_its_own_assignment(
+    workspace, fake_codex, tmp_path, monkeypatch, capsys
+):
+    north = workspace("north")
+    thread = board_thread(north)
+    earlier = as_role(north, "planner", "send_message", conversation_id=thread, text="Two places left to check")
+    earlier, absent = earlier["message_id"], "msg_" + "0" * 16  # the second is well formed and on no board
+    work = [
+        {"id": "check-7", "version": 2, "task": "Review the bakery hours", "targets": [earlier]},
+        {"id": "Menu.3", "version": 1, "task": "Recheck the cafe menu", "targets": [absent, earlier]},
+    ]
+    assignments_file(tmp_path / "tasks.json", "north", *work)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(remote.TOKEN_ENV, north.tokens["guest"])
+    goal, record = "Recheck what the old evidence supports", tmp_path / "record"
+    command = ["--host", north.base, "swarm", "launch", "--workspace", "north", "--provider", "codex"]
+    command += ["--model", "gpt-6-luna", "--goal", goal, "--record", str(record)]
+
+    assert main([*command, "--assignments", "tasks.json"]) == 0  # a plain relative path
+    launched = capsys.readouterr().out
+    report = json.loads(launched)
+    assert (report["requested"], report["completed"]) == (2, 2)
+    assert assigned_to(report["seats"]) == identities(work)
+    notes = {note["id"]: note for note in map(json.loads, (fake_codex / "assigned.jsonl").read_text().splitlines())}
+    shared = launcher.PROMPT.format(agents=2, workspace="north", goal=goal)
+    for mine, other in (work, work[::-1]):
+        note = notes[mine["id"]]
+        # Both seats ran at once under the one goal. Each was told its own work and nothing of the other's.
+        assert note["together"] == 2 and note["prompt"].startswith(shared)
+        assert mine["task"] in note["prompt"] and note["version"] == str(mine["version"])
+        assert other["task"] not in note["prompt"] and other["id"] not in note["prompt"]
+    # A seat reads a target by its exact ID through its own bridge. One that is not there is only unavailable.
+    assert notes["check-7"]["read"] == ["Two places left to check"]
+    assert notes["Menu.3"]["read"] == [None, "Two places left to check"]
+    # Only the post that declared a review is one. Being given a target, and reading it, links nothing to it.
+    reviews = as_role(north, "planner", "list_references", message_id=earlier)["references"]
+    assert [entry["message_id"] for entry in reviews] == [notes["check-7"]["message_id"]]
+    history = as_role(north, "planner", "read_history", conversation_id=thread)["messages"]
+    posts = {post["message_id"]: post for post in history}
+
+    before = unchanged(record)
+    offline(monkeypatch)
+    assert main(["swarm", "inspect", str(record)]) == 0
+    inspected = capsys.readouterr().out
+    assert main(["swarm", "status", str(record)]) == 0
+    brief = capsys.readouterr().out
+    assert unchanged(record) == before  # neither read wrote anything
+    saved, status = json.loads(inspected), json.loads(brief)
+    # The run keeps the digest of what every seat shared, and each seat the digest of its own whole prompt.
+    assert saved["run"]["assignment"] == receipts.prompt_digest(shared)
+    assert assigned_to(saved["seats"]) == identities(work)
+    assert status["queue"] == dict(limit=None, active=0, waiting=0, groups=[])
+    run = {"id": report["run"], "state": "finished", "damaged_records": 0, "workspace": "north", "agents": 2}
+    assert (status["record"]["run"], status["record"]["states"]) == (run, saved["states"])
+    for seat, short in zip(saved["seats"], status["record"]["seats"], strict=True):
+        note = notes[seat["assignment_id"]]
+        assert seat["assignment"] == receipts.prompt_digest(note["prompt"])
+        # The seat's one saved send is the post its alias made, and the post never names the assignment.
+        [send] = seat["sends"]
+        post = posts[send["message_id"]]
+        assert (send["message_id"], post["alias"], post["text"]) == (
+            note["message_id"],
+            seat["alias"],
+            "synthetic finding",
+        )
+        # The short account has the same seat, with its sends counted and neither listed nor given targets.
+        counted = {"sends": {"confirmed": 1, "replayed": 0, "refused": 0, "unknown": 0}}
+        assert short == {name: value for name, value in seat.items() if name in short} | counted
+        assert short["assignment_id"] == seat["assignment_id"] and "targets" not in short
+    kept = saved_bytes(record) + (launched + inspected + brief).encode()
+    for secret in (north.tokens["guest"], north.base, goal, "bakery", "cafe", "tasks.json", "synthetic finding"):
+        assert secret.encode() not in kept, secret
+
+
+def test_an_interrupted_assigned_run_keeps_every_planned_seat_on_record_with_its_own_work(
+    workspace, shared_queue, tmp_path, monkeypatch, capsys
+):
+    north = workspace("north")
+    double = Scripted(tmp_path / "runs", "ok", "hang")
+    monkeypatch.setitem(PROVIDERS, "double", double)
+    work = [{"id": f"part-{number}", "version": number, "task": f"synthetic task {number}"} for number in (1, 2, 3)]
+    work[2]["targets"] = [SEEN]
+    record, stop = tmp_path / "record", threading.Event()
+
+    def interrupt() -> None:
+        """Stop the launch once the second seat's client is running."""
+        deadline = time.monotonic() + 60
+        while not ((double.directory / "seen-1").exists() or stop.is_set()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        stop.set()
+
+    watcher = threading.Thread(target=interrupt)
+    watcher.start()
+    try:
+        report = launcher.launch(
+            north.base,
+            north.tokens["guest"],
+            workspace="north",
+            provider="double",
+            model="m",
+            assignments=assignments_file(tmp_path / "tasks.json", "north", *work),
+            goal="shared synthetic goal",
+            concurrency=1,
+            stop=stop,
+            record=str(record),
+        )
+    finally:
+        stop.set()
+        watcher.join()
+
+    assert [seat["outcome"] for seat in report["seats"]] == ["completed", "interrupted", "not_started"]
+    assert assigned_to(report["seats"]) == identities(work) and report["seats"][2]["alias"] is None
+    # The two clients that ran were each given the shared goal and then one assignment, its own.
+    prompts = [(double.directory / f"prompt-{number}").read_text() for number in (0, 1)]
+    shared = launcher.PROMPT.format(agents=3, workspace="north", goal="shared synthetic goal")
+    for prompt, one in zip(prompts, work[:2], strict=True):
+        assert prompt.startswith(shared) and prompt.count("synthetic task") == 1 and one["task"] in prompt
+        assert prompt.count("Your assignment ") == 1 and f"Your assignment {one['id']}, version" in prompt
+
+    before = unchanged(record)
+    offline(monkeypatch)
+    saved = receipts.inspect(record)
+    assert main(["swarm", "status", str(record)]) == 0
+    printed = capsys.readouterr().out
+    status = json.loads(printed)
+    assert unchanged(record) == before
+    # The seat that was never reached is on record with the work planned for it, and with no prompt of its own yet.
+    assert saved["run"]["state"] == "finished" and assigned_to(saved["seats"]) == identities(work)
+    assert [seat["assignment"] for seat in saved["seats"]] == [*map(receipts.prompt_digest, prompts), None]
+    # The queue's capacity is one account and the run's seats another. An interrupted client is a returned one.
+    assert status["queue"] == dict(limit=2, active=0, waiting=0, groups=[])
+    assert status["record"]["states"] == {"untouched": 1, "admitted": 0, "may_have_started": 0, "returned": 2}
+    assert [(seat["assignment_id"], seat["state"], seat["outcome"]) for seat in status["record"]["seats"]] == [
+        ("part-1", "returned", "completed"),
+        ("part-2", "returned", "interrupted"),
+        ("part-3", "untouched", "not_started"),
+    ]
+    kept = saved_bytes(record) + printed.encode() + json.dumps(report).encode()
+    for secret in ("synthetic task", "shared synthetic goal", "tasks.json", north.tokens["guest"]):
+        assert secret.encode() not in kept, secret
+
+
+def test_a_damaged_assignment_costs_one_seat_its_identity_and_no_other_seat_its_evidence(tmp_path, monkeypatch, capsys):
+    record, append, writes = tmp_path / "run", receipts._append, []
+    monkeypatch.setattr(receipts, "_append", lambda fd, *lines: writes.append(len(lines)) or append(fd, *lines))
+    work = identities([{"id": f"part-{seat}", "version": seat} for seat in (1, 2, 3, 4)])
+    work[0]["targets"] = [SEEN, ASKED]
+    recorder = receipts.create(record, agents=4, work=work, **PLAN)
+    assert writes == [1, 4]  # the plan, then every seat's binding in one write with one sync
+    own = [receipts.prompt_digest(f"the prompt of seat {seat}") for seat in (1, 2, 3, 4)]
+    shared = recorder.assign("the shared prompt", own)  # each seat's own digest is saved before any seat starts
+    # Seat 1's client was stopped and seat 2's is still running when the launcher dies. Each had one post
+    # stored and one answer lost. Seat 3 has an alias and no client, and seat 4 was never reached.
+    for seat in (1, 2, 3):
+        recorder.admit(seat)
+        assert recorder.identity(seat, f"swarm-0a1b2c3d-{seat}", "a41c")
+    for seat in (1, 2):
+        assert recorder.start(seat, own[seat - 1])
+        log = receipts.SendLog(recorder.seat_file(seat, "synthetic-alias-id")["record"])
+        assert not bridge_send(RecordedHost(stored), log).is_error and bridge_send(RecordedHost(), log).is_error
+        log.close()
+    recorder.settle(1, True)
+    assert recorder.outcome(1, {"outcome": "interrupted", "seconds": 1.0})
+    recorder.close()
+
+    saved, before = receipts.inspect(record), unchanged(record)
+    assert (saved["run"]["state"], saved["run"]["assignment"]) == ("unfinished", shared)
+    assert assigned_to(saved["seats"]) == work
+    assert [seat["assignment"] for seat in saved["seats"]] == [own[0], own[1], None, None]
+    offline(monkeypatch)
+    assert main(["swarm", "status", str(record)]) == 0
+    printed = capsys.readouterr().out
+    assert unchanged(record) == before
+    # A started seat with no outcome is kept apart from a returned one, whatever it posted. Sends are counted
+    # by what each answer showed and are not listed.
+    brief = [
+        (seat["assignment_id"], seat["state"], seat["outcome"], seat["send_log"], *seat["sends"].values())
+        for seat in json.loads(printed)["record"]["seats"]
+    ]
+    assert brief == [
+        ("part-1", "returned", "interrupted", "complete", 1, 0, 0, 1),
+        ("part-2", "may_have_started", None, "incomplete", 1, 0, 0, 1),
+        ("part-3", "admitted", None, None, 0, 0, 0, 0),
+        ("part-4", "untouched", None, None, 0, 0, 0, 0),
+    ]
+    assert not any(private in printed for private in ("private words", "msg_", "request", "the prompt"))
+
+    good = (record / "run.jsonl").read_bytes()
+    events = [(line["event"], line.get("seat")) for line in map(json.loads, good.splitlines())]
+    asked: list[dict] = []
+
+    @asynccontextmanager
+    async def connect():
+        async def ask(question: dict) -> dict:
+            asked.append(question)
+            return {"status": "unknown"}
+
+        yield ask
+
+    def damaged(change, read=receipts.inspect) -> dict:
+        """What `read` says after `change` edits a copy of the launcher's lines. The file is put back afterwards."""
+        lines = [json.loads(line) for line in good.splitlines()]
+        change(lines)
+        (record / "run.jsonl").write_bytes(b"".join(json.dumps(line).encode() + b"\n" for line in lines))
+        try:
+            said = read(record)
+        finally:
+            (record / "run.jsonl").write_bytes(good)
+        assert said["run"]["state"] == "damaged" and "forged words" not in json.dumps(said)
+        return said
+
+    def at(event: str, seat: int) -> int:
+        return events.index((event, seat))
+
+    def binding(seat: int, **fields):
+        return lambda lines: lines[at("bound", seat)].update(fields)
+
+    def start(seat: int, digest: str):
+        return lambda lines: lines[at("starting", seat)].update(assignment=digest)
+
+    def only(*bound: int) -> list:
+        return [f"part-{seat}" if seat in bound else None for seat in (1, 2, 3, 4)]
+
+    # A seat keeps a binding only from this run's own line, saved with the plan, that has the digest the plan
+    # holds for it. Any other binding line is damage and changes no seat's assignment, its own seat's included.
+    # Nothing is taken from a line's position, so no later seat shifts into a gap.
+    cases = {
+        "a malformed version": (binding(4, assignment_version=False), only(1, 2, 3)),
+        "a field the record never holds": (binding(1, task="forged words"), only(2, 3, 4)),
+        "another well-shaped version": (binding(2, assignment_version=9), only(1, 3, 4)),
+        "another seat's ID": (binding(3, assignment_id="part-1"), only(1, 2, 4)),
+        "other targets": (binding(1, targets=[SEEN]), only(2, 3, 4)),
+        "a missing binding": (lambda lines: lines.pop(at("bound", 2)), only(1, 3, 4)),
+        "every binding missing": (lambda lines: lines.__delitem__(slice(at("bound", 1), at("bound", 4) + 1)), only()),
+        "a binding saved after dispatch": (lambda lines: lines.append(lines.pop(at("bound", 4))), only(1, 2, 3)),
+        "a late copy of a binding": (lambda lines: lines.append(dict(lines[at("bound", 1)])), only(1, 2, 3, 4)),
+        "another run's binding": (
+            lambda lines: lines.insert(at("bound", 1), lines[at("bound", 1)] | {"run": "11111111"}),
+            only(1, 2, 3, 4),
+        ),
+    }
+    for name, (change, kept) in cases.items():
+        seats = damaged(change)["seats"]
+        assert [seat.get("assignment_id") for seat in seats] == kept, name
+        assert not any(set(receipts.WORK) & set(seat) for seat, bound in zip(seats, kept, strict=True) if not bound), (
+            name
+        )
+        # Every other line is read as it was: the returned seat keeps its outcome and each seat its alias.
+        # With the record damaged, a seat with no outcome is held as possibly started.
+        assert [(seat["state"], seat["outcome"]) for seat in seats] == [
+            ("returned", "interrupted"),
+            *[("may_have_started", None)] * 3,
+        ], name
+        assert [seat["alias"] for seat in seats] == [*(f"swarm-0a1b2c3d-{seat}" for seat in (1, 2, 3)), None], name
+    # The host is still asked about both seats' unknown sends, and only a seat with a sound binding carries one.
+    report = damaged(binding(1, assignment_version=False), lambda path: recovery.reconcile(path, connect))
+    assert (report["host"]["asked"], len(asked)) == (2, 2)
+    assert [seat.get("assignment_id") for seat in report["seats"]] == [None, "part-2"]
+    # A start marker counts only with the digest the run saved for that seat beforehand. Any other digest
+    # leaves that seat held with no start, and its unknown send is not asked about. The other seat is intact.
+    forged = {
+        "the two seats' digests swapped": (
+            lambda lines: [start(1, own[1])(lines), start(2, own[0])(lines)],
+            [None, None],
+        ),
+        "another seat's digest": (start(1, own[1]), [None, own[1]]),
+        "a digest the run never saved": (start(1, "f" * 64), [None, own[1]]),
+        "the shared prompt's digest": (start(1, shared), [None, own[1]]),
+    }
+    for name, (change, starts) in forged.items():
+        asked.clear()
+        damaged(change, lambda path: recovery.reconcile(path, connect))
+        seats = damaged(change)["seats"]
+        assert [seat["assignment"] for seat in seats[:2]] == starts, name
+        assert (seats[0]["state"], seats[0]["outcome"]) == ("may_have_started", None), name
+        assert len(asked) == sum(digest is not None for digest in starts), name
+        assert [seat["assignment_id"] for seat in seats] == only(1, 2, 3, 4), name
+    assert receipts.inspect(record) == saved
+    # The writer saves no binding that is not of the fixed shape, and the launch is refused there.
+    with pytest.raises(receipts.Unavailable):
+        receipts.create(tmp_path / "spare", agents=1, work=[work[0] | {"assignment_id": "forged words"}], **PLAN)
+    assert b"forged" not in saved_bytes(tmp_path / "spare")
