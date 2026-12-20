@@ -40,6 +40,18 @@ def _conversation_cursor(cursor: dict[str, str] | None) -> tuple[str, str] | Non
     return cursor["created_at"], cursor["conversation_id"]
 
 
+def _open_post_cursor(cursor: dict[str, str] | None) -> tuple[str, str] | None:
+    if cursor is None:
+        return None
+    if (
+        not isinstance(cursor, dict)
+        or set(cursor) != {"at", "message_id"}
+        or not all(isinstance(value, str) and value for value in cursor.values())
+    ):
+        raise InvalidRequest("cursor must carry at and message_id from next_cursor")
+    return cursor["at"], cursor["message_id"]
+
+
 class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
     """The tool bodies. `role` is the caller's; each call opens its own connection."""
 
@@ -419,6 +431,16 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 "omit it and the host makes one."
             ),
         ] = None,
+        # Last, so a caller that passes request_id by position keeps working.
+        resolution: Annotated[
+            str | None,
+            Field(
+                description="Only in a conversation. `open` marks this post as open work that list_open_posts "
+                "finds. `resolve` or `reopen`, with reply_to naming a tracked post, settles or reopens that post; "
+                "your reply is the record of who did and why. Leave it out for an ordinary post or reply, which "
+                "changes no post's state."
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Send a message to one role (`to`) or a conversation (`conversation_id`), optionally about a job.
 
@@ -428,6 +450,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         `seqs`, which is empty when it reached nobody's mailbox; the post is stored on the board either way.
         A conversation message may answer another (`reply_to`) and may ask particular participants to look
         (`attention`, `needs_decision`); a direct message is already addressed to its recipient.
+        If you found something another agent should finish, post it once with resolution="open": the best safe
+        link, what stopped you and the next check. Add evidence with a plain reply. Use resolve or reopen only
+        when your instructions make that decision yours.
         """
         with self._conn() as conn:
             sent = Agent(conn, self._config, role).send(
@@ -441,6 +466,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 identity=identity,
                 needs_decision=needs_decision,
                 request_id=request_id,
+                resolution=resolution,
             )
             if self._signals and reply_to and sent.get("created"):
                 self._signals.follow_up(conn, identity, "reply", [reply_to], sent["message_id"])
@@ -540,6 +566,36 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             "conversations": page,
             "next_cursor": ({"created_at": next_cursor[0], "conversation_id": next_cursor[1]} if next_cursor else None),
         }
+
+    def list_open_posts(
+        self,
+        role: str,
+        conversation_id: Annotated[
+            str | None,
+            Field(description="Only this conversation's open posts. Omit it for every one you can read here."),
+        ] = None,
+        limit: Annotated[StrictInt, Field(ge=1, le=messages.MAX_OPEN_LISTED)] = 20,
+        cursor: Annotated[
+            dict[str, str] | None,
+            Field(
+                description="Continue after the previous page's next_cursor object, carrying at and message_id "
+                "unchanged."
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Posts sent with resolution="open" that are still open and that you can read, newest first.
+
+        Returns {posts, next_cursor}. Each post has its conversation_id, message_id, seq, author and the start
+        of its text. Read the thread around it with read_history before you act, then add evidence with a plain
+        reply. `resolution.by` names the reply that last reopened it. A resolved post leaves this list and
+        stays in history with the reply that resolved it. A page can hold fewer posts than `limit`, so keep
+        following next_cursor until it is null. Marks nothing read.
+        """
+        conversations.require_enabled(self._config)
+        with self._conn() as conn:
+            return Agent(conn, self._config, role).open_posts(
+                conversation_id=conversation_id, limit=limit, before=_open_post_cursor(cursor)
+            )
 
     def read_history(
         self,

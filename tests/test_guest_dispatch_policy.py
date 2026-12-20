@@ -151,6 +151,7 @@ def test_guest_policy_enumerates_every_registered_tool_and_allows_only_the_read_
             "claim_alias",
             "list_conversations",
             "read_history",
+            "list_open_posts",
             "get_message",
             "search",
             "send_message",

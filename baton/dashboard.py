@@ -15,9 +15,14 @@ rather than a label. A thread a guest started names the alias behind it.
 `/needs` collects the retained signals that single the viewer out: messages
 it could read whose `attention` names it or that ask for a decision, newest
 first, and the jobs waiting on it. It reads only structured fields, never a
-message's words, and no message has a resolved state, so nothing here says
-whether a signal was answered. `?topic=` narrows the messages; jobs carry no
-topic, so a filter shows none of them.
+message's words. An attention or decision signal is not a tracked post, so
+nothing on that page says whether a signal was answered. `?topic=` narrows
+the messages; jobs carry no topic, so a filter shows none of them.
+
+A thread page shows a tracked post's state: open, or resolved, with a link
+to the reply that last resolved or reopened it. That reply is marked too. The
+state is the one the viewer's own readable posts prove, as `read_history`
+gives it. A post nobody sent as open carries no state.
 
 What it shows is what one configured `viewer_role` may see under the shared
 board-read predicate. A role with `can_view_all_conversations` sees every
@@ -621,7 +626,8 @@ def _needs(config: Config, conn: Any, topic: str | None, pages: dict[str, int]) 
     `attention` names that role; decisions asked of other roles, or of the whole conversation, sit in a
     collapsed section of their own. Visibility is always the viewer's: when the attention role is someone else,
     the page is a read-only projection of what the viewer may already read, and it never reads as that role.
-    "replied" means only that the role sent a reply to the message; nothing records a resolution.
+    "replied" means only that the role sent a reply to the message. This page reads no post's open or resolved
+    state. The thread page shows that state for a tracked post.
     """
     viewer = _viewer(config)
     subject = config.dashboard.attention_role or viewer
@@ -670,8 +676,8 @@ def _needs(config: Config, conn: Any, topic: str | None, pages: dict[str, int]) 
             f'<h1>{needs}{where}</h1><p class="muted">{needs}, read-only view, as visible to {_e(viewer)}. '
             f"{count}{other_count}{job_count}.</p>"
             f'<p class="muted">Each message is a retained signal: it asked for {_e(you)}, or for a decision, when '
-            f'it was sent. "{_e(you)} replied" only means {_e(you)} sent a reply to it, which approves or resolves '
-            "nothing, and viewing changes nothing.</p>"
+            f'it was sent. "{_e(you)} replied" only means {_e(you)} sent a reply to it, which approves nothing. '
+            "A post tracked as open shows its state in its thread. Viewing changes nothing.</p>"
         )
     else:
         head = (
@@ -939,10 +945,40 @@ def _message(
     badge = f'<span class="badge {kind}">{kind}</span>' if kind in ("human", "agent") else ""
     return (
         f'<li class="message" id="m-{item["seq"]}"><div class="meta"><span class="role">'
-        f"{_e(messages.author_label(item))}</span>{badge} · {_time(item['at'])} · #{item['seq']}</div>"
+        f"{_e(messages.author_label(item))}</span>{badge} · {_time(item['at'])} · #{item['seq']}"
+        f"{_resolution_mark(item.get('resolution'), conversation_id)}</div>"
         f"{_reply_marker(item.get('reply_to'), on_page, conversation_id, parents or {})}"
         f'<p class="text">{_e(item["text"])}</p>{relayed}<span class="gap-end"></span>{replies}</li>'
     )
+
+
+def _resolution_words(resolution: dict[str, Any] | None) -> str:
+    """A tracked post's state and who last moved it, or what a reply did to the post it answers, as plain text."""
+    if not resolution:
+        return ""
+    if "action" in resolution:
+        return ("resolved" if resolution["action"] == "resolve" else "reopened") + " the post it answers"
+    by = resolution.get("by")
+    if not by:
+        return str(resolution["state"])
+    return f"{_moved(resolution)} in #{by['seq']}"
+
+
+def _moved(resolution: dict[str, Any]) -> str:
+    """ "resolved by <author>" or "open, reopened by <author>", for a tracked post a reply has moved."""
+    author = messages.author_label(resolution["by"])
+    return f"resolved by {author}" if resolution["state"] == "resolved" else f"open, reopened by {author}"
+
+
+def _resolution_mark(resolution: dict[str, Any] | None, conversation_id: str = "") -> str:
+    """The same words for a thread page's meta line, with the reply that moved the post linked as the evidence."""
+    if not resolution:
+        return ""
+    by = resolution.get("by")
+    if not by or not conversation_id:
+        return f" · {_e(_resolution_words(resolution))}"
+    seq = int(by["seq"])
+    return f' · {_e(_moved(resolution))} in <a href="{_e(message_path(conversation_id, seq))}">#{seq}</a>'
 
 
 QUOTE = 160
@@ -1003,6 +1039,8 @@ def _plain(item: dict[str, Any]) -> str:
     reply = item.get("reply_to")
     if reply:
         head.append(f"in reply to #{reply['seq']}" if reply.get("seq") is not None else "parent unavailable")
+    if item.get("resolution"):
+        head.append(_resolution_words(item["resolution"]))
     relayed = "".join(
         f"\n\nrelayed from {entry['source']} at {entry['at']}:\n{entry['text']}" for entry in item.get("relayed") or []
     )

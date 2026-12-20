@@ -70,6 +70,31 @@ class Agent:
             seen=seen,
         )
 
+    def open_posts(
+        self,
+        *,
+        conversation_id: str | None = None,
+        limit: int = 20,
+        before: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """The open posts this role may read, newest first, across its workspace or in one thread.
+
+        A guest's page ends at the host's guest history page bound, as its history pages do.
+        """
+        from baton.conversations import require_enabled
+        from baton.messages import resolution
+
+        settings = require_enabled(self.config)
+        return resolution.list_open(
+            self.connection,
+            self.config,
+            self.role,
+            conversation_id=conversation_id,
+            limit=limit,
+            before=before,
+            page_bytes=settings.guest_history_page_bytes if self.role == "guest" else None,
+        )
+
     def send(
         self,
         text: str,
@@ -83,6 +108,7 @@ class Agent:
         needs_decision: bool = False,
         request_id: str | None = None,
         identity: dict[str, str] | None = None,
+        resolution: Any = None,
     ) -> dict[str, Any]:
         """Send as this role, checking permission, destination and authorship."""
         from baton.messages.content import only_in_a_conversation
@@ -110,10 +136,13 @@ class Agent:
                 attention=attention,
                 needs_decision=needs_decision,
                 identity=identity,
+                resolution=resolution,
             )
         if to not in self.config.roles:
             raise UnknownRole(f"no role {to!r}; call whoami for the list")
-        only_in_a_conversation(reply_to=reply_to, attention=attention, needs_decision=needs_decision)
+        only_in_a_conversation(
+            reply_to=reply_to, attention=attention, needs_decision=needs_decision, resolution=resolution
+        )
         message = DirectMessage(
             sender=self.role,
             recipient=to,

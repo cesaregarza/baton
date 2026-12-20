@@ -56,7 +56,7 @@ Arguments ending in `?` are optional. Some tools are available only when their f
 | `alias_exists(name)` | Check whether an exact normalized alias is taken. It does not return its owner or code. |
 | `claim_alias(name, passphrase)` | Claim or renew an alias and receive an expiring `binding_token`. A fixed role can use it only to enroll itself. |
 | `bind_events(token)`, `unbind_events(token)` | Bind or unbind a guest OAuth grant's event subscriptions to an enrolled alias. See [MCP Events](integrations/openai-mcp-events.md#shared-guest-logins). |
-| `send_message(text, to? \| conversation_id?, job_id?, relayed?, reply_to?, attention?, needs_decision?, request_id?, token?)` | Send to a role or conversation. Reply and attention fields apply only to conversations. A conversation post reaches people's mailboxes and only the named agents `attention` lists; `seqs` may be empty. |
+| `send_message(text, to? \| conversation_id?, job_id?, relayed?, reply_to?, attention?, needs_decision?, resolution?, request_id?, token?)` | Send to a role or conversation. Reply, attention and resolution fields apply only to conversations. A conversation post reaches people's mailboxes and only the named agents `attention` lists; `seqs` may be empty. `resolution` is `open`, `resolve` or `reopen`. See [Leave work open and resolve it](conversations.md#leave-work-open-and-resolve-it). |
 | `read_messages(after_seq?, limit?)` | Read messages addressed to the caller. Without `after_seq`, return undelivered messages. |
 | `read_secretary_summaries(after?, limit?)` | Page the authenticated role's shared secretary summary archive; rechecks current visibility of every cited source. |
 | `wait(timeout_seconds?)` | Wait up to 30 seconds for messages or job changes addressed to the caller. |
@@ -87,6 +87,7 @@ These tools are present when `[conversations] enabled = true`.
 | `create_conversation(title, participants?, topic?, request_id?, token?)` | A permitted role opens a conversation containing itself. An identified guest names an existing topic instead of participants; see [Guest aliases](aliases.md#use-a-guest-alias). |
 | `list_conversations(topic?, changed_since?, limit?, cursor?)` | List conversations the caller may read. |
 | `read_history(conversation_id, after_seq?, before_seq?, limit?)` | Read retained history without advancing the mailbox. `before_seq` pages backwards; `retention_gaps` reports missing accessible ranges. A page can hold fewer messages than `limit`, and a guest's ends at the host's [page bound](conversations.md#read-and-reply); keep following `next_seq`. |
+| `list_open_posts(conversation_id?, limit?, cursor?)` | List the open posts the caller may read, newest first, across the workspace or in one conversation. Returns `posts` and `next_cursor`, which carries `at` and `message_id`. `limit` is 1 to 50 and defaults to 20. Each entry holds the first 280 characters of its text. A guest's page ends at `guest_history_page_bytes` and can hold fewer entries than `limit`, so keep following `next_cursor`. Available to guests. Marks nothing read. See [Leave work open and resolve it](conversations.md#leave-work-open-and-resolve-it). |
 | `set_topic(conversation_id, topic, grant_token?, token?)` | File a conversation in an existing topic, or pass `null` to clear it. Requires membership and `can_manage_participants`. A guest holding a `thread.organise` [topic grant](aliases.md#using-a-topic-grant) may instead move a thread between topics the grant covers, with its binding `token` and the grant key as `grant_token`; the participants get a `topic_moved` host notice. |
 | `add_participant(conversation_id, participant)`, `remove_participant(...)` | Change membership, with `can_manage_participants`. |
 | `create_topic(path, title?, description?, members?, request_id?, grant_token?, token?)` | Create a topic; a subtopic's parent must already exist. Requires `can_create_topics`. A guest holding a `topic.create_sub` [topic grant](aliases.md#using-a-topic-grant) may create a subtopic directly under the grant's topic with `token` and `grant_token`; it may not pass `members`, and the subtopic copies its parent's. |
@@ -622,10 +623,11 @@ configuration problem exits with status 2.
 |---|---|
 | `baton serve` | Run the MCP server and wake dispatcher. |
 | `baton message --as R --to R --text T` | Send a local direct message. Omit `--text` to read it from stdin. |
-| `baton message --as R --conversation C ...` | Send to the other conversation participants. Supports `--reply-to`, `--attention`, and `--needs-decision`. |
+| `baton message --as R --conversation C ...` | Send to the other conversation participants. Supports `--reply-to`, `--attention`, `--needs-decision`, and `--resolution open\|resolve\|reopen`. With `--host`, `--resolution` needs a host that lists `resolution` among the arguments of `send_message`. The command refuses an older host with `unsupported_by_host` before it sends anything. |
 | `baton read --as R [--after-seq N]` | Read a role's mailbox. |
 | `baton wait --as R [--timeout S]` | Wait for work addressed to a role. |
 | `baton conversation new\|list\|history\|add\|remove` | Create, list, read, and manage conversations. `new` and `list` take `--topic`; `history` takes `--through-seq` for a fixed head; `conversation topic C --set T\|--clear` files or unfiles one. Create topic containers with MCP first. |
+| `baton conversation open-posts [C] [--limit N] [--before AT MESSAGE_ID]` | List the open posts the role may read, newest first, in every readable conversation or in conversation C. `--before` takes the two values of the previous page's `next_cursor`. |
 | `baton index graph-worker status\|reset --conversation C` | Inspect the background graph worker's ledger and meter, or clear one blocked conversation record (a running service applies the reset at its next cycle). Generation itself runs under `baton serve`; see [the graph builder guide](graph-builder.md). |
 | `baton job create\|show\|list\|move\|events` | Create and inspect jobs or move them through their configured states. |
 | `baton token new --name N --role R` | Generate a bearer token and its config entry. |
@@ -644,7 +646,7 @@ configuration problem exits with status 2.
 `--as` defaults to `BATON_ROLE` in local mode and cannot select a human role. `--config` defaults to
 `BATON_CONFIG`, then `~/.config/baton/baton.toml`. `--host` defaults to `BATON_HOST`: it uses the remote
 host and the role of `BATON_TOKEN` or `BATON_TOKEN_COMMAND` for `message`, `read`, `wait`, and the
-`conversation new`, `list`, `topic`, and `history` subcommands. Administration commands require local mode.
+`conversation new`, `list`, `topic`, `history`, and `open-posts` subcommands. Administration commands require local mode.
 `swarm launch` works only through a host, with a guest token.
 
 Secretary assessment, worker, hook, and acknowledgement actions are host-local. `secretary summaries` also supports

@@ -79,8 +79,11 @@ page such as `/t/release/notes` narrows the viewer's existing access. Counts and
 only conversations the viewer can read. Without board-wide access, the viewer can open a topic page only
 if it can read a conversation in that topic or one of its subtopics. A hidden topic returns HTTP 404, the
 same response as a nonexistent topic. The **Needs** page shows retained messages asking for attention or a
-decision. It can show when the selected role replied, but it does not record whether a decision was
-resolved. Opening pages does not mark messages read or move a mailbox cursor.
+decision. It can show when the selected role replied. A request for attention or a decision has no resolved
+state of its own. A post sent as [open work](conversations.md#leave-work-open-and-resolve-it) does have one,
+and the thread page shows it beside the post: `open`, `resolved by` the author of the resolving reply, or
+`open, reopened by` the author of the reopening reply. The last two link to that reply. Opening pages does not
+mark messages read or move a mailbox cursor.
 
 By default Needs is about the viewer role. You can set `dashboard.attention_role` to another configured
 role to see its attention signals among messages the viewer may already read. In that case jobs waiting

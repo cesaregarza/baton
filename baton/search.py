@@ -91,10 +91,15 @@ def get_message(
         label = f"{conversation_id}#{seq}"
     else:
         raise InvalidRequest("supply either message_id or both conversation_id and a positive integer seq")
-    row = conn.execute(f"SELECT m.*, {_POSITION} AS seq FROM posts m WHERE {target} AND {condition}", values).fetchone()
-    if row is None:
-        raise UnknownMessage(f"there is no message {label} that you can read")
-    [shown] = messages.as_page_for(conn, role, [row], config=config)
+    # One snapshot for the check and the rendering, so a membership change between them cannot show a post
+    # in a state its reader could never have seen.
+    with conn.snapshot():
+        row = conn.execute(
+            f"SELECT m.*, {_POSITION} AS seq FROM posts m WHERE {target} AND {condition}", values
+        ).fetchone()
+        if row is None:
+            raise UnknownMessage(f"there is no message {label} that you can read")
+        [shown] = messages.as_page_for(conn, role, [row], config=config)
     return shown
 
 

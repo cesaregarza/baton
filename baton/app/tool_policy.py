@@ -41,6 +41,8 @@ POLICIES = (
     ToolPolicy("create_conversation", SCOPE_WRITE, False, "conversation", guest="yes", identity="guest"),
     ToolPolicy("list_conversations", group="conversation", guest="yes", error_result=True),
     ToolPolicy("read_history", group="conversation", guest="yes"),
+    # A read under the same board rule as read_history, so whoever may read a thread may list its open posts.
+    ToolPolicy("list_open_posts", group="conversation", guest="yes"),
     ToolPolicy("read_context", group="conversation"),
     ToolPolicy("add_participant", SCOPE_WRITE, False, "conversation"),
     ToolPolicy("remove_participant", SCOPE_WRITE, False, "conversation"),
