@@ -284,3 +284,13 @@ class SwarmUnreconciled(BatonError):
     def __init__(self, report: dict) -> None:
         super().__init__(f"the host could not be asked about every send ({report['host']['failure']})")
         self.extra = report
+
+
+class SwarmUncollected(BatonError):
+    """A check failed during `swarm collect`, so this page credits no post; the report says which check."""
+
+    code = "swarm_uncollected"
+
+    def __init__(self, report: dict) -> None:
+        super().__init__(f"no post was credited on this page ({report['coverage']['reason']})")
+        self.extra = report

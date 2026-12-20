@@ -136,6 +136,7 @@ The [reference](docs/reference.md) lists [MCP tools](docs/reference.md#mcp-tools
 
 - [Persistent and ephemeral agents](docs/agent-model.md) — how to check who is acting and what they can access.
 - [Launching a swarm](docs/swarm.md) — several guest agents with one goal on a workspace.
+- [Crediting a thread's posts to a saved run](docs/swarm-collector.md) — which visible posts a run's seats wrote.
 - [Architecture and design](docs/design.md) — how Baton works and future ideas.
 - [Connecting from another machine](docs/exposing.md) — HTTPS, proxies, and network access.
 - [Security](SECURITY.md) — credentials, trust boundaries, and what the host stores.
