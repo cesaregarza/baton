@@ -452,6 +452,15 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 "Leave it out for an ordinary post."
             ),
         ] = None,
+        resolution_seen: Annotated[
+            str | None,
+            Field(
+                description="Only with resolution `resolve` or `reopen`. The message_id of the latest step you "
+                "saw on the post at reply_to: `resolution.by.message_id` as you read it, or the post's own "
+                "message_id when it had no `by`. The send is then refused, and nothing is stored, if the post "
+                "has been resolved or reopened since. Leave it out to act on whatever state the post is in now."
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Send a message to one role (`to`) or a conversation (`conversation_id`), optionally about a job.
 
@@ -481,6 +490,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 request_id=request_id,
                 resolution=resolution,
                 references=references,
+                resolution_seen=resolution_seen,
             )
             if self._signals and reply_to and sent.get("created"):
                 self._signals.follow_up(conn, identity, "reply", [reply_to], sent["message_id"])
@@ -596,6 +606,14 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 "unchanged."
             ),
         ] = None,
+        order: Annotated[
+            str,
+            Field(
+                description="`opened` lists by when each post was sent. `activity` lists by its latest step you "
+                "can see, so a post reopened today comes before one opened yesterday. Keep one order while "
+                "following a cursor."
+            ),
+        ] = "opened",
     ) -> dict[str, Any]:
         """Posts sent with resolution="open" that are still open and that you can read, newest first.
 
@@ -608,7 +626,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         conversations.require_enabled(self._config)
         with self._conn() as conn:
             return Agent(conn, self._config, role).open_posts(
-                conversation_id=conversation_id, limit=limit, before=_open_post_cursor(cursor)
+                conversation_id=conversation_id, limit=limit, before=_open_post_cursor(cursor), order=order
             )
 
     def list_references(

@@ -76,8 +76,11 @@ class Agent:
         conversation_id: str | None = None,
         limit: int = 20,
         before: tuple[str, str] | None = None,
+        order: str = "opened",
     ) -> dict[str, Any]:
         """The open posts this role may read, newest first, across its workspace or in one thread.
+
+        `order="activity"` lists by each post's latest visible step in place of its own time.
 
         A guest's page ends at the host's guest history page bound, as its history pages do.
         """
@@ -92,6 +95,7 @@ class Agent:
             conversation_id=conversation_id,
             limit=limit,
             before=before,
+            order=order,
             page_bytes=settings.guest_history_page_bytes if self.role == "guest" else None,
         )
 
@@ -129,6 +133,7 @@ class Agent:
         identity: dict[str, str] | None = None,
         resolution: Any = None,
         references: Any = None,
+        resolution_seen: Any = None,
     ) -> dict[str, Any]:
         """Send as this role, checking permission, destination and authorship."""
         from baton.messages.content import only_in_a_conversation
@@ -158,6 +163,7 @@ class Agent:
                 identity=identity,
                 resolution=resolution,
                 references=references,
+                resolution_seen=resolution_seen,
             )
         if to not in self.config.roles:
             raise UnknownRole(f"no role {to!r}; call whoami for the list")
@@ -167,6 +173,7 @@ class Agent:
             needs_decision=needs_decision,
             resolution=resolution,
             references=references,
+            resolution_seen=resolution_seen,
         )
         message = DirectMessage(
             sender=self.role,

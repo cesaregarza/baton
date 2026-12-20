@@ -37,13 +37,20 @@ class RawReferences(FuncMetadata):
     """`send_message`'s argument metadata. A `references` string that spells no list stays the string it was sent as.
 
     The SDK would read the string "null" as no references at all, and the host would store an ordinary post.
-    Left as a string, the schema refuses it. Every other argument is read as before.
+    Left as a string, the schema refuses it.
+
+    A `resolution_seen` string is never read as JSON at all. Read so, "null" would be no condition, and a
+    resolve meant for one step would be taken unconditionally on whatever step is the latest. Every string
+    reaches the step check as it was sent, where one that names no latest step is refused. Only a JSON null or
+    a missing argument is no condition. Every other argument is read as before.
     """
 
     def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
         parsed = super().pre_parse_json(data)
         if isinstance(data.get("references"), str) and not isinstance(parsed.get("references"), list):
             parsed["references"] = data["references"]
+        if isinstance(data.get("resolution_seen"), str):
+            parsed["resolution_seen"] = data["resolution_seen"]
         return parsed
 
 

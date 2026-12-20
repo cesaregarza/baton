@@ -654,12 +654,19 @@ def answer_of(reply: Any) -> Any:
 
 
 def send_digest(alias_id: str, arguments: dict[str, Any]) -> str:
-    """The digest the host keeps in `message_requests` for this guest post, from the same fields."""
+    """The digest the host keeps in `message_requests` for this guest post, from the same fields.
+
+    `resolution_seen` is a condition, so it is kept whenever it was supplied, whatever its value. Only None is
+    the same as leaving it out. The host stores a conditional step only under a real message ID, so an empty
+    or malformed condition has a digest no stored post can have. A host from before the argument drops it and
+    stores an unconditional step, and that step's digest is then never the one saved here.
+    """
     attention = arguments.get("attention")
     if isinstance(attention, list) and all(isinstance(role, str) for role in attention):
         attention = list(dict.fromkeys(attention))
     optional = {name: arguments.get(name) for name in ("relayed", "reply_to", "references", "resolution")}
     optional["attention"] = attention
+    seen = arguments.get("resolution_seen")
     body = {
         "sender": "guest",
         "conversation_id": arguments.get("conversation_id"),
@@ -668,6 +675,7 @@ def send_digest(alias_id: str, arguments: dict[str, Any]) -> str:
         "job_id": arguments.get("job_id"),
         **{name: value for name, value in optional.items() if value},
         **({"needs_decision": True} if arguments.get("needs_decision") else {}),
+        **({} if seen is None else {"resolution_seen": seen}),
     }
     return events.request_digest("send", body)
 
@@ -698,6 +706,12 @@ def _receipt(answer: dict[str, Any], sent: dict[str, Any]) -> bool:
     the format the host makes. `references` is there only if a list was sent, and is that list. `resolution`
     is there only if one was sent, and names that action and its target: the new post for `open`, the post
     replied to for `resolve` and `reopen`.
+
+    A `resolution_seen` that was sent, whatever its value, must come back as the resolution's `seen`, and a
+    `seen` comes back only then. The host takes a condition only on a resolve or reopen and only when it is
+    the message ID of the post's latest step. So a condition of any other kind or shape, or one beside `open`
+    or no action, has no receipt. Neither has an answer without `seen`: a host from before the argument
+    drops it and takes the step whatever the post's latest step is.
     """
     message_id, seqs = answer.get("message_id"), answer.get("seqs", {})
     if not answer.keys() <= RECEIPT or type(answer.get("created")) is not bool:
@@ -710,12 +724,16 @@ def _receipt(answer: dict[str, Any], sent: dict[str, Any]) -> bool:
     made = bool(sent.get("request_id")) or _matches(REQUEST_ID)(key)
     if not made or not isinstance(key, str) or not isinstance(sent.get("conversation_id"), str):
         return False
-    resolution, step = sent.get("resolution"), None
-    if resolution:
+    resolution, seen, step = sent.get("resolution"), sent.get("resolution_seen"), None
+    if resolution or seen is not None:
         target = message_id if resolution == "open" else sent.get("reply_to")
         if not (isinstance(resolution, str) and resolution in RESOLUTIONS and isinstance(target, str)):
             return False
         step = {"action": resolution, "message_id": target}
+        if seen is not None:
+            if resolution == "open" or not _matches(MESSAGE_ID)(seen):
+                return False
+            step["seen"] = seen
     expected: dict[str, Any] = {"conversation_id": sent["conversation_id"], "request_id": key}
     expected |= {"references": sent.get("references") or None, "resolution": step}
     present = all((name in answer) == (value is not None) for name, value in expected.items())

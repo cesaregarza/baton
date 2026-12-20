@@ -107,7 +107,8 @@ def only_in_a_conversation(**fields: Any) -> None:
     empty `attention` or an empty `reply_to` is refused like any other value. A direct message does not
     carry them at all, which makes naming one a mistake about the API rather than an empty value to drop.
     The `needs_decision` flag is the exception, because `False` is how its absence arrives and there is no
-    emptier value. `resolution` is no flag, so `False` there is refused like any other value.
+    emptier value. `resolution` and `resolution_seen` are no flags, so `False` there is refused like any other
+    value.
     """
     named = sorted(
         name
