@@ -25,6 +25,7 @@ from baton.config.models import MAX_SWARM_GOAL, usable_swarm_goal
 from baton.errors import BatonError, Forbidden, InvalidRequest
 from baton.graph.failure import TransportError
 from baton.graph.native import run_process
+from baton.swarm import queue
 from baton.swarm.providers import PROVIDERS, Provider
 
 MAX_AGENTS = 100
@@ -61,16 +62,24 @@ def launch(
     if provider not in PROVIDERS:
         raise InvalidRequest(f"unknown provider {provider!r}; this Baton has {', '.join(sorted(PROVIDERS))}")
     concurrency = _require_bounds(workspace, model, agents, goal, concurrency, timeout)
+    shared = queue.configured()
     client = PROVIDERS[provider]
     run = secrets.token_hex(4)
     stop = stop or threading.Event()
     seen: set[str] = set()
     lock = threading.Lock()
 
-    def seat(number: int, directory: Path, prepared: Any, prompt: str) -> dict[str, Any]:
+    def seat(number: int) -> dict[str, Any]:
         receipt: dict[str, Any] = {"seat": number, "run": run, "workspace": workspace, "alias": None, "code": None}
-        if stop.is_set():
-            return {**receipt, "outcome": "not_started"}
+        try:
+            with queue.reserve(shared, workspace, stop) as descriptors:
+                if descriptors is None or stop.is_set():
+                    return {**receipt, "outcome": "not_started"}
+                return admitted(number, receipt, descriptors)
+        except queue.Unavailable:
+            return {**receipt, "outcome": "failed", "reason": "local_setup"}
+
+    def admitted(number: int, receipt: dict[str, Any], descriptors: tuple[int, ...]) -> dict[str, Any]:
         try:
             bound = _bind(host, bearer, workspace, f"swarm-{run}-{number}")
             with lock:
@@ -86,16 +95,17 @@ def launch(
         credentials = _seat_files(directory / f"seat-{number}.json", seat_file)
         if credentials is None:
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
-        receipt |= _turn(client, prepared, model, prompt, credentials, timeout, stop)
+        receipt |= _turn(client, prepared, model, prompt, credentials, timeout, stop, descriptors)
         if any(secret in json.dumps(receipt) for secret in (bearer, bound["binding_token"])):
             receipt["reason"] = "withheld"  # an adapter's category quoted a credential
         return receipt
 
     with tempfile.TemporaryDirectory(prefix="baton-swarm-") as made:
-        prepared = client.prepare(model, Path(made))
+        directory = Path(made)
+        prepared = client.prepare(model, directory)
         prompt = PROMPT.format(agents=agents, workspace=workspace, goal=_preflight(host, bearer, workspace, goal))
         with ThreadPoolExecutor(concurrency) as pool:
-            futures = [pool.submit(seat, number, Path(made), prepared, prompt) for number in range(1, agents + 1)]
+            futures = [pool.submit(seat, number) for number in range(1, agents + 1)]
             seats = [future.result() for future in futures]
     return {
         "run": run,
@@ -189,7 +199,14 @@ def _seat_files(credentials: Path, seat_file: dict[str, str]) -> Path | None:
 
 
 def _turn(
-    client: Provider, prepared: Any, model: str, prompt: str, credentials: Path, timeout: float, stop: threading.Event
+    client: Provider,
+    prepared: Any,
+    model: str,
+    prompt: str,
+    credentials: Path,
+    timeout: float,
+    stop: threading.Event,
+    descriptors: tuple[int, ...],
 ) -> dict[str, Any]:
     """Run the seat's one turn in the empty directory made beside its credentials, and say how it ended.
 
@@ -205,6 +222,7 @@ def _turn(
             timeout=timeout,
             max_stdout=MAX_OUTPUT,
             stop=stop,
+            pass_fds=descriptors,
         )
     except TransportError:
         return {"outcome": "failed", "reason": "client_not_started"}

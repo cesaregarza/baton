@@ -151,12 +151,14 @@ def run_process(
     timeout: float,
     max_stdout: int,
     stop: threading.Event | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> ProcessResult:
     """Run argv in its own session with bounded pipes; over-bound output, the deadline or `stop` kills the group.
 
     Returns only after the group is killed and the client reaped, so no model process outlives the call. A `stop`
     already set starts no process and returns a cancelled result with no return code. An
     `executable` runs that file in place of argv[0]'s lookup, with argv[0] passed unchanged.
+    A swarm can pass its read-only queue descriptor so the child keeps its seat if the launcher dies.
     """
     started = time.monotonic()
     if stop is not None and stop.is_set():  # asked to stop before anything ran, so nothing is started
@@ -172,6 +174,7 @@ def run_process(
             env=env,
             start_new_session=True,
             close_fds=True,
+            pass_fds=pass_fds,
         )
     except OSError as error:
         raise TransportError(Category.TRANSPORT, f"native client could not start ({type(error).__name__})") from None

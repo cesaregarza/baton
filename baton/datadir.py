@@ -66,10 +66,10 @@ def canonical(path: Path | str) -> Path:
 
 
 @contextmanager
-def opened(path: Path) -> Generator[int]:
-    """A descriptor for `path` after creating or checking it and its parents, and checking every entry in it."""
+def opened(path: Path, *, create: bool = True) -> Generator[int]:
+    """Check the path, its parents and entries. Set create=False to require an existing directory."""
     path = canonical(path)
-    fd = _walk(path)
+    fd = _walk(path, create=create)
     try:
         info = os.fstat(fd)
         _check_private(info, path, want=stat.S_ISDIR, kind="directory", fix=f"chmod 700 {path}")
@@ -182,11 +182,11 @@ def _check_private(info: os.stat_result, path: Path, *, want, kind: str, fix: st
         raise UnsafeDataDir(path, f"has group or other permissions ({stat.S_IMODE(info.st_mode):04o})", fix)
 
 
-def _walk(path: Path) -> int:
+def _walk(path: Path, *, create: bool) -> int:
     """Open `path` one component at a time from `/`, never following a link, checking each descriptor opened.
 
     Every ancestor must be owned by root or the current user and not group- or
-    other-writable unless sticky. A missing component is created 0700 inside
+    other-writable unless sticky. With create=True a missing component is created 0700 inside
     the already-checked parent, then opened and checked like any other.
     """
     fd = os.open("/", _DIR_FLAGS)
@@ -196,7 +196,7 @@ def _walk(path: Path) -> int:
         names = path.parts[1:]
         for index, name in enumerate(names):
             current = current / name
-            child = _open_or_create(fd, name, current)
+            child = _open_or_create(fd, name, current) if create else _open_dir(fd, name, current)
             os.close(fd)
             fd = child
             if index < len(names) - 1:

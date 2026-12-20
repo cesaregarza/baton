@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -29,7 +30,7 @@ from baton.database import connection
 from baton.errors import BatonError, Forbidden
 from baton.graph import native
 from baton.graph.native import CODEX_CATALOG_CLEARED
-from baton.swarm import bridge, launcher
+from baton.swarm import bridge, launcher, queue
 from baton.swarm.providers import PROVIDERS, Codex, Turn
 
 # A stand-in for the Codex CLI. It lists a model catalog whose entries add tools, as the real client's do. For
@@ -141,6 +142,23 @@ with open(here / "seats.jsonl", "a") as log:
 emit(type="item.completed", item={"type": "agent_message", "text": "done"})
 emit(type="turn.completed", usage={})
 """
+
+
+@pytest.fixture(autouse=True)
+def isolate_queue(monkeypatch):
+    monkeypatch.delenv(queue.DIRECTORY_ENV, raising=False)
+    monkeypatch.delenv(queue.LABEL_ENV, raising=False)
+
+
+@pytest.fixture
+def shared_queue(tmp_path, monkeypatch):
+    path = tmp_path / "queue"
+    path.mkdir(mode=0o700)
+    limit = path / "limit"
+    limit.write_text("2\n")
+    limit.chmod(0o600)
+    monkeypatch.setenv(queue.DIRECTORY_ENV, str(path))
+    return path
 
 
 @pytest.fixture
@@ -314,6 +332,53 @@ def test_only_an_ephemeral_guest_on_the_named_workspace_is_a_seat():
             launcher.require_guest_seat({**seat, **change}, "north")
 
 
+def test_swarm_status_is_local_and_a_broken_queue_never_falls_back_to_an_unlimited_launch(
+    shared_queue, monkeypatch, capsys
+):
+    def forbidden(*args, **kwargs):
+        pytest.fail("status or a misconfigured queue tried to use the host, token or database")
+
+    monkeypatch.setenv(remote.HOST_ENV, "https://unreachable.invalid")
+    monkeypatch.setattr(remote, "call", forbidden)
+    monkeypatch.setattr(remote, "token", forbidden)
+    monkeypatch.setattr(config, "load", forbidden)
+    monkeypatch.delenv(queue.DIRECTORY_ENV)
+    assert main(["swarm", "status"]) == 0
+    assert json.loads(capsys.readouterr().out) == dict(limit=None, active=0, waiting=0, groups=[])
+
+    def refused():
+        assert main(["swarm", "status"]) == 2
+        error = json.loads(capsys.readouterr().out)
+        assert error["error"] == "config" and "unreachable" not in error["detail"]
+        with pytest.raises(config.ConfigError):
+            launcher.launch("host", "synthetic", workspace="a", provider="codex", model="m", agents=1, goal="test")
+
+    missing = shared_queue / "absent"
+    for value in ("", "relative", str(missing)):
+        monkeypatch.setenv(queue.DIRECTORY_ENV, value)
+        refused()
+    assert not missing.exists()
+    monkeypatch.setenv(queue.DIRECTORY_ENV, str(shared_queue))
+    limit = shared_queue / "limit"
+    for value in ("0", "-1", "1.5", "1\n2"):
+        limit.write_text(value)
+        refused()
+    limit.write_text("1")
+    limit.chmod(0o644)
+    refused()
+    limit.chmod(0o600)
+    other = shared_queue / "unrelated"
+    other.write_text("preserve this")
+    other.chmod(0o600)
+    refused()
+    assert other.read_text() == "preserve this"
+    other.unlink()
+    target = limit.rename(shared_queue.parent / "outside")
+    limit.symlink_to(target)
+    refused()
+    assert target.read_text() == "1"
+
+
 class Scripted:
     """A provider that is not Codex. Each run takes the next step of a script by claiming a numbered file.
 
@@ -364,6 +429,130 @@ class Scripted:
 
     def widest(self) -> int:
         return max(int(path.read_text()) for path in self.directory.glob("seen-*"))
+
+
+def test_shared_queue_keeps_a_surviving_client_counted_and_admits_waiters_in_order_before_binding(
+    workspace, shared_queue, tmp_path, monkeypatch, capsys
+):
+    north = workspace("north")
+    provider = Scripted(tmp_path / "runs", "crash", "ok")
+    # Inspect the actual provider subprocess, including the native launcher's descriptor filtering.
+    provider.SCRIPT = (
+        """
+import fcntl, os, sys
+from pathlib import Path
+files = [path.stat() for path in (Path(sys.argv[1]).parent / "queue").iterdir()]
+inherited = []
+for name in os.listdir("/dev/fd"):
+    fd = int(name)
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        continue
+    if any(os.path.samestat(info, entry) for entry in files):
+        inherited.append(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE)
+assert inherited == [os.O_RDONLY]
+"""
+        + provider.SCRIPT
+    )
+    monkeypatch.setitem(PROVIDERS, "double", provider)
+    monkeypatch.setenv(queue.LABEL_ENV, "batch")
+    shared = queue.configured()
+
+    def launch(goal, stop):
+        return launcher.launch(
+            north.base,
+            north.tokens["guest"],
+            workspace="north",
+            provider="double",
+            model="m",
+            agents=1,
+            goal=goal,
+            stop=stop,
+            timeout=5,
+        )["seats"][0]
+
+    def wait_for(waiting):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                sample = queue.snapshot()
+            except queue.Unavailable:  # a ticket is changing hands
+                continue
+            if sample["active"] == 2 and sample["waiting"] == waiting:
+                return sample
+            time.sleep(0.02)
+        pytest.fail(f"did not see {waiting} waiting seats")
+
+    with ExitStack() as stack:
+        pool = stack.enter_context(ThreadPoolExecutor(3))
+        stop = threading.Event()
+        stack.enter_context(queue.reserve(shared, "east", stop))
+        with queue.reserve(shared, "west", stop) as descriptors:
+            child = stack.enter_context(
+                subprocess.Popen(
+                    [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                    stdin=subprocess.PIPE,
+                    start_new_session=True,
+                    pass_fds=descriptors,
+                )
+            )
+            stack.callback(child.kill)
+        # The parent has closed its copy. The child alone still owns the second seat.
+        assert main(["swarm", "status"]) == 0
+        assert json.loads(capsys.readouterr().out) == dict(
+            limit=2,
+            active=2,
+            waiting=0,
+            groups=[
+                dict(workspace=name, label="batch", active=1, waiting=0, oldest_wait_seconds=None)
+                for name in ("east", "west")
+            ],
+        )
+        stack.callback(stop.set)
+        first = pool.submit(launch, "first private goal", stop)
+        wait_for(1)
+        cancel = threading.Event()
+        stack.callback(cancel.set)
+        middle = pool.submit(launch, "cancel", cancel)
+        wait_for(2)
+        last = pool.submit(launch, "last private goal", stop)
+        sample = wait_for(3)
+        assert sample["groups"][1]["workspace"] == "north" and sample["groups"][1]["oldest_wait_seconds"] >= 0
+        assert all(secret not in json.dumps(sample) for secret in (north.base, north.tokens["guest"], "private goal"))
+        cancel.set()
+        cancelled = middle.result(timeout=5)
+        assert cancelled["outcome"] == "not_started" and cancelled["alias"] is None
+        assert alias_count(north) == 0 and not os.listdir(provider.directory)
+        wait_for(2)
+        child.kill()
+        child.wait(timeout=5)
+        assert first.result(timeout=20)["outcome"] == "failed"
+        assert last.result(timeout=20)["outcome"] == "completed"
+        assert (provider.directory / "prompt-0").read_text().endswith("first private goal\n")
+        assert alias_count(north) == 2
+    before = set(shared_queue.iterdir())
+    assert queue.snapshot() == dict(limit=2, active=0, waiting=0, groups=[])
+    assert set(shared_queue.iterdir()) == before  # monitoring does not reap abandoned tickets
+
+
+def test_a_replaced_queue_directory_is_untouched_and_no_alias_is_bound(workspace, shared_queue, tmp_path, monkeypatch):
+    north = workspace("north")
+    provider = Scripted(tmp_path / "runs", "ok")
+    monkeypatch.setitem(PROVIDERS, "double", provider)
+    prepare = provider.prepare
+
+    def replace_queue(model, scratch):
+        shared_queue.rename(tmp_path / "old")
+        shared_queue.mkdir(mode=0o700)
+        return prepare(model, scratch)
+
+    monkeypatch.setattr(provider, "prepare", replace_queue)
+    report = launcher.launch(
+        north.base, north.tokens["guest"], workspace="north", provider="double", model="m", agents=1, goal="test"
+    )
+    assert report["seats"][0]["reason"] == "local_setup"
+    assert alias_count(north) == 0 and not os.listdir(shared_queue) and not os.listdir(provider.directory)
 
 
 def test_every_requested_seat_gets_an_honest_receipt_and_no_turn_is_retried(workspace, tmp_path, monkeypatch):
@@ -532,7 +721,9 @@ def test_a_failing_host_cannot_put_a_credential_into_an_error(tmp_path, monkeypa
     assert refused.value.code == "host_error" and "synthetic-login" not in str(refused.value)
 
 
-def test_an_interrupt_stops_the_running_client_and_reports_the_seats_that_never_finished(workspace, fake_codex):
+def test_an_interrupt_stops_the_running_client_and_reports_the_seats_that_never_finished(
+    workspace, fake_codex, shared_queue
+):
     north = workspace("north")
     env = {**os.environ, remote.TOKEN_ENV: north.tokens["guest"]}
     command = [sys.executable, "-m", "baton.cli", "--host", north.base, "swarm", "launch", "--workspace", "north"]
@@ -543,12 +734,16 @@ def test_an_interrupt_stops_the_running_client_and_reports_the_seats_that_never_
         while not (fake_codex / "hung").exists():
             assert process.poll() is None and time.monotonic() < deadline, "the client never started"
             time.sleep(0.05)
+        assert queue.snapshot()["groups"] == [
+            dict(workspace="north", label="", active=1, waiting=0, oldest_wait_seconds=None)
+        ]
         process.send_signal(signal.SIGINT)
         output, _ = process.communicate(timeout=120)
     finally:
         process.kill()
 
     report = json.loads(output)
+    assert queue.snapshot()["active"] == 0
     assert process.returncode == 1 and report["error"] == "swarm_incomplete"
     assert [seat["outcome"] for seat in report["seats"]] == ["interrupted", "not_started"]
     assert report["seats"][0]["alias"] and report["seats"][1]["alias"] is None

@@ -23,6 +23,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "hash-passphrase":
         return identity.hash_passphrase()
     try:
+        if args.command == "swarm" and args.swarm_command == "status":
+            from baton.swarm.queue import snapshot
+
+            print_json(snapshot())
+            return 0
         _require_supported_mode(args)
         if args.host:
             result = swarm.launch(args) if args.command == "swarm" else remote_cli.dispatch(args)
