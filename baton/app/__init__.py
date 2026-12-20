@@ -22,6 +22,7 @@ from starlette.types import ASGIApp
 
 from baton import __version__, assignment_peers, assignments, auth, dashboard, datadir, for_you, seat
 from baton.app.reference_tools import LiteralArguments as LiteralArguments
+from baton.app.reference_tools import RawReferences
 from baton.app.reference_tools import ReferenceTools as ReferenceTools
 from baton.app.topic_tools import TopicTools as TopicTools
 from baton.config import Config
@@ -123,10 +124,12 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
             name=name,
             annotations=ToolAnnotations(read_only_hint=read_only, destructive_hint=False, open_world_hint=False),
         )
-        if name in LITERAL_TOOLS:  # these take every argument as sent: a reference or a page may be named "null"
+        # These take every argument as sent: a reference or a page may be named "null". A send takes only its
+        # `references` that way, so the string "null" there is refused and never read as absent.
+        if name in LITERAL_TOOLS or name == "send_message":
             tool = server._tool_manager.get_tool(name)
             assert tool is not None  # add_tool above registered this exact name.
-            guard.take_literally(tool)
+            guard.take_literally(tool, LiteralArguments if name in LITERAL_TOOLS else RawReferences)
     for integration in integrations.values():
         integration.register(server)
     public = urlparse(config.public_url)

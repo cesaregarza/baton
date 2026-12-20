@@ -149,11 +149,14 @@ def _parent(baton: Connection, config: Config, principal: str, row: Row) -> str 
     """The parent id this message may name to the principal.
 
     An ordinary reply names its parent as it always has. A post that opened, resolved or reopened a tracked
-    post names its parent only while the principal can read that parent, as in every other read.
+    post names its parent only while the principal can read that parent, as in every other read. A post that
+    reviews or corrects its own parent names none when the principal is not shown that link.
     """
     parent_id = row["reply_to"]
     if parent_id is None or row["conversation_id"] is None:
         return parent_id
+    if row["id"] in messages.references.for_reader(baton, principal, [row], config)[1]:
+        return None
     if messages.resolution.carried(baton, row["id"]) is None:
         return parent_id
     return parent_id if sources._visible_message(baton, config, principal, parent_id) is not None else None

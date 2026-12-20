@@ -14,7 +14,7 @@ from typing import Any, cast
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.context import CallNext, HandlerResult, ServerMiddleware, ServerRequestContext
 from mcp.server.mcpserver.tools import Tool
-from mcp.server.mcpserver.utilities.func_metadata import func_metadata
+from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata, func_metadata
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, TextContent
 
@@ -220,9 +220,12 @@ class Guard:
             # A bound edit spends quota even if a later grant check refuses it.
             self._admit_post(principal, call)
 
-    def take_literally(self, tool: Tool) -> None:
-        """Make `tool` read its arguments as sent, and check the calls that carry a token by that same metadata."""
-        tool.fn_metadata = LiteralArguments(**dict(tool.fn_metadata))
+    def take_literally(self, tool: Tool, reader: type[FuncMetadata] = LiteralArguments) -> None:
+        """Make `tool` read its arguments as sent, and check the calls that carry a token by that same metadata.
+
+        `reader` narrows this to what one tool needs, such as `RawReferences` for a send's `references` alone.
+        """
+        tool.fn_metadata = reader(**dict(tool.fn_metadata))
         self._validators[tool.name] = tool.fn_metadata.validate_arguments
 
     def _resolve(self, call: dict[str, Any], proof: object) -> None:

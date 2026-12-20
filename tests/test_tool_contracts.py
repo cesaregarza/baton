@@ -51,6 +51,7 @@ TOOL_NAMES = [
     "list_conversations",
     "read_history",
     "list_open_posts",
+    "list_references",
     "read_context",
     "add_participant",
     "remove_participant",
@@ -90,6 +91,7 @@ GUEST_MAY_CALL = {
     "list_conversations",
     "read_history",
     "list_open_posts",
+    "list_references",
     "get_message",
     "search",
     "send_message",
@@ -189,6 +191,11 @@ GUEST_ANSWERS = [
     ("list_conversations", {}, {"conversations": [], "next_cursor": None}),
     ("list_open_posts", {}, {"posts": [], "next_cursor": None}),
     ("list_open_posts", {"conversation_id": "missing"}, {"error": "unknown_conversation", "detail": "missing"}),
+    (
+        "list_references",
+        {"message_id": "missing"},
+        {"error": "unknown_message", "detail": "there is no conversation post missing that you can read"},
+    ),
     (
         "create_conversation",
         {"title": "t", "topic": "reviews"},

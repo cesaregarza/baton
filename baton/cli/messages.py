@@ -11,6 +11,7 @@ from baton.agents import Agent
 from baton.cli.common import db, with_role
 from baton.config import Config
 from baton.errors import InvalidRequest
+from baton.messages import references as post_references
 from baton.messages import resolution
 
 
@@ -42,6 +43,13 @@ def add_commands(commands: Any) -> None:
         choices=resolution.ACTIONS,
         help="in a conversation: open tracks this post as open; resolve or reopen, with --reply-to, moves that post",
     )
+    message.add_argument(
+        "--reference",
+        action="append",
+        metavar="KIND:MESSAGE_ID",
+        help="in a conversation: a post this one reviews or corrects, as review:msg_... or correction:msg_.... "
+        "Repeat it for several posts. Independent of --reply-to and --resolution",
+    )
     message.add_argument("--request-id", help="reuse a printed request_id to retry safely")
     message.set_defaults(handler=send)
 
@@ -68,12 +76,28 @@ def attention(args: argparse.Namespace) -> list[str] | None:
     return args.attention.split(",") if args.attention is not None else None
 
 
+def references(args: argparse.Namespace) -> list[dict[str, str]] | None:
+    """Each `--reference kind:message_id` as the entry the host expects, or None when none was given."""
+    if not args.reference:
+        return None
+    entries = []
+    for value in args.reference:
+        kind, found, message_id = value.partition(":")
+        if not found or kind not in post_references.KINDS or not message_id:
+            raise InvalidRequest(
+                f"--reference must be KIND:MESSAGE_ID with KIND one of {', '.join(post_references.KINDS)}"
+            )
+        entries.append({"kind": kind, "message_id": message_id})
+    return entries
+
+
 def message_arguments(args: argparse.Namespace) -> dict[str, Any]:
     """Normalize message input once for local and remote sends."""
     try:
         relayed = json.loads(args.relayed_json) if args.relayed_json is not None else None
     except json.JSONDecodeError:
         raise InvalidRequest("--relayed-json must be JSON: a list of {source, at, text} entries") from None
+    named = references(args)
     return {
         "text": args.text if args.text is not None else sys.stdin.read(),
         "job_id": args.job_id,
@@ -84,6 +108,7 @@ def message_arguments(args: argparse.Namespace) -> dict[str, Any]:
         "needs_decision": args.needs_decision,
         # Sent only when given, so a remote host from before this argument still takes every ordinary message.
         **({"resolution": args.resolution} if args.resolution is not None else {}),
+        **({"references": named} if named is not None else {}),
     }
 
 

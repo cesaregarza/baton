@@ -306,6 +306,11 @@ An opening row also copies its post's conversation and time, and two indexes on 
 read tracked posts newest first without reading ordinary posts.
 The upgrade marks no existing post as open or resolved, so every post from before it reads as it did.
 
+Schema 29 adds the `post_references` table, which arrives empty. It holds one row for each post that a
+conversation post was sent to review or correct. Rows are only ever added, with the post that carries them.
+Each row copies its source's board position, so a target's primary key lists its sources in conversation
+order without reading ordinary posts. The upgrade reads no link out of any existing text or reply parent.
+
 The upgrade creates topic records for existing conversation topic paths and any missing parents. It derives
 each topic's members from participants in conversations filed directly there, excluding `guest`. A topic
 with fewer than two inferred members starts with an empty list. Review these members before allowing guests

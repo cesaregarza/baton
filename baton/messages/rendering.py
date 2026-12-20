@@ -67,7 +67,8 @@ def reply_references(
 
 def shown_reference(reference: dict[str, Any] | None, carried_step: bool) -> dict[str, Any] | None:
     """The parent reference a reader is given. A post that opened, resolved or reopened a tracked post names
-    no parent its reader cannot see. An ordinary reply keeps the reference with a null `seq`."""
+    no parent its reader cannot see. An ordinary reply keeps the reference with a null `seq`. A post that
+    reviews or corrects its own parent is decided by `references.for_reader` instead."""
     return None if carried_step and reference is not None and reference["seq"] is None else reference
 
 
@@ -114,16 +115,27 @@ def as_page_for(
     no parent its reader cannot see, and says nothing of a step on such a parent. An ordinary reply keeps the
     reference with a null `seq`, as it always has. `through_seq` is the fixed head of the read, when it has
     one, and no step taken after it is shown.
+
+    A post sent with explicit references carries `references`: the kind, id and board seq of each target the
+    reader can read, in one more query for the page. A link with an end the reader cannot read on the board is
+    left out, and a post left with none has no such field. A post that references its own reply parent names no
+    parent to a reader who is not shown that link, whatever the reply lookup found for the parent.
     """
-    from . import resolution  # lazily: resolution imports this module
+    from . import references as post_references  # lazily: both import this module
+    from . import resolution
 
     references = reply_references(conn, reader, rows, config)
     tracked = resolution.for_reader(conn, reader, rows, config, through_seq)
+    linked, unnamed = post_references.for_reader(conn, reader, rows, config)
 
     def shaped(row: Row) -> dict[str, Any]:
         state = tracked.get(row["id"])
         reference = shown_reference(references.get((row["conversation_id"], row["reply_to"])), state is not None)
+        if row["id"] in unnamed:  # its parent is a target the reader is not shown, so it is no parent either
+            reference = None
         message = shape(row, reference)
+        if row["id"] in linked:
+            message = {**message, "references": linked[row["id"]]}
         return {**message, "resolution": state} if state else message
 
     return as_page(rows, shaped, page_bytes)

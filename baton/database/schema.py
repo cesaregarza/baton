@@ -464,6 +464,20 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS post_resolutions_opened ON post_resolutions (opened_at, post_id) WHERE step = 1",
     "CREATE INDEX IF NOT EXISTS post_resolutions_opened_in ON post_resolutions"
     " (conversation_id, opened_at, post_id) WHERE step = 1",
+    # Each explicit link from a board post to a post it reviews or corrects, stored with the send and never
+    # edited (`baton.messages.references`). Both posts are in one conversation, and `source_seq` copies the
+    # source's board position, which never changes. A source names a target once, so the primary key lists a
+    # target's sources in conversation order, and the unique key lists a source's targets in the order sent.
+    # No foreign keys, as with `post_resolutions`.
+    """CREATE TABLE IF NOT EXISTS post_references (
+        source_post_id TEXT NOT NULL,
+        position INTEGER NOT NULL CHECK (position >= 0),
+        kind TEXT NOT NULL CHECK (kind IN ('review', 'correction')),
+        target_post_id TEXT NOT NULL CHECK (target_post_id != source_post_id),
+        source_seq INTEGER NOT NULL CHECK (source_seq >= 1),
+        PRIMARY KEY (target_post_id, source_seq),
+        UNIQUE (source_post_id, position)
+    ) WITHOUT ROWID""",
     """CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY,
         request_id TEXT NOT NULL UNIQUE,

@@ -39,6 +39,7 @@ CONVERSATION_TOOLS = {
     "list_conversations",
     "read_history",
     "list_open_posts",
+    "list_references",
     "read_context",
     "add_participant",
     "remove_participant",

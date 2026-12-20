@@ -41,6 +41,17 @@ def message_condition(config: Config | None, role: str, *, delivery: bool = Fals
     return f"({involved} AND (m.conversation_id IS NULL OR {_MEMBER_NOW}))", params
 
 
+def board_condition(config: Config | None, role: str) -> tuple[str, dict[str, Any]]:
+    """Visibility for a post `m` as board evidence, such as either end of an explicit reference.
+
+    The same rule as `message_condition` with a config. Without one the caller's role flags are unknown, so a
+    retained mailbox copy is not enough and the reader must also be a current member. A participant reading
+    history without a config is one, so it keeps what it could read.
+    """
+    condition, params = message_condition(config, role)
+    return (condition if config is not None else f"({condition} AND {_MEMBER_NOW})"), params
+
+
 # The reader's membership covered the post's board position: no mailbox copy is needed to read it.
 _MEMBER_WHEN_POSTED = (
     "EXISTS (SELECT 1 FROM memberships s WHERE s.conversation_id = m.conversation_id AND s.role = :reader"

@@ -22,8 +22,14 @@ from baton.errors import (
     NotAParticipant,
 )
 from baton.messages import limits as message_limits
+from baton.messages import references as post_references
 from baton.messages import resolution as post_resolution
 from baton.topics.paths import check_topic
+
+
+def _carried(step: dict[str, str] | None, links: list[dict[str, str]] | None) -> dict[str, Any]:
+    """What a send's receipt names beyond the post: its resolution step and its references, each only if stored."""
+    return {**({"resolution": step} if step else {}), **({"references": links} if links else {})}
 
 
 class Conversation:
@@ -287,6 +293,7 @@ class Conversation:
         needs_decision: bool = False,
         identity: dict[str, str] | None = None,
         resolution: Any = None,
+        references: Any = None,
     ) -> dict[str, Any]:
         """Post to the board for every participant at once; `seqs` gives each mailbox delivery's seq. A retry replays.
 
@@ -300,6 +307,11 @@ class Conversation:
         `resolution` is `open` to track this post as open, or `resolve` or `reopen` to move the tracked post
         that `reply_to` names. The step is stored with the post or not at all, and the receipt names it. It
         adds no delivery and no wake. Left out, the post changes no post's state, whatever it answers.
+
+        `references` is a short list of `{"kind", "message_id"}` naming posts of this conversation that the
+        sender can read and that this post reviews or corrects. The links are stored with the post or not at
+        all, and the receipt names them. They are independent of `reply_to` and of `resolution`, and add no
+        delivery, wake, access or approval.
 
         A failed authorization or an hourly conversation limit refuses the whole send.
         Hitting the limit wakes the escalation role at most once an hour.
@@ -315,6 +327,7 @@ class Conversation:
         relayed = messages.check(text, relayed)
         attention = access._check_attention(config, attention)
         action = post_resolution.check(resolution, reply_to)
+        links = post_references.check(references)
         digest = events.request_digest(
             "send",
             {
@@ -329,6 +342,7 @@ class Conversation:
                 **({"needs_decision": True} if needs_decision else {}),
                 # Present only when given, like the fields above, so a send from before this field keeps its digest.
                 **({"resolution": action} if action else {}),
+                **({"references": links} if links else {}),
             },
         )
         with conn.transaction():
@@ -339,17 +353,21 @@ class Conversation:
                 raise Forbidden("guest may post only to a readable board conversation")
             if not guest and sender not in participants:
                 raise NotAParticipant(f"{sender} is not in {conversation_id}")
+            # Before the replay too: a retry's receipt names its targets, so the sender must still read them all.
+            post_references.admit(conn, config, conversation_id, sender, links)
             existing = events.replayed(conn, "message_requests", request_id, digest)
             if existing is not None:
                 # A replay answers from what the first send stored, whatever state the tracked post is in now.
-                stored = post_resolution.carried(conn, existing["message_id"])
                 return {
                     "message_id": existing["message_id"],
                     "conversation_id": conversation_id,
                     "seqs": json.loads(existing["seqs"]),
                     "request_id": request_id,
                     "created": False,
-                    **({"resolution": stored} if stored else {}),
+                    **_carried(
+                        post_resolution.carried(conn, existing["message_id"]),
+                        post_references.carried(conn, existing["message_id"]),
+                    ),
                 }
             recipients = [role for role in participants if role not in (sender, "guest")]
             if not recipients:
@@ -384,7 +402,10 @@ class Conversation:
                 )
                 seqs = delivery._fan_out(conn, config, conversation_id, recipients, post)
                 message_id = post.message_id
-                step = post_resolution.record(conn, place, action, message_id)
+                carried = _carried(
+                    post_resolution.record(conn, place, action, message_id),
+                    post_references.record(conn, links, message_id),
+                )
                 conn.execute(
                     "INSERT INTO message_requests (request_id, request_digest, message_id, seqs, created_at)"
                     " VALUES (?, ?, ?, ?, ?)",
@@ -407,7 +428,7 @@ class Conversation:
             "seqs": seqs,
             "request_id": request_id,
             "created": True,
-            **({"resolution": step} if step else {}),
+            **carried,
         }
 
     def history(

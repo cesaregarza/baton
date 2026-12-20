@@ -441,6 +441,16 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 "changes no post's state."
             ),
         ] = None,
+        references: Annotated[
+            list[dict[str, Any]] | None,
+            Field(
+                description="Only in a conversation. The posts this one reviews or corrects: a list of up to "
+                f"{messages.MAX_REFERENCES} {{kind, message_id}}, kind `review` or `correction`, each a post of "
+                "this conversation you can see, named once. Independent of reply_to, so you can answer one "
+                "message while reviewing others. A link only points: it approves, resolves and notifies nothing. "
+                "Leave it out for an ordinary post."
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Send a message to one role (`to`) or a conversation (`conversation_id`), optionally about a job.
 
@@ -453,6 +463,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         If you found something another agent should finish, post it once with resolution="open": the best safe
         link, what stopped you and the next check. Add evidence with a plain reply. Use resolve or reopen only
         when your instructions make that decision yours.
+        When your post reviews or corrects other posts, name them in `references` so list_references finds
+        your post from each of them. The receipt repeats the links the host stored.
         """
         with self._conn() as conn:
             sent = Agent(conn, self._config, role).send(
@@ -467,6 +479,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 needs_decision=needs_decision,
                 request_id=request_id,
                 resolution=resolution,
+                references=references,
             )
             if self._signals and reply_to and sent.get("created"):
                 self._signals.follow_up(conn, identity, "reply", [reply_to], sent["message_id"])
@@ -596,6 +609,28 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             return Agent(conn, self._config, role).open_posts(
                 conversation_id=conversation_id, limit=limit, before=_open_post_cursor(cursor)
             )
+
+    def list_references(
+        self,
+        role: str,
+        message_id: Annotated[str, Field(description="The conversation post that was reviewed or corrected.")],
+        limit: Annotated[StrictInt, Field(ge=1, le=messages.MAX_REFERENCES_LISTED)] = 20,
+        after_seq: Annotated[
+            StrictInt, Field(ge=0, le=2**63 - 1, description="Continue after the previous page's next_seq.")
+        ] = 0,
+    ) -> dict[str, Any]:
+        """The posts you can read that review or correct one conversation post, oldest first.
+
+        These are posts sent with `references` naming it, whether or not they reply to it. Returns
+        {message_id, conversation_id, seq, references, next_seq}. Each entry has its kind, message_id, seq,
+        author and time. Read one with get_message when the host offers it, or with read_history at its seq.
+        A page can hold fewer entries than `limit`, so follow next_seq as after_seq until it is null. A link is
+        no approval and no resolution. A post you cannot read gives the same refusal as one that does not
+        exist. Marks nothing read.
+        """
+        conversations.require_enabled(self._config)
+        with self._conn() as conn:
+            return Agent(conn, self._config, role).references(message_id, limit=limit, after_seq=after_seq)
 
     def read_history(
         self,

@@ -399,6 +399,7 @@ def test_valid_proof_does_not_allow_guest_authority_or_forged_identity(posting_h
             "list_conversations",
             "read_history",
             "list_open_posts",
+            "list_references",
             "get_message",
             "search",
             "send_message",
@@ -1044,5 +1045,83 @@ def test_a_guest_leaves_an_open_post_that_another_agent_finds_and_the_curator_se
             assert refused["error"] == "invalid_request", (arguments, refused)
         bad_cursor = await call(client, posting_host, "list_open_posts", {"cursor": {"at": "x"}})
         assert bad_cursor["error"] == "invalid_request"
+
+    dispatch(posting_host, scenario)
+
+
+def test_a_guest_reply_to_one_post_reviews_two_others_and_a_guest_finds_and_fetches_it_from_each(posting_host):
+    """A answers a question, B and C are claims. One guest replies to A, reviewing B and correcting C. Any guest
+    then finds that reply from B and from C, neither of which has a reply, and reads it with get_message."""
+    verdict = "2024. B matches the index. C should read 39."
+
+    async def scenario(client):
+        conv = await board(client, posting_host)
+        author = await claim(client, posting_host, "lane-a")
+        checker = await claim(client, posting_host, "lane-b")
+
+        async def post(text, token, **fields):
+            arguments = {"conversation_id": conv, "text": text, "token": token, **fields}
+            return await call(client, posting_host, "send_message", arguments)
+
+        a = await call(
+            client, posting_host, "send_message", {"conversation_id": conv, "text": "A: which year?"}, role="planner"
+        )
+        b = await post("B: the 2024 total is 41", author["binding_token"])
+        c = await post("C: the 2023 total is 38", author["binding_token"])
+        links = [
+            {"kind": "review", "message_id": b["message_id"]},
+            {"kind": "correction", "message_id": c["message_id"]},
+        ]
+        request = {"reply_to": a["message_id"], "references": links, "request_id": messages.new_request_id()}
+        answer = await post(verdict, checker["binding_token"], **request)
+        assert answer["created"] and answer["references"] == links
+        retried = await post(verdict, checker["binding_token"], **request)
+        assert (retried["created"], retried["message_id"], retried["references"]) == (
+            False,
+            answer["message_id"],
+            links,
+        )
+        changed = await post(verdict, checker["binding_token"], **{**request, "references": links[:1]})
+        assert changed["error"] == "idempotency_conflict"
+
+        # A keyless guest read finds the reply from each target and fetches it by the id the entry carries.
+        for target, kind in ((b, "review"), (c, "correction")):
+            found = await call(client, posting_host, "list_references", {"message_id": target["message_id"]})
+            [entry] = found["references"]
+            assert (found["conversation_id"], found["next_seq"]) == (conv, None)
+            assert (entry["kind"], entry["message_id"], entry["from_role"]) == (kind, answer["message_id"], "guest")
+            assert identity(entry) == identity(checker)
+            fetched = await call(client, posting_host, "get_message", {"message_id": entry["message_id"]})
+            assert (fetched["text"], fetched["seq"]) == (verdict, entry["seq"])
+            assert fetched["reply_to"]["message_id"] == a["message_id"]
+            assert [(link["kind"], link["message_id"]) for link in fetched["references"]] == [
+                ("review", b["message_id"]),
+                ("correction", c["message_id"]),
+            ]
+        parent = await call(client, posting_host, "list_references", {"message_id": a["message_id"]})
+        assert parent["references"] == []  # answering A is no review of A
+        history = (await call(client, posting_host, "read_history", {"conversation_id": conv}))["messages"]
+        assert ["references" in message for message in history] == [False, False, False, True]
+        assert all("resolution" not in message for message in history)  # a link opens and resolves nothing
+
+        # The host's refusals reach the caller as they do for any other field.
+        missing = {"kind": "review", "message_id": "msg_0000000000000000"}
+        # A string is refused as sent. Read as the JSON it spells, "null" would store an ordinary post.
+        for bad in ([{**links[0], "kind": "approval"}], [links[0], links[0]], [missing], [], "null", "review"):
+            refused = await post("x", checker["binding_token"], references=bad)
+            assert refused["error"] == "invalid_request", (bad, refused)
+        unbound = {"conversation_id": conv, "text": "x", "references": "null"}
+        raw = await rpc(
+            client, posting_host, "tools/call", {"name": "send_message", "arguments": unbound}, role="planner"
+        )
+        assert raw["result"]["isError"] is True and "message_id" not in str(raw["result"]), raw
+        direct = await call(
+            client, posting_host, "send_message", {"to": "worker", "text": "x", "references": links}, role="planner"
+        )
+        assert direct["error"] == "invalid_request"
+        unknown = await call(client, posting_host, "list_references", {"message_id": missing["message_id"]})
+        assert unknown["error"] == "unknown_message"
+        history = (await call(client, posting_host, "read_history", {"conversation_id": conv}))["messages"]
+        assert len(history) == 4
 
     dispatch(posting_host, scenario)

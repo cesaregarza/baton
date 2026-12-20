@@ -72,6 +72,23 @@ def add_commands(commands: Any) -> None:
     )
     open_posts.set_defaults(handler=list_open_posts)
 
+    references = with_role(
+        conversation.add_parser(
+            "references", help="the posts you can read that review or correct one post, marking nothing read"
+        )
+    )
+    references.add_argument("message_id", help="the conversation post that was reviewed or corrected")
+    references.add_argument("--limit", type=int, default=20)
+    references.add_argument("--after-seq", type=int, default=0, help="continue after the previous page's next_seq")
+    references.set_defaults(
+        handler=lambda config, args: db(
+            config,
+            lambda conn: Agent(conn, config, args.role).references(
+                args.message_id, limit=args.limit, after_seq=args.after_seq
+            ),
+        )
+    )
+
     context = with_role(
         conversation.add_parser("context", help="an authorized summary and raw tail; marks nothing read")
     )

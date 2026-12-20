@@ -11,7 +11,7 @@ from baton.config import ConfigError
 
 from .driver import Connection
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 MIGRATES_FROM = tuple(range(2, SCHEMA_VERSION))
 
 # Step 26 replaces the messages table. Keep the v2 uniqueness constraint
@@ -131,6 +131,9 @@ _ADDED_TABLES = {
     # Each step of a tracked board post (`baton.messages.resolution`). It arrives empty: no existing post
     # becomes open or resolved by upgrade.
     28: ("post_resolutions",),
+    # Each explicit link from a board post to one it reviews or corrects (`baton.messages.references`). It
+    # arrives empty: no link is read out of an existing post's text or reply parent.
+    29: ("post_references",),
 }
 
 
