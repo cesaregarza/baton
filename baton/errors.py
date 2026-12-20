@@ -274,3 +274,13 @@ class SwarmUnrecorded(BatonError):
     def __init__(self, report: dict) -> None:
         super().__init__("the run's record under --record is incomplete, so these receipts are the whole account")
         self.extra = report
+
+
+class SwarmUnreconciled(BatonError):
+    """A host call failed during `swarm reconcile`, so some sends were not checked; the report says which."""
+
+    code = "swarm_unreconciled"
+
+    def __init__(self, report: dict) -> None:
+        super().__init__(f"the host could not be asked about every send ({report['host']['failure']})")
+        self.extra = report

@@ -1,14 +1,17 @@
-"""Launch a swarm through a host, or inspect the local seat queue or a saved run."""
+"""Launch a swarm through a host, inspect the local seat queue or a saved run, or ask a host about a saved run."""
 
 from __future__ import annotations
 
 import argparse
 import signal
 import threading
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from baton import remote
-from baton.errors import SwarmIncomplete, SwarmUnrecorded
+from baton.config import ConfigError
+from baton.errors import SwarmIncomplete, SwarmUnreconciled, SwarmUnrecorded
 
 
 def add_commands(commands: Any) -> None:
@@ -18,6 +21,16 @@ def add_commands(commands: Any) -> None:
     swarm.add_parser("status", help="show local swarm capacity and waiting seats by workspace")
     inspect_parser = swarm.add_parser("inspect", help="read a run saved by launch --record, locally and read-only")
     inspect_parser.add_argument("record", help="the directory given to --record")
+    reconcile_parser = swarm.add_parser(
+        "reconcile", help="ask the host whether the sends a saved run left unknown were stored; read-only, needs --host"
+    )
+    reconcile_parser.add_argument("record", help="the directory given to --record")
+    reconcile_parser.add_argument(
+        "--offset",
+        type=_offset,
+        default=0,
+        help="skip this many of the run's unknown sends: the next_offset of the page before (default: 0)",
+    )
     launch_parser = swarm.add_parser(
         "launch", help="give each of several guest agents the same goal on the host's workspace; needs --host"
     )
@@ -33,6 +46,13 @@ def add_commands(commands: Any) -> None:
     launch_parser.add_argument(
         "--record", help="a new private directory, by absolute path, where this run's durable receipts are saved"
     )
+
+
+def _offset(value: str) -> int:
+    """A page offset from the command line: plain digits only, so it is refused before anything is read."""
+    if not (value.isascii() and value.isdigit()):
+        raise argparse.ArgumentTypeError("a whole number, 0 or more")
+    return int(value)
 
 
 def status(args: argparse.Namespace) -> Any:
@@ -79,3 +99,39 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
     if not report.get("record", {"saved": True})["saved"]:
         raise SwarmUnrecorded(report)
     return report
+
+
+def reconcile(args: argparse.Namespace) -> dict[str, Any]:
+    """Ask `--host` about a saved run's unknown sends, as the persistent role in the token. Nothing is sent again.
+
+    The token is read once, and only when there is a send to ask about, so a page with none contacts nothing.
+    A token that cannot be read ends the page as a failed call does, and its error text is not printed.
+
+    One MCP session serves the page. It lists the host's tools once and refuses a host without the tool and
+    every argument before anything is asked. Each lookup is its own authorized call with its own strictly
+    read answer, and any failure ends the page.
+    """
+    from baton.swarm import recovery
+
+    @asynccontextmanager
+    async def connect() -> AsyncGenerator[Any]:
+        try:
+            bearer = remote.token()
+        # A blank command, one the shell rules cannot split and output that is not text are unreadable too.
+        except (ConfigError, ValueError, IndexError):
+            raise recovery.NoCredential from None
+        async with remote.session(args.host, bearer, recovery.TOOL, needs=recovery.ASKED) as send:
+
+            async def ask(asked: dict[str, str]) -> Any:
+                return recovery.whole(await send(asked))
+
+            yield ask
+
+    report = recovery.reconcile(args.record, connect, args.offset)
+    if report["host"]["failure"] is not None:
+        raise SwarmUnreconciled(report)
+    return report
+
+
+# Commands that act through `--host`.
+HOSTED = {"launch": launch, "reconcile": reconcile}
