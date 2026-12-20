@@ -367,6 +367,10 @@ def _bind(host: str, bearer: str, workspace: str, name: str) -> dict[str, Any]:
     require_guest_seat(me, workspace)
     if me.get("alias") != name or bound["alias"] != name:
         raise Forbidden("the host did not bind this seat's own alias")
+    # The code goes into receipts, the record and a launch adapter's events. So it must be a code in shape, and
+    # the one the host itself gives for this binding. Anything else, such as an echoed credential, binds nothing.
+    if not receipts.FIELDS["code"](bound["code"]) or me.get("code") != bound["code"]:
+        raise Forbidden("the host did not confirm a usable code for this seat's alias")
     return bound
 
 

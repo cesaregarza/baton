@@ -494,6 +494,54 @@ def test_an_event_the_supervisor_did_not_keep_stops_a_start_before_it_and_undoes
     assert not_told(supervisor, lost)
 
 
+@pytest.mark.parametrize("claimed", ["the login", "the binding", "a code whoami does not give", "a41c"])
+def test_a_seat_is_bound_and_started_only_under_a_code_that_the_host_itself_confirms(tmp_path, monkeypatch, claimed):
+    login, binding = "synthetic-guest-login", "synthetic-binding-token"
+    code = {"the login": login, "the binding": binding, "a code whoami does not give": "bbbb"}.get(claimed, claimed)
+    names: list[str] = []
+
+    def host(base: str, bearer: str, tool: str, arguments: dict) -> dict:
+        """An offline host whose claim answers with `code`, and whose own word for the binding is always a41c."""
+        if tool == "claim_alias":
+            names.append(arguments["name"])
+            return {"alias_id": "alias_synthetic", "alias": names[-1], "code": code, "binding_token": binding}
+        assert tool == "whoami" and bearer == login
+        me = {"credential_role": "guest", "effective_role": "guest", "agent_kind": "ephemeral", "workspace": "north"}
+        return me | ({"alias": names[-1], "code": "a41c"} if arguments.get("token") == binding else {})
+
+    monkeypatch.setattr(remote, "call", host)
+    double = Scripted(tmp_path / "runs", "ok")
+    supervisor = Supervisor({})
+    record = tmp_path / "record"
+    work = {"id": "part-1", "version": 1, "task": "synthetic task"}
+
+    report = launcher.launch(
+        "https://offline.invalid",
+        login,
+        workspace="north",
+        provider="double",
+        client=double,
+        model="m",
+        assignments=assignments_file(tmp_path / "tasks.json", "north", work),
+        goal="g",
+        record=str(record),
+        adapter=supervisor,
+    )
+
+    [seat], [saved] = report["seats"], receipts.inspect(record)["seats"]
+    ran = sorted(name for name in os.listdir(double.directory) if name.isdigit())
+    if claimed == "a41c":  # the current host's ordinary answer binds and starts as before
+        assert (seat["outcome"], seat["alias"], seat["code"]) == ("completed", names[0], "a41c") and ran == ["0"]
+        assert supervisor.kinds(1) == ["planned", "admitted", "bound", "starting", "outcome"]
+        assert (saved["state"], saved["alias"], saved["code"]) == ("returned", names[0], "a41c")
+    else:  # no binding is reported and no client starts
+        assert (seat["outcome"], seat["reason"], seat["alias"], seat["code"]) == ("refused", "forbidden", None, None)
+        assert supervisor.kinds(1) == ["planned", "admitted", "outcome"] and ran == []
+        assert (saved["state"], saved["alias"], saved["code"]) == ("admitted", None, None)
+    kept = saved_bytes(record) + (json.dumps(report) + json.dumps(supervisor.events)).encode()
+    assert login.encode() not in kept and binding.encode() not in kept and b"bbbb" not in kept
+
+
 def not_told(supervisor: Supervisor, lost: str) -> bool:
     return lost not in supervisor.kinds(1) and "outcome" not in supervisor.kinds(2)
 
