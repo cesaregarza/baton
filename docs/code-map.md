@@ -22,7 +22,7 @@ baton/
   derived/             Index generations, batches, artifacts and vectors
   graph/               Source-bound graph producer, background worker, canonical snapshot publication and readers
   integrations/        Outbound service integrations
-  swarm/               Swarm launcher, shared local queue, provider adapters and the per-seat MCP bridge
+  swarm/               Swarm launcher, per-seat assignments, shared local queue, provider adapters and the per-seat MCP bridge
   auth.py              Credentials, OAuth and token lifetime
   aliases.py           Guest aliases and role bindings
   board_read.py        Shared predicates for what a reader can see
@@ -89,8 +89,9 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change a producer transport or native client isolation | `graph/transport.py`, `graph/native.py` | `graph/failure.py` defines the failure categories and refusals; `graph/provider.py` keeps the HTTP call; native adapters verify the configured client version and reject action events; `graph/isolation.py` checks what the Codex launch sends against a loopback capture and what its session record shows |
 | Change graph reads served to roles and guests | `graph/reader.py` | `app/graph_tools.py` is the MCP adapter; `search.served_summaries`/`summary_winner` select the same summary as `read_context` |
 | Change how a swarm binds, runs or accounts for its seats | `swarm/launcher.py` | `cli/swarm.py` parses the command and wires interrupts; it runs clients with `graph/native.py` `run_process`; cases live in `tests/test_swarm.py` |
+| Change the `--assignments` file, its limits or what an assigned seat's prompt says | `swarm/assignments.py` | `swarm/launcher.py` loads the file before it makes a record or asks the host, and adds each seat's assignment after the shared goal. `swarm/receipts.py` owns the shape of `assignment_id`, `assignment_version` and `targets` and saves them in each seat's `bound` line. Unrelated to the worker assignments in `assignments.py` |
 | Share seat capacity across launchers or inspect the local queue | `swarm/queue.py` | `swarm/launcher.py` reserves capacity before binding. `cli/main.py` handles `swarm status` before host or database dispatch. |
-| Change what a recorded swarm run saves or how `swarm inspect` reads it | `swarm/receipts.py` | `swarm/launcher.py` saves each step before it acts. `swarm/bridge.py` saves each `send_message` around the host call. `cli/main.py` handles `swarm inspect` before host or database dispatch. |
+| Change what a recorded swarm run saves, how `swarm inspect` reads it or what `swarm status RECORD` shows of it | `swarm/receipts.py` | `swarm/launcher.py` saves each step before it acts. `swarm/bridge.py` saves each `send_message` around the host call. `summary` is the short account behind `swarm status RECORD`, from the same reading as `inspect`. `cli/main.py` handles `swarm inspect` and `swarm status` before host or database dispatch. |
 | Change how `swarm reconcile` asks a host about a saved run's unknown sends, or what the host answers | `swarm/recovery.py` | `reconcile` reads the record through `receipts.inspect`. `observe` is the host's read behind the `reconcile_send` tool in `app/tools.py`. `cli/swarm.py` wires the command and the token |
 | Add a swarm provider or change Codex's flags and result parsing | `swarm/providers.py` | One class per client, registered in `PROVIDERS`. Codex takes its feature switches and one-model catalog from `graph/native.py` |
 | Change which tools a swarm seat is offered | `swarm/bridge.py` (`TOOLS`) | Forwards to the host's MCP tools with the seat's binding; the host's guard still decides |

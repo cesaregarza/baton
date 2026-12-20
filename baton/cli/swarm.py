@@ -11,14 +11,19 @@ from typing import Any
 
 from baton import remote
 from baton.config import ConfigError
-from baton.errors import SwarmIncomplete, SwarmUnreconciled, SwarmUnrecorded
+from baton.errors import InvalidRequest, SwarmIncomplete, SwarmUnreconciled, SwarmUnrecorded
 
 
 def add_commands(commands: Any) -> None:
     swarm = commands.add_parser("swarm", help="ephemeral agents on one workspace").add_subparsers(
         dest="swarm_command", required=True
     )
-    swarm.add_parser("status", help="show local swarm capacity and waiting seats by workspace")
+    status_parser = swarm.add_parser(
+        "status", help="show local swarm capacity and waiting seats by workspace, and optionally a saved run's seats"
+    )
+    status_parser.add_argument(
+        "record", nargs="?", help="the directory given to --record, for a compact account of each seat beside the queue"
+    )
     inspect_parser = swarm.add_parser("inspect", help="read a run saved by launch --record, locally and read-only")
     inspect_parser.add_argument("record", help="the directory given to --record")
     reconcile_parser = swarm.add_parser(
@@ -32,12 +37,21 @@ def add_commands(commands: Any) -> None:
         help="skip this many of the run's unknown sends: the next_offset of the page before (default: 0)",
     )
     launch_parser = swarm.add_parser(
-        "launch", help="give each of several guest agents the same goal on the host's workspace; needs --host"
+        "launch",
+        help="give each of several guest agents the same goal on the host's workspace, and optionally its own "
+        "assignment under it; needs --host",
     )
     launch_parser.add_argument("--workspace", required=True, help="the workspace the host must be serving")
     launch_parser.add_argument("--provider", required=True, help="the model client to run, such as codex")
     launch_parser.add_argument("--model", required=True)
-    launch_parser.add_argument("--agents", type=int, required=True, help="how many seats to run, 1 to 100")
+    seats = launch_parser.add_mutually_exclusive_group(required=True)
+    seats.add_argument("--agents", type=int, help="how many seats to run, 1 to 100")
+    seats.add_argument(
+        "--assignments",
+        action="append",  # so a second one is seen and refused, where argparse would keep the last
+        metavar="FILE",
+        help="a local JSON file that names the workspace and gives each seat its own assignment under the goal",
+    )
     launch_parser.add_argument(
         "--goal", help="the goal every seat is given, for this run only (default: the workspace's swarm_goal)"
     )
@@ -56,9 +70,14 @@ def _offset(value: str) -> int:
 
 
 def status(args: argparse.Namespace) -> Any:
+    """The local queue as before, or with a record the queue and that saved run's seats, each under its own key."""
     from baton.swarm.queue import snapshot
 
-    return snapshot()
+    if args.record is None:
+        return snapshot()
+    from baton.swarm.receipts import summary
+
+    return {"queue": snapshot(), "record": summary(args.record)}
 
 
 def inspect(args: argparse.Namespace) -> Any:
@@ -75,6 +94,9 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
     """Run the swarm through `--host` as the guest login in the token; stop its seats on an interrupt."""
     from baton.swarm import launcher  # the MCP client is slow to import for other commands
 
+    if args.assignments is not None and len(args.assignments) != 1:
+        raise InvalidRequest("give --assignments once")
+    [assignments] = args.assignments or [None]
     stop = threading.Event()
     previous = {number: signal.signal(number, lambda *_: stop.set()) for number in (signal.SIGINT, signal.SIGTERM)}
     try:
@@ -85,6 +107,7 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
             provider=args.provider,
             model=args.model,
             agents=args.agents,
+            assignments=assignments,
             goal=args.goal,
             concurrency=args.concurrency,
             timeout=launcher.DEFAULT_TIMEOUT if args.timeout is None else args.timeout,

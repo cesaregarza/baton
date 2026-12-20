@@ -1,7 +1,8 @@
 """Run one swarm. Bind each seat to its own guest alias on the named workspace, give it the goal, account for it.
 
-Every seat gets the same prompt. How the work is divided is the agents' business, on the board. Nothing here
-retries a turn, creates a workspace or acts with anything but the guest login it was handed.
+Every seat gets the same prompt, and how the work is divided is then the agents' business, on the board. A
+launch with an assignments file instead gives each seat the shared goal and its own assignment after it.
+Nothing here retries a turn, creates a workspace or acts with anything but the guest login it was handed.
 
 What a host or a client says when it fails is never copied into an error or a receipt. Each carries a short
 fixed category, so a credential echoed in a failure message stays out of the output.
@@ -26,6 +27,7 @@ from baton.errors import BatonError, Forbidden, InvalidRequest
 from baton.graph.failure import TransportError
 from baton.graph.native import run_process
 from baton.swarm import queue, receipts
+from baton.swarm.assignments import Assignment, load
 from baton.swarm.providers import PROVIDERS, Provider
 
 MAX_AGENTS = 100
@@ -51,7 +53,8 @@ def launch(
     workspace: str,
     provider: str,
     model: str,
-    agents: int,
+    agents: int | None = None,
+    assignments: str | Path | None = None,
     goal: str | None = None,
     concurrency: int | None = None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -60,10 +63,19 @@ def launch(
 ) -> dict[str, Any]:
     """Refuse a bad request before anything is bound, then run the seats and return one receipt for each.
 
-    With `record`, each step is also saved in that new private directory before the launcher acts on it.
+    `agents` seats share one prompt. `assignments` names a file that gives each seat its own work instead,
+    and its list sets the seat count. With `record`, each step is also saved in that new private directory
+    before the launcher acts on it.
     """
     if provider not in PROVIDERS:
         raise InvalidRequest(f"unknown provider {provider!r}; this Baton has {', '.join(sorted(PROVIDERS))}")
+    work = None
+    if (agents is None) == (assignments is None):
+        raise InvalidRequest("give either --agents or --assignments, and not both")
+    if assignments is not None:  # read and checked whole, before a record is made or the host is asked anything
+        work = load(assignments, workspace)
+        agents = len(work)
+    assert agents is not None
     concurrency = _require_bounds(workspace, model, agents, goal, concurrency, timeout)
     shared = queue.configured()
     run = secrets.token_hex(4)
@@ -72,10 +84,11 @@ def launch(
     recorder = receipts.Unrecorded()
     if record is not None:
         apart_from = shared.path if shared else None
-        recorder = receipts.create(record, agents=agents, apart_from=apart_from, **plan)
+        bound = [one.identity() for one in work or ()]  # saved with the plan, so a refused launch keeps them
+        recorder = receipts.create(record, agents=agents, apart_from=apart_from, work=bound, **plan)
     try:
         seats = _seats(
-            host, bearer, recorder, shared, plan, agents, goal, concurrency, timeout, stop or threading.Event()
+            host, bearer, recorder, shared, plan, agents, work, goal, concurrency, timeout, stop or threading.Event()
         )
         recorder.note("finished")
         completed = sum(seat["outcome"] == "completed" for seat in seats)
@@ -94,6 +107,7 @@ def _seats(
     shared: queue.Queue | None,
     plan: dict[str, Any],
     agents: int,
+    work: tuple[Assignment, ...] | None,
     goal: str | None,
     concurrency: int,
     timeout: float,
@@ -111,7 +125,8 @@ def _seats(
         return receipt
 
     def attempt(number: int) -> dict[str, Any]:
-        receipt: dict[str, Any] = {"seat": number, "run": run, "workspace": workspace, "alias": None, "code": None}
+        receipt: dict[str, Any] = {"seat": number, "run": run, "workspace": workspace, **given[number][2]}
+        receipt |= {"alias": None, "code": None}
         try:
             with queue.reserve(shared, workspace, stop) as descriptors:
                 if descriptors is None or stop.is_set():
@@ -138,6 +153,7 @@ def _seats(
         seat_file: dict[str, Any] = {"url": remote.mcp_url(host), "bearer": bearer, "binding": bound["binding_token"]}
         seat_file |= recorder.seat_file(number, bound["alias_id"])
         credentials = _seat_files(directory / f"seat-{number}.json", seat_file)
+        prompt, version, _ = given[number]
         if credentials is None or not recorder.start(number, version):  # no saved marker, so no client
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
         receipt |= _turn(client, prepared, model, prompt, credentials, timeout, stop, descriptors)
@@ -149,11 +165,31 @@ def _seats(
     with tempfile.TemporaryDirectory(prefix="baton-swarm-") as made:
         directory = Path(made)
         prepared = client.prepare(model, directory)
-        prompt = PROMPT.format(agents=agents, workspace=workspace, goal=_preflight(host, bearer, workspace, goal))
-        version = recorder.assign(prompt)
+        shared_goal = PROMPT.format(agents=agents, workspace=workspace, goal=_preflight(host, bearer, workspace, goal))
+        given = _prompts(recorder, shared_goal, agents, work)
         with ThreadPoolExecutor(concurrency) as pool:
             futures = [pool.submit(seat, number) for number in range(1, agents + 1)]
             return [future.result() for future in futures]
+
+
+def _prompts(
+    recorder: receipts.Recorder, shared_goal: str, agents: int, work: tuple[Assignment, ...] | None
+) -> dict[int, tuple[str, str, dict[str, Any]]]:
+    """Each seat's prompt, the digest of that prompt and what its receipts say of its assignment.
+
+    The digest of the shared prompt is saved for the run. An assigned seat's own prompt adds its assignment.
+    The digest of each such whole prompt is saved with the run's, before any seat is dispatched, and a
+    seat's start marker repeats its own.
+    """
+    if work is None:
+        return dict.fromkeys(range(1, agents + 1), (shared_goal, recorder.assign(shared_goal), {}))
+    prompts = [shared_goal + one.prompt() for one in work]
+    digests = [receipts.prompt_digest(own) for own in prompts]
+    recorder.assign(shared_goal, digests)
+    return {
+        number: (own, digest, one.identity())
+        for number, (own, digest, one) in enumerate(zip(prompts, digests, work, strict=True), 1)
+    }
 
 
 def _require_bounds(
