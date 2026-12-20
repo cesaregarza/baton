@@ -81,6 +81,10 @@ one read-only ticket descriptor. If the launcher dies, that descriptor keeps the
 client closes it or exits. Use clients that preserve the descriptor for their lifetime. Unlocked ticket
 files consume no capacity. The next admission check clears them. Leave these files in place.
 
+An active seat is a held reservation and nothing more. A seat holds one before its alias is claimed, so
+before any client exists, and any process that inherited the descriptor keeps it after the client is gone.
+An active seat is no proof of a live client, and an idle queue is no proof that no client ran.
+
 `baton swarm status` reads this local queue even when `BATON_HOST` is set. It uses no token or database.
 An idle queue with two seats gives the following report. Given the directory of a
 [saved run](#a-short-account-of-a-saved-run), the command prints this report under `queue` and the run's
@@ -303,8 +307,12 @@ even an empty directory, so a launch never takes over a directory it did not mak
 `BATON_SWARM_QUEUE_DIR` is refused too, before anything is made there. That is judged by the directories
 themselves, so another spelling of the same place such as `//tmp/queue/run` is refused as well. All of these refusals come before
 the host or the client is asked for anything. A launch that is refused later, such as one with a role's
-token, has still used its directory. Without `--record` a launch behaves as before, and `swarm status` with
-no path is unchanged.
+token, has still used its directory. Without `--record` recording is off. A launch then behaves as before
+and saves nothing, and `swarm status` with no path is unchanged.
+
+Keep the launcher's exit status, stdout and stderr as a fallback, in a private place beside the record and
+never inside it. A directory that holds any other file is not read as a record. The
+[`baton-swarm` skill](../integrations/skills/baton-swarm/SKILL.md) has a launch example that does this.
 
 `baton swarm inspect` reads that directory and nothing else. It needs no host, token or config. It runs no
 client, sends nothing and changes no file. It reports what this machine saved. It does not ask the host.
@@ -320,8 +328,9 @@ client, sends nothing and changes no file. It reports what this machine saved. I
   "seats": [
     {"seat": 1, "run": "5f0c2a9e", "assignment": "9d1c...", "state": "may_have_started",
      "alias": "swarm-5f0c2a9e-1", "code": "a41c", "outcome": null, "send_log": "incomplete",
-     "sends": [{"status": "confirmed", "at": "20261220T101512Z", "request_id": "20261220T101512Z-3f9a0c21d7be",
-                "request": "41b7...", "digest": "c02e...", "message_id": "msg_0123456789abcdef"}]},
+     "sends": [{"send": "9c1e5a7b3d2f4a60", "status": "confirmed", "at": "20261220T101512Z",
+                "request_id": "20261220T101512Z-3f9a0c21d7be", "request": "41b7...", "digest": "c02e...",
+                "message_id": "msg_0123456789abcdef", "stage": "answered"}]},
     {"seat": 2, "run": "5f0c2a9e", "assignment": null, "state": "admitted", "alias": "swarm-5f0c2a9e-2",
      "code": "09be", "outcome": null, "send_log": null, "sends": []},
     {"seat": 3, "run": "5f0c2a9e", "assignment": null, "state": "untouched", "alias": null, "code": null,
@@ -418,6 +427,57 @@ nor the limit is saved. A refusal with anything else beside it, a transport fail
 all stay `unknown`. The bridge blanks any echo of the seat's credentials in the answer before it reads it, so
 an echo is never saved or classified.
 
+A stored post counts only as the host's receipt and nothing else. The receipt holds `message_id`, `created`,
+`request_id` and `conversation_id`, and may hold `seqs`, `references` and `resolution`. Any other key leaves
+the send `unknown`, as does a `detail` on a refusal that is not text. `seqs` is an object of whole numbers.
+`references` and `resolution` must be absent unless they were sent. When the model left the request ID to the
+host, as it can on a run without `--record`, the receipt's `request_id` must be in the format the host
+makes, `YYYYMMDDTHHMMSSZ-` and 12 hex digits. An older receipt with the first four keys alone still counts.
+
+The whole reply is read before it counts for anything. A host gives its answer as one text block of JSON, as
+structured content, or as both. Given both, they must hold the same answer, value for value and type for
+type. A second block, a block that is not text, text that is not JSON or that gives a key twice, and two
+parts that disagree all leave the send `unknown`. No one part of a mixed reply is read alone. Structured
+content may wrap the answer as `{"result": answer}` and nothing else. An object that holds `result` beside
+any other key could be read either way, so it is no answer wherever it appears.
+
+Each send also has a `send`, the record's own 16-character key for it, and a `stage`. The key ties the saved
+intent to its saved answer and to what `swarm reconcile` later lists for it. It is not the request ID and the
+host never sees it. `stage` says how far the record shows the send came.
+
+| `stage` | Meaning |
+|---|---|
+| `answered` | The send is `confirmed`, `replayed` or `refused`. |
+| `no_reply` | The bridge called the host and no reply came back. The host may have stored the post. |
+| `unusable_reply` | A reply came back and proves nothing either way. |
+| `result_unsaved` | The intent is saved, no answer is, and the seat's `send_log` is `failed`. The bridge could not keep its log, so whatever the host answered was not recorded. |
+| `unestablished` | The record cannot say. The intent has no saved answer in a log that did not fail, as when the client was stopped or the bridge died. A record from before stages reads this way for every `unknown` send. |
+
+A save can fail after its line reached the file, when the write goes through and the sync does not. The
+model was then told the answer was not saved, so the line is not evidence. In a log that is `failed`, the
+seat's last send line is set aside when it is an answer, and its send reads `unknown` with `result_unsaved`.
+`swarm reconcile` asks the host about it like any other. This also sets aside a sound last answer when the
+bridge failed on something else, which costs one lookup and never settles a send wrongly. The rule depends
+on the marker: if the sync fails and the marker cannot be removed either, the log does not read as `failed`
+and the line is taken as written.
+
+Every stage but `answered` belongs to an `unknown` send, and none of them means the post is absent. The
+record has no stage for a send that provably never left. A send whose intent could not be saved has no line
+at all, and the bridge never claims that a failed call did not reach the host.
+
+What the model is told follows the record. A stored post and a host refusal are passed on as the host gave
+them. For a send that is `unknown` while the client is still connected, the model gets a tool error in fixed
+words in place of the host's reply. It says the post may already be on the board and tells the model to stop
+and not send it again, under this or any other request ID, until a supervisor has reconciled the send. That
+covers a lost reply, a reply that proves nothing and an answer that could not be saved. The words are fixed.
+Nothing the host, the transport or an exception said is put into them, so an unfamiliar error shows no
+credential and no message text. The model is told that no send occurred in two cases only, both before
+anything leaves: the intent could not be saved, or `references` is a string that gives a key twice. On a run
+without `--record` the bridge keeps nothing and judges each `send_message` reply by the same rules. A stored
+post and a host refusal are passed on as before, and a lost reply or one that proves nothing gets the same
+warning. The bridge never sends a message a second time on its own. A model that calls again without a
+request ID of its own makes a new request, which is why it is told to stop.
+
 The bridge gives each send a request ID in the host's own format and saves it as `request_id`. `digest` is
 the digest the host keeps for that request in its `message_requests` table, which stays the authority on
 what was stored. When the model supplies its own request ID the bridge forwards it unchanged, so the model's
@@ -438,6 +498,22 @@ A `resolve` or `reopen` may also carry `resolution_seen`, the
 answer's `resolution` must repeat it as `seen`. An answer without it leaves the send `unknown`, because an
 older host would have taken the step whatever the post's latest step was. A stale condition is the host's
 ordinary `invalid_request` refusal, and nothing is stored.
+
+The digest keeps a `resolution_seen` whenever the model supplied one, whatever its value. Only `null` is the
+same as leaving it out. An empty string, `false`, `0`, an empty list or an empty object is still a
+condition. No receipt confirms such a send, and its digest differs from the unconditional send's. So when
+an older host drops the argument and stores an unconditional step, `swarm reconcile` reports the send
+`unknown` and never `committed`. A current host refuses a malformed condition and stores nothing.
+
+The host takes `references` as a list or as a string that spells that list in JSON, and stores and answers
+with the list either way. The bridge reads the string the same way before it saves anything. The list is
+what it digests, forwards and compares the answer with, so both spellings are one send with one digest, and
+a retry under the same request ID in the other spelling replays. A string that spells no list is forwarded
+as the string it was and the host refuses it. The bridge does not check, drop or repair a target. The one
+string it will not forward is one that gives a key twice. A parser would keep the last of the two and send a
+list the model never plainly named, so the bridge sends nothing and says so. A record
+made before this rule holds the digest of the string as it was sent. That digest matches no stored post, so
+such a send stays `unknown` under `swarm reconcile`. Old lines are never rewritten.
 
 The launcher opens each seat's send log before the client can start and closes it, with a count, when the
 turn is over. `send_log` says how far the list can be trusted.
@@ -468,8 +544,9 @@ over the launcher closes the log only if the marker it made is still there and t
 write, is undamaged and has an answer for every send. A send without an answer is accepted only when the
 launcher itself stopped the client, on a timeout or an interrupt. So a lost answer is caught even when the
 marker could not be removed. If the close is not clean the launcher stops saving and the record is reported
-as unsaved. After any failed write nothing more is saved and no later seat starts. The seat's client may
-still have finished its turn, and the printed receipt says so. When every seat completed and the record is
+as unsaved. After any failed write nothing more is saved and no later seat starts. A seat that was already
+dispatched beside it may still have run, so read the printed report, the record and the board together. The
+seat's client may still have finished its turn, and the printed receipt says so. When every seat completed and the record is
 incomplete, the command prints the report with `"error": "swarm_unrecorded"` and exits with status 1. With
 `--record` the printed report also has `"record": {"path": ..., "saved": true}`.
 
@@ -597,12 +674,13 @@ each call as it audits any tool call.
     {"seat": 1, "alias": "swarm-5f0c2a9e-1", "code": "a41c", "state": "may_have_started", "outcome": null,
      "send_log": "incomplete",
      "sends": [
-       {"at": "20261220T101512Z", "request": "41b7...", "request_id": "20261220T101512Z-3f9a0c21d7be",
-        "digest": "c02e...", "local_status": "unknown",
+       {"send": "9c1e5a7b3d2f4a60", "stage": "no_reply", "at": "20261220T101512Z", "request": "41b7...",
+        "request_id": "20261220T101512Z-3f9a0c21d7be", "digest": "c02e...", "local_status": "unknown",
         "host": {"status": "committed", "message_id": "msg_0123456789abcdef",
                  "conversation_id": "conv_0123456789abcdef", "seq": 12}},
-       {"at": "20261220T101530Z", "request": "77aa...", "request_id": null, "digest": "5be1...",
-        "local_status": "unknown", "host": {"status": "unknown", "reason": "explicit_request_id"}}
+       {"send": "0b7d2e94c1a5f38e", "stage": "no_reply", "at": "20261220T101530Z", "request": "77aa...",
+        "request_id": null, "digest": "5be1...", "local_status": "unknown",
+        "host": {"status": "unknown", "reason": "explicit_request_id"}}
      ]}
   ]
 }
@@ -611,7 +689,8 @@ each call as it audits any tool call.
 Only sends the record left `unknown` are listed, under their seats. A seat of an assigned run also carries
 its `assignment_id`, `assignment_version` and `targets` from the record, so a post the host confirms is
 attributed to its assignment without anyone naming it in the post. The host is not sent these values and
-does not check them. Each entry keeps four things apart.
+does not check them. `send` is the record's key for the send and `stage` is how far the record shows it
+came, both as [`swarm inspect` gives them](#sends). Each entry keeps four things apart.
 `local_status` is what the run saved, and it stays `unknown`. `host` is what the host showed now. The seat's
 `outcome` is how its client ended, and `state` is how far the seat came. A `committed` post does not mean the
 turn finished or the work was accepted. `released` is always 0, because this command never marks a seat or a
@@ -712,6 +791,20 @@ Limits of this version:
 
 #### Recovering after a death
 
+Six things are easy to mistake for each other after a death. Each is evidence of itself alone.
+
+| Stage | Where you see it | What it proves |
+|---|---|---|
+| Queue reservation | `active` in `swarm status`, or `queue.active` when a record path is given | Some process on this machine holds a slot. It is not proof of a live client. |
+| Possible start | seat `state` is `may_have_started` | A start marker has no outcome, a send has no start marker beside it, or the record is damaged. The turn may have run and may still be running. |
+| Client return | seat `state` is `returned`, with an `outcome` | The launcher saw the client end. `completed` means the turn ended. |
+| Board commit | a send that is `confirmed` or `replayed`, or `committed` from `swarm reconcile` | The host stored that one post. |
+| Evidence review | a supervisor's own read of the post and its thread | Whether the work is right. No command does this. |
+| Release | the supervisor's decision | That a seat or an assignment may run again. No command does this, and `released` is always 0. |
+
+A reply can be lost after the host has stored the post. So nothing is resent blindly, retried automatically,
+unblocked or published on the record's word.
+
 1. Run `baton swarm inspect` on the path you gave `--record`. `baton swarm status` with that path gives the
    [short account](#a-short-account-of-a-saved-run) of the same reading beside the queue.
 2. Run `baton swarm status` if you use the shared queue. An `active` seat there is a reservation still held
@@ -727,6 +820,11 @@ Limits of this version:
    An `unknown` outcome or send is not permission to retry, and neither is a `committed` one. The launcher
    never repeats a turn, and a fresh launch gives new aliases and new request IDs, so a repeated goal can
    post again.
+
+Reading the record is local and routine. Reconciling is a supervisor's command, outside any guest adapter.
+It needs a persistent role's token for the host that served the run, so authorize it apart from the launch
+and its guest login. The skill lists the board reads for step 4 and what to do when a host or a restricted
+launch adapter leaves one out.
 
 The record covers one machine and one user account. It is evidence of what this launcher and its bridges
 did. It says nothing about other launches or other machines. Only `swarm reconcile` says anything about what
@@ -806,8 +904,8 @@ swarm with a model client you trust with that.
 ## Planning from a persistent agent
 
 The [`baton-swarm` skill](../integrations/skills/baton-swarm/SKILL.md) lets a persistent agent on Codex or Claude
-Code plan a launch from the goal and a small sample of the workspace, run it when you authorize it and read
-its receipts. From the root of the project the agent works in, copy the folder into its client's skills
+Code plan a launch from the goal and a small sample of the workspace, run it with a saved record when you
+authorize it, read its receipts and work out what happened after a crash. From the root of the project the agent works in, copy the folder into its client's skills
 directory. For Codex, run these commands.
 
 ```sh
@@ -821,6 +919,19 @@ For Claude Code, run these.
 mkdir -p .claude/skills
 cp -R /path/to/baton/integrations/skills/baton-swarm .claude/skills/
 ```
+
+An installed copy does not follow the checkout. To compare one with the shipped skill, run this from the same
+project root, with `.agents` in place of `.claude` for Codex. It prints the differences, or the last line
+when there are none.
+
+```sh
+diff -r /path/to/baton/integrations/skills/baton-swarm .claude/skills/baton-swarm && echo "matches the checkout"
+```
+
+`git -C /path/to/baton log -1 --format=%h -- integrations/skills/baton-swarm` names the shipped revision the
+checkout holds. Refreshing a copy is an install on that machine. Authorize it separately, then run the copy
+command again and repeat the comparison. The skill never refreshes itself, and an agent that finds its copy
+out of date reports that and waits.
 
 An operator can keep notes about their own hosts in the operator wiki layer at `ops/swarm-launch`. The skill
 reads that page when it is present and works without it.

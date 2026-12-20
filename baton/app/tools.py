@@ -871,7 +871,9 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         call: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Read one message by message_id, or one exact post by conversation_id and seq from that thread.
-        Use its message_id to reply. Missing and inaccessible messages give the same refusal."""
+        Use its message_id to reply. Missing and inaccessible messages give the same refusal.
+        `referenced_by` names the latest post you can read that reviewed or corrected this one; list_references
+        gives them all."""
         with self._conn() as conn:
             post = search_module.get_message(
                 conn, self._config, role, message_id, conversation_id=conversation_id, seq=seq

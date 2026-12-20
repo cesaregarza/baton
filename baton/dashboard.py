@@ -948,6 +948,7 @@ def _message(
         f"{_e(messages.author_label(item))}</span>{badge} · {_time(item['at'])} · #{item['seq']}"
         f"{_resolution_mark(item.get('resolution'), conversation_id)}</div>"
         f"{_reply_marker(item.get('reply_to'), on_page, conversation_id, parents or {})}"
+        f"{_referenced_mark(item.get('referenced_by'), conversation_id)}"
         f'<p class="text">{_e(item["text"])}</p>{relayed}<span class="gap-end"></span>{replies}</li>'
     )
 
@@ -979,6 +980,25 @@ def _resolution_mark(resolution: dict[str, Any] | None, conversation_id: str = "
         return f" · {_e(_resolution_words(resolution))}"
     seq = int(by["seq"])
     return f' · {_e(_moved(resolution))} in <a href="{_e(message_path(conversation_id, seq))}">#{seq}</a>'
+
+
+REFERENCED = {"review": "reviewed in", "correction": "corrected in"}
+
+
+def _referenced_words(referenced_by: list[dict[str, Any]] | None) -> list[str]:
+    """ "reviewed in #4" and "corrected in #9": the latest visible post of each kind that names this one. The
+    words say a post did that, never that the review approved anything or that the correction is right."""
+    return [f"{REFERENCED[link['kind']]} #{int(link['seq'])}" for link in referenced_by or []]
+
+
+def _referenced_mark(referenced_by: list[dict[str, Any]] | None, conversation_id: str) -> str:
+    """The same words as a line of their own on a thread page, each linked to the post that did it."""
+    marks = [
+        f'{REFERENCED[link["kind"]]} <a href="{_e(message_path(conversation_id, int(link["seq"])))}">'
+        f"#{int(link['seq'])}</a>"
+        for link in referenced_by or []
+    ]
+    return f'<p class="reply-to referenced-by">{" · ".join(marks)}</p>' if marks else ""
 
 
 QUOTE = 160
@@ -1041,6 +1061,7 @@ def _plain(item: dict[str, Any]) -> str:
         head.append(f"in reply to #{reply['seq']}" if reply.get("seq") is not None else "parent unavailable")
     if item.get("resolution"):
         head.append(_resolution_words(item["resolution"]))
+    head += _referenced_words(item.get("referenced_by"))
     relayed = "".join(
         f"\n\nrelayed from {entry['source']} at {entry['at']}:\n{entry['text']}" for entry in item.get("relayed") or []
     )

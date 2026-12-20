@@ -346,7 +346,9 @@ class Conversation:
                 # Present only when given, like the fields above, so a send from before this field keeps its digest.
                 **({"resolution": action} if action else {}),
                 **({"references": links} if links else {}),
-                **({"resolution_seen": seen} if seen else {}),
+                # A condition is in the digest whenever one was given. `check_step` lets through only None
+                # or a message ID, and `swarm.receipts.send_digest` keeps the same rule on the seat's side.
+                **({} if seen is None else {"resolution_seen": seen}),
             },
         )
         with conn.transaction():

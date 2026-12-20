@@ -128,6 +128,8 @@ def search(
     producers stored for `model`, by the profile's distance (cosine or inner product); matches without a
     vector follow in keyword order. Nothing the caller can't read is ever a candidate, so none can be lifted
     in or ahead by its vector. Every active profile for `model` must have the query's dimension.
+
+    A message hit that a visible post reviews or corrects carries `referenced_by`, as an exact read does.
     """
     if kinds is None:
         kinds = ["message"]
@@ -170,7 +172,17 @@ def search(
     if profiles:
         assert query_vector is not None and model is not None  # _query_profiles validates both together.
         hits = _rerank(conn, hits, query_vector, model, profiles)
-    return {"hits": hits[:limit], "keyword_index": mode}
+    hits = hits[:limit]
+    # One more query for the page, whatever its size: the latest visible review and correction of each hit.
+    found = [hit["message_id"] for hit in hits if not hit["derived"]]
+    incoming = messages.references.incoming(conn, role, found, config)
+    hits = [
+        hit
+        if hit["derived"] or hit["message_id"] not in incoming
+        else {**hit, "referenced_by": incoming[hit["message_id"]]}
+        for hit in hits
+    ]
+    return {"hits": hits, "keyword_index": mode}
 
 
 # With a query vector, each kind of keyword match searched (messages, and derived artifacts) is fetched up to this

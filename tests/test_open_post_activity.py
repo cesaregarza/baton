@@ -304,3 +304,153 @@ def test_two_decisions_on_the_same_step_leave_exactly_one(db, config) -> None:
     assert say(db, config, loser, conversation_id, "reopening", resolution_seen=won[0]["message_id"], **reopen)[
         "created"
     ]
+
+
+def test_a_condition_sent_over_mcp_reaches_the_step_check_as_the_string_it_was(tmp_path) -> None:
+    """A real local host. The SDK reads some strings as the JSON they spell, and "null" would then be no condition.
+
+    The post is opened, closed and reopened. A close that names anything but the reopening is stale, however
+    its string could be read, and stores nothing. JSON null and a missing argument stay unconditional.
+    """
+    import uvicorn
+    from conftest import free_port
+    from server_support import running_server
+
+    from baton import auth, remote
+    from baton import config as config_module
+    from baton.app import create_app
+
+    port = free_port()
+    made = {role: auth.new_token() for role in ("orchestrator", "reviewer")}
+    config = config_module.parse(
+        {
+            "host": {"public_url": f"http://127.0.0.1:{port}", "listen_port": port, "data_dir": str(tmp_path / "data")},
+            "roles": {"orchestrator": {"can_create_conversations": True}, "reviewer": {}},
+            "auth": {"tokens": [{"role": role, "sha256": entry[1]} for role, entry in made.items()]},
+            "conversations": {"enabled": True},
+        },
+        base=tmp_path,
+    )
+    server = uvicorn.Server(uvicorn.Config(create_app(config), host="127.0.0.1", port=port, log_level="warning"))
+
+    def call(role: str, tool: str, **arguments: Any) -> Any:
+        return remote.call(f"http://127.0.0.1:{port}", made[role][0], tool, arguments)
+
+    def posts() -> int:
+        own = connect(config.db_path)
+        try:
+            return count(own, "posts")
+        finally:
+            own.close()
+
+    with running_server(server, startup_timeout=30, shutdown_timeout=30):
+        thread = call("orchestrator", "create_conversation", title="Open?", participants=["orchestrator", "reviewer"])
+        here = {"conversation_id": thread["conversation_id"]}
+        lead = call("orchestrator", "send_message", text=LEAD, resolution="open", **here)["message_id"]
+        close = {"text": "closing", "reply_to": lead, "resolution": "resolve", **here}
+        call("orchestrator", "send_message", **close)
+        again = call("orchestrator", "send_message", **{**close, "text": "not yet", "resolution": "reopen"})
+        stored_posts = posts()
+        assert stored_posts == 3
+
+        # Strings that spell JSON null, a list, a number, a truth value or a quoted ID, and the stale opening.
+        spelled = ("null", " null ", "[]", "0", "false", "", f'"{again["message_id"]}"', f" {again['message_id']}")
+        for seen in (*spelled, lead):
+            with pytest.raises(BatonError) as stale:
+                call("reviewer", "send_message", resolution_seen=seen, **close)
+            assert stale.value.code == "invalid_request", (seen, str(stale.value))
+            assert posts() == stored_posts, seen
+        # A value that is no string and no null is refused before any tool runs.
+        for other in (7, False, [], {}):
+            with pytest.raises(BatonError):
+                call("reviewer", "send_message", resolution_seen=other, **close)
+            assert posts() == stored_posts, other
+
+        # The step the reviewer can see now is taken, and its receipt repeats the condition as sent.
+        taken = call("reviewer", "send_message", resolution_seen=again["message_id"], **close)
+        assert taken["resolution"] == {"action": "resolve", "message_id": lead, "seen": again["message_id"]}
+        # JSON null is the same as leaving the argument out: an ordinary, unconditional step.
+        reopen = {**close, "text": "one more round", "resolution": "reopen"}
+        plain = call("orchestrator", "send_message", resolution_seen=None, **reopen)
+        assert plain["created"] and plain["resolution"] == {"action": "reopen", "message_id": lead}
+        assert posts() == stored_posts + 2
+
+
+def test_a_supplied_condition_is_part_of_a_seats_proof_on_both_sides_and_only_none_is_omission(tmp_path) -> None:
+    """A seat's saved digest against what a host stored, for an older host and for this one.
+
+    The older host takes `resolution`, has never heard of `resolution_seen`, and so stores an unconditional
+    step and answers without `seen`. Whatever condition the seat supplied, that step is never proof of its send.
+    """
+    from baton import config as config_module
+    from baton.swarm import receipts, recovery
+
+    config = config_module.parse(
+        {
+            "host": {"public_url": "http://127.0.0.1:8765"},
+            "workspace": {"root": "lab", "name": "north"},
+            "roles": {
+                "orchestrator": {"can_create_conversations": True},
+                "reviewer": {},
+                "guest": {"can_view_all_conversations": True},
+            },
+            "conversations": {"enabled": True},
+        },
+        base=tmp_path,
+    )
+    db = connect(config.db_path)
+    try:
+        alias_id, alias, code = "al_0000000000000001", "swarm-0a1b2c3d-1", "a41c"
+        db.execute(
+            "INSERT INTO aliases (id,name,skeleton,verifier,created_at) VALUES (?,?,?,?,?)",
+            (alias_id, alias, alias, "synthetic-verifier", 0.0),
+        )
+        seat = {"identity": {"alias_id": alias_id, "alias": alias, "code": code}}
+        conversation_id = start(db, config, ["orchestrator", "reviewer"])
+        lead = say(db, config, "orchestrator", conversation_id, LEAD, resolution="open")["message_id"]
+        close = {"reply_to": lead, "resolution": "resolve", "request_id": rid("0123456789ab")}
+        sent = {"conversation_id": conversation_id, "text": "synthetic close", **close}
+
+        def observed(request_id: str, digest: str) -> dict[str, Any]:
+            asked = {"workspace": "north", "seat_alias": alias, "seat_code": code}
+            return recovery.observe(db, config, "orchestrator", **asked, request_id=request_id, digest=digest)
+
+        # The older host: the condition never reaches the send, and the receipt names no `seen`.
+        legacy = say(db, config, "guest", conversation_id, "synthetic close", **close, **seat)
+        assert legacy["resolution"] == {"action": "resolve", "message_id": lead}
+        unconditional = receipts.send_digest(alias_id, sent)
+        # None is the same as leaving the condition out, in the digest, in the receipt and in the host's proof.
+        for omitted in (sent, sent | {"resolution_seen": None}):
+            assert receipts.send_digest(alias_id, omitted) == unconditional
+            assert receipts.verdict(legacy, False, omitted)["status"] == "confirmed"
+        assert observed(close["request_id"], unconditional)["status"] == "committed"
+        # Every other supplied value is a condition. The legacy step neither confirms it nor reconciles it,
+        # though the last of these is the very step a current host would have accepted.
+        for supplied in ("", False, 0, [], {}, 0.0, "msg_" + "0" * 16, lead):
+            recorded = sent | {"resolution_seen": supplied}
+            digest = receipts.send_digest(alias_id, recorded)
+            assert digest != unconditional, supplied
+            assert receipts.verdict(legacy, False, recorded) == {"status": "unknown"}, supplied
+            assert observed(close["request_id"], digest) == {"status": "unknown"}, supplied
+            # A malformed condition has no receipt, even from a host that echoes it back.
+            echo = legacy | {"resolution": legacy["resolution"] | {"seen": supplied}}
+            confirmed = receipts.verdict(echo, False, recorded)["status"] == "confirmed"
+            assert confirmed == (isinstance(supplied, str) and supplied.startswith("msg_")), supplied
+
+        # This host: the seat's digest is the one the host keeps, and its own condition is the only proof.
+        again = say(db, config, "orchestrator", conversation_id, "not yet", reply_to=lead, resolution="reopen")
+        step = {"reply_to": lead, "resolution": "resolve", "resolution_seen": again["message_id"]}
+        step["request_id"] = rid("ba9876543210")
+        taken = say(db, config, "guest", conversation_id, "synthetic close", **step, **seat)
+        recorded = {"conversation_id": conversation_id, "text": "synthetic close", **step}
+        digest = receipts.send_digest(alias_id, recorded)
+        kept = db.execute("SELECT request_digest FROM message_requests WHERE request_id = ?", (step["request_id"],))
+        assert kept.fetchone()["request_digest"] == digest
+        assert receipts.verdict(taken, False, recorded) == {"status": "confirmed", "message_id": taken["message_id"]}
+        assert observed(step["request_id"], digest)["status"] == "committed"
+        for other in (None, "", lead):
+            changed = recorded | {"resolution_seen": other}
+            assert receipts.verdict(taken, False, changed) == {"status": "unknown"}, other
+            assert observed(step["request_id"], receipts.send_digest(alias_id, changed)) == {"status": "unknown"}
+    finally:
+        db.close()
