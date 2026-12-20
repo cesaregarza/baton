@@ -149,7 +149,8 @@ class Policy:
         if self.reviews is not None and "references" in properties:
             link = {"kind": {"type": "string", "enum": ["review"]}, "message_id": _exactly(self.reviews)}
             item = {"type": "object", "properties": link, "required": list(link), "additionalProperties": False}
-            properties["references"] = {"type": "array", "items": item, "minItems": 1, "maxItems": len(self.reviews)}
+            some = {"minItems": 1, "maxItems": len(self.reviews), "uniqueItems": True}
+            properties["references"] = {"type": "array", "items": item, **some}
         properties |= {name: _exactly(allowed) for name, allowed in pins.items() if name in properties}
         # The bridge supplies a pinned conversation, so the model need not. Every other pin must be given.
         supplied = {"conversation_id"} & pins.keys()
@@ -164,15 +165,20 @@ class Policy:
         same whether `shown` is what `schema` returned or a wider listing from before the policy applied, and
         whatever listing the calling client holds. An argument the narrowed schema does not list is refused,
         never dropped, so a call cannot change its meaning on the way. A pinned argument must be exactly one
-        of its values. A missing conversation becomes the pinned one, and every other pinned argument must be
-        given.
+        of its values. A missing conversation becomes the pinned one. Every other argument the narrowed
+        schema requires must be given, pinned or not. A tool this policy does not offer is refused here too.
         """
+        if not self.offers(tool):
+            raise Refused(f"this seat's policy does not offer {tool}")
         if not self._narrows(tool):
             return given
         arguments = dict(given or {})
-        listed = self.schema(tool, shown).get("properties", {})
+        narrowed = self.schema(tool, shown)
+        listed = narrowed.get("properties", {})
         if not arguments.keys() <= listed.keys():
             raise Refused(f"this seat's policy does not allow one of the arguments given to {tool}")
+        if not set(narrowed.get("required", ())) <= arguments.keys():
+            raise Refused(f"this seat's policy needs every required argument of {tool}")
         for name, allowed in self._pins(tool).items():
             if name == "conversation_id":
                 arguments.setdefault(name, allowed[0])

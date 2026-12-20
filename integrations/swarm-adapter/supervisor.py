@@ -14,7 +14,9 @@ Two numbers are kept apart here. `INTERFACE` is the revision of Baton's adapter 
 written for. `RULES` is this file's own name for its policy, which Baton saves and never interprets.
 
 The bridge holds a seat to the tools, argument names and exact IDs in its policy. It does not read what the
-seat writes. The text of a post is still yours to check, by reading the posts the receipts name.
+seat writes. The text of a post is still yours to check. The receipts printed here hold no message ID, so
+find each stored post with `baton swarm inspect RECORD_DIR`, and ask about an `unknown` send with
+`baton swarm reconcile RECORD_DIR`.
 
 `docs/swarm-adapters.md` explains each part. Copy this file and change `ReplyOnly` to suit your own rules.
 """
@@ -36,7 +38,9 @@ from baton.swarm.policy import Policy
 INTERFACE = 1
 # This file's own name for the rules below, saved as each seat's `policy_revision`. Change it with the rules.
 RULES = "reply-only-2"
-# Reads held to exact posts. Offered only together with the `messages` those posts are.
+# Reads held to exact posts. Offered only together with the `messages` those posts are. `list_references`
+# also tells a seat which other posts review or correct a target, by ID, kind, author and time. Drop it from
+# this list if your seats should not learn that. No seat here is offered `list_open_posts`.
 BY_TARGET = ("get_message", "list_references")
 # Reads no policy can hold to exact posts. Only a seat with no exact targets is offered them.
 BROAD = ("list_conversations", "read_history")

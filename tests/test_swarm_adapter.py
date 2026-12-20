@@ -655,6 +655,18 @@ def test_a_policy_only_narrows_what_the_bridge_offers_and_lets_through():
     assert link["properties"] == {"kind": exact("review"), "message_id": exact(ASKED)}
     assert (link["required"], link["additionalProperties"]) == (["kind", "message_id"], False)
     assert (sends["required"], sends["additionalProperties"]) == (["text", "reply_to"], False)
+    # With two posts to review, the shown list says what the call check holds it to: one or two, none twice.
+    two = Policy("rules-3", reviews=[SEEN, ASKED])
+    listed = bridge.restricted(hosted, two)["send_message"]
+    several = {name: listed.input_schema["properties"]["references"][name] for name in ("minItems", "maxItems")}
+    assert several == {"minItems": 1, "maxItems": 2} and listed.input_schema["properties"]["references"]["uniqueItems"]
+    both = [{"kind": "review", "message_id": one} for one in (SEEN, ASKED)]
+    assert bridge.permitted(two, listed, {"text": "t", "references": both}) == {"text": "t", "references": both}
+    for repeated in ([both[0], both[0]], [*both, both[1]]):
+        with pytest.raises(policy.Refused):
+            bridge.permitted(two, listed, {"text": "t", "references": repeated})
+    with pytest.raises(policy.Refused):  # and a narrowed tool still needs what its schema requires
+        bridge.permitted(two, listed, {"references": both})
     # A pinned read keeps its one target argument and its paging. No other way to name a post is left.
     assert shown["get_message"].input_schema["properties"] == {"message_id": exact(SEEN, ASKED)}
     assert shown["get_message"].input_schema["required"] == ["message_id"]
@@ -694,6 +706,13 @@ def test_a_policy_only_narrows_what_the_bridge_offers_and_lets_through():
             {"text": "t"},
             {"text": "t", "reply_to": NEW},
             {"text": "t", "reply_to": [SEEN]},
+            {"text": "t", "reply_to": 7},
+            {"text": "t", "reply_to": True},
+            {"reply_to": SEEN},  # the shown schema requires `text`, so an allowed target alone is no send
+            {"reply_to": SEEN, "conversation_id": THREAD, "references": review},
+            {**reply, "conversation_id": 7},
+            {**reply, "references": ["a review"]},
+            {**reply, "references": [{"kind": ["review"], "message_id": ASKED}]},
             {**reply, "conversation_id": elsewhere},
             {**reply, "to": "planner"},
             {**reply, "resolution": "open"},
@@ -719,12 +738,13 @@ def test_a_policy_only_narrows_what_the_bridge_offers_and_lets_through():
             {"message_id": f" {ASKED}"},
             {"message_id": [ASKED]},
             {"message_id": None},
+            {"message_id": 7},
             {"message_ids": [ASKED]},
             {"conversation_id": THREAD, "seq": 1},
             {"message_id": ASKED, "conversation_id": THREAD, "seq": 1},
             {"message_id": ASKED, "token": "a guess"},
         ),
-        "list_references": ({}, {"message_id": NEW}, {"message_id": SEEN, "kind": "review"}),
+        "list_references": ({}, {"limit": 5}, {"message_id": NEW}, {"message_id": SEEN, "kind": "review"}),
         "list_open_posts": ({"conversation_id": elsewhere}, {"conversation": elsewhere}, {"conversation_id": None}),
     }
     for name, attempts in outside.items():
@@ -750,7 +770,11 @@ def test_a_policy_only_narrows_what_the_bridge_offers_and_lets_through():
         for given in outside[name]:
             with pytest.raises(policy.Refused):
                 call(name, given, limits, stale)
-    assert set(stale) - set(shown) == {"search"}  # and a tool only the stale listing has is not in the bridge's
+    # A tool only the stale listing has is not in the bridge's, and the check itself refuses it too.
+    assert set(stale) - set(shown) == {"search"}
+    for given in (None, {}, {"path": "anything"}):
+        with pytest.raises(policy.Refused):
+            call("search", given, limits, stale)
     # A tool the policy does not narrow is not judged, and a seat with no policy is as it was.
     assert call("whoami", {"anything": 1}) == {"anything": 1}
     assert call("get_message", {"conversation_id": THREAD, "seq": 1}, None) == {"conversation_id": THREAD, "seq": 1}
