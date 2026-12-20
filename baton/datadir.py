@@ -96,6 +96,32 @@ def opened(path: Path, *, create: bool = True) -> Generator[int]:
         os.close(fd)
 
 
+@contextmanager
+def created(path: Path) -> Generator[int]:
+    """Make one new private directory inside an existing, checked parent, and open it.
+
+    Nothing else is created. Anything already at the path raises FileExistsError, and a missing parent
+    raises FileNotFoundError, before any change on disk.
+    """
+    path = canonical(path)
+    parent = _walk(path.parent, create=False)
+    try:
+        _check_ancestor(os.fstat(parent), path.parent)
+        os.mkdir(path.name, 0o700, dir_fd=parent)
+        os.fsync(parent)
+        fd = _open_dir(parent, path.name, path)
+    finally:
+        os.close(parent)
+    try:
+        info = os.fstat(fd)
+        _check_private(info, path, want=stat.S_ISDIR, kind="directory", fix=f"chmod 700 {path}")
+        if not same_file(path, info):
+            raise UnsafeDataDir(path, "changed while it was being made", "find what is changing it, then retry")
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def same_file(path: Path, info: os.stat_result) -> bool:
     """Whether `path` names the same file (device and inode) as an already-checked descriptor's stat."""
     try:

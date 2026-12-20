@@ -7,6 +7,9 @@ none of the three is on a command line or in anything the model is given. The mo
 schemas without the proof arguments. A call to a tool that takes a binding carries the seat's own, whatever the
 model sent, and goes through the host's ordinary checks, which decide what a bound guest may read or write. A
 tool the host has switched off is not offered.
+
+When the launcher records the run, the seat file also names the seat's send log. Each `send_message` is then
+saved there before it goes to the host, and the host's answer after it.
 """
 
 from __future__ import annotations
@@ -70,8 +73,50 @@ def scrubbed(result: types.CallToolResult, secrets: tuple[str, ...]) -> types.Ca
     return types.CallToolResult.model_validate_json(raw)
 
 
-async def serve(seat: dict[str, str]) -> None:
+def _refusal(text: str) -> types.CallToolResult:
+    return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=True)
+
+
+def _answer(result: types.CallToolResult) -> Any:
+    """The host's own JSON answer to a tool call, or None when it gave none that can be read."""
+    if result.structured_content is not None:
+        return result.structured_content.get("result", result.structured_content)
+    first = result.content[0] if result.content else None
+    try:
+        return json.loads(first.text) if isinstance(first, types.TextContent) else None
+    except ValueError:
+        return None
+
+
+async def recorded_send(
+    host: Any, log: Any, arguments: dict[str, Any], secrets: tuple[str, ...]
+) -> types.CallToolResult:
+    """Forward one `send_message` on a recorded run: the intent is saved first and the host's answer after.
+
+    A send whose intent cannot be saved is not sent. A send whose answer is lost or cannot be saved stays
+    unknown in the record, and the model is told so in place of a success. The answer is scrubbed of the
+    seat's credentials before it is read, so an echo of one is never classified, saved or passed on.
+    """
+    arguments, send = log.intent(arguments)
+    if send is None:
+        return _refusal("this run's record could not be saved, so the message was not sent")
+    try:
+        result = scrubbed(await host.call_tool("send_message", arguments), secrets)
+    except Exception as error:  # no answer: the host may or may not have stored the post
+        log.result(send, None, True, arguments)
+        return _refusal(f"the host call failed ({type(error).__name__})")
+    if not log.result(send, _answer(result), bool(result.is_error), arguments):
+        return _refusal("the host answered, but this run's record could not be saved. Do not send this again")
+    return result
+
+
+async def serve(seat: dict[str, Any]) -> None:
     http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {seat['bearer']}"}, timeout=60)
+    log = None
+    if "record" in seat:  # the launcher's choice, in the seat file. Nothing the model sends reaches it
+        from baton.swarm.receipts import SendLog
+
+        log = SendLog(seat["record"])
     async with Client(streamable_http_client(seat["url"], http_client=http)) as host:
         hosted = {tool.name: tool for tool in (await host.list_tools()).tools if tool.name in TOOLS}
         tools = [offered(tool) for tool in hosted.values()]
@@ -85,6 +130,8 @@ async def serve(seat: dict[str, str]) -> None:
                 refusal = types.TextContent(type="text", text=f"{params.name} is not offered to a swarm seat")
                 return types.CallToolResult(content=[refusal], is_error=True)
             arguments = forwarded(hosted[params.name], params.arguments, seat["binding"])
+            if log is not None and params.name == "send_message":
+                return await recorded_send(host, log, arguments, secrets)
             try:
                 result = await host.call_tool(params.name, arguments)
             except Exception as error:  # the model reads a transport or protocol failure as a tool error

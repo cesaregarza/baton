@@ -5,9 +5,12 @@ Everything is synthetic: throwaway tokens, temporary workspaces, and model clien
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -16,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
+import anyio
 import pytest
 import uvicorn
 from conftest import Host, free_port
@@ -23,14 +27,14 @@ from mcp import types
 from server_support import running_server
 from topic_backing import back_topics
 
-from baton import auth, config, remote
+from baton import auth, config, datadir, remote
 from baton.app import create_app
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import BatonError, Forbidden
 from baton.graph import native
 from baton.graph.native import CODEX_CATALOG_CLEARED
-from baton.swarm import bridge, launcher, queue
+from baton.swarm import bridge, launcher, queue, receipts
 from baton.swarm.providers import PROVIDERS, Codex, Turn
 
 # A stand-in for the Codex CLI. It lists a model catalog whose entries add tools, as the real client's do. For
@@ -122,6 +126,32 @@ async def work():
         }
 
 
+async def steps(plan):
+    # "receipts 1=send,twice 2=quiet": what each seat number does, or `all` for every seat.
+    async with Client(stdio_client(StdioServerParameters(command=command, args=args))) as baton:
+        seat = value(await baton.call_tool("whoami", {}))["alias"].rsplit("-", 1)[1]
+        listed = value(await baton.call_tool("list_conversations", {"topic": "restaurants"}))
+        thread = (listed["conversations"] if isinstance(listed, dict) else listed)[0]["conversation_id"]
+        post = {"conversation_id": thread, "text": "synthetic post body"}
+        for step in plan.get(seat, plan.get("all", "")).split(","):
+            if step == "send":
+                await baton.call_tool("send_message", post)
+            elif step == "twice":  # the model retries with a request ID of its own
+                chosen = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-chosen-by-the-model"
+                answers = [value(await baton.call_tool("send_message", {**post, "request_id": chosen})) for _ in "12"]
+                (here / "twice.json").write_text(json.dumps(answers))
+            elif step == "refused":
+                await baton.call_tool("send_message", {**post, "conversation_id": "conv_not_on_this_board"})
+            elif step == "hang":
+                (here / "hung.tmp").write_text(str(os.getpid()))
+                (here / "hung.tmp").rename(here / "hung")
+                time.sleep(600)
+
+
+if goal.startswith("receipts "):
+    anyio.run(steps, dict(part.split("=") for part in goal.split()[1:]))
+    emit(type="turn.completed", usage={})
+    sys.exit(0)
 record = anyio.run(work)
 seat_file = Path(args[-1])
 secrets = [json.loads(seat_file.read_text())[key] for key in ("bearer", "binding")]
@@ -709,16 +739,20 @@ def test_a_launch_without_a_goal_takes_its_own_workspaces_and_an_explicit_goal_l
 
 
 def test_a_failing_host_cannot_put_a_credential_into_an_error(tmp_path, monkeypatch):
+    codes = ["rejected {}", "{}"]  # the second is a credential shaped like one of the host's own codes
+
     def echo(host, bearer, tool, arguments):
-        raise remote.RemoteRefusal(f"rejected {bearer}", f"no access for {bearer}")
+        raise remote.RemoteRefusal(codes[0].format(bearer), f"no access for {bearer}")
 
     monkeypatch.setattr(remote, "call", echo)
     monkeypatch.setitem(PROVIDERS, "double", Scripted(tmp_path / "runs"))
-    with pytest.raises(BatonError) as refused:
-        launcher.launch(
-            "http://127.0.0.1:9", "synthetic-login", workspace="north", provider="double", model="m", agents=1, goal="g"
-        )
-    assert refused.value.code == "host_error" and "synthetic-login" not in str(refused.value)
+    while codes:
+        with pytest.raises(BatonError) as refused:
+            launcher.launch(
+                "http://127.0.0.1:9", "synthetic_login", workspace="n", provider="double", model="m", agents=1, goal="g"
+            )
+        assert refused.value.code == "host_error" and "synthetic_login" not in str(refused.value)
+        codes.pop(0)
 
 
 def test_an_interrupt_stops_the_running_client_and_reports_the_seats_that_never_finished(
@@ -778,3 +812,782 @@ def test_the_bridge_hides_proofs_from_the_model_and_sends_the_binding_only_where
     assert bridge.forwarded(takes, sent, "the-binding") == {"path": "a", "token": "the-binding"}
     assert bridge.forwarded(plain, sent, "the-binding") == {"path": "a"}
     assert bridge.forwarded(plain, None, "the-binding") == {}
+
+
+def board_thread(host: Host) -> str:
+    back_topics(host.config.db_path, "restaurants", members=("planner", "worker"))
+    made = as_role(
+        host, "planner", "create_conversation", title="Open?", participants=["planner", "worker"], topic="restaurants"
+    )
+    return made["conversation_id"]
+
+
+def saved_bytes(*records: Path) -> bytes:
+    return b"".join(path.read_bytes() for record in records for path in sorted(record.iterdir()))
+
+
+def test_a_recorded_run_is_read_back_offline_with_each_seats_sends_and_no_text_or_login(
+    workspace, fake_codex, tmp_path, monkeypatch, capsys
+):
+    north = workspace("north")
+    thread = board_thread(north)
+    monkeypatch.setenv(remote.TOKEN_ENV, north.tokens["guest"])
+    goal = "receipts 1=send,twice 2=quiet 3=refused,send"
+    record = tmp_path / "records" / "first"
+    command = ["--host", north.base, "swarm", "launch", "--workspace", "north", "--provider", "codex"]
+    command += ["--model", "gpt-6-luna", "--goal", goal]
+    # Only the run's own directory is made. A missing parent is refused, and nothing is claimed for it.
+    assert main([*command, "--agents", "1", "--record", str(record)]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == "config" and alias_count(north) == 0
+    assert not record.parent.exists()
+    record.parent.mkdir()
+
+    assert main([*command, "--agents", "3", "--record", str(record)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["record"] == {"path": str(record), "saved": True}
+    # The same destination is refused before anything is claimed or run.
+    assert main([*command, "--agents", "1", "--record", str(record)]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == "config" and alias_count(north) == 3
+
+    posts = as_role(north, "planner", "read_history", conversation_id=thread)["messages"]
+    with connection(north.config.db_path) as db:
+        requests = {
+            row["request_id"]: (row["request_digest"], row["message_id"])
+            for row in db.execute("SELECT request_id, request_digest, message_id FROM message_requests")
+        }
+        alias_ids = [row["id"] for row in db.execute("SELECT id FROM aliases")]
+    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in record.iterdir()}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("inspection tried to use the host, a token or a config")
+
+    monkeypatch.delenv(remote.TOKEN_ENV)
+    monkeypatch.setenv(remote.HOST_ENV, "https://unreachable.invalid")
+    for owner, name in ((remote, "call"), (remote, "token"), (config, "load"), (subprocess, "Popen")):
+        monkeypatch.setattr(owner, name, forbidden)
+    assert main(["swarm", "inspect", str(record)]) == 0
+    printed = capsys.readouterr().out
+    first = json.loads(printed)
+    assert before == {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in before}  # nothing was written
+
+    run = first["run"]
+    assert (run["id"], run["state"], run["damaged_records"]) == (report["run"], "finished", 0)
+    assert (run["workspace"], run["provider"], run["model"], run["agents"]) == ("north", "codex", "gpt-6-luna", 3)
+    prompt = launcher.PROMPT.format(agents=3, workspace="north", goal=goal)
+    assert run["assignment"] == hashlib.sha256(prompt.encode()).hexdigest()
+    assert first["states"] == {"untouched": 0, "admitted": 0, "may_have_started": 0, "returned": 3}
+    for seat, receipt in zip(first["seats"], report["seats"], strict=True):
+        assert (seat["run"], seat["assignment"], seat["send_log"]) == (run["id"], run["assignment"], "complete")
+        assert (seat["alias"], seat["code"], seat["outcome"]) == (receipt["alias"], receipt["code"], "completed")
+        # Every post the board holds under the seat's alias is in its record, and nothing else is.
+        known = {send["message_id"] for send in seat["sends"] if "message_id" in send}
+        assert known == {post["message_id"] for post in posts if post.get("alias") == seat["alias"]}
+    one, two, three = (seat["sends"] for seat in first["seats"])
+    assert [send["status"] for send in one] == ["confirmed", "confirmed", "replayed"]
+    plain, chosen, again = one
+    # The bridge's own request ID is the host's key for the post, with the host's digest.
+    assert requests[plain["request_id"]] == (plain["digest"], plain["message_id"])
+    # The model's own request ID still replays on the host. The record keeps only its digest.
+    answers = json.loads((fake_codex / "twice.json").read_text())
+    assert [answer["created"] for answer in answers] == [True, False]
+    assert chosen["request"] == again["request"] == hashlib.sha256(answers[0]["request_id"].encode()).hexdigest()
+    assert chosen["request_id"] is None and again["request_id"] is None
+    assert requests[answers[0]["request_id"]] == (chosen["digest"], chosen["message_id"])
+    assert again["message_id"] == chosen["message_id"] != plain["message_id"]
+    assert two == []  # a quiet seat is a known zero, not a gap
+    assert [(send["status"], "message_id" in send) for send in three] == [("refused", False), ("confirmed", True)]
+    assert three[0]["refusal"] in receipts.SEND_REFUSALS
+
+    assert stat_modes(record) == {0o700, 0o600}
+    kept = saved_bytes(record) + printed.encode()
+    private = [north.tokens["guest"], north.base, thread, "synthetic post body", "chosen-by-the-model", "receipts "]
+    for secret in (*private, "conv_not_on_this_board", "bearer", "binding", *alias_ids):
+        assert secret.encode() not in kept, secret
+
+
+def stat_modes(record: Path) -> set[int]:
+    return {record.stat().st_mode & 0o7777} | {path.stat().st_mode & 0o7777 for path in record.iterdir()}
+
+
+def test_a_seat_that_posts_and_then_outlives_its_deadline_keeps_its_post_on_record(workspace, fake_codex, tmp_path):
+    north = workspace("north")
+    thread = board_thread(north)
+
+    def launch(goal: str, **options) -> dict:
+        report = launcher.launch(
+            north.base,
+            north.tokens["guest"],
+            workspace="north",
+            provider="codex",
+            model="gpt-6-luna",
+            agents=1,
+            goal=goal,
+            **options,
+        )
+        return report["seats"][0]
+
+    # The deadline is scaled from the same turn, measured here without the hang.
+    measured = launch("receipts all=send")
+    assert measured["outcome"] == "completed"
+    overdue = launch("receipts all=send,hang", timeout=1.5 * measured["seconds"] + 2, record=str(tmp_path / "late"))
+    assert overdue["outcome"] == "timed_out"
+
+    saved = receipts.inspect(tmp_path / "late")
+    [seat] = saved["seats"]
+    # The run is finished as a run. Whether its seat's work is done is a separate reading.
+    assert (saved["run"]["state"], seat["state"], seat["outcome"]) == ("finished", "returned", "timed_out")
+    [send] = seat["sends"]
+    posts = as_role(north, "planner", "read_history", conversation_id=thread)["messages"]
+    assert send["status"] == "confirmed"
+    assert [post["message_id"] for post in posts if post.get("alias") == seat["alias"]] == [send["message_id"]]
+
+
+def test_a_killed_launcher_leaves_a_record_that_is_read_with_no_login_and_assumes_the_started_seat_ran(
+    workspace, fake_codex, tmp_path
+):
+    north = workspace("north")
+    thread = board_thread(north)
+    record = tmp_path / "record"
+    env = {**os.environ, remote.TOKEN_ENV: north.tokens["guest"], "TMPDIR": str(tmp_path)}
+    command = [sys.executable, "-m", "baton.cli", "--host", north.base, "swarm", "launch", "--workspace", "north"]
+    command += ["--provider", "codex", "--model", "gpt-6-luna", "--agents", "2", "--concurrency", "1"]
+    command += ["--goal", "receipts all=send,hang", "--record", str(record)]
+    process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 120
+        while not (fake_codex / "hung").exists():
+            assert process.poll() is None and time.monotonic() < deadline, "the client never started"
+            time.sleep(0.05)
+        process.kill()  # no handler runs, so nothing is finalized
+        process.wait(timeout=30)
+    finally:
+        process.kill()
+        if (fake_codex / "hung").exists():
+            os.killpg(int((fake_codex / "hung").read_text()), signal.SIGKILL)
+
+    bare = {name: value for name, value in os.environ.items() if not name.startswith("BATON")}
+    read = subprocess.run(
+        [sys.executable, "-m", "baton.cli", "swarm", "inspect", str(record)], env=bare, capture_output=True, text=True
+    )
+    assert read.returncode == 0, read.stdout
+    saved = json.loads(read.stdout)
+    assert (saved["run"]["state"], saved["run"]["ended_at"]) == ("unfinished", None)
+    assert saved["states"] == {"untouched": 1, "admitted": 0, "may_have_started": 1, "returned": 0}
+    started, waiting = saved["seats"]
+    # Its log was never closed, so what it lists is known and what it may lack is not.
+    assert (started["state"], started["outcome"], started["send_log"]) == ("may_have_started", None, "incomplete")
+    assert started["alias"] and started["assignment"] == saved["run"]["assignment"]
+    [send] = started["sends"]
+    posts = as_role(north, "planner", "read_history", conversation_id=thread)["messages"]
+    assert send["status"] == "confirmed" and [post["message_id"] for post in posts] == [send["message_id"]]
+    assert (waiting["state"], waiting["alias"], waiting["send_log"], waiting["sends"]) == ("untouched", None, None, [])
+    assert alias_count(north) == 1
+
+
+class RecordedHost:
+    """What a seat's bridge forwards a send to. It answers as `answer` says, or never answers."""
+
+    def __init__(self, answer=None, first=lambda: None, is_error: bool = False) -> None:
+        self.answer, self.first, self.is_error, self.calls = answer, first, is_error, []
+
+    async def call_tool(self, name: str, arguments: dict) -> types.CallToolResult:
+        self.calls.append(arguments)
+        self.first()
+        if self.answer is None:
+            raise ConnectionError("no answer, after sending the-binding")
+        body = {"result": self.answer(arguments)}
+        return types.CallToolResult(content=[], structured_content=body, is_error=self.is_error)
+
+
+POST = {"conversation_id": "conv_1", "text": "private words", "token": "the-binding"}
+PLAN = dict(run="0a1b2c3d", workspace="north", provider="codex", model="m")
+
+
+def stored(arguments: dict) -> dict:
+    """The host's ordinary answer to a post it stored."""
+    return {
+        "message_id": "msg_" + "ab" * 8,
+        "created": True,
+        "request_id": arguments["request_id"],
+        "conversation_id": arguments["conversation_id"],
+    }
+
+
+NEW, ASKED, SEEN = ("msg_" + pair * 8 for pair in ("ab", "cd", "ef"))  # the stored post, its parent, a cited post
+
+
+def echoed(arguments: dict) -> dict:
+    """A newer host's answer to a stored post: the references as sent, and the resolution as an action and target."""
+    answer = stored(arguments)
+    if arguments.get("references"):
+        answer["references"] = arguments["references"]
+    if arguments.get("resolution"):
+        target = NEW if arguments["resolution"] == "open" else arguments["reply_to"]
+        answer["resolution"] = {"action": arguments["resolution"], "message_id": target}
+    return answer
+
+
+def bridge_send(host: RecordedHost, log: receipts.SendLog, arguments: dict = POST) -> types.CallToolResult:
+    return anyio.run(bridge.recorded_send, host, log, arguments, ("the-binding",))
+
+
+def test_an_interrupted_or_damaged_record_is_read_conservatively_and_an_unsaved_send_is_never_sent(tmp_path):
+    record = tmp_path / "run"
+    plan = PLAN | {"agents": 5}
+    recorder = receipts.create(record, **plan)
+    version = recorder.assign("the prompt")
+    assert all(recorder.note("admitted", seat=number) for number in (1, 2, 3, 4))
+    assert all(recorder.identity(number, f"swarm-0a1b2c3d-{number}", "a41c") for number in (1, 2, 3))
+    assert recorder.start(1, version) and recorder.start(2, version)
+    recorder.settle(1, False)
+    # Whatever a client or a host called its failure, the record keeps a word from its own lists.
+    assert recorder.outcome(1, {"outcome": "failed", "reason": "arbitrary_output", "seconds": 1.5})
+    assert recorder.outcome(4, {"outcome": "refused", "reason": "synthetic_login"})
+
+    # Seat 2's bridge. Each send is saved before it is forwarded, and only a whole, matching answer settles it.
+    seat_file = recorder.seat_file(2, "synthetic-alias-id")["record"]
+    log, other = receipts.SendLog(seat_file), receipts.SendLog(seat_file)
+    lost = RecordedHost()
+    answer = bridge_send(lost, log)
+    assert answer.is_error and "ConnectionError" in answer.content[0].text and "binding" not in answer.content[0].text
+    assert len(lost.calls) == 1 and re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{12}", lost.calls[0]["request_id"])
+    unproven = (
+        RecordedHost(stored, is_error=True),  # an MCP error around a success-shaped body
+        RecordedHost(lambda sent: stored(sent) | {"conversation_id": "conv_2"}),
+        RecordedHost(lambda sent: stored(sent) | {"message_id": "msg_free text"}),
+        RecordedHost(lambda sent: stored(sent) | {"message_id": "the-binding"}),
+        RecordedHost(lambda sent: {key: value for key, value in stored(sent).items() if key != "message_id"}),
+        RecordedHost(lambda sent: {"error": "storage_timeout"}),  # not a refusal the host makes before it stores
+        RecordedHost(lambda sent: {"error": "forbidden", "message_id": "msg_" + "ab" * 8}),
+        RecordedHost(lambda sent: {"error": "the-binding"}),  # a credential echoed where a code belongs
+    )
+    for host in unproven:
+        assert "the-binding" not in bridge_send(host, log).model_dump_json()
+    refusing = RecordedHost(lambda sent: {"error": "forbidden", "detail": "no access for the-binding"})
+    assert "the-binding" not in bridge_send(refusing, log).model_dump_json()
+    # Optional arguments a newer host takes. An answer without them does not confirm the send that used them.
+    cited = POST | {"reply_to": ASKED, "resolution": "resolve", "references": [{"kind": "review", "message_id": SEEN}]}
+    assert not bridge_send(RecordedHost(stored), log, cited).is_error
+    bridge_send(RecordedHost(echoed), log, cited)
+    echo = RecordedHost(stored)
+    with ThreadPoolExecutor(2) as pool:  # two writers on one log lose nothing and tear nothing
+        list(pool.map(lambda own: [bridge_send(echo, own) for _ in range(20)], (log, other)))
+    # An answer that cannot be saved is not passed on as a success, and nothing is sent after it.
+    closing = RecordedHost(stored, first=log.close)
+    assert "Do not send this again" in bridge_send(closing, log).content[0].text
+    nowhere = receipts.SendLog({**seat_file, "path": str(tmp_path / "absent")})
+    for unsaved in (log, nowhere):
+        assert "was not sent" in bridge_send(closing, unsaved).content[0].text
+    assert len(closing.calls) == 1 and not (tmp_path / "absent").exists()
+
+    saved = receipts.inspect(record)
+    assert (saved["run"]["state"], saved["run"]["damaged_records"]) == ("unfinished", 0)
+    assert [(seat["state"], seat["outcome"], seat.get("reason")) for seat in saved["seats"]] == [
+        ("returned", "failed", "other"),
+        ("may_have_started", None, None),  # a marker and no outcome
+        ("admitted", None, None),
+        ("admitted", "refused", "host_error"),
+        ("untouched", None, None),
+    ]
+    sends = saved["seats"][1]["sends"]
+    assert [send["status"] for send in sends] == [
+        *["unknown"] * 9,
+        "refused",
+        "unknown",
+        *["confirmed"] * 41,
+        "unknown",
+    ]
+    assert sends[9]["refusal"] == "forbidden"
+    assert all(("message_id" in send) == (send["status"] == "confirmed") for send in sends)
+    assert sends[10]["digest"] == sends[11]["digest"] != sends[0]["digest"] == sends[12]["digest"]
+    # The bridge that could not keep its log removed its marker. Seat 1's log was closed with its count.
+    assert [seat["send_log"] for seat in saved["seats"]] == ["complete", "failed", None, None, None]
+    assert sorted(os.listdir(record)) == ["intact-1", "run.jsonl", "sends-1.jsonl", "sends-2.jsonl"]
+    assert saved["seats"][0]["sends"] == []
+
+    # A line cut short by a death could have been any seat's marker. Nothing unanswered stays untouched.
+    with open(record / "run.jsonl", "ab") as file:
+        file.write(b'{"at":"20261220T000000Z","run":"0a1b')
+    torn = receipts.inspect(record)
+    assert (torn["run"]["state"], torn["run"]["damaged_records"]) == ("damaged", 1)
+    assert [seat["state"] for seat in torn["seats"]] == [
+        "returned",
+        "may_have_started",
+        "may_have_started",
+        "admitted",
+        "may_have_started",
+    ]
+    assert recorder.note("admitted", seat=5)  # a later line starts clean and is read, and the damage stays
+    later = receipts.inspect(record)["run"]
+    assert (later["state"], later["damaged_records"]) == ("damaged", 1)
+    # A line that is not one of the known shapes is damage, and none of it is repeated.
+    with open(record / "sends-1.jsonl", "ab") as file:
+        file.write(b'{"event":"intent","text":"forged words"}\n')
+    forged = receipts.inspect(record)
+    assert (forged["seats"][0]["send_log"], forged["seats"][0]["sends"]) == ("damaged", [])
+    assert "forged words" not in json.dumps(forged)
+    # The launcher finds the send without an answer when the turn is over. It saves and starts nothing after that.
+    recorder.settle(2, False)
+    assert not recorder.saved and not recorder.note("aborted") and not recorder.start(3, version)
+    recorder.close()
+    # The writer takes fixed words only, and stops at the first line it cannot save.
+    spare = receipts.create(tmp_path / "second", **plan)
+    assert stat_modes(tmp_path / "second") == {0o700, 0o600}
+    assert not spare.note("outcome", seat=5, outcome="failed", reason="no access for secret-login")
+    assert not spare.saved
+    for secret in ("private words", "the-binding", "synthetic", "conv_1", "secret-login", "arbitrary", ASKED, SEEN):
+        assert secret not in json.dumps(receipts.inspect(record))
+        assert secret.encode() not in saved_bytes(record, tmp_path / "second")
+
+    def refused(path, *, making: bool = True) -> None:
+        with pytest.raises(receipts.Unavailable):
+            receipts.inspect(path)
+        if making:
+            with pytest.raises(receipts.Unavailable):
+                receipts.create(path, **plan)
+
+    refused(record.name)  # relative
+    (tmp_path / "link").symlink_to(record)
+    refused(tmp_path / "link")
+    refused(tmp_path / "missing" / "run")  # only the run's own directory is ever made
+    (tmp_path / "empty").mkdir(mode=0o700)
+    refused(tmp_path / "empty")  # a directory the launch did not make is not taken over
+    assert not (tmp_path / "missing").exists() and not os.listdir(tmp_path / "empty")
+    with pytest.raises(receipts.Unavailable):  # the run is readable here, and only its reuse is refused
+        receipts.create(record, **plan)
+    for change, undo in (
+        (lambda: record.chmod(0o750), lambda: record.chmod(0o700)),
+        (lambda: (record / "run.jsonl").chmod(0o640), lambda: (record / "run.jsonl").chmod(0o600)),
+        (lambda: (record / "notes").touch(mode=0o600), lambda: (record / "notes").unlink()),
+        (lambda: os.link(record / "run.jsonl", tmp_path / "other-name"), lambda: (tmp_path / "other-name").unlink()),
+    ):
+        change()
+        refused(record)
+        undo()
+    assert receipts.inspect(record)["run"]["id"] == "0a1b2c3d"
+
+
+def started_run(path: Path, seats: int = 2) -> tuple[receipts.Recorder, receipts.SendLog]:
+    """A record whose seats have all reached their start, and seat 1's bridge."""
+    recorder = receipts.create(path, agents=seats, **PLAN)
+    version = recorder.assign("the prompt")
+    for seat in range(1, seats + 1):
+        recorder.admit(seat)
+        assert recorder.identity(seat, f"swarm-0a1b2c3d-{seat}", "a41c") and recorder.start(seat, version)
+    return recorder, receipts.SendLog(recorder.seat_file(1, "synthetic-alias-id")["record"])
+
+
+def test_a_record_reads_as_clean_only_when_every_line_is_there_and_follows_from_the_ones_before(tmp_path):
+    record = tmp_path / "run"
+    recorder, log = started_run(record)
+    assert not bridge_send(RecordedHost(stored), log).is_error
+    log.close()
+    for seat in (1, 2):
+        recorder.settle(seat, False)
+        assert recorder.outcome(seat, {"outcome": "completed", "seconds": 1.0})
+    assert recorder.note("finished")
+    recorder.close()
+
+    def clean() -> bool:
+        try:
+            saved = receipts.inspect(record)
+        except receipts.Unavailable:
+            return False
+        sends = [send["status"] for seat in saved["seats"] for send in seat["sends"]]
+        whole = saved["run"]["state"] == "finished" and saved["states"]["returned"] == 2 and sends == ["confirmed"]
+        return whole and all(seat["send_log"] == "complete" for seat in saved["seats"])
+
+    assert clean()
+    files = {name: (record / name).read_bytes().splitlines(keepends=True) for name in ("run.jsonl", "sends-1.jsonl")}
+    assert (len(files["run.jsonl"]), len(files["sends-1.jsonl"])) == (11, 4)
+
+    def reading(name: str, lines: list) -> dict | None:
+        """What inspection says with one file rewritten. The file is put back afterwards."""
+        (record / name).write_bytes(b"".join(line if isinstance(line, bytes) else line.encode() for line in lines))
+        try:
+            return None if clean() else receipts.inspect(record)
+        except receipts.Unavailable:
+            return {"seats": []}
+        finally:
+            (record / name).write_bytes(b"".join(files[name]))
+
+    # No single missing line, in either file, still reads as a clean finished run. Nor does an emptied log.
+    for name, lines in files.items():
+        for missing in range(len(lines)):
+            assert reading(name, lines[:missing] + lines[missing + 1 :]) is not None, (name, missing)
+    for name in ("sends-1.jsonl", "sends-2.jsonl"):
+        files[name] = (record / name).read_bytes().splitlines(keepends=True)
+        emptied = reading(name, [])
+        assert emptied and emptied["seats"][int(name[6]) - 1]["send_log"] == "damaged", name
+
+    run = [json.loads(line) for line in files["run.jsonl"]]
+    events = [(entry["event"], entry.get("seat")) for entry in run]
+
+    def changed(change) -> dict | None:
+        """The reading after `change` edits a copy of the launcher's lines in place, or returns other lines."""
+        lines = [dict(entry) for entry in run]
+        lines = change(lines) or lines
+        return reading("run.jsonl", [json.dumps(line) + "\n" for line in lines])
+
+    def damaged(change) -> dict:
+        saved = changed(change)
+        assert saved and saved["run"]["state"] == "damaged" and saved["run"]["damaged_records"]
+        return saved
+
+    damaged(lambda lines: lines.insert(2, lines[0]))  # a second plan
+    damaged(lambda lines: [lines[0], lines[-1]])  # a plan and an end with nothing between
+    damaged(lambda lines: lines.append({**lines[0], "event": []}))
+    swapped = damaged(lambda lines: lines[events.index(("identity", 1))].update(alias="swarm-0a1b2c3d-2"))
+    assert swapped["seats"][0]["alias"] is None
+    # A post with no start marker before it is a possible start, whatever outcome follows.
+    unmarked = damaged(lambda lines: lines.__delitem__(events.index(("starting", 1))))
+    assert (unmarked["seats"][0]["state"], unmarked["seats"][0]["outcome"]) == ("may_have_started", None)
+    assert unmarked["seats"][0]["sends"][0]["status"] == "confirmed"
+
+    def never_started(seat: int):
+        return lambda lines: lines[events.index(("outcome", seat))].update(outcome="not_started")
+
+    # A start marker with the launcher's word that nothing ran is no returned client. With a post it contradicts.
+    quiet = changed(never_started(2))
+    assert quiet and (quiet["run"]["state"], quiet["seats"][1]["state"]) == ("finished", "admitted")
+    assert damaged(never_started(1))["seats"][0]["state"] == "may_have_started"
+    # A send line without what its status needs is not a confirmed send.
+    result = json.loads(files["sends-1.jsonl"][2])
+    del result["message_id"]
+    bare = reading("sends-1.jsonl", [*files["sends-1.jsonl"][:2], json.dumps(result) + "\n", files["sends-1.jsonl"][3]])
+    assert bare and (bare["seats"][0]["send_log"], bare["seats"][0]["sends"][0]["status"]) == ("damaged", "unknown")
+
+
+def test_only_the_hosts_own_whole_answer_confirms_or_refuses_a_send():
+    sent = POST | {"request_id": "20261220T000000Z-0123456789ab"}
+    review = [{"kind": "review", "message_id": SEEN}]
+
+    def status(answer, arguments=sent, is_error=False) -> str:
+        return receipts.verdict(answer, is_error, arguments)["status"]
+
+    assert receipts.verdict(stored(sent), False, sent) == {"status": "confirmed", "message_id": NEW}
+    assert receipts.verdict(stored(sent) | {"created": False}, False, sent) == {"status": "replayed", "message_id": NEW}
+    # Each resolution is confirmed only by its own action on its own target, on a first answer and on a replay.
+    for action, target, wrong in (("open", NEW, ASKED), ("resolve", ASKED, NEW), ("reopen", ASKED, NEW)):
+        asked = sent | {"reply_to": ASKED, "resolution": action, "references": review}
+        whole = echoed(asked)
+        assert whole["resolution"] == {"action": action, "message_id": target}
+        assert (status(whole, asked), status(whole | {"created": False}, asked)) == ("confirmed", "replayed")
+        other = "resolve" if action != "resolve" else "reopen"
+        for resolution in (
+            None,
+            action,
+            {"action": action, "message_id": wrong},
+            {"action": other, "message_id": target},
+        ):
+            assert status(whole | {"resolution": resolution}, asked) == "unknown", (action, resolution)
+        absent = {name: value for name, value in whole.items() if name != "resolution"}
+        assert status(absent, asked) == "unknown"
+        correction = [{"kind": "correction", "message_id": SEEN}]
+        for references in (None, [], correction, [*review, *correction]):
+            assert status(whole | {"references": references}, asked) == "unknown", (action, references)
+        assert status({name: value for name, value in whole.items() if name != "references"}, asked) == "unknown"
+    # `resolve` and `reopen` name the post replied to. With none sent, or an action the host lacks, nothing is proved.
+    for odd in ({"resolution": "resolve"}, {"resolution": "answered", "reply_to": ASKED}, {"resolution": ["open"]}):
+        asked = sent | odd
+        guess = stored(asked) | {"resolution": {"action": asked["resolution"], "message_id": asked.get("reply_to")}}
+        assert status(guess, asked) == "unknown", odd
+
+    # The host's fixed refusals, as a tool result or as the guard's error. A post limit names which limit.
+    for code in ("unknown_role", "insufficient_scope", "forbidden", "idempotency_conflict", "rate_limited"):
+        for is_error in (False, True):
+            refusal = receipts.verdict({"error": code, "detail": "free words"}, is_error, sent)
+            assert refusal == {"status": "refused", "refusal": code}
+        assert status({"error": code, "detail": "free words", "more": "free words"}) == "unknown"
+    for limit in ("posts_per_alias", "posts_per_credential"):
+        limited = {"error": "limit_exceeded", "detail": "free words", "limit": limit}
+        assert receipts.verdict(limited, True, sent) == {"status": "refused", "refusal": "limit_exceeded"}
+    for limit in ("aliases_per_credential", "free words", None, ["posts_per_alias"]):
+        assert status({"error": "limit_exceeded", "limit": limit}) == "unknown"
+    assert status({"error": "limit_exceeded"}) == "unknown"
+    assert status({"error": "forbidden", "limit": "posts_per_alias"}) == "unknown"
+    for unexpected in (None, "text", [], {}, {"error": None}, {"error": "host_unreachable"}, {"error": ["forbidden"]}):
+        assert status(unexpected) == "unknown", unexpected
+
+
+def test_a_send_log_counts_only_its_own_runs_lines_for_its_own_seat(tmp_path):
+    record = tmp_path / "run"
+    recorder, log = started_run(record, seats=1)
+    assert not bridge_send(RecordedHost(stored), log).is_error
+    recorder.settle(1, False)
+    assert recorder.outcome(1, {"outcome": "completed", "seconds": 1.0}) and recorder.note("finished")
+    recorder.close()
+    path = record / "sends-1.jsonl"
+    good = path.read_bytes()
+    [seat] = receipts.inspect(record)["seats"]
+    assert (seat["send_log"], [send["status"] for send in seat["sends"]]) == ("complete", ["confirmed"])
+    # A send sent after the launcher closed the log is refused and never reaches the host.
+    late = RecordedHost(stored)
+    assert "was not sent" in bridge_send(late, log).content[0].text and not late.calls
+    assert path.read_bytes() == good and stat_modes(record) == {0o700, 0o600}
+
+    intent = json.loads(good.splitlines()[1])
+    plan = (record / "run.jsonl").read_bytes().splitlines(keepends=True)[0]
+    # Lines of another run, another seat or another kind are damage. So is a made request ID that is not its digest.
+    forged = {
+        "another run's lines": (good.replace(b"0a1b2c3d", b"11111111"), []),
+        "another seat's lines": (good.replace(b'"seat":1', b'"seat":2'), []),
+        "another request ID": (good.replace(intent["request"].encode(), b"0" * 64), []),
+        "a launcher's line": (good + plan, ["confirmed"]),
+        "cut short": (good[:-20], ["confirmed"]),
+    }
+    for name, (content, listed) in forged.items():
+        path.write_bytes(content)
+        [seat] = receipts.inspect(record)["seats"]
+        assert (seat["send_log"], [send["status"] for send in seat["sends"]]) == ("damaged", listed), name
+
+
+def test_a_bridge_sends_only_into_the_open_log_of_its_own_seat_and_a_lost_answer_is_never_settled_clean(
+    tmp_path, monkeypatch
+):
+    def sends(record: Path) -> tuple:
+        [seat] = receipts.inspect(record)["seats"]
+        return seat["send_log"], [send["status"] for send in seat["sends"]]
+
+    # A blank file under the log's name is not the log the launcher opened. Nothing is sent into it.
+    recorder, log = started_run(tmp_path / "blank", seats=1)
+    log.close()
+    (tmp_path / "blank" / "sends-1.jsonl").unlink()
+    (tmp_path / "blank" / "sends-1.jsonl").touch(mode=0o600)
+    fresh, host = receipts.SendLog(recorder.seat_file(1, "synthetic-alias-id")["record"]), RecordedHost(stored)
+    assert "was not sent" in bridge_send(host, fresh).content[0].text and not host.calls
+    recorder.settle(1, False)
+    assert not recorder.saved and sends(tmp_path / "blank") == ("damaged", [])
+
+    # A log cut short before the launcher closes it is not closed as a clean one.
+    recorder, log = started_run(tmp_path / "cut", seats=1)
+    assert not bridge_send(RecordedHost(stored), log).is_error
+    with open(tmp_path / "cut" / "sends-1.jsonl", "r+b") as file:
+        file.truncate(file.seek(0, os.SEEK_END) - 20)
+    recorder.settle(1, False)
+    assert not recorder.saved and sends(tmp_path / "cut")[0] == "damaged"
+
+    # The launcher killed the client in the middle of a send. The send stays unknown and the record goes on.
+    recorder, log = started_run(tmp_path / "killed", seats=1)
+    assert log.intent(POST)[1]
+    recorder.settle(1, True)
+    assert recorder.saved and recorder.outcome(1, {"outcome": "timed_out", "seconds": 1.0})
+    assert sends(tmp_path / "killed") == ("incomplete", ["unknown"])
+
+    def unsent(log: receipts.SendLog) -> bool:
+        host = RecordedHost(stored)
+        return "was not sent" in bridge_send(host, log).content[0].text and not host.calls
+
+    def bridge(recorder: receipts.Recorder) -> receipts.SendLog:
+        return receipts.SendLog(recorder.seat_file(1, "synthetic-alias-id")["record"])
+
+    # Someone's unrelated private file under the log's name takes no send and is left exactly as it was.
+    recorder, log = started_run(tmp_path / "linked", seats=1)
+    log.close()
+    unrelated = tmp_path / "unrelated"
+    unrelated.write_bytes(b"someone's own words\n")
+    unrelated.chmod(0o600)
+    (tmp_path / "linked" / "sends-1.jsonl").unlink()
+    os.link(unrelated, tmp_path / "linked" / "sends-1.jsonl")
+    assert unsent(bridge(recorder))
+    assert (stat.S_IMODE(unrelated.stat().st_mode), unrelated.read_bytes()) == (0o600, b"someone's own words\n")
+    assert sorted(os.listdir(tmp_path / "linked")) == ["run.jsonl", "sends-1.jsonl"]  # only the marker went
+    recorder.settle(1, False)
+    assert not recorder.saved and unrelated.read_bytes() == b"someone's own words\n"
+
+    # The log is removed while the bridge waits for its lock. The file is judged after the wait, so nothing is sent.
+    recorder, log = started_run(tmp_path / "waited", seats=1)
+    lock = receipts._lock
+
+    def removed_meanwhile(fd, mode, wait=None):
+        (tmp_path / "waited" / "sends-1.jsonl").unlink(missing_ok=True)
+        return lock(fd, mode)
+
+    monkeypatch.setattr(receipts, "_lock", removed_meanwhile)
+    assert unsent(log)
+    monkeypatch.undo()
+    recorder.settle(1, False)
+    assert not recorder.saved and not recorder.outcome(1, {"outcome": "completed"})
+
+    # The bridge alone could not open its log, or could not save an intent. It sent nothing, and the client then
+    # finished a quiet turn. Neither is closed as a clean, complete log.
+    append, opening = receipts._append, datadir.open_file
+
+    def full_disk(fd, line):
+        if line["event"] in failing:
+            raise OSError("no space left on device")
+        append(fd, line)
+
+    def unopened(*call, **where):
+        raise OSError("too many open files")
+
+    recorder, _ = started_run(tmp_path / "unopened", seats=1)
+    monkeypatch.setattr(datadir, "open_file", unopened)
+    shut = bridge(recorder)
+    monkeypatch.setattr(datadir, "open_file", opening)
+    assert unsent(shut)
+    recorder.settle(1, False)
+    assert not recorder.saved and sends(tmp_path / "unopened") == ("failed", [])
+    assert sorted(os.listdir(tmp_path / "unopened")) == ["run.jsonl", "sends-1.jsonl"]
+
+    recorder, log = started_run(tmp_path / "unsaved", seats=1)
+    failing = ["intent"]
+    monkeypatch.setattr(receipts, "_append", full_disk)
+    assert unsent(log)
+    monkeypatch.undo()
+    assert unsent(bridge(recorder))  # another bridge of the same seat sends nothing after the failure either
+    recorder.settle(1, False)
+    assert not recorder.saved and not recorder.note("finished") and sends(tmp_path / "unsaved") == ("failed", [])
+
+    # The answer cannot be saved and the marker cannot be removed either, and then the disk has room again.
+    recorder, log = started_run(tmp_path / "full", seats=1)
+    failing = ["result"]
+
+    def stuck(name, **where):
+        raise OSError("input/output error")
+
+    monkeypatch.setattr(receipts, "_append", full_disk)
+    monkeypatch.setattr(os, "unlink", stuck)
+    assert "Do not send this again" in bridge_send(RecordedHost(stored), log).content[0].text
+    monkeypatch.undo()
+    recorder.settle(1, False)
+    assert not recorder.saved and not recorder.outcome(1, {"outcome": "completed"}) and not recorder.note("finished")
+    assert recorder.report()["record"]["saved"] is False
+    assert sends(tmp_path / "full") == ("incomplete", ["unknown"])
+    assert receipts.inspect(tmp_path / "full")["run"]["state"] == "unfinished"
+
+
+@pytest.mark.parametrize("target", ["run.jsonl", "sends-1.jsonl", "the directory"])
+@pytest.mark.parametrize("change", ["removed", "readable by others", "given a second name"])
+def test_a_record_that_is_no_longer_the_private_file_it_was_takes_no_more_lines(tmp_path, target, change):
+    record = tmp_path / "run"
+    recorder, log = started_run(record, seats=1)
+    path = record if target == "the directory" else record / target
+    if change == "readable by others":
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    elif path.is_dir():  # another directory under the same name, with or without the old one kept
+        path.rename(tmp_path / "moved")
+        path.mkdir(mode=0o700)
+    elif change == "removed":
+        path.unlink()
+    else:
+        os.link(path, tmp_path / "second-name")
+
+    host = RecordedHost(stored)
+    if target != "run.jsonl":  # the bridge sends nothing it cannot record, and the launcher learns of it
+        assert "was not sent" in bridge_send(host, log).content[0].text and not host.calls
+        recorder.settle(1, False)
+    else:
+        assert not recorder.note("outcome", seat=1, outcome="completed")
+    assert not recorder.saved and not recorder.start(1, "0" * 64) and recorder.report()["record"]["saved"] is False
+    if (tmp_path / "moved").exists():
+        assert not os.listdir(record)  # nothing was written into the directory that took the name
+
+
+def test_a_record_inside_the_shared_queue_is_refused_before_anything_is_made(shared_queue, monkeypatch):
+    monkeypatch.setattr(remote, "call", lambda *args, **kwargs: pytest.fail("the host was asked"))
+    before = sorted(os.listdir(shared_queue))
+    respelled = "/" + str(shared_queue / "nested")  # `//tmp/...` names the same place on Linux
+    for inside in (shared_queue, shared_queue / "run", shared_queue / "deeper" / "run", respelled):
+        with pytest.raises(config.ConfigError):
+            launcher.launch(
+                "host", "synthetic", workspace="a", provider="codex", model="m", agents=1, goal="g", record=str(inside)
+            )
+    assert sorted(os.listdir(shared_queue)) == before == ["limit"]
+    assert queue.snapshot() == dict(limit=2, active=0, waiting=0, groups=[])
+
+
+def test_a_record_that_cannot_be_saved_starts_no_client_and_is_never_reported_as_a_clean_run(
+    workspace, tmp_path, monkeypatch, capsys
+):
+    north = workspace("north", max_claims_per_credential_per_hour=5)
+    double = Scripted(tmp_path / "runs", "ok", "ok", "ok", "ok")
+    monkeypatch.setitem(PROVIDERS, "double", double)
+    monkeypatch.setenv(remote.TOKEN_ENV, north.tokens["guest"])
+    append, fails_at, forwarded = receipts._append, ["starting"], []
+
+    def seat_bridge(directory: Path) -> None:
+        """One send by the seat's own bridge, made here while the launcher is starting the seat's client."""
+        run = json.loads((directory / "run.jsonl").read_text().splitlines()[0])["run"]
+        log = receipts.SendLog({"path": str(directory), "run": run, "seat": 1, "alias_id": "synthetic-alias-id"})
+        host = RecordedHost(stored)
+        assert bridge_send(host, log).is_error
+        forwarded.append(len(host.calls))
+        log.close()
+
+    def full_disk(fd, record):
+        if record["event"] in fails_at:
+            raise OSError("no space left on device")
+        append(fd, record)
+
+    def launch(name: str, agents: int, bearer: str = north.tokens["guest"], **options):
+        report = launcher.launch(
+            north.base,
+            bearer,
+            workspace="north",
+            provider="double",
+            model="m",
+            agents=agents,
+            goal="g",
+            concurrency=1,
+            record=str(tmp_path / name),
+            **options,
+        )
+        return report, receipts.inspect(tmp_path / name)
+
+    monkeypatch.setattr(receipts, "_append", full_disk)
+    # The marker before a start cannot be saved, so no client starts, for this seat or the next.
+    report, saved = launch("unmarked", 2)
+    assert [(seat["outcome"], seat["reason"]) for seat in report["seats"]] == [("failed", "local_setup")] * 2
+    assert not report["record"]["saved"] and not os.listdir(double.directory)
+    assert saved["run"]["state"] == "unfinished"
+    assert [seat["state"] for seat in saved["seats"]] == ["admitted", "untouched"]
+    # Every seat completes and the last line cannot be saved. The command does not report success.
+    fails_at[:] = ["finished"]
+    command = ["--host", north.base, "swarm", "launch", "--workspace", "north", "--provider", "double", "--model", "m"]
+    assert main([*command, "--agents", "1", "--goal", "g", "--record", str(tmp_path / "unfinished")]) == 1
+    printed = json.loads(capsys.readouterr().out)
+    assert (printed["error"], printed["completed"], printed["record"]["saved"]) == ("swarm_unrecorded", 1, False)
+    saved = receipts.inspect(tmp_path / "unfinished")
+    assert (saved["run"]["state"], saved["seats"][0]["outcome"]) == ("unfinished", "completed")
+    # A bridge that cannot save a send's intent sends nothing. One that cannot save the answer leaves the send
+    # unknown. Either way the client can finish its turn, and the launcher still reports an unsaved record.
+    for name, event, sent in (("unsent", "intent", 0), ("unanswered", "result", 1)):
+        fails_at[:] = [event]
+        double.before_turn = lambda name=name: seat_bridge(tmp_path / name)
+        report, saved = launch(name, 1)
+        double.before_turn = lambda: None
+        assert (report["completed"], report["record"]["saved"], forwarded.pop()) == (1, False, sent)
+        [seat] = saved["seats"]
+        assert (saved["run"]["state"], seat["state"], seat["outcome"]) == ("unfinished", "may_have_started", None)
+        assert (seat["send_log"], [send["status"] for send in seat["sends"]]) == ("failed", ["unknown"] * sent)
+
+    fails_at.clear()
+    # The host admits one more alias. The seat it refuses was admitted here and never launched.
+    report, saved = launch("refused", 2)
+    assert [seat["outcome"] for seat in report["seats"]] == ["completed", "refused"]
+    ran, turned_away = saved["seats"]
+    assert saved["run"]["state"] == "finished"
+    assert (ran["state"], ran["send_log"], ran["sends"]) == ("returned", "complete", [])
+    assert (turned_away["state"], turned_away["outcome"], turned_away["reason"]) == (
+        "admitted",
+        "refused",
+        "limit_exceeded",
+    )
+    assert turned_away["alias"] is None and turned_away["send_log"] is None
+    # A launch stopped before it admits a seat leaves that work untouched, with the launcher's word that it ended.
+    stop = threading.Event()
+    stop.set()
+    report, saved = launch("stopped", 1, stop=stop)
+    assert (saved["run"]["state"], saved["seats"][0]["state"], saved["seats"][0]["outcome"]) == (
+        "finished",
+        "untouched",
+        "not_started",
+    )
+    # A launch refused before dispatch says so, and its destination is spent.
+    with pytest.raises(BatonError):
+        launch("spent", 1, bearer="not-a-token")
+    saved = receipts.inspect(tmp_path / "spent")
+    assert (saved["run"]["state"], saved["run"]["assignment"], saved["states"]["untouched"]) == ("aborted", None, 1)
+    assert alias_count(north) == 5
+    assert sorted(name for name in os.listdir(double.directory) if name.isdigit()) == ["0", "1", "2", "3"]

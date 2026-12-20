@@ -264,3 +264,13 @@ class SwarmIncomplete(BatonError):
     def __init__(self, report: dict) -> None:
         super().__init__(f"{report['requested'] - report['completed']} of {report['requested']} seats did not complete")
         self.extra = report
+
+
+class SwarmUnrecorded(BatonError):
+    """Every seat completed, but the run's durable record could not be saved in full."""
+
+    code = "swarm_unrecorded"
+
+    def __init__(self, report: dict) -> None:
+        super().__init__("the run's record under --record is incomplete, so these receipts are the whole account")
+        self.extra = report

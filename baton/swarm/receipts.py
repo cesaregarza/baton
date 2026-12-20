@@ -1,0 +1,788 @@
+"""Opt-in durable receipts for one swarm run, and the offline read of them.
+
+A run's record is one private directory that the launcher makes and that holds one run. The launcher appends
+to `run.jsonl`. It opens `sends-<seat>.jsonl` before a seat's client can start and closes it after the turn.
+In between, the seat's bridge appends each `send_message` call there. Beside the log the launcher makes an
+empty `intact-<seat>`. A bridge that cannot keep its log removes that marker, which needs no room on the
+disk, and the launcher and the reader take its absence as failure. Every line is one JSON object, written
+whole under a lock and synced before the step it announces.
+
+Only numbers, digests, identifiers of a checked shape and words from fixed lists are written. A line that is
+not exactly one of the known events, or that does not follow from the lines before it, is counted as damaged
+on the way back in and is never echoed. A record holds no prompt, message text, login, binding, host address
+or error text.
+
+`inspect` only reads. It contacts no host, runs no client and replays nothing.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import threading
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from baton import datadir, events
+from baton.config import ROLE_NAME, ConfigError
+from baton.messages.content import new_request_id
+
+SCHEMA = 1
+RUN_LOG = "run.jsonl"
+SEND_LOG = re.compile(r"sends-([1-9][0-9]{0,2})\.jsonl")
+MARKER = re.compile(r"intact-([1-9][0-9]{0,2})")
+MAX_LOG = 64 * 1024 * 1024
+MAX_SEATS = 100  # the launcher's own ceiling
+OUTCOMES = ("completed", "failed", "timed_out", "interrupted", "not_started", "refused")
+SEND_STATUSES = ("confirmed", "replayed", "refused", "unknown")
+# The only words a record gives as a reason. Anything else a host or a client says is replaced by one of them.
+FAILURES = frozenset(
+    {
+        "turn_failed",
+        "client_exit_status",
+        "no_completed_turn",
+        "client_not_started",
+        "output_limit",
+        "local_setup",
+        "withheld",
+        "other",
+    }
+)
+SEAT_REFUSALS = frozenset(
+    {"forbidden", "limit_exceeded", "rate_limited", "invalid_request", "unauthorized", "host_unreachable", "host_error"}
+)
+# The host's refusals of `send_message` that mean it stored nothing.
+SEND_REFUSALS = frozenset(
+    {
+        "invalid_request",
+        "idempotency_conflict",
+        "request_too_old",
+        "forbidden",
+        "forbidden_field",
+        "conversations_disabled",
+        "unknown_conversation",
+        "not_a_participant",
+        "conversation_rate_limited",
+        "unknown_message",
+        "unknown_role",
+        "insufficient_scope",
+        "limit_exceeded",
+        "rate_limited",
+    }
+)
+# The limits a guest post can hit. The host names which beside `limit_exceeded`.
+POST_LIMITS = ("posts_per_alias", "posts_per_credential")
+# What a newer host's `resolution` argument may ask for.
+RESOLUTIONS = ("open", "resolve", "reopen")
+MESSAGE_ID = re.compile(r"msg_[a-f0-9]{16}")
+LOCK_WAIT = 5.0  # seconds a writer waits for another writer's one line before it gives up
+_DIGEST = re.compile(r"[a-f0-9]{64}")
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")  # the launcher's rule for --model
+
+
+def _matches(pattern: re.Pattern[str], *, optional: bool = False) -> Any:
+    return lambda value: (optional and value is None) or (isinstance(value, str) and bool(pattern.fullmatch(value)))
+
+
+def _whole(low: int, high: int) -> Any:
+    return lambda value: type(value) is int and low <= value <= high
+
+
+def _one_of(words: Any) -> Any:
+    return lambda value: isinstance(value, str) and value in words
+
+
+# Every field a line may hold, with the only shapes it may take.
+FIELDS: dict[str, Any] = {
+    "at": _matches(re.compile(r"[0-9]{8}T[0-9]{6}Z")),
+    "run": _matches(re.compile(r"[a-f0-9]{8}")),
+    "event": lambda value: isinstance(value, str) and value in EVENTS,
+    "schema": lambda value: type(value) is int and value == SCHEMA,
+    "workspace": _matches(ROLE_NAME, optional=True),
+    "provider": _matches(ROLE_NAME, optional=True),
+    "model": _matches(_MODEL),
+    "agents": _whole(1, MAX_SEATS),
+    "seat": _whole(1, MAX_SEATS),
+    "assignment": _matches(_DIGEST),
+    "alias": _matches(re.compile(r"swarm-[a-f0-9]{8}-[1-9][0-9]{0,2}")),
+    "code": _matches(re.compile(r"[a-f0-9]{4}"), optional=True),
+    "outcome": _one_of(OUTCOMES),
+    "reason": _one_of(FAILURES | SEAT_REFUSALS),
+    "seconds": lambda value: type(value) in (int, float) and 0 <= value < 1e9,
+    "send": _matches(re.compile(r"[a-f0-9]{16}")),
+    "sends": _whole(0, 10**9),
+    "request": _matches(_DIGEST),
+    "request_id": _matches(re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}"), optional=True),
+    "digest": _matches(_DIGEST),
+    "status": _one_of(SEND_STATUSES),
+    "message_id": _matches(MESSAGE_ID),
+    "refusal": _one_of(SEND_REFUSALS),
+}
+# Each event's required fields, then its optional ones. Every line also has `at`, `run` and `event`.
+EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "plan": (frozenset({"schema", "workspace", "provider", "model", "agents"}), frozenset()),
+    "assigned": (frozenset({"assignment"}), frozenset()),
+    "admitted": (frozenset({"seat"}), frozenset()),
+    "identity": (frozenset({"seat", "alias", "code"}), frozenset()),
+    "starting": (frozenset({"seat", "assignment"}), frozenset()),
+    "outcome": (frozenset({"seat", "outcome"}), frozenset({"reason", "seconds"})),
+    "finished": (frozenset(), frozenset()),
+    "aborted": (frozenset(), frozenset()),
+    "opened": (frozenset({"seat"}), frozenset()),
+    "intent": (frozenset({"seat", "send", "request", "request_id", "digest"}), frozenset()),
+    "result": (frozenset({"seat", "send", "status"}), frozenset({"message_id", "refusal"})),
+    "closed": (frozenset({"seat", "sends"}), frozenset()),
+}
+SEND_EVENTS = ("opened", "intent", "result", "closed")
+RUN_EVENTS = tuple(name for name in EVENTS if name not in SEND_EVENTS)
+# How far a seat has come, by the last of these the launcher saved for it.
+STAGES = {"admitted": 1, "identity": 2, "starting": 3}
+# The stages at which the launcher can save each outcome. A failure's stages depend on its reason.
+ENDS = {"completed": {3}, "timed_out": {3}, "interrupted": {3}, "not_started": {0, 2, 3}, "refused": {1}}
+# Outcomes after a start marker that are the launcher's own word that no client ran.
+NEVER_RAN = (("not_started", None), ("failed", "client_not_started"))
+
+
+class Unavailable(ConfigError):
+    """The run's record cannot be made, or read, safely."""
+
+
+def _valid(record: Any) -> bool:
+    if not isinstance(record, dict) or not FIELDS["event"](record.get("event")):
+        return False
+    required, optional = EVENTS[record["event"]]
+    required = required | {"at", "run", "event"}
+    if not required <= record.keys() <= required | optional:
+        return False
+    return all(FIELDS[name](value) for name, value in record.items()) and _coherent(record)
+
+
+def _coherent(record: dict[str, Any]) -> bool:
+    """The fields that depend on the outcome or the status beside them."""
+    if record["event"] == "outcome":
+        reasons = {"refused": SEAT_REFUSALS, "failed": FAILURES}.get(record["outcome"])
+        return record.get("reason") in reasons if reasons else "reason" not in record
+    if record["event"] == "result":
+        stored = record["status"] in ("confirmed", "replayed")
+        return ("message_id" in record) == stored and ("refusal" in record) == (record["status"] == "refused")
+    if record["event"] == "intent":  # a request ID the bridge made is saved beside its own digest
+        made = record["request_id"]
+        return made is None or hashlib.sha256(made.encode()).hexdigest() == record["request"]
+    return True
+
+
+def _lock(fd: int, mode: int, wait: float = LOCK_WAIT) -> bool:
+    """Take the file's lock, or give up after `wait` seconds. A stuck writer never blocks another for good."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+
+
+def _append(fd: int, record: dict[str, Any]) -> None:
+    """Write one whole line and sync it, under the file's lock. A line torn by an earlier death is closed off."""
+    line = json.dumps(record, separators=(",", ":")).encode() + b"\n"
+    size = os.fstat(fd).st_size
+    if size and os.pread(fd, 1, size - 1) != b"\n":
+        line = b"\n" + line
+    if os.write(fd, line) != len(line):
+        raise OSError("short write")
+    os.fsync(fd)
+
+
+def _parsed(fd: int) -> tuple[list[dict], int]:
+    """A log's well-formed records in order, and how many of its lines are damaged."""
+    raw = os.pread(fd, MAX_LOG + 1, 0)
+    lines = raw[:MAX_LOG].split(b"\n")
+    damaged = int(len(raw) > MAX_LOG)
+    if lines.pop():  # what follows the last newline is a line that was never finished
+        damaged += 1
+    records: list[dict] = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if _valid(record):
+            records.append(record)
+    return records, damaged + len(lines) - len(records)
+
+
+def _marked(directory: int | None, seat: int, made: tuple[int, int] | None = None) -> bool:
+    """Whether the seat's marker is still an empty private file of one name, and the one `made` if that is known."""
+    try:
+        if directory is None:
+            return False
+        found = os.stat(f"intact-{seat}", dir_fd=directory, follow_symlinks=False)
+    except OSError:
+        return False
+    private = stat.S_ISREG(found.st_mode) and stat.S_IMODE(found.st_mode) == 0o600 and found.st_uid == os.geteuid()
+    ours = private and found.st_nlink == 1 and found.st_size == 0
+    return ours and made in (None, (found.st_dev, found.st_ino))
+
+
+class _Log:
+    """One append-only file of a record. After any failed write it saves nothing more.
+
+    Every write first checks that the open file is still the one its name gives in the record's directory,
+    private and with one name, and that the directory is still the private one at the record's path.
+    """
+
+    def __init__(self, path: Path, name: str, run: str, making: int = 0) -> None:
+        self.path, self.name, self.run = path, name, run
+        self._lock = threading.RLock()
+        self._fd: int | None = None
+        self._directory: int | None = None
+        try:
+            with datadir.opened(path, create=False) as directory:
+                self._fd = datadir.open_file(directory, name, os.O_RDWR | os.O_APPEND | making, directory=path)
+                self._directory = os.dup(directory)
+                os.fsync(directory)
+        except (OSError, datadir.UnsafeDataDir):
+            self.close()
+
+    @property
+    def saved(self) -> bool:
+        return self._fd is not None
+
+    def note(self, event: str, **fields: Any) -> bool:
+        """Save one event before the caller acts on it. False means it is not saved and the caller must not act."""
+        return self._save(event, fields)
+
+    def _save(self, event: str, fields: dict[str, Any], given: Any = None) -> bool:
+        """Append one line. `given` reads the log under the same lock as the append and so decides with it.
+
+        It returns more fields for the line, or None to leave the line unwritten with the log still good.
+        An error from it, like any failed write, ends this writer.
+        """
+        with self._lock:
+            try:
+                fd = self._fd
+                if fd is None or not _lock(fd, fcntl.LOCK_EX):
+                    raise OSError("the log is closed, or another writer holds it")
+                try:
+                    self._checked()  # after the wait for the lock, so the file is judged as it is now
+                    more = {} if given is None else given(fd)
+                    if more is None:
+                        return False
+                    stamp = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+                    record = {"at": stamp, "run": self.run, "event": event, **fields, **more}
+                    if not _valid(record):
+                        raise ValueError(event)
+                    _append(fd, record)
+                    self._checked()  # and again after the write and sync, before the caller acts on the line
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except (OSError, ValueError):
+                self.failed()
+                self.close()
+                return False
+            return True
+
+    def _checked(self) -> int:
+        fd, directory = self._fd, self._directory
+        if fd is None or directory is None:
+            raise OSError("closed")
+        held, folder = os.fstat(fd), os.fstat(directory)
+        named = os.stat(self.name, dir_fd=directory, follow_symlinks=False)
+        private = stat.S_ISREG(held.st_mode) and stat.S_IMODE(held.st_mode) == 0o600 and held.st_uid == os.geteuid()
+        in_place = os.path.samestat(held, named) and held.st_nlink == 1 and datadir.same_file(self.path, folder)
+        if not (private and in_place and stat.S_IMODE(folder.st_mode) == 0o700):
+            raise OSError("the record is no longer the private file its writer opened")
+        return fd
+
+    def failed(self) -> None:
+        """What a writer does, besides stopping, when a line cannot be saved."""
+
+    def close(self) -> None:
+        with self._lock:
+            for fd in (self._fd, self._directory):
+                if fd is not None:
+                    os.close(fd)
+            self._fd = self._directory = None
+
+
+class Recorder(_Log):
+    """The launcher's side of one run's record. Its lock orders every step, so none uses a closed record."""
+
+    def __init__(self, path: Path, run: str) -> None:
+        self._markers: dict[int, tuple[int, int]] = {}
+        super().__init__(path, RUN_LOG, run, os.O_CREAT | os.O_EXCL)
+
+    def assign(self, prompt: str) -> str:
+        """Save the version of the work every seat is given, before any seat is dispatched: a digest, no prompt."""
+        version = hashlib.sha256(prompt.encode()).hexdigest()
+        if not self.note("assigned", assignment=version):
+            raise Unavailable("the run's assignment could not be saved under --record")
+        return version
+
+    def admit(self, seat: int) -> None:
+        """Save that the seat has capacity, before its alias is claimed. An unsaved admission claims nothing."""
+        if not self.note("admitted", seat=seat):
+            raise Unavailable("the seat's admission could not be saved under --record")
+
+    def identity(self, seat: int, alias: str, code: str) -> bool:
+        return self.note("identity", seat=seat, alias=alias, code=code if FIELDS["code"](code) else None)
+
+    def start(self, seat: int, assignment: str) -> bool:
+        """Make the seat's `intact` marker and send log, then save that its client may start. False means do not."""
+        with self._lock:
+            making = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            try:
+                if self._directory is None:
+                    return False
+                fd = datadir.open_file(self._directory, f"intact-{seat}", making, directory=self.path)
+                made = os.fstat(fd)
+                os.close(fd)
+                self._markers[seat] = (made.st_dev, made.st_ino)
+            except (OSError, datadir.UnsafeDataDir):
+                self.close()
+                return False
+            log = _Log(self.path, f"sends-{seat}.jsonl", self.run, os.O_CREAT | os.O_EXCL)
+            opened = log.note("opened", seat=seat)
+            log.close()
+            if not opened:
+                self.close()
+            return opened and self.note("starting", seat=seat, assignment=assignment)
+
+    def settle(self, seat: int, killed: bool) -> None:
+        """Close the seat's send log once its turn is over, so no bridge can add a send to it afterwards.
+
+        The close is clean only for an undamaged log that is still safe to write, with the marker this
+        launcher made still beside it. A bridge removes the marker when it cannot keep the log. Every send must
+        also have its answer saved, unless the launcher `killed` the client and so cut a send short itself. A
+        close that is not clean ends the record: the seat's outcome is not saved, no later seat starts, and
+        the launch reports an unsaved record.
+        """
+        with self._lock:
+            if not self.saved:
+                return
+            log = _Log(self.path, f"sends-{seat}.jsonl", self.run)
+            clean: list[bool] = []
+
+            def counted(fd: int) -> dict[str, Any]:
+                records, torn = _parsed(fd)
+                sends, damaged, closed = _scan(self.run, seat, records)
+                answered = killed or all(send["answered"] for send in sends)
+                marked = _marked(log._directory, seat, self._markers.get(seat, (-1, -1)))
+                clean.append(answered and marked and not (torn or damaged or closed))
+                return {"sends": len(sends)}
+
+            closed = log._save("closed", {"seat": seat}, counted)
+            log.close()
+            if not (closed and clean[0]):
+                self.close()
+
+    def outcome(self, seat: int, receipt: dict[str, Any]) -> bool:
+        """Save how a seat ended, in the printed receipt's words where they are from the fixed lists."""
+        result, reason = receipt["outcome"], receipt.get("reason")
+        known: dict[str, Any] = {}
+        if result == "refused":
+            known["reason"] = reason if reason in SEAT_REFUSALS else "host_error"
+        if result == "failed":
+            known["reason"] = reason if reason in FAILURES else "other"
+        if "seconds" in receipt:
+            known["seconds"] = receipt["seconds"]
+        return self.note("outcome", seat=seat, outcome=result, **known)
+
+    def seat_file(self, seat: int, alias_id: str) -> dict[str, Any]:
+        """What the seat's bridge is told, in the private seat file. The model never sees or sets any of it."""
+        return {"record": {"path": str(self.path), "run": self.run, "seat": seat, "alias_id": alias_id}}
+
+    def report(self) -> dict[str, Any]:
+        return {"record": {"path": str(self.path), "saved": self.saved}}
+
+
+class Unrecorded(Recorder):
+    """The launcher's recorder when no record was asked for: every step may go ahead and nothing is written."""
+
+    def __init__(self) -> None:
+        pass
+
+    def note(self, event: str, **fields: Any) -> bool:
+        return True
+
+    def start(self, seat: int, assignment: str) -> bool:
+        return True
+
+    def settle(self, seat: int, killed: bool) -> None:
+        pass
+
+    def seat_file(self, seat: int, alias_id: str) -> dict[str, Any]:
+        return {}
+
+    def report(self) -> dict[str, Any]:
+        return {}
+
+    def close(self) -> None:
+        pass
+
+
+def create(
+    value: str | Path,
+    *,
+    run: str,
+    workspace: str,
+    provider: str,
+    model: str,
+    agents: int,
+    apart_from: Path | None = None,
+) -> Recorder:
+    """Make the new private directory for this one run and save its plan.
+
+    Only the last directory of the path is made, and only if nothing is there. A path at or under
+    `apart_from`, the shared queue's directory, is refused before anything is made. That is judged by the
+    directories themselves, so another spelling of the same place is refused too.
+    """
+    path = Path(value)
+    if not path.is_absolute():
+        raise Unavailable("--record must name an absolute directory")
+    try:
+        path = datadir.canonical(path)
+        if apart_from is not None and any(_same(place, apart_from) for place in (path, *path.parents)):
+            raise Unavailable("--record must be outside the swarm queue's directory")
+        with datadir.created(path):
+            pass
+    except FileExistsError:
+        raise Unavailable("--record names a directory for this launch to make, and one is already there") from None
+    except (OSError, datadir.UnsafeDataDir):
+        raise Unavailable("--record needs an existing parent directory and a path without symlinks or '..'") from None
+    recorder = Recorder(path, run)
+    plan = {
+        "schema": SCHEMA,
+        "workspace": workspace if ROLE_NAME.fullmatch(workspace) else None,
+        "provider": provider if ROLE_NAME.fullmatch(provider) else None,
+        "model": model,
+        "agents": agents,
+    }
+    if not recorder.note("plan", **plan):
+        raise Unavailable("the run's plan could not be saved under --record")
+    return recorder
+
+
+def _same(place: Path, other: Path) -> bool:
+    try:
+        return os.path.samefile(place, other)
+    except OSError:
+        return False
+
+
+def send_digest(alias_id: str, arguments: dict[str, Any]) -> str:
+    """The digest the host keeps in `message_requests` for this guest post, from the same fields."""
+    attention = arguments.get("attention")
+    if isinstance(attention, list) and all(isinstance(role, str) for role in attention):
+        attention = list(dict.fromkeys(attention))
+    optional = {name: arguments.get(name) for name in ("relayed", "reply_to", "references", "resolution")}
+    optional["attention"] = attention
+    body = {
+        "sender": "guest",
+        "conversation_id": arguments.get("conversation_id"),
+        "text": arguments.get("text"),
+        "alias_id": alias_id,
+        "job_id": arguments.get("job_id"),
+        **{name: value for name, value in optional.items() if value},
+        **({"needs_decision": True} if arguments.get("needs_decision") else {}),
+    }
+    return events.request_digest("send", body)
+
+
+def verdict(answer: Any, is_error: bool, sent: dict[str, Any]) -> dict[str, str]:
+    """What the host's answer to one send proves. Only a whole, matching answer is evidence either way.
+
+    A stored post is the host's ordinary answer for this request ID and this conversation, with a message ID.
+    If `references` were sent, the answer must give the same list back. If a `resolution` was sent, the
+    answer must name that action and its target: the new post for `open`, the post replied to for `resolve`
+    and `reopen`. A refusal is one of the listed codes in the host's fixed shape. Everything else is
+    `unknown`: the post may or may not be on the board.
+    """
+    if not isinstance(answer, dict):
+        return {"status": "unknown"}
+    if "error" in answer:
+        refusal = _refusal(answer)
+        return {"status": "refused", "refusal": refusal} if refusal else {"status": "unknown"}
+    message_id, created = answer.get("message_id"), answer.get("created")
+    if is_error or type(created) is not bool:
+        return {"status": "unknown"}
+    if not isinstance(message_id, str) or not MESSAGE_ID.fullmatch(message_id):
+        return {"status": "unknown"}
+    expected = {name: sent.get(name) for name in ("request_id", "conversation_id")}
+    if sent.get("references"):
+        expected["references"] = sent["references"]
+    resolution = sent.get("resolution")
+    if resolution:
+        target = message_id if resolution == "open" else sent.get("reply_to")
+        known = isinstance(resolution, str) and resolution in RESOLUTIONS and isinstance(target, str)
+        expected["resolution"] = {"action": resolution, "message_id": target} if known else None
+    if any(value is None or name not in answer or answer[name] != value for name, value in expected.items()):
+        return {"status": "unknown"}
+    return {"status": "confirmed" if created else "replayed", "message_id": message_id}
+
+
+def _refusal(answer: dict[str, Any]) -> str | None:
+    """The listed code of a refusal in the host's fixed shape. `limit_exceeded` names one of the post limits."""
+    error = answer["error"]
+    if not isinstance(error, str) or error not in SEND_REFUSALS:
+        return None
+    beside = {name: value for name, value in answer.items() if name not in ("error", "detail")}
+    if error == "limit_exceeded":
+        return error if beside.keys() == {"limit"} and beside["limit"] in POST_LIMITS else None
+    return None if beside else error
+
+
+def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]], int, bool]:
+    """One seat's sends in order, how many lines of its log are out of place, and whether the log is closed.
+
+    A line belongs only if it is a send log's event for this run and this seat, after the launcher's opening
+    line and before its closing one. A send is `answered` once its one result follows its intent.
+    """
+    listed: dict[str, dict[str, Any]] = {}
+    closed = False
+    damaged = int(not records)
+    for position, record in enumerate(records):
+        event, key = record["event"], str(record.get("send"))
+        ours = event in SEND_EVENTS and record["run"] == run and record.get("seat") == seat
+        placed = ours and not closed and (event == "opened") == (position == 0)
+        if placed and event == "intent" and key not in listed:
+            kept = {name: record[name] for name in ("at", "request_id", "request", "digest")}
+            listed[key] = {"status": "unknown", **kept, "answered": False}
+        elif placed and event == "result" and key in listed and not listed[key]["answered"]:
+            listed[key] |= {name: record[name] for name in ("status", "message_id", "refusal") if name in record}
+            listed[key]["answered"] = True
+        elif placed and event == "closed" and record["sends"] == len(listed):
+            closed = True
+        elif not (placed and event == "opened"):
+            damaged += 1
+    return list(listed.values()), damaged, closed
+
+
+class SendLog(_Log):
+    """The bridge's side: one seat's `send_message` calls, each saved before it is forwarded."""
+
+    def __init__(self, record: dict[str, Any]) -> None:
+        self.seat, self.alias_id = int(record["seat"]), str(record["alias_id"])
+        super().__init__(Path(record["path"]), f"sends-{self.seat}.jsonl", str(record["run"]))
+
+    def failed(self) -> None:
+        """Remove the seat's `intact` marker, which needs no room on the disk. Nothing else is ever touched.
+
+        Only that name in the run's own directory is removed, and only while it is the empty private file the
+        launcher made. The launcher then does not close the log as clean and the reader calls it `failed`.
+        """
+        try:
+            if self._directory is not None:
+                self._unmark(self._directory)
+            else:  # the log was never opened, or was closed. The directory may still be reached
+                with datadir.opened(self.path, create=False) as directory:
+                    self._unmark(directory)
+        except (OSError, datadir.UnsafeDataDir):
+            pass  # a send left without an answer in the log is then what tells the launcher
+
+    def _unmark(self, directory: int) -> None:
+        if _marked(directory, self.seat):
+            os.unlink(f"intact-{self.seat}", dir_fd=directory)
+
+    def _open(self, fd: int) -> dict[str, Any] | None:
+        """Read under the log's lock. Only the undamaged, unfailed log the launcher opened for this seat takes a line.
+
+        None means the launcher has closed it, so the turn is over and nothing more is sent or saved.
+        """
+        records, torn = _parsed(fd)
+        _, damaged, closed = _scan(self.run, self.seat, records)
+        if torn or damaged or not _marked(self._directory, self.seat):
+            raise OSError("the send log is not the one the launcher opened for this seat")
+        return None if closed else {}
+
+    def intent(self, arguments: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        """The arguments to forward, with a request ID, and this send's key. No key means it was not saved.
+
+        A request ID the model chose is forwarded unchanged, so its retry still replays on the host. It is
+        saved only as a digest. Otherwise the bridge makes one in the host's own format and saves it whole.
+        """
+        given = arguments.get("request_id")
+        explicit = isinstance(given, str) and bool(given)
+        request_id = given if explicit else new_request_id()
+        forwarded = {**arguments, "request_id": request_id}
+        send = secrets.token_hex(8)
+        fields = {
+            "seat": self.seat,
+            "send": send,
+            "request": hashlib.sha256(request_id.encode()).hexdigest(),
+            "request_id": None if explicit else request_id,
+            "digest": send_digest(self.alias_id, forwarded),
+        }
+        return forwarded, send if self._save("intent", fields, self._open) else None
+
+    def result(self, send: str, answer: Any, is_error: bool, sent: dict[str, Any]) -> bool:
+        fields = {"seat": self.seat, "send": send, **verdict(answer, is_error, sent)}
+        return self._save("result", fields, self._open)
+
+
+def _read(directory: int, name: str, path: Path) -> tuple[list[dict], int]:
+    """A log's well-formed records in order, and how many of its lines are damaged."""
+    fd = datadir.open_file(directory, name, os.O_RDONLY | os.O_NONBLOCK, directory=path)
+    try:
+        if os.fstat(fd).st_nlink != 1:
+            raise Unavailable("the run's record holds a file with more than one name")
+        _lock(fd, fcntl.LOCK_SH, 1.0)  # a writer holds the lock for one line. A stuck one is read past
+        return _parsed(fd)
+    finally:
+        os.close(fd)
+
+
+def inspect(value: str | Path) -> dict[str, Any]:
+    """Read a saved run. A seat counts as untouched or finished only on intact, consistent evidence."""
+    path = Path(value)
+    if not path.is_absolute():
+        raise Unavailable("name the run's record by its absolute directory")
+    try:
+        with datadir.opened(path, create=False) as directory:
+            names = set(os.listdir(directory))
+            private = stat.S_IMODE(os.fstat(directory).st_mode) == 0o700
+            known = all(name == RUN_LOG or SEND_LOG.fullmatch(name) or MARKER.fullmatch(name) for name in names)
+            if not (private and known and RUN_LOG in names):
+                raise Unavailable("this directory is not one swarm run's record")
+            records, damaged = _read(directory, RUN_LOG, path)
+            if not records or records[0]["event"] != "plan":
+                raise Unavailable("the run's record has no readable plan, so nothing in it can be placed")
+            seats = [int(name[6:-6]) for name in names if SEND_LOG.fullmatch(name)]
+            logs = {seat: (*_read(directory, f"sends-{seat}.jsonl", path), _marked(directory, seat)) for seat in seats}
+    except (OSError, datadir.UnsafeDataDir):
+        raise Unavailable("a run's record is an existing private directory of private files") from None
+    return _report(records[0], records[1:], damaged, logs)
+
+
+def _replay(plan: dict, records: list[dict]) -> tuple[dict[str, dict], dict[int, dict[str, dict]], int]:
+    """The launcher's lines that follow from the ones before them, for the run and each seat, and how many do not."""
+    run: dict[str, dict] = {}
+    seats: dict[int, dict[str, dict]] = {number: {} for number in range(1, plan["agents"] + 1)}
+    damaged = 0
+    for record in records:
+        event, seat = record["event"], record.get("seat")
+        known = run if seat is None else seats.get(seat)
+        follows = (
+            record["run"] == plan["run"]
+            and event in RUN_EVENTS
+            and event != "plan"
+            and known is not None
+            and event not in known
+            and not run.keys() & {"finished", "aborted"}
+        )
+        if follows and seat is not None:
+            follows = "assigned" in run and "outcome" not in seats[seat] and _next(plan, run, seats[seat], record)
+        if follows and event == "finished":
+            follows = all("outcome" in each for each in seats.values())
+        if follows and known is not None:
+            known[event] = record
+        else:
+            damaged += 1
+    return run, seats, damaged
+
+
+def _next(plan: dict, run: dict[str, dict], known: dict[str, dict], record: dict) -> bool:
+    """Whether a seat's line is the launcher's next step for it, about this run's own alias and assignment."""
+    stage = sum(name in known for name in STAGES)
+    event = record["event"]
+    if event == "outcome":
+        if record["outcome"] == "failed":
+            return stage == 3 if record["reason"] != "local_setup" else stage < 3
+        return stage in ENDS[record["outcome"]]
+    if event == "identity" and record["alias"] != f"swarm-{plan['run']}-{record['seat']}":
+        return False
+    if event == "starting" and record["assignment"] != run["assigned"]["assignment"]:
+        return False
+    return STAGES[event] == stage + 1
+
+
+Read = tuple[list[dict], int, bool]
+
+
+def _sends(run: str, seat: int, log: Read | None) -> tuple[list[dict], str | None, bool]:
+    """One seat's sends in order, how far its log can be trusted, and whether it shows more than the launcher's hand.
+
+    An intent with no saved answer stays `unknown`. The log is `complete` only when the launcher opened it,
+    every send in it has its answer, the launcher closed it with the right count and nothing is out of place.
+    """
+    if log is None:
+        return [], None, False
+    records, torn, marked = log
+    sends, damaged, closed = _scan(run, seat, records)
+    answered = [send.pop("answered") for send in sends]
+    if torn or damaged:
+        coverage = "damaged"
+    elif not marked:  # the seat's bridge removed the marker when it could not keep the log
+        coverage = "failed"
+    else:
+        coverage = "complete" if closed and all(answered) else "incomplete"
+    return sends, coverage, coverage == "damaged" or bool(sends)
+
+
+def _ran(known: dict[str, dict]) -> bool:
+    """Whether the launcher saved both a start marker and an outcome that a client can have produced."""
+    outcome = known.get("outcome")
+    if "starting" not in known or outcome is None:
+        return False
+    return (outcome["outcome"], outcome.get("reason")) not in NEVER_RAN
+
+
+def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]) -> dict[str, Any]:
+    run, seats, broken = _replay(plan, records)
+    read = {number: _sends(plan["run"], number, logs.pop(number, None)) for number in seats}
+    # Sends where the launcher's lines say no client ran, and files for seats the plan lacks, are damage too.
+    written = [known for number, known in seats.items() if read[number][2]]
+    contradicted = sum("outcome" in known and not _ran(known) for known in written)
+    unstarted = sum("starting" not in known for known in written)
+    damaged += broken + contradicted + unstarted + len(logs)
+    listed = []
+    for number, known in seats.items():
+        sends, coverage, wrote = read[number]
+        outcome, marker, identity = known.get("outcome"), known.get("starting"), known.get("identity", {})
+        if _ran(known):
+            state = "returned"
+        elif wrote or (outcome is None and (marker or damaged)):
+            state = "may_have_started"  # a marker, a send, or a lost line that could have been this seat's marker
+        else:
+            state = "admitted" if "admitted" in known else "untouched"
+        listed.append(
+            {
+                "seat": number,
+                "run": plan["run"],
+                "assignment": marker["assignment"] if marker else None,
+                "state": state,
+                "alias": identity.get("alias"),
+                "code": identity.get("code"),
+                "outcome": outcome["outcome"] if outcome else None,
+                **({name: outcome[name] for name in ("reason", "seconds") if name in outcome} if outcome else {}),
+                "send_log": coverage or ("missing" if marker else None),
+                "sends": sends,
+            }
+        )
+    ended = "finished" if "finished" in run else "aborted" if "aborted" in run else "unfinished"
+    return {
+        "schema": SCHEMA,
+        "run": {
+            "id": plan["run"],
+            "state": "damaged" if damaged else ended,
+            "damaged_records": damaged,
+            **{name: plan[name] for name in ("workspace", "provider", "model", "agents")},
+            "assignment": run["assigned"]["assignment"] if "assigned" in run else None,
+            "planned_at": plan["at"],
+            "ended_at": run[ended]["at"] if ended in run else None,
+        },
+        "states": {
+            name: sum(seat["state"] == name for seat in listed)
+            for name in ("untouched", "admitted", "may_have_started", "returned")
+        },
+        "seats": listed,
+    }

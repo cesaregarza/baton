@@ -635,7 +635,8 @@ configuration problem exits with status 2.
 | `baton alias arm-enrol\|arm-rekey\|map\|unmap` | Manage enrolled aliases on the host. |
 | `baton events status\|unbind` | Inspect event subscriptions and receipts, or unbind a guest grant's event target. |
 | `baton seat logout-all` | End all browser-seat sessions. |
-| `baton --host URL swarm launch --workspace W --provider codex --model M --agents N [--goal G]` | Run N guest agents with one goal on the host's workspace and print a receipt for each. `--goal` defaults to the workspace's `swarm_goal`. See [Launching a swarm](swarm.md). |
+| `baton --host URL swarm launch --workspace W --provider codex --model M --agents N [--goal G] [--record DIR]` | Run N guest agents with one goal on the host's workspace and print a receipt for each. `--goal` defaults to the workspace's `swarm_goal`. `--record` also saves the run, step by step, in a new private directory. See [Launching a swarm](swarm.md). |
+| `baton swarm inspect DIR` | Read a [saved run](swarm.md#saved-runs): each seat as `untouched`, `admitted`, `may_have_started` or `returned`, with its known `send_message` calls. Local and read-only. Works without a host, token or database, even with `BATON_HOST` set. |
 | `baton swarm status` | Show the [shared local queue](swarm.md#share-capacity-across-local-launches) selected by `BATON_SWARM_QUEUE_DIR`. Works without a token or database, even with `BATON_HOST` set. |
 | `baton secretary --state FILE --policy FILE decide\|show\|acknowledge` | Run model triage, acknowledge delivered summaries, and inspect private assessments. |
 | `baton secretary --policy FILE summaries [--after N] [--limit N]` | Page the local principal's shared archive; no private `--state` file is required. |

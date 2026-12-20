@@ -25,7 +25,7 @@ from baton.config.models import MAX_SWARM_GOAL, usable_swarm_goal
 from baton.errors import BatonError, Forbidden, InvalidRequest
 from baton.graph.failure import TransportError
 from baton.graph.native import run_process
-from baton.swarm import queue
+from baton.swarm import queue, receipts
 from baton.swarm.providers import PROVIDERS, Provider
 
 MAX_AGENTS = 100
@@ -35,7 +35,6 @@ DEFAULT_TIMEOUT = 900.0
 MAX_TIMEOUT = 7200.0
 MAX_OUTPUT = 16 * 1024 * 1024
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
-CATEGORY = re.compile(r"[a-z][a-z_]{0,39}")
 PROMPT = """\
 You are one of {agents} agents in the Baton workspace "{workspace}". Each of you has its own identity there \
 and the same goal. The baton tools are your access to the workspace.
@@ -57,26 +56,69 @@ def launch(
     concurrency: int | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     stop: threading.Event | None = None,
+    record: str | None = None,
 ) -> dict[str, Any]:
-    """Refuse a bad request before anything is bound, then run the seats and return one receipt for each."""
+    """Refuse a bad request before anything is bound, then run the seats and return one receipt for each.
+
+    With `record`, each step is also saved in that new private directory before the launcher acts on it.
+    """
     if provider not in PROVIDERS:
         raise InvalidRequest(f"unknown provider {provider!r}; this Baton has {', '.join(sorted(PROVIDERS))}")
     concurrency = _require_bounds(workspace, model, agents, goal, concurrency, timeout)
     shared = queue.configured()
-    client = PROVIDERS[provider]
     run = secrets.token_hex(4)
-    stop = stop or threading.Event()
+    plan: dict[str, Any] = {"run": run, "workspace": workspace, "provider": provider, "model": model}
+    # A record's directory is claimed here, before the host or the client is asked anything.
+    recorder = receipts.Unrecorded()
+    if record is not None:
+        apart_from = shared.path if shared else None
+        recorder = receipts.create(record, agents=agents, apart_from=apart_from, **plan)
+    try:
+        seats = _seats(
+            host, bearer, recorder, shared, plan, agents, goal, concurrency, timeout, stop or threading.Event()
+        )
+        recorder.note("finished")
+        completed = sum(seat["outcome"] == "completed" for seat in seats)
+        return {**plan, "requested": agents, "completed": completed, "seats": seats, **recorder.report()}
+    except BaseException:
+        recorder.note("aborted")
+        raise
+    finally:
+        recorder.close()
+
+
+def _seats(
+    host: str,
+    bearer: str,
+    recorder: receipts.Recorder,
+    shared: queue.Queue | None,
+    plan: dict[str, Any],
+    agents: int,
+    goal: str | None,
+    concurrency: int,
+    timeout: float,
+    stop: threading.Event,
+) -> list[dict[str, Any]]:
+    """Run every seat of an accepted launch. A step the recorder cannot save is a step not taken."""
+    run, workspace, model = plan["run"], plan["workspace"], plan["model"]
+    client = PROVIDERS[plan["provider"]]
     seen: set[str] = set()
     lock = threading.Lock()
 
     def seat(number: int) -> dict[str, Any]:
+        receipt = attempt(number)
+        recorder.outcome(number, receipt)
+        return receipt
+
+    def attempt(number: int) -> dict[str, Any]:
         receipt: dict[str, Any] = {"seat": number, "run": run, "workspace": workspace, "alias": None, "code": None}
         try:
             with queue.reserve(shared, workspace, stop) as descriptors:
                 if descriptors is None or stop.is_set():
                     return {**receipt, "outcome": "not_started"}
+                recorder.admit(number)
                 return admitted(number, receipt, descriptors)
-        except queue.Unavailable:
+        except (queue.Unavailable, receipts.Unavailable):
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
 
     def admitted(number: int, receipt: dict[str, Any], descriptors: tuple[int, ...]) -> dict[str, Any]:
@@ -89,13 +131,17 @@ def launch(
         except BatonError as error:
             return {**receipt, "outcome": "refused", "reason": error.code}
         receipt |= {"alias": bound["alias"], "code": bound["code"]}
+        if not recorder.identity(number, bound["alias"], bound["code"]):
+            return {**receipt, "outcome": "failed", "reason": "local_setup"}
         if stop.is_set():  # the stop arrived while the host was binding, so the alias exists and gets no turn
             return {**receipt, "outcome": "not_started"}
-        seat_file = {"url": remote.mcp_url(host), "bearer": bearer, "binding": bound["binding_token"]}
+        seat_file: dict[str, Any] = {"url": remote.mcp_url(host), "bearer": bearer, "binding": bound["binding_token"]}
+        seat_file |= recorder.seat_file(number, bound["alias_id"])
         credentials = _seat_files(directory / f"seat-{number}.json", seat_file)
-        if credentials is None:
+        if credentials is None or not recorder.start(number, version):  # no saved marker, so no client
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
         receipt |= _turn(client, prepared, model, prompt, credentials, timeout, stop, descriptors)
+        recorder.settle(number, receipt["outcome"] in ("timed_out", "interrupted"))
         if any(secret in json.dumps(receipt) for secret in (bearer, bound["binding_token"])):
             receipt["reason"] = "withheld"  # an adapter's category quoted a credential
         return receipt
@@ -104,18 +150,10 @@ def launch(
         directory = Path(made)
         prepared = client.prepare(model, directory)
         prompt = PROMPT.format(agents=agents, workspace=workspace, goal=_preflight(host, bearer, workspace, goal))
+        version = recorder.assign(prompt)
         with ThreadPoolExecutor(concurrency) as pool:
             futures = [pool.submit(seat, number) for number in range(1, agents + 1)]
-            seats = [future.result() for future in futures]
-    return {
-        "run": run,
-        "workspace": workspace,
-        "provider": provider,
-        "model": model,
-        "requested": agents,
-        "completed": sum(seat["outcome"] == "completed" for seat in seats),
-        "seats": seats,
-    }
+            return [future.result() for future in futures]
 
 
 def _require_bounds(
@@ -164,11 +202,11 @@ def _preflight(host: str, bearer: str, workspace: str, goal: str | None) -> str:
 
 
 def _ask(host: str, bearer: str, tool: str, arguments: dict[str, Any]) -> Any:
-    """Call the host. A refusal keeps the host's code when it is a plain category, and never the host's words."""
+    """Call the host. A refusal keeps the host's code when it is one of a fixed list, and never the host's words."""
     try:
         answer = remote.call(host, bearer, tool, arguments)
     except BatonError as error:
-        code = error.code if CATEGORY.fullmatch(error.code) else "host_error"
+        code = error.code if error.code in receipts.SEAT_REFUSALS else "host_error"
         raise remote.RemoteRefusal(code, f"the host refused or failed {tool}") from None
     if not isinstance(answer, dict):
         raise remote.RemoteRefusal("host_error", f"the host gave no usable answer to {tool}")
@@ -187,7 +225,7 @@ def _bind(host: str, bearer: str, workspace: str, name: str) -> dict[str, Any]:
     return bound
 
 
-def _seat_files(credentials: Path, seat_file: dict[str, str]) -> Path | None:
+def _seat_files(credentials: Path, seat_file: dict[str, Any]) -> Path | None:
     """Write the seat's private credentials file and make its empty working directory; None when either fails."""
     try:
         with os.fdopen(os.open(credentials, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
