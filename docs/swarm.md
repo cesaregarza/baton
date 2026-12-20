@@ -450,20 +450,38 @@ host never sees it. `stage` says how far the record shows the send came.
 | `answered` | The send is `confirmed`, `replayed` or `refused`. |
 | `no_reply` | The bridge called the host and no reply came back. The host may have stored the post. |
 | `unusable_reply` | A reply came back and proves nothing either way. |
-| `result_unsaved` | The intent is saved, no answer is, and the seat's `send_log` is `failed`. The bridge could not keep its log, so whatever the host answered was not recorded. |
+| `result_unsaved` | The host's answer was not saved. Either a settling result has no `saved` line after it, or the intent has no answer at all and the seat's `send_log` is `failed`. |
 | `unestablished` | The record cannot say. The intent has no saved answer in a log that did not fail, as when the client was stopped or the bridge died. A record from before stages reads this way for every `unknown` send. |
 
-A save can fail after its line reached the file, when the write goes through and the sync does not. The
-model was then told the answer was not saved, so the line is not evidence. In a log that is `failed`, the
-seat's last send line is set aside when it is an answer, and its send reads `unknown` with `result_unsaved`.
-`swarm reconcile` asks the host about it like any other. This also sets aside a sound last answer when the
-bridge failed on something else, which costs one lookup and never settles a send wrongly. The rule depends
-on the marker: if the sync fails and the marker cannot be removed either, the log does not read as `failed`
-and the line is taken as written.
+An answer that settles a send, as `confirmed`, `replayed` or `refused`, takes two lines in the log. The
+bridge writes the `result` line and syncs it. Only when that has succeeded does it write a `saved` line with
+the same `send` key. A reader counts a settling result only with its `saved` line after it. A save can fail
+after its bytes reached the file, when the write goes through and the sync does not. The bridge then writes
+nothing more and the model is told the answer was not saved. The result has no `saved` line, so the send
+reads `unknown` with `result_unsaved` and `swarm reconcile` asks the host about it. This does not depend on
+removing the seat's marker, so it also holds on a filesystem that has gone read-only, where the log reads
+`incomplete` instead of `failed`.
+
+If the `saved` line itself cannot be saved, the result is already written and synced, so the model is given
+the host's own answer. The record then reads the send as settled if that line reached the file and as
+`unknown` with `result_unsaved` if it did not. Both are true to what the host answered, and the second only
+costs a lookup. An `unknown` result is one line with no `saved` line, since it settles nothing.
+
+The launcher marks a log that works this way with `"saves": true` on its `opened` line. A log from before
+this has no such mark and no `saved` lines, and its results count as they always did. A reader from before
+this does not know the `saved` line or the mark and counts them as damaged.
 
 Every stage but `answered` belongs to an `unknown` send, and none of them means the post is absent. The
-record has no stage for a send that provably never left. A send whose intent could not be saved has no line
-at all, and the bridge never claims that a failed call did not reach the host.
+record has no stage for a send that provably never left, and the bridge never claims that a failed call did
+not reach the host.
+
+A send whose intent could not be saved is not forwarded, and the model is correctly told that no send
+occurred. The record cannot always say the same. Usually such a send has no line at all. But when the write
+goes through and the sync does not, the whole `intent` line can still be in the file, with no answer after
+it. Read offline, that line is the same as the intent of a send that was forwarded and never answered, so it
+is listed as `unknown`, with `result_unsaved` in a `failed` log and `unestablished` otherwise.
+`swarm reconcile` asks the host about it and gets no proof, since no post was made. It is never read as a
+send that did not happen.
 
 What the model is told follows the record. A stored post and a host refusal are passed on as the host gave
 them. For a send that is `unknown` while the client is still connected, the model gets a tool error in fixed
@@ -524,8 +542,9 @@ log, a send is refused and never reaches the host, so no post can follow the clo
 
 If a line cannot be saved, the step it announces does not happen. A seat whose start marker cannot be saved
 gets no client and is reported `failed` with `local_setup`. A send whose intent cannot be saved is not sent,
-and the model is told. Before a seat can start, the launcher makes an empty `intact-<seat>` beside the seat's
-log. A bridge that cannot open its log or save a line removes that marker and sends nothing more. Removing it
+and the model is told. Its line may still be in the file, and then reads as an `unknown` send. Before a seat
+can start, the launcher makes an empty `intact-<seat>` beside the seat's log. A bridge that cannot open its
+log or save a line removes that marker and sends nothing more. Removing it
 needs no room on the disk. The bridge removes only that name in the run's own directory, and only while it is
 an empty private file with one name. It never changes the log or any other file. When that seat's turn is
 over the launcher closes the log only if the marker it made is still there and the log is still safe to
@@ -606,10 +625,17 @@ log. There are no other files. All are mode 0600. Each line is one JSON object w
 | | `starting` | `seat`, `assignment` | Before the client can start |
 | | `outcome` | `seat`, `outcome`, optional `reason`, `seconds` | As each seat returns |
 | | `finished` or `aborted` | | Last |
-| `sends-<seat>.jsonl` | `opened` | `seat` | By the launcher, before the start marker |
+| `sends-<seat>.jsonl` | `opened` | `seat`, and `saves`, which is always `true`. A log from before `saved` lines has no `saves` | By the launcher, before the start marker |
 | | `intent` | `seat`, `send`, `request`, `request_id`, `digest` | Before the send is forwarded |
-| | `result` | `seat`, `send`, `status`, and `message_id` or `refusal` as the status needs | After the host answers |
-| | `closed` | `seat`, `sends` | By the launcher, when the turn is over |
+| | `result` | `seat`, `send`, `status`, and `message_id` or `refusal` as the status needs. An `unknown` result may hold `stage`, which is `no_reply` or `unusable_reply` | After the host answers, or after the call fails with no answer |
+| | `saved` | `seat`, `send` | After a `confirmed`, `replayed` or `refused` result is written and synced. Never after an `unknown` one |
+| | `closed` | `seat`, `sends`, the number of intents in the log | By the launcher, when the turn is over |
+
+In a log whose `opened` line has `saves`, a `confirmed`, `replayed` or `refused` result counts only with its
+`saved` line after it. Each send has at most one `result` and one `saved` line, and a second of either is
+damage. A `saved` line with no such result before it is damage too. In a log without `saves`, every result
+counts as written and a `saved` line for a send the log lists is ignored. The `stage` that `swarm inspect`
+prints is worked out when the record is read. Only `no_reply` and `unusable_reply` are ever written.
 
 Every value is a number, a digest, an identifier of a checked shape, or a word from a fixed list. No message
 text, prompt, goal, token, binding, passphrase, host address or conversation ID is saved, and no word chosen
@@ -619,8 +645,12 @@ The model cannot choose the directory or its seat. The launcher puts both in the
 An assigned run adds the one value a supervisor chooses, the `assignment_id`, beside the version and the
 target message IDs. The ID has the checked shape given [above](#give-each-seat-its-own-assignment), so it
 cannot hold a sentence. Pick IDs you are content to see in a receipt. The task, the prompt and the path of
-the assignments file are never saved. A run without assignments writes exactly the lines it wrote before,
-and a record from before this field reads as it did. An older Baton cannot read an assigned record. Its
+the assignments file are never saved. A run without assignments writes no `bound` line and no `bindings` or
+`assignments` field, so `run.jsonl` holds the lines it held before assignments. Its send logs are in the
+current format like any other run's, with `saves` on the `opened` line, a `saved` line after each settling
+result and `stage` on an `unknown` one. A record from before any of these fields reads as it did. An older
+Baton counts the new send-log lines as damaged, on a run with assignments or without. It also cannot read an
+assigned record at all. Its
 plan has the `bindings` field, which the older reader refuses with "no readable plan" and exit status 2.
 Read an assigned record with a Baton version that supports `--assignments`.
 
