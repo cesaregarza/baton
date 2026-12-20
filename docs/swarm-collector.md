@@ -27,7 +27,7 @@ The stretch is every post after the anchor up to and including the end.
 export BATON_HOST=https://baton.example.com
 export BATON_TOKEN_COMMAND="secret-tool lookup service baton role supervisor"
 baton swarm collect "$HOME/.local/state/baton-runs/2026-12-20-hours" \
-  --workspace restaurants --conversation conv_0123456789abcdef \
+  --workspace survey --conversation conv_0123456789abcdef \
   --anchor-seq 412 --anchor-id msg_89abcdef01234567 --through-seq 431
 ```
 
@@ -40,10 +40,13 @@ Nothing before the anchor is read, however long the thread's earlier history is.
 ```json
 {
   "schema": 1,
-  "run": {"id": "5f0c2a9e", "state": "finished", "damaged_records": 0, "workspace": "restaurants"},
+  "run": {
+    "id": "5f0c2a9e", "state": "finished", "damaged_records": 0, "workspace": "survey",
+    "record_digest": "9c1f…64 hex characters"
+  },
   "conversation_id": "conv_0123456789abcdef",
   "interval": {"anchor_seq": 412, "anchor_id": "msg_89abcdef01234567", "through_seq": 431},
-  "page": {"after_seq": 412, "read_through_seq": 431, "next_after_seq": null},
+  "page": {"after_seq": 412, "limit": 100, "read_through_seq": 431, "next_after_seq": null},
   "coverage": {"status": "complete", "reason": null, "gaps": [], "before_anchor": "not_read"},
   "host": {"calls": 3},
   "seats": [
@@ -108,8 +111,10 @@ A page whose check failed has `coverage.status` `failed` and a `reason`. It cred
 | A host call failed or its reply was lost | `reason` `host_unreachable`, `unauthorized`, `unsupported_by_host`, `insufficient_scope`, `rate_limited` or `host_error` |
 | The host's answer was not whole, or held a post outside the stretch | `reason` `malformed_answer` |
 | Posts in the stretch are no longer kept | The page succeeds and `coverage.gaps` names each missing range |
+| The host returned more posts than asked for, a gap that runs backwards or covers a shown post, or an anchor whose seq is not a number | `reason` `malformed_answer` |
 | A post does not match the seat it points at | The page succeeds and `uncredited.mismatched_seat` lists it |
 | A seat's reply was lost during the run | That seat's `sends.unknown` is above zero. Its posts from such sends can only be `identity` matches. |
+| A started seat's send log is damaged, failed or gone | That seat's `send_log` is `damaged`, `failed` or `missing`. The run's own line can still read clean, so check each seat. `total` reports `send_log_unverified`. |
 | The record is damaged | `run.state` is `damaged` and `damaged_records` is above zero. A record that cannot be read at all is refused before any host call, with exit status 2. |
 | More pages remain | `coverage.status` is `incomplete` and `next_after_seq` is set |
 
@@ -147,16 +152,16 @@ while not pages or after is not None:
     page = collector.collect(
         record,
         call,
-        workspace="restaurants",
+        workspace="survey",
         conversation_id=thread,
         anchor_seq=412,
         anchor_id=anchor_id,
         through_seq=431,
         after_seq=after,
     )
+    pages.append(page)  # a failed page too, so the account can give its reason
     if page["coverage"]["status"] == "failed":
         break
-    pages.append(page)
     after = page["page"]["next_after_seq"]
 account = collector.total(pages)
 ```
@@ -168,12 +173,23 @@ to the caller. `coverage.status` is `verified` only when the pages are of one ru
 starts where the one before ended, the last reached the end, and no page reports a failure, a gap, a
 mismatched seat or a damaged record. Otherwise it is `unverified` and `coverage.reasons` holds
 `incomplete_pages`, `pages_out_of_order`, `retention_gap`, `mismatched_seat`, `damaged_record`,
-`record_changed`, `duplicate_id`, `malformed_page` or the failed page's reason.
+`record_changed`, `send_log_unverified`, `inconsistent_total`, `duplicate_id`, `malformed_page` or the failed
+page's reason.
 
-Every page must have read the same record. If the run or any seat reads differently on a later page, such
-as a new send, another code or a damaged line, the account is `record_changed`. A record that was damaged
-on any page is `damaged_record` for the whole account, even when a later page read it clean. A message ID
-credited twice counts once and is reported as `duplicate_id`.
+Every page must have read the same record. `run.record_digest` is one digest of everything in the record
+that credit rests on, each seat's exact committed IDs included. The IDs themselves are never printed. If
+the digest, the run or any seat reads differently on a later page, such as a new send, another code, another
+committed ID or a damaged line, the account is `record_changed`. A record that was damaged on any page is
+`damaged_record` for the whole account, even when a later page read it clean. A started seat whose send log
+is `damaged`, `failed` or `missing` on any page makes the account `send_log_unverified`. A seat credited
+with more `committed_id` posts than its log holds IDs makes it `inconsistent_total`. A message ID credited
+twice counts once and is reported as `duplicate_id`.
+
+A page is also checked against itself before it is folded. Its cursor must agree with its status: a
+`complete` page reached the fixed end and names no next page, an `incomplete` one moved forward and stopped
+short of the end, and a `failed` one read nothing. Its posts must lie in the stretch it read, with no seq
+twice and no more of them than its `limit` or its stretch allows. Each gap must run forwards, lie inside
+the interval and cover no listed post. A page that fails any of these is `malformed_page`.
 
 The pages are read one at a time and are not held together, so a generator works. Reading stops at the
 first page that failed, is out of order or is not a page `collect` returned. A first page of that kind, or

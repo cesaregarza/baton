@@ -21,6 +21,8 @@ changes a hold. `total` folds the pages of one interval into a bounded account a
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -79,17 +81,19 @@ def _ask(call: Call, calls: list[str], tool: str, arguments: dict[str, Any], ref
         raise _Stop("host_error") from None
 
 
-def _page(answer: Any, conversation_id: str, after_seq: int, through_seq: int) -> tuple[list[dict], int, list[dict]]:
+def _page(answer: Any, asked: dict[str, Any]) -> tuple[list[dict], int, list[dict]]:
     """The posts, the position reached and the gaps of one `read_history` answer, or a stop if it is not whole.
 
-    Posts must be of this conversation, in rising order, after `after_seq` and no later than the fixed end.
-    So a host that ignores `through_seq` and returns later appends is refused, not counted.
+    Posts must be of this conversation, in rising order, after `after_seq` and no later than the fixed end,
+    and no more of them than were asked for. So a host that ignores `through_seq` or `limit` is refused, not
+    counted.
     """
+    conversation_id, after_seq, through_seq = asked["conversation_id"], asked["after_seq"], asked["through_seq"]
     malformed = _Stop("malformed_answer")
     if not isinstance(answer, dict):
         raise malformed
     posts, reached, gaps = answer.get("messages"), answer.get("next_seq"), answer.get("retention_gaps")
-    if not isinstance(posts, list) or not isinstance(gaps, list) or not _seq(reached) or len(posts) > PAGE:
+    if not isinstance(posts, list) or not isinstance(gaps, list) or not _seq(reached) or len(posts) > asked["limit"]:
         raise malformed
     last = after_seq
     for post in posts:
@@ -106,14 +110,36 @@ def _page(answer: Any, conversation_id: str, after_seq: int, through_seq: int) -
     # A page with posts ends at its last one. An empty page says how far the thread goes, up to the fixed end.
     if (reached != last) if posts else not (after_seq <= reached <= through_seq):
         raise malformed
+    return posts, reached, _gaps(gaps, posts, after_seq, through_seq)
+
+
+def _gaps(gaps: list, posts: list[dict], after_seq: int, through_seq: int) -> list[dict[str, int]]:
+    """The host's retention gaps, held to the stretch that was asked for. A range that is not whole is a stop."""
+    malformed = _Stop("malformed_answer")
     kept = []
     for gap in gaps:
         if not isinstance(gap, dict) or not _seq(gap.get("from_seq"), 1) or not _seq(gap.get("to_seq"), 1):
             raise malformed
+        if gap["from_seq"] > gap["to_seq"]:
+            raise malformed  # a range that runs backwards names nothing, and is never read as no gap
         first, final = max(gap["from_seq"], after_seq + 1), min(gap["to_seq"], through_seq)
+        if any(first <= post["seq"] <= final for post in posts):
+            raise malformed  # a post cannot be both shown and no longer kept
         if first <= final:
             kept.append({"from_seq": first, "to_seq": final})
-    return posts, reached, kept
+    return kept
+
+
+UNTRUSTED_LOGS = ("damaged", "failed", "missing")  # a started seat's send log that cannot vouch for its sends
+
+
+def _digest(run: dict[str, Any], seats: list[dict[str, Any]]) -> str:
+    """One digest of everything the record says that credit rests on, each seat's exact committed IDs included.
+
+    Two pages with the same digest read the same record. The IDs themselves are never printed.
+    """
+    body = [run, [{**seat, "committed_ids": sorted(seat["committed_ids"]), "posts": None} for seat in seats]]
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
 def _seats(saved: dict[str, Any]) -> list[dict[str, Any]]:
@@ -165,7 +191,7 @@ def _read(
     call: Call, calls: list[str], workspace: str, asked: dict[str, Any], anchor: dict[str, Any]
 ) -> tuple[list[dict], int, list[dict]]:
     """The host's side of one page: who is asking, the page itself, then the anchor. Any failed check stops it."""
-    conversation_id, start, through_seq = asked["conversation_id"], asked["after_seq"], asked["through_seq"]
+    conversation_id, through_seq = asked["conversation_id"], asked["through_seq"]
     me = _ask(call, calls, "whoami", {}, {})
     if not isinstance(me, dict) or me.get("workspace") != workspace:
         raise _Stop("workspace_mismatch")
@@ -173,11 +199,13 @@ def _read(
         raise _Stop("not_persistent")
     # Every argument was checked here, so the host's one remaining refusal of them is an end past its head.
     answer = _ask(call, calls, "read_history", asked, {"invalid_request": "end_unavailable"})
-    posts, reached, gaps = _page(answer, conversation_id, start, through_seq)
+    posts, reached, gaps = _page(answer, asked)
     # After the page, so the anchor is known to have been in place when the page was read.
     exact = {"conversation_id": conversation_id, "seq": anchor["seq"]}
     found = _ask(call, calls, "get_message", exact, {"unknown_message": "anchor_unavailable"})
-    if not isinstance(found, dict) or any(found.get(name) != value for name, value in exact.items()):
+    if not isinstance(found, dict) or found.get("conversation_id") != conversation_id:
+        raise _Stop("malformed_answer")
+    if type(found.get("seq")) is not int or found["seq"] != anchor["seq"]:  # `true` is not seq 1
         raise _Stop("malformed_answer")
     if found.get("message_id") != anchor["message_id"]:
         raise _Stop("anchor_changed")
@@ -229,8 +257,9 @@ def collect(
     if type(limit) is not int or not 1 <= limit <= PAGE:
         raise InvalidRequest(f"a page reads 1 to {PAGE} posts")
     saved = receipts.inspect(value)
-    run = saved["run"]
+    run = {name: saved["run"][name] for name in ("id", "state", "damaged_records", "workspace")}
     seats = _seats(saved)
+    run["record_digest"] = _digest(run, seats)
     calls: list[str] = []
     reached, gaps = start, []
     uncredited: dict[str, Any] = {"other_writers": 0, "mismatched_seat": []}
@@ -248,10 +277,15 @@ def collect(
         seat["committed_ids"] = len(seat["committed_ids"])
     return {
         "schema": receipts.SCHEMA,
-        "run": {name: run[name] for name in ("id", "state", "damaged_records", "workspace")},
+        "run": run,
         "conversation_id": conversation_id,
         "interval": {"anchor_seq": anchor_seq, "anchor_id": anchor_id, "through_seq": through_seq},
-        "page": {"after_seq": start, "read_through_seq": reached, "next_after_seq": None if done else reached},
+        "page": {
+            "after_seq": start,
+            "limit": limit,
+            "read_through_seq": reached,
+            "next_after_seq": None if done else reached,
+        },
         "coverage": {
             "status": "failed" if reason else "complete" if done else "incomplete",
             "reason": reason,
@@ -329,6 +363,9 @@ class _Account:
             self.note("record_changed")
         if held["damaged"]:
             self.note("damaged_record")
+        # A started seat whose send log is damaged, failed or gone has no trusted list of what it sent.
+        if any(seat.get("send_log") in UNTRUSTED_LOGS for seat in held["record"][1]):
+            self.note("send_log_unverified")
         if held["status"] == "failed":
             self.note(held["reason"])
             return False
@@ -352,6 +389,8 @@ class _Account:
         seats = []
         for seat in self.first["record"][1]:  # the record as the first page read it
             counts = self.credited.get(seat["seat"], {"committed_id": 0, "identity": 0})
+            if counts["committed_id"] > seat["committed_ids"]:
+                self.note("inconsistent_total")  # more posts proved by ID than the seat's log holds IDs
             seats.append(
                 {
                     **seat,
@@ -385,35 +424,88 @@ def _held(page: Any) -> dict[str, Any]:
     """
     run, interval, coverage = page["run"], page["interval"], page["coverage"]
     status, reason = coverage["status"], coverage["reason"]
-    numbers = (interval["anchor_seq"], page["page"]["after_seq"], page["page"]["read_through_seq"])
-    counted = (run["damaged_records"], page["uncredited"]["other_writers"])
-    if status not in ("complete", "incomplete", "failed") or not all(type(number) is int for number in numbers):
+    after, reached = _bounds(interval, page["page"], status)
+    others, damaged = page["uncredited"]["other_writers"], run["damaged_records"]
+    named = (run["id"], page["conversation_id"], interval["anchor_id"], run["record_digest"])
+    if not all(isinstance(name, str) for name in named) or not _seq(others) or not _seq(damaged):
         raise ValueError
-    if (status == "failed") != isinstance(reason, str) or not all(type(number) is int for number in counted):
+    if (status == "failed") != isinstance(reason, str) or (status != "failed" and reason is not None):
         raise ValueError
-    seats, posts = [], []
-    for seat in page["seats"]:
-        if type(seat["seat"]) is not int or type(seat["committed_ids"]) is not int:
+    seats, posts, seqs = _listed(page["seats"], after, reached)
+    mismatched = [_placed(post, after, reached) for post in page["uncredited"]["mismatched_seat"]]
+    seqs += mismatched
+    # No seq twice, and no more posts than the page asked for or than its stretch has room for.
+    if len(set(seqs)) != len(seqs) or len(seqs) + others > min(page["page"]["limit"], reached - after):
+        raise ValueError
+    gaps = []
+    for gap in coverage["gaps"]:
+        first, final = gap["from_seq"], gap["to_seq"]
+        if not _seq(first) or not _seq(final) or not after < first <= final <= interval["through_seq"]:
             raise ValueError
-        seats.append({name: value for name, value in seat.items() if name != "posts"})
-        for post in seat["posts"]:
-            if post["evidence"] not in ("committed_id", "identity") or not isinstance(post["message_id"], str):
-                raise ValueError
-            posts.append((seat["seat"], post["message_id"], post["evidence"]))
-    if len({seat["seat"] for seat in seats}) != len(seats):
-        raise ValueError
+        if status == "failed" or any(first <= seq <= final for seq in seqs):
+            raise ValueError
+        gaps.append({"from_seq": first, "to_seq": final})
     return {
         "run_id": run["id"],
         "conversation_id": page["conversation_id"],
         "interval": dict(interval),
         "record": (dict(run), seats),
-        "damaged": run["damaged_records"] != 0 or run["state"] == "damaged",
-        "after_seq": numbers[1],
-        "read_through_seq": numbers[2],
+        "damaged": damaged != 0 or run["state"] == "damaged",
+        "after_seq": after,
+        "read_through_seq": reached,
         "status": status,
         "reason": reason,
-        "gaps": [{"from_seq": gap["from_seq"], "to_seq": gap["to_seq"]} for gap in coverage["gaps"]],
-        "other_writers": counted[1],
-        "mismatched": len(page["uncredited"]["mismatched_seat"]),
+        "gaps": gaps,
+        "other_writers": others,
+        "mismatched": len(mismatched),
         "posts": posts,
     }
+
+
+def _bounds(interval: dict[str, Any], place: dict[str, Any], status: Any) -> tuple[int, int]:
+    """Where a page started and how far it read, once its cursor is known to agree with its status.
+
+    A complete page reached the fixed end and names no next page. An incomplete one moved forward, stopped
+    short of the end and names where it stopped. A failed one read nothing and names where it started.
+    """
+    anchor, through = interval["anchor_seq"], interval["through_seq"]
+    after, reached, following, limit = (
+        place[name] for name in ("after_seq", "read_through_seq", "next_after_seq", "limit")
+    )
+    whole = _seq(anchor, 1) and _seq(through) and _seq(after) and _seq(reached) and _seq(limit, 1)
+    if not whole or limit > PAGE or not anchor <= after <= reached <= through:
+        raise ValueError
+    if following is not None and (type(following) is not int or following != reached):
+        raise ValueError
+    agrees = {
+        "complete": reached == through and following is None,
+        "incomplete": after < reached < through and following is not None,
+        "failed": reached == after and following is not None,
+    }
+    if not agrees[status]:
+        raise ValueError
+    return after, reached
+
+
+def _listed(listed: Any, after: int, reached: int) -> tuple[list[dict], list[tuple[int, str, str]], list[int]]:
+    """A page's seats without their posts, its credited posts by seat, and the seqs of those posts."""
+    seats, posts, seqs = [], [], []
+    for seat in listed:
+        if type(seat["seat"]) is not int or not _seq(seat["committed_ids"]):
+            raise ValueError
+        seats.append({name: value for name, value in seat.items() if name != "posts"})
+        for post in seat["posts"]:
+            if post["evidence"] not in ("committed_id", "identity"):
+                raise ValueError
+            seqs.append(_placed(post, after, reached))
+            posts.append((seat["seat"], post["message_id"], post["evidence"]))
+    if len({seat["seat"] for seat in seats}) != len(seats):
+        raise ValueError
+    return seats, posts, seqs
+
+
+def _placed(post: Any, after: int, reached: int) -> int:
+    """The seq of one listed post, which must lie in the stretch its page read and carry an ID."""
+    if not _seq(post["seq"]) or not after < post["seq"] <= reached or not isinstance(post["message_id"], str):
+        raise ValueError
+    return post["seq"]

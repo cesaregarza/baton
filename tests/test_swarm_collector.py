@@ -346,6 +346,71 @@ def test_a_mismatched_seat_a_damaged_record_and_an_answer_that_is_not_whole_cred
 
     assert collector.total(stops_early())["coverage"]["reasons"] == ["pages_out_of_order"]
 
+    # A host's page is held to its own bounds before any post is credited.
+    def answered(posts: list[dict], *gaps: tuple[int, int]) -> dict:
+        ranges = [{"from_seq": first, "to_seq": last} for first, last in gaps]
+        return {"messages": posts, "next_seq": posts[-1]["seq"], "retention_gaps": ranges}
+
+    assert reason(answered([post(8, 2)], (7, 6))) == "malformed_answer"  # a range that runs backwards
+    assert reason(answered([post(8, 2)], (8, 8))) == "malformed_answer"  # a post both shown and not kept
+    honest = collector.collect(record, host(answered([post(7, 2)], (6, 6), (8, 9))), **fixed)
+    assert (honest["coverage"]["status"], honest["page"]["next_after_seq"], credited(honest)[2]) == (
+        "incomplete",
+        7,
+        ["identity"],
+    )
+    assert honest["coverage"]["gaps"] == [{"from_seq": 6, "to_seq": 6}, {"from_seq": 8, "to_seq": 9}]
+    crowded = collector.collect(record, host([post(6, 2), post(7, 2)]), **fixed, limit=1)
+    assert (crowded["coverage"]["reason"], credited(crowded)) == ("malformed_answer", {1: [], 2: []})
+    truthy = collector.collect(record, host([post(8, 2)], anchor={"seq": True}), **(fixed | {"anchor_seq": 1}))
+    assert (truthy["coverage"]["reason"], credited(truthy)) == ("malformed_answer", {1: [], 2: []})
+
+    # A page whose cursor, limit, gaps or counts disagree with themselves is not folded.
+    edits = (
+        lambda page: page["page"].update(read_through_seq=8),  # complete, short of the end
+        lambda page: page["page"].update(next_after_seq=9),  # complete, and names a next page
+        lambda page: page["page"].update(limit=0),
+        lambda page: page["page"].update(after_seq=True),
+        lambda page: page["coverage"].update(gaps=[{"from_seq": 9, "to_seq": 8}]),
+        lambda page: page["coverage"].update(gaps=[{"from_seq": 9, "to_seq": 9}]),  # over a credited post
+        lambda page: page["seats"][0]["posts"].append(page["seats"][1]["posts"][0] | {"message_id": NEW}),
+        lambda page: page["uncredited"].update(other_writers=3),  # more posts than the stretch has room for
+        lambda page: page["run"].pop("record_digest"),
+    )
+    for number, edit in enumerate(edits):
+        assert reasons(early, changed(late, edit)) == ["malformed_page"], number
+    for edit in (lambda page: page["coverage"].update(status="complete"), lambda page: page["page"].update(limit=0)):
+        with pytest.raises(InvalidRequest):  # the reviewer's page: complete at 6 of 9, with a next page named
+            collector.total([changed(early, edit)])
+
+    # A started seat's send log that is damaged or gone leaves the run's line clean, and is still not verified.
+    logs = tmp_path / "logs"
+    started_run(logs)[0].close()
+    with (logs / "sends-1.jsonl").open("a") as lines:
+        lines.write("not a record line\n")
+    (logs / "sends-2.jsonl").unlink()
+    unlogged = collector.collect(logs, host([]), **fixed)
+    assert unlogged["run"]["damaged_records"] == 0 and unlogged["coverage"]["status"] == "complete"
+    assert [seat["send_log"] for seat in unlogged["seats"]] == ["damaged", "missing"]
+    assert reasons(unlogged) == ["send_log_unverified"]
+
+    # Two records that differ only in which ID a seat committed are told apart, and no ID is printed for it.
+    other_id = "msg_" + "cd" * 8
+    swapped = tmp_path / "swapped"
+    recorder, log = started_run(swapped)
+    assert not bridge_send(RecordedHost(lambda sent: stored(sent) | {"message_id": other_id}), log).is_error
+    recorder.close()
+    before = collector.collect(record, host([post(6, 1, message_id=NEW)]), **fixed)
+    after = collector.collect(swapped, host([post(9, 1, message_id=other_id)]), **fixed, after_seq=6)
+    assert [credited(page)[1] for page in (before, after)] == [["committed_id"], ["committed_id"]]
+    same = [{name: held for name, held in page["seats"][0].items() if name != "posts"} for page in (before, after)]
+    assert same[0] == same[1] and same[0]["committed_ids"] == 1  # every printed count agrees
+    assert before["run"]["record_digest"] != after["run"]["record_digest"]
+    assert reasons(before, after) == ["record_changed", "inconsistent_total"]
+    assert collector.total([before, after])["seats"][0]["evidence"]["committed_id"] == 2
+    unseen = json.dumps(collector.collect(record, host([]), **fixed))
+    assert NEW not in unseen and "committed_id" in unseen  # the digest stands in for the IDs it covers
+
     def never(tool: str, arguments: dict):
         pytest.fail("a refused request reached for the host")
 
