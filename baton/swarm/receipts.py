@@ -710,6 +710,11 @@ def _refusal(answer: dict[str, Any]) -> str | None:
     return None if beside else error
 
 
+def _sealed(records: list[dict]) -> bool:
+    """Whether a log's first line is an opening line that holds `saves` as the JSON value true and nothing else."""
+    return bool(records) and records[0]["event"] == "opened" and records[0].get("saves") is True
+
+
 def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]], int, bool]:
     """One seat's sends in order, how many lines of its log are out of place, and whether the log is closed.
 
@@ -724,7 +729,7 @@ def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]
     listed: dict[str, dict[str, Any]] = {}
     closed = False
     damaged = int(not records)
-    sealed = bool(records) and records[0].get("saves", False)
+    sealed = _sealed(records)
     for position, record in enumerate(records):
         event, key = record["event"], str(record.get("send"))
         ours = event in SEND_EVENTS and record["run"] == run and record.get("seat") == seat
@@ -782,10 +787,14 @@ class SendLog(_Log):
         """Read under the log's lock. Only the undamaged, unfailed log the launcher opened for this seat takes a line.
 
         None means the launcher has closed it, so the turn is over and nothing more is sent or saved.
+
+        The opening line must hold `saves`. A log an older launcher opened has none, and a result written
+        into it would count with no `saved` line, whether or not its save succeeded. So this bridge writes
+        nothing into such a log and sends nothing for it. It stays readable as the older format it is.
         """
         records, torn = _parsed(fd)
         _, damaged, closed = _scan(self.run, self.seat, records)
-        if torn or damaged or not _marked(self._directory, self.seat):
+        if torn or damaged or not _sealed(records) or not _marked(self._directory, self.seat):
             raise OSError("the send log is not the one the launcher opened for this seat")
         return None if closed else {}
 

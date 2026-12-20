@@ -421,6 +421,42 @@ def test_a_settling_answer_counts_only_with_its_saved_line_and_an_older_log_read
     recorder.close()
 
 
+def test_a_bridge_sends_nothing_into_a_log_whose_opening_line_does_not_hold_saves(tmp_path):
+    def read(record) -> tuple:
+        [seat] = receipts.inspect(record)["seats"]
+        return seat["send_log"], [(send["status"], send["stage"]) for send in seat["sends"]]
+
+    # An older launcher opened the log, with one settled send in it, before this bridge started. Or the opening
+    # line holds something other than the JSON value true, which no launcher writes.
+    openings = {
+        "no saves": b"",
+        "saves false": b',"saves":false',
+        "saves 1": b',"saves":1',
+        "saves in words": b',"saves":"true"',
+        "saves null": b',"saves":null',
+    }
+    for name, mark in openings.items():
+        record = tmp_path / name.replace(" ", "-")
+        recorder, first = swarm.started_run(record, seats=1)
+        assert not swarm.bridge_send(swarm.RecordedHost(swarm.stored), first).is_error
+        first.close()
+        path = record / "sends-1.jsonl"
+        opened, *lines = path.read_bytes().splitlines(keepends=True)
+        assert b',"saves":true' in opened
+        older = opened.replace(b',"saves":true', mark) + b"".join(lines[:2])  # the intent and its result, as before
+        path.write_bytes(older)
+        before = read(record)
+        # Nothing reaches the host, the model is told so, and no line is added to the log.
+        host = swarm.RecordedHost(swarm.stored)
+        told = swarm.bridge_send(host, receipts.SendLog(recorder.seat_file(1, "synthetic-alias-id")["record"]))
+        assert told.is_error and "no send occurred" in told.content[0].text and not host.calls, name
+        assert WARNING not in told.content[0].text and path.read_bytes() == older, name
+        # The record is still read as what it is. Only the older format's own line counts its result as settled.
+        sound = ("failed", [("confirmed", "answered")]) if not mark else ("damaged", [])
+        assert read(record) == sound and (before[1] == sound[1]), name
+        recorder.close()
+
+
 def test_only_a_whole_reply_settles_a_send_and_any_other_tells_the_guest_to_stop(tmp_path):
     record = tmp_path / "run"
     recorder, log = swarm.started_run(record, seats=1)
