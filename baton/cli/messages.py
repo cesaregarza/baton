@@ -44,6 +44,12 @@ def add_commands(commands: Any) -> None:
         help="in a conversation: open tracks this post as open; resolve or reopen, with --reply-to, moves that post",
     )
     message.add_argument(
+        "--resolution-seen",
+        metavar="MESSAGE_ID",
+        help="with --resolution resolve or reopen: send only if this is still the latest step of that post. "
+        "It is the message_id under the post's resolution.by, or the post's own while nothing has moved it",
+    )
+    message.add_argument(
         "--reference",
         action="append",
         metavar="KIND:MESSAGE_ID",
@@ -109,6 +115,7 @@ def message_arguments(args: argparse.Namespace) -> dict[str, Any]:
         # Sent only when given, so a remote host from before this argument still takes every ordinary message.
         **({"resolution": args.resolution} if args.resolution is not None else {}),
         **({"references": named} if named is not None else {}),
+        **({"resolution_seen": args.resolution_seen} if args.resolution_seen is not None else {}),
     }
 
 

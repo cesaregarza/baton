@@ -1923,6 +1923,89 @@ def test_a_post_whose_reply_was_lost_is_found_by_a_supervisors_read_and_nothing_
     assert board_rows(north) == stored_rows and saved_bytes(record) == saved_files
 
 
+def test_a_conditional_step_whose_reply_was_lost_is_reconciled_with_its_condition_as_part_of_the_proof(
+    workspace, tmp_path
+):
+    """A seat closes an open post on the step it read, and the reply is lost. The record still reconciles."""
+    close = POST | {"reply_to": ASKED, "resolution": "resolve", "resolution_seen": SEEN}
+    close["request_id"] = "20261220T000000Z-0123456789ab"
+    whole = echoed(close)
+    whole["resolution"]["seen"] = SEEN
+
+    def status(answer: dict, arguments: dict = close) -> str:
+        return receipts.verdict(answer, False, arguments)["status"]
+
+    # Only an answer that repeats the condition confirms the send. An older host would have taken the step
+    # whatever the post's latest step was, so its answer proves nothing.
+    assert (status(whole), status(whole | {"created": False})) == ("confirmed", "replayed")
+    for seen in ({}, {"seen": ASKED}, {"seen": None}):
+        answered = whole | {"resolution": {"action": "resolve", "message_id": ASKED, **seen}}
+        assert status(answered) == "unknown", seen
+    for odd in ({"resolution": "open"}, {"resolution": None}, {"resolution_seen": ""}, {"resolution_seen": 7}):
+        assert status(whole, close | odd) == "unknown", odd
+    # The condition is part of the request's identity, and a send without one keeps the digest it always had.
+    unconditional = {name: value for name, value in close.items() if name != "resolution_seen"}
+    assert receipts.send_digest("alias", close) != receipts.send_digest("alias", unconditional)
+    assert receipts.send_digest("alias", close | {"resolution_seen": None}) == receipts.send_digest(
+        "alias", unconditional
+    )
+
+    north = workspace("north")
+    made = as_role(north, "planner", "create_conversation", title="Open?", participants=["planner", "worker"])
+    thread = made["conversation_id"]
+    opened = as_role(north, "planner", "send_message", conversation_id=thread, text="synthetic lead", resolution="open")
+    lead = opened["message_id"]
+    record = tmp_path / "run"
+    recorder = receipts.create(record, agents=1, **PLAN)
+    version = recorder.assign("the prompt")
+    bound = as_role(north, "guest", "claim_alias", name="swarm-0a1b2c3d-1", passphrase="synthetic words")
+    recorder.admit(1)
+    assert recorder.identity(1, bound["alias"], bound["code"]) and recorder.start(1, version)
+    log = receipts.SendLog(recorder.seat_file(1, bound["alias_id"])["record"])
+    lossy = LosesReply(north, bound["binding_token"])
+    step = {"reply_to": lead, "resolution": "resolve", "resolution_seen": lead}
+    assert bridge_send(lossy, log, {"conversation_id": thread, "text": "synthetic close", **step}).is_error
+    recorder.settle(1, True)
+    recorder.outcome(1, {"outcome": "interrupted"})
+    recorder.close()
+    # The host took the step and said so. The seat's record has only the intent, with the condition in its digest.
+    [answer] = lossy.answers
+    assert answer["created"] and answer["resolution"] == {"action": "resolve", "message_id": lead, "seen": lead}
+    sent = {"conversation_id": thread, "text": "synthetic close", **step, "request_id": answer["request_id"]}
+    digest = receipts.send_digest(bound["alias_id"], sent)
+    [saved] = receipts.inspect(record)["seats"][0]["sends"]
+    assert (saved["status"], saved["request_id"], saved["digest"]) == ("unknown", answer["request_id"], digest)
+
+    def kept() -> list[int]:
+        tables = ("posts", "deliveries", "post_resolutions", "message_requests")
+        with connection(north.config.db_path) as db:
+            return [db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in tables]
+
+    # The post is reopened. The stored send is still found by its saved evidence, and only under its own condition.
+    again = {"conversation_id": thread, "text": "synthetic reopen", "reply_to": lead, "resolution": "reopen"}
+    assert as_role(north, "planner", "send_message", **again)["created"]
+    stored_rows = kept()
+    asked = {"workspace": "north", "seat_alias": bound["alias"], "seat_code": bound["code"]}
+    asked |= {"request_id": answer["request_id"], "digest": digest}
+    found = as_role(north, "planner", recovery.TOOL, **asked)
+    assert {name: found[name] for name in ("status", "message_id", "conversation_id", *asked)} == {
+        "status": "committed",
+        "message_id": answer["message_id"],
+        "conversation_id": thread,
+        **asked,
+    }
+    for other in (None, answer["message_id"]):
+        changed = receipts.send_digest(bound["alias_id"], sent | {"resolution_seen": other})
+        assert as_role(north, "planner", recovery.TOOL, **(asked | {"digest": changed})) == {"status": "unknown"}
+    # A retry of the same request replays its first answer, though the post has moved on since.
+    replay = as_role(north, "guest", "send_message", token=bound["binding_token"], **sent)
+    assert receipts.verdict(replay, False, sent) == {"status": "replayed", "message_id": answer["message_id"]}
+    # A new close on that same read is stale now. The host refuses it and stores nothing.
+    with pytest.raises(BatonError) as stale:
+        as_role(north, "guest", "send_message", token=bound["binding_token"], **(sent | {"request_id": None}))
+    assert stale.value.code == "invalid_request" and kept() == stored_rows
+
+
 def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_cannot_prove(
     tmp_path, monkeypatch, capsys
 ):

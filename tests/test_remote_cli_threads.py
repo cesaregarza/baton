@@ -312,6 +312,26 @@ def test_remote_resolution_is_refused_before_sending_to_a_host_that_does_not_off
     code, settled = remote(host, capsys, monkeypatch, *reply, "--resolution", "resolve")
     assert code == 0 and settled == receipt and sent[-1]["resolution"] == "resolve", settled
 
+    # `--resolution-seen` is a condition, and a host from before it would take the step without one. It is
+    # never sent to such a host, and a receipt that does not repeat it is an error.
+    conditional, calls = (*reply, "--resolution", "resolve", "--resolution-seen", "msg_lead"), len(sent)
+    code, refused = remote(host, capsys, monkeypatch, *conditional)
+    assert (code, refused["error"]) == (1, "unsupported_by_host") and "resolution_seen" in refused["detail"], refused
+    assert len(sent) == calls
+    offered["resolution_seen"] = {}
+    for answered in ({}, {"seen": "msg_other"}):
+        receipt["resolution"] = {"action": "resolve", "message_id": "msg_lead", **answered}
+        code, refused = remote(host, capsys, monkeypatch, *conditional)
+        assert (code, refused["error"]) == (1, "resolution_not_recorded"), refused
+        assert "resolution_seen" in refused["detail"] and "msg_stored" in refused["detail"]
+    receipt["resolution"] = {"action": "resolve", "message_id": "msg_lead", "seen": "msg_lead"}
+    code, settled = remote(host, capsys, monkeypatch, *conditional)
+    assert code == 0 and settled == receipt and sent[-1]["resolution_seen"] == "msg_lead", settled
+    # The open list's activity order is never asked of a host that does not offer it.
+    code, refused = remote(host, capsys, monkeypatch, "conversation", "open-posts", "--order", "activity")
+    assert (code, refused["error"]) == (1, "unsupported_by_host") and "order" in refused["detail"], refused
+    receipt["resolution"] = {"action": "resolve", "message_id": "msg_lead"}
+
     # `--reference` is held to the same two checks: never sent to a host that does not offer it, and refused as
     # an error when the receipt does not repeat the links sent.
     link, calls = ("--reference", "review:msg_lead"), len(sent)
@@ -388,6 +408,28 @@ def test_local_and_remote_commands_open_find_page_and_resolve_a_post(quiet_host,
         "operator",
         settled["message_id"],
     )
+    # A reopening that names the step it answers is taken, and the post then comes first by activity through
+    # both paths. The default order is as it was.
+    answer = ("message", "--conversation", conversation_id, "--reply-to", lead["message_id"])
+    reopen = ("--text", "page two still fails", "--resolution", "reopen", "--resolution-seen", settled["message_id"])
+    code, again = local(host, capsys, "reviewer", *answer, *reopen)
+    assert code == 0, again
+    assert again["resolution"] == {"action": "reopen", "message_id": lead["message_id"], "seen": settled["message_id"]}
+    by_activity = ("conversation", "open-posts", "--order", "activity")
+    for code, found in (
+        local(host, capsys, "assistant", *by_activity),
+        remote(host, capsys, monkeypatch, *by_activity),
+    ):
+        assert code == 0, found
+        assert [post["message_id"] for post in found["posts"]] == [lead["message_id"], later["message_id"]], found
+    code, found = remote(host, capsys, monkeypatch, "conversation", "open-posts")
+    assert code == 0 and [post["message_id"] for post in found["posts"]] == [later["message_id"], lead["message_id"]]
+    # A close based on the earlier read is refused through the host. One that names the reopening is taken.
+    close = (*answer, "--text", "page two checked", "--resolution", "resolve", "--resolution-seen")
+    code, refused = remote(host, capsys, monkeypatch, *close, settled["message_id"])
+    assert (code, refused["error"]) == (1, "invalid_request") and "resolution_seen" in refused["detail"], refused
+    code, closed = remote(host, capsys, monkeypatch, *close, again["message_id"])
+    assert code == 0 and closed["resolution"]["seen"] == again["message_id"], closed
     # A direct message takes no resolution through either path.
     code, refused = local(
         host, capsys, "reviewer", "message", "--to", "assistant", "--text", "x", "--resolution", "open"
