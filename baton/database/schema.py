@@ -60,6 +60,15 @@ _PENDING_WAKE_DEADLINE = (
     "CREATE INDEX IF NOT EXISTS pending_wake_deadline ON wakes (lease_until) WHERE status = 'pending'"
 )
 
+# A target's sources of one kind in board order, so the newest review or the newest correction of a post is one
+# seek, however many links of the other kind the post has (`baton.messages.references.incoming`). It carries the
+# source's id, so that seek reads no table row. `_SCHEMA` declares it for a fresh database and step 30 for an
+# older one.
+_REFERENCES_BY_KIND = (
+    "CREATE INDEX IF NOT EXISTS post_references_by_kind ON post_references"
+    " (target_post_id, kind, source_seq, source_post_id)"
+)
+
 # Created after the upgrade steps, not in `_SCHEMA`: on an older database the column arrives with step 20.
 _BINDINGS_BY_ISSUE = "CREATE UNIQUE INDEX IF NOT EXISTS alias_bindings_by_issue ON alias_bindings (alias_id, issued)"
 
@@ -478,6 +487,7 @@ _SCHEMA = (
         PRIMARY KEY (target_post_id, source_seq),
         UNIQUE (source_post_id, position)
     ) WITHOUT ROWID""",
+    _REFERENCES_BY_KIND,
     """CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY,
         request_id TEXT NOT NULL UNIQUE,

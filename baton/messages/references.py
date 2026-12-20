@@ -9,7 +9,8 @@ answers, so one post can answer A while it reviews B and C. A link opens, resolv
 no approval, role or access, and adds no delivery and no wake.
 
 A reader is told of a link only while it can read both ends. The source lists its links to visible targets,
-and `list_references` finds the visible sources from a target, even one that has no replies. A link with a hidden
+and `list_references` finds the visible sources from a target, even one that has no replies. A read also puts
+`referenced_by` on a target: the latest visible source of each kind, from `incoming`. A link with a hidden
 end is not shown, counted or hinted at.
 """
 
@@ -145,6 +146,62 @@ def for_reader(
         elif parents[source] == target:
             unnamed.add(source)
     return shown, unnamed
+
+
+def incoming(
+    conn: Connection, reader: str, post_ids: list[str], config: Any = None, through_seq: int | None = None
+) -> dict[str, list[dict[str, Any]]]:
+    """The latest post of each kind that reviews or corrects each of these posts, keyed by the target's id.
+
+    This is the short signal a read puts on a target as `referenced_by`, so a reader who finds the post learns
+    that it was reviewed or corrected without asking. Each entry gives the `kind` and the source's
+    `message_id` and board `seq`, a review before a correction. That is enough for `get_message`, and
+    `list_references` pages through every source. A post with no entry is absent.
+
+    A link counts only while the board lets the reader read both of its ends, by the rule `for_reader` uses,
+    so a hidden source changes nothing here. There is no count. With `through_seq` only sources at or before
+    that board position count, so a read at a fixed head keeps what the head had.
+
+    One query serves the whole page. For each target and kind it seeks the newest source of that kind on the
+    `post_references_by_kind` index and stops at the first visible one. A kind the target has no link of ends
+    at once, so a post with many reviews and no correction costs what a post with one review costs.
+    """
+    ids = sorted({post_id for post_id in post_ids if post_id})
+    if not ids:
+        return {}
+    condition, values = board_read.board_condition(config, reader)
+    sql = _incoming_query(condition, len(ids))
+    params = {**values, "through_seq": MAX_SEQ if through_seq is None else through_seq}
+    shown: dict[str, list[dict[str, Any]]] = {}
+    for found in conn.execute(sql, {**params, **{f"target_{index}": one for index, one in enumerate(ids)}}):
+        shown.setdefault(found["target"], []).append(
+            {"kind": found["kind"], "message_id": found["source_post_id"], "seq": found["source_seq"]}
+        )
+    for links in shown.values():
+        links.sort(key=lambda link: KINDS.index(link["kind"]))
+    return shown
+
+
+def _incoming_query(condition: str, targets: int) -> str:
+    """The signal's SQL. `t` is each of the page's posts that the reader can read on the board. `latest` is the
+    position of its newest visible source of one kind. Target, kind and position are the leading columns of
+    `post_references_by_kind`, so that is one seek that passes over no link of the other kind. The join reads
+    those one or two links by primary key. `m` is the alias the condition is written for."""
+    places = ", ".join(f":target_{index}" for index in range(targets))
+
+    def latest(kind: str) -> str:
+        return (
+            "(SELECT v.source_seq FROM post_references v JOIN posts m ON m.id = v.source_post_id"
+            f" WHERE v.target_post_id = t.id AND v.source_seq <= :through_seq AND v.kind = '{kind}'"
+            f" AND {condition} ORDER BY v.source_seq DESC LIMIT 1)"
+        )
+
+    return (
+        "SELECT t.id AS target, r.kind, r.source_post_id, r.source_seq"
+        " FROM posts t JOIN post_references r ON r.target_post_id = t.id"
+        f" AND r.source_seq IN ({latest(REVIEW)}, {latest(CORRECTION)})"
+        f" WHERE t.id IN ({places}) AND EXISTS (SELECT 1 FROM posts m WHERE m.id = t.id AND {condition})"
+    )
 
 
 def list_references(
