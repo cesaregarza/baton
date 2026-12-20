@@ -467,9 +467,18 @@ the host's own answer. The record then reads the send as settled if that line re
 `unknown` with `result_unsaved` if it did not. Both are true to what the host answered, and the second only
 costs a lookup. An `unknown` result is one line with no `saved` line, since it settles nothing.
 
-The launcher marks a log that works this way with `"saves": true` on its `opened` line. A log from before
-this has no such mark and no `saved` lines, and its results count as they always did. A reader from before
-this does not know the `saved` line or the mark and counts them as damaged.
+The launcher marks a log that works this way with `"saves": true` on its `opened` line. Only the JSON value
+true is the mark. A line with any other value there is not a known line and is damage. A log from before
+this has no such mark and no `saved` lines, and its results count as they always did.
+
+A bridge writes only into a log that has the mark. If a launcher from before this opened the log and the
+seat's bridge is a newer one, as after an upgrade in the middle of a run, the bridge saves nothing there and
+sends nothing. The model is told that no send occurred. A result written into such a log would count without
+a `saved` line whether or not its save succeeded, so the bridge does not write one. It removes the seat's
+marker as for any log it cannot keep, and the log reads `failed` with the sends it already held. Start the
+run again with one version of Baton.
+
+A reader from before this does not know the `saved` line or the mark and counts them as damaged.
 
 Every stage but `answered` belongs to an `unknown` send, and none of them means the post is absent. The
 record has no stage for a send that provably never left, and the bridge never claims that a failed call did
