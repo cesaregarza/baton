@@ -115,6 +115,78 @@ usage is unknown, not an estimated saving or cost. `run` sends one request and h
 the model reads the graph context that prepare chose and nothing more. The separate `prepare`
 plus manual proposal/apply flow can be used when the proposal needs inspection before state advances.
 
+## Check a proposal before asking for a repair
+
+A producer that can ask its model to fix a quote should first learn whether a quote is all that is wrong.
+Apply stops at the first problem, so a bad quote can hide a structural defect that no quote repair can fix.
+`preflight` runs the checks apply runs, over the same request, source and state, and looks past bad quotes.
+It takes loaded values, writes no file, calls no model and changes none of its arguments:
+
+```python
+from baton.graph.operations import preflight, restore_copies, select_evidence
+from baton.graph.source import load_json, load_source
+from baton.graph.storage import load_state
+from baton.graph.validation import assign_statement_ids
+
+request = load_json(request_path)
+source = load_source(source_path)
+state = load_state(state_path, source)
+
+proposal = assign_statement_ids(proposal, state)  # only when the producer used its own labels
+restore_copies(request, proposal)  # optional, and it corrects this proposal in place
+outcome = preflight(request, proposal, source, state)
+```
+
+The outcome is `{"version", "status", "error", "repairs"}`:
+
+| `status` | Meaning | Next step |
+|---|---|---|
+| `invalid` | `error` names a defect that no quote repair can fix, such as a reused ID, missing coverage or a stale request | Correct the proposal, or prepare again when stale |
+| `repairable` | Only the quotes in `repairs` are wrong | Select evidence for each |
+| `ready` | Preflight found nothing wrong | Save the proposal and run `apply` |
+| `unsupported` | Only from `select_evidence`. The producer found no evidence for the quotes in `repairs` | Correct or replace the proposal |
+
+Each repair has an `id`, the `field` it concerns (such as `statements[0].quotes[1]`), the `statement_id`, the
+`seq` and `message_id` of the one post that statement is bound to, and the inexact `quote`. Answer with a
+character span of that post, counted as Python counts string positions, or say that it has no such evidence:
+
+```python
+selections = [{"id": repair["id"], "seq": repair["seq"], "start": 0, "end": 24}]
+# or [{"id": repair["id"], "unsupported": True}]
+proposal, outcome = select_evidence(request, proposal, source, state, selections)
+```
+
+`select_evidence` copies the span from the post, returns a new proposal and runs the full preflight on it. A
+span that repeats a quote the statement already has is therefore `invalid`. Repairs left unanswered are
+listed again under new IDs. It raises `GraphError` for a proposal that is not `repairable`, and for a selection
+given twice, from another post, outside the post, or made for any other version of the proposal. If any answer is `unsupported`, it substitutes nothing
+and returns the proposal as it was.
+
+`assign_statement_ids` lets a producer name new statements with labels of its own. It returns a copy in which
+each post's statements are numbered from 1 in the order listed, with every reference to a label rewritten.
+Published statements are never renumbered. It raises `GraphError` for a label used twice, a label that is
+already a published statement ID, reads as a post reference or is the ID another new statement receives, and a
+reference that names nothing known.
+
+`ready` is not acceptance. Only `apply` advances state, and it repeats every check against the files.
+
+### Pin a compatible revision
+
+Pin Baton to a full commit SHA that has this interface. The package version does not change with each revision.
+Check both interface versions at startup, and refuse to run when either differs from the one you tested:
+
+```python
+from baton.graph.contract import PREFLIGHT_VERSION, VERSION
+
+if (PREFLIGHT_VERSION, VERSION) != (1, 2):
+    raise RuntimeError("untested Baton graph contract")
+```
+
+`PREFLIGHT_VERSION` covers the arguments, statuses, and repair and selection fields described here. `VERSION`
+covers the request and proposal contract. The wording of `error` is for people and can change under either, so
+branch on `status`. When moving the pin, rerun your own fixtures and prepare any outstanding request again,
+because a request written under different producer instructions is refused.
+
 ## Read, update and retain artifacts
 
 ```sh
@@ -428,7 +500,7 @@ reported them, never a dollar figure. Each request carries the part of the graph
 posts (see [Input and limits](#input-and-limits)), so its size follows the batch and the number of
 strands, not the length of the thread. A saved request written under another producer contract is
 deleted and prepared again with a full attempt count, because no answer to it could be applied.
-Localized repair is not part of this increment.
+The worker does not use [preflight or evidence selection](#check-a-proposal-before-asking-for-a-repair).
 
 The ledger also keeps a meter: calls, input tokens (cached included), cached input tokens, output
 tokens and posts accepted, per UTC day for the 30 most recent days and as running totals in each

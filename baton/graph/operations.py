@@ -2,12 +2,14 @@
 
 import copy
 from pathlib import Path
+from typing import Any
 
 from baton.graph.context import Context, shown_ids
 from baton.graph.contract import (
     BINDING,
     CONTEXT,
     INSTRUCTIONS,
+    PREFLIGHT_VERSION,
     SCHEMA,
     VERSION,
     GraphError,
@@ -173,6 +175,93 @@ def verify_request(request, proposal, source):
     require(request["new_posts"] == source["messages"][start - 1 : end], "prepared posts differ from source")
 
 
+def verify_base(binding, state):
+    require(
+        binding["base_revision"] == state["revision"] and binding["base_state_digest"] == digest(state),
+        "stale proposal base revision/digest",
+    )
+    require(binding["batch"]["start"] == state["watermark"] + 1, "batch does not extend committed prefix")
+
+
+def preflight(request, proposal, source, state) -> dict[str, Any]:
+    """Whether repairing quotes could make this proposal valid, found with the checks apply itself runs.
+
+    Takes loaded values, reads and writes no file, calls no model and changes none of its arguments. `status` is
+        invalid      `error` says what is wrong, and no quote repair can fix it
+        repairable   only the quotes listed in `repairs` are wrong
+        ready        nothing was found, and only `apply` can accept the proposal
+    """
+    misses: list[tuple[int, int]] = []
+    try:
+        verify_request(request, proposal, source)
+        verify_base(request["binding"], state)
+        build_patch(state, proposal, source, shown_ids(request["context"]), misses)
+    except GraphError as error:
+        return _outcome("invalid", error=str(error))
+    if not misses:
+        return _outcome("ready")
+    identity, repairs = digest(proposal), []
+    for index, position in misses:
+        item, field = proposal["statements"][index], f"statements[{index}].quotes[{position}]"
+        repairs.append(
+            {
+                "id": f"{identity}:{field}",
+                "field": field,
+                "statement_id": item["id"],
+                "seq": item["seq"],
+                "message_id": source["messages"][item["seq"] - 1]["message_id"],
+                "quote": item["quotes"][position],
+            }
+        )
+    return _outcome("repairable", repairs=repairs)
+
+
+def select_evidence(request, proposal, source, state, selections) -> tuple[Any, dict[str, Any]]:
+    """Answer a proposal's repairs, returning `(new proposal, outcome)` and leaving the arguments unchanged.
+
+    A selection is `{"id", "seq", "start", "end"}`, a character span of the post the repair is bound to, or
+    `{"id", "unsupported": True}` when that post has no such evidence. Any unsupported repair returns the
+    proposal as it was with status `unsupported`. Otherwise the outcome is a fresh preflight of the new proposal.
+    An ID belongs to one exact proposal, so an answer to any other is refused as stale.
+    """
+    before = preflight(request, proposal, source, state)
+    require(before["status"] == "repairable", before["error"] or "proposal has no quotes to repair")
+    repairs, identity = {item["id"]: item for item in before["repairs"]}, digest(proposal)
+    result, answered, unsupported = copy.deepcopy(proposal), set(), []
+    require(isinstance(selections, list), "selections must be a list")
+    for selection in selections:
+        require(isinstance(selection, dict) and isinstance(selection.get("id"), str), "selection needs a repair ID")
+        key = selection["id"]
+        require(key.startswith(f"{identity}:"), "stale selection for a different proposal")
+        require(key in repairs, "selection names no repair of this proposal")
+        require(key not in answered, "duplicate selection")
+        answered.add(key)
+        repair = repairs[key]
+        if set(selection) == {"id", "unsupported"} and selection["unsupported"] is True:
+            unsupported.append(repair)
+            continue
+        span = _selected_span(selection, repair, source)
+        item = next(item for item in result["statements"] if item["id"] == repair["statement_id"])
+        item["quotes"][item["quotes"].index(repair["quote"])] = span
+    if unsupported:
+        return copy.deepcopy(proposal), _outcome("unsupported", repairs=unsupported)
+    return result, preflight(request, result, source, state)
+
+
+def _selected_span(selection, repair, source):
+    require(set(selection) == {"id", "seq", "start", "end"}, "selection needs a source span or unsupported")
+    seq, start, end = (selection[key] for key in ("seq", "start", "end"))
+    require(all(type(value) is int for value in (seq, start, end)), "selection span must use integers")
+    require(seq == repair["seq"], "selection is from a different source post")
+    text = source["messages"][seq - 1]["text"]
+    require(0 <= start < end <= len(text), "selection is outside its source post")
+    return text[start:end]
+
+
+def _outcome(status, *, error=None, repairs=()) -> dict[str, Any]:
+    return {"version": PREFLIGHT_VERSION, "status": status, "error": error, "repairs": list(repairs)}
+
+
 def apply(source_path, state_path, request_path, proposal_path, *, max_proposal_bytes=2_000_000):
     distinct_paths(source=source_path, state=state_path, request=request_path, proposal=proposal_path)
     require(Path(proposal_path).stat().st_size <= max_proposal_bytes, "proposal exceeds max-proposal-bytes")
@@ -186,11 +275,7 @@ def apply(source_path, state_path, request_path, proposal_path, *, max_proposal_
         if previous:
             require(previous["proposal_digest"] == digest(proposal), "request replay has a different proposal")
             return previous
-        require(
-            binding["base_revision"] == state["revision"] and binding["base_state_digest"] == digest(state),
-            "stale proposal base revision/digest",
-        )
-        require(binding["batch"]["start"] == state["watermark"] + 1, "batch does not extend committed prefix")
+        verify_base(binding, state)
         updated = build_patch(state, proposal, source, shown_ids(request["context"]))
         updated["watermark"] = binding["batch"]["end"]
         updated["source_prefix_digest"] = binding["source_prefix_digest"]
