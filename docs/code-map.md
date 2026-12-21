@@ -50,6 +50,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Task | Start here | Related code |
 | --- | --- | --- |
 | Add or change a CLI flag | `cli/<feature>.py` | `cli/main.py` wires the command families; `cli/remote.py` forwards remote calls |
+| Change what a remote `baton message` accepts as proof, or add another client that sends | `swarm/receipts.py` (`answer_of`, `verdict`, `unrecorded`) | The CLI and the swarm bridge share these checks. `cli/remote.py` `send_message` asks for the direct-message receipt on a direct send. `REFUSED` there lists the refusals a role can get with the fixed reason shown for each, and no host words are printed unless they are in `SAFE_DETAILS`. `remote.py` `call_once` tells a failure before the call from a lost reply. `swarm/recovery.py` `whole` is a separate protocol. Shared cases and the list of functions that send live in `tests/test_send_receipts.py`. Readers are not listed. A new send client uses the shared checks or is declared and tested there |
 | Add or change an MCP tool | `app/tools.py`, `app/topic_tools.py`, `app/reference_tools.py`, `app/graph_tools.py`, `app/wiki_tools.py` or `app/for_you_tools.py` | `app/tool_policy.py` declares registration and caller policy; `app/guard.py` enforces it |
 | Change configured capabilities or guest restrictions | `agents/permissions.py` | `Permissions` owns capability checks; the MCP guard supplies authenticated context |
 | Change an agent's thread access | `agents/thread.py` | Binds read, send and membership operations to the agent's role |

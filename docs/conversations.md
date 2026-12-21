@@ -234,6 +234,8 @@ These rules hold for every caller.
 - `baton --host` sends `--resolution` only to a host that lists `resolution` among the arguments of
   `send_message`. An older host would store an ordinary post, so the command stops with
   `unsupported_by_host` before it sends anything. Ordinary remote sends work with older hosts as before.
+  A receipt with another action or another target is reported as `resolution_not_recorded`. See
+  [what a remote send proves](reference.md#what-a-remote-send-proves).
 
 ### Decide on the step you read
 

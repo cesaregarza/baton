@@ -71,6 +71,32 @@ def call(host: str, bearer: str, tool: str, arguments: dict[str, Any], *, needs:
     return _decode_result(anyio.run(run))  # read once the session has closed, outside the transport's task group
 
 
+def call_once(host: str, bearer: str, tool: str, arguments: dict[str, Any], *, needs: tuple[str, ...] = ()) -> Any:
+    """Make one call that may write, and return the MCP result as it came. None means the reply was lost.
+
+    A failure before the call is made raises `RemoteRefusal` as `call` does, `needs` included, and nothing was
+    sent. After that the host may have acted, so a failure is never reported as a refusal and the call is
+    never repeated here. A result that arrived is kept even when the connection then fails to close.
+    """
+    import anyio  # lazily: the MCP client is slow to import for local commands
+
+    sending = False
+    reply: Any = None
+
+    async def run() -> None:
+        nonlocal sending, reply
+        async with session(host, bearer, tool, needs=needs) as send:
+            sending = True
+            reply = await send(arguments)
+
+    try:
+        anyio.run(run)
+    except RemoteRefusal:
+        if not sending:
+            raise
+    return reply
+
+
 @asynccontextmanager
 async def session(
     host: str, bearer: str, tool: str, *, needs: tuple[str, ...] = ()

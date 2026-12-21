@@ -94,6 +94,8 @@ MESSAGE_ID = re.compile(r"msg_[a-f0-9]{16}")
 REQUEST_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}")  # the format of a request ID the host or a bridge makes
 # Every key the host's receipt for a stored conversation post may hold.
 RECEIPT = frozenset({"message_id", "conversation_id", "seqs", "request_id", "created", "resolution", "references"})
+# Every key of the host's receipt for a stored direct message, all of them always there.
+DIRECT_RECEIPT = frozenset({"message_id", "seq", "request_id", "created"})
 LOCK_WAIT = 5.0  # seconds a writer waits for another writer's one line before it gives up
 # One seat's own work on an assigned run, under the names every report uses. The supervisor chooses the ID.
 WORK = ("assignment_id", "assignment_version", "targets")
@@ -653,6 +655,27 @@ def answer_of(reply: Any) -> Any:
     return None if isinstance(answer, dict) and "result" in answer else answer
 
 
+def plain_error(reply: Any) -> bool:
+    """Whether a reply is an error in plain words, as one flagged text block with nothing beside it.
+
+    JSON, whole or cut short, is no plain words. The MCP SDK answers in words when it refuses arguments, and
+    also when a tool fails partway. So they are no evidence of whether anything was stored. They can quote
+    the arguments, so they are never given to a caller to print.
+    """
+    blocks = reply.content
+    alone = reply.is_error and reply.structured_content is None and len(blocks) == 1
+    if not alone or getattr(blocks[0], "type", None) != "text":
+        return False
+    text = blocks[0].text.strip()
+    if not text or text[0] in '{["':
+        return False
+    try:
+        json.loads(text)
+    except ValueError:
+        return True
+    return False
+
+
 def send_digest(alias_id: str, arguments: dict[str, Any]) -> str:
     """The digest the host keeps in `message_requests` for this guest post, from the same fields.
 
@@ -680,21 +703,76 @@ def send_digest(alias_id: str, arguments: dict[str, Any]) -> str:
     return events.request_digest("send", body)
 
 
-def verdict(answer: Any, is_error: bool, sent: dict[str, Any]) -> dict[str, str]:
+def verdict(
+    answer: Any,
+    is_error: bool,
+    sent: dict[str, Any],
+    *,
+    direct: bool = False,
+    refusals: frozenset[str] = SEND_REFUSALS,
+) -> dict[str, str]:
     """What the host's answer to one send proves. Only a whole, matching answer is evidence either way.
 
     A stored post is the host's receipt for this send and nothing else (`_receipt`). A refusal is one of the
     listed codes in the host's fixed shape (`_refusal`). Everything else is `unknown`: the post may or may
     not be on the board.
+
+    A seat's bridge uses the defaults. The remote CLI also sends direct messages, whose receipt has a shape of
+    its own (`_direct_receipt`), and names its own `refusals`, since a role can get one a guest cannot.
+    `SEND_REFUSALS` is also what a saved record may hold, so it is not widened for the CLI.
     """
     if not isinstance(answer, dict):
         return {"status": "unknown"}
     if "error" in answer:
-        refusal = _refusal(answer)
+        refusal = _refusal(answer, refusals)
         return {"status": "refused", "refusal": refusal} if refusal else {"status": "unknown"}
-    if is_error or not _receipt(answer, sent):
+    if is_error or not (_direct_receipt if direct else _receipt)(answer, sent):
         return {"status": "unknown"}
     return {"status": "confirmed" if answer["created"] else "replayed", "message_id": answer["message_id"]}
+
+
+def unrecorded(answer: Any, is_error: bool, sent: dict[str, Any]) -> tuple[str, str] | None:
+    """The requested effect an otherwise whole conversation receipt fails to prove, and the stored post's ID.
+
+    The effect is `resolution`, which covers its target and its condition, or `references`. None when the
+    receipt is no proof of the post itself, or when nothing was requested that it could have missed.
+    """
+    if not isinstance(answer, dict):
+        return None
+
+    def found(*left_out: str) -> str | None:
+        bare, asked = ({k: v for k, v in part.items() if k not in left_out} for part in (answer, sent))
+        return verdict(bare, is_error, asked).get("message_id")
+
+    stored = found("resolution", "resolution_seen", "references")
+    if stored is None:
+        return None
+    effect = "resolution" if found("references") is None else "references"
+    return None if sent.get(effect) is None else (effect, stored)
+
+
+def _request_key(answer: dict[str, Any], sent: dict[str, Any]) -> str | None:
+    """The request ID a receipt must hold. With none sent it is the host's own, in the format the host makes."""
+    key = sent.get("request_id") or answer.get("request_id")
+    made = bool(sent.get("request_id")) or _matches(REQUEST_ID)(key)
+    return key if made and isinstance(key, str) else None
+
+
+def _direct_receipt(answer: dict[str, Any], sent: dict[str, Any]) -> bool:
+    """Whether an answer is exactly the host's receipt for this direct message.
+
+    It holds the message, its whole-number place in the mailbox, the request ID and `created`. It does not
+    name the recipient, so it cannot prove one. The host refuses what only a conversation send carries. A
+    receipt for a direct message that asked for any of it comes from a host that dropped it, and is no proof.
+    """
+    only_in_threads = ("reply_to", "attention", "resolution", "references", "resolution_seen")
+    if sent.get("needs_decision") or any(sent.get(name) is not None for name in only_in_threads):
+        return False
+    if answer.keys() != DIRECT_RECEIPT or type(answer["created"]) is not bool:
+        return False
+    key = _request_key(answer, sent)
+    placed = _matches(MESSAGE_ID)(answer["message_id"]) and _whole(1, 2**63 - 1)(answer["seq"])
+    return placed and key is not None and answer["request_id"] == key
 
 
 def _receipt(answer: dict[str, Any], sent: dict[str, Any]) -> bool:
@@ -720,9 +798,8 @@ def _receipt(answer: dict[str, Any], sent: dict[str, Any]) -> bool:
         return False
     if not isinstance(seqs, dict) or not all(type(seq) is int and seq >= 0 for seq in seqs.values()):
         return False
-    key = sent.get("request_id") or answer.get("request_id")  # with none sent, the host's own
-    made = bool(sent.get("request_id")) or _matches(REQUEST_ID)(key)
-    if not made or not isinstance(key, str) or not isinstance(sent.get("conversation_id"), str):
+    key = _request_key(answer, sent)
+    if key is None or not isinstance(sent.get("conversation_id"), str):
         return False
     resolution, seen, step = sent.get("resolution"), sent.get("resolution_seen"), None
     if resolution or seen is not None:
@@ -740,14 +817,14 @@ def _receipt(answer: dict[str, Any], sent: dict[str, Any]) -> bool:
     return present and all(answer.get(name) == value for name, value in expected.items())
 
 
-def _refusal(answer: dict[str, Any]) -> str | None:
+def _refusal(answer: dict[str, Any], refusals: frozenset[str]) -> str | None:
     """The listed code of a refusal in the host's fixed shape. `limit_exceeded` names one of the post limits.
 
     The shape is `error` and at most a `detail` of text. A detail that is anything else, such as an object
     that could be a receipt, makes it no refusal.
     """
     error = answer["error"]
-    if not isinstance(error, str) or error not in SEND_REFUSALS or not isinstance(answer.get("detail", ""), str):
+    if not isinstance(error, str) or error not in refusals or not isinstance(answer.get("detail", ""), str):
         return None
     beside = {name: value for name, value in answer.items() if name not in ("error", "detail")}
     if error == "limit_exceeded":

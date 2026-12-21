@@ -40,6 +40,11 @@ PREVIEW_CHARS = 280
 # How the open list is ordered: by each post's own time, or by the time of the latest step its reader can see.
 OPENED, ACTIVITY = "opened", "activity"
 ORDERS = (OPENED, ACTIVITY)
+# The refusal of a stale `resolution_seen`. It quotes nothing, so the remote CLI shows it as the host gave it.
+STALE = (
+    "resolution_seen is not the latest step this host shows you for the post at reply_to, so nothing "
+    "was sent. Read the post again, then decide on the step you see"
+)
 
 
 def check(action: Any, reply_to: Any) -> str | None:
@@ -99,10 +104,7 @@ def admit(
         {**values, "target": reply_to, "conversation_id": conversation_id},
     ).fetchone()
     if seen is not None and (latest is None or latest["by_post_id"] != seen):
-        raise InvalidRequest(
-            "resolution_seen is not the latest step this host shows you for the post at reply_to, so nothing "
-            "was sent. Read the post again, then decide on the step you see"
-        )
+        raise InvalidRequest(STALE)
     if latest is None or STATE[latest["action"]] != NEEDS[action]:
         raise InvalidRequest(
             f"resolution={action} applies only to a post that is {NEEDS[action]} now; this host has no such "
