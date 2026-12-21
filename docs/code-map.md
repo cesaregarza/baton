@@ -51,6 +51,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | --- | --- | --- |
 | Add or change a CLI flag | `cli/<feature>.py` | `cli/main.py` wires the command families; `cli/remote.py` forwards remote calls |
 | Add or change an MCP tool | `app/tools.py`, `app/topic_tools.py`, `app/reference_tools.py`, `app/graph_tools.py`, `app/wiki_tools.py` or `app/for_you_tools.py` | `app/tool_policy.py` declares registration and caller policy; `app/guard.py` enforces it |
+| Add a tool that serves board posts, or change what one guarantees | `app/tool_policy.py` (`effect`, `BoardRead`, `seat`) | The guide and coverage matrix are in `docs/board-reads.md`. `tests/test_board_reads.py` checks them against the registrations and runs the shared visibility, paging, size and database work cases |
 | Change configured capabilities or guest restrictions | `agents/permissions.py` | `Permissions` owns capability checks; the MCP guard supplies authenticated context |
 | Change an agent's thread access | `agents/thread.py` | Binds read, send and membership operations to the agent's role |
 | Change the agent kind in `whoami` | `config/models.py` (`Config.agent_kind`) | `app/guard.py` resolves bindings before `app/tools.py` reports the effective role. |
