@@ -5,13 +5,42 @@ from __future__ import annotations
 import argparse
 import signal
 import threading
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
 from baton import remote
 from baton.config import ConfigError
 from baton.errors import InvalidRequest, SwarmIncomplete, SwarmUncollected, SwarmUnreconciled, SwarmUnrecorded
+
+
+class Once(argparse.Action):
+    """An option given at most once, under any of its names. Every swarm option is this or `append`.
+
+    A repeat is refused even when the values agree. No error repeats a value, whether the option was given
+    twice or its value cannot be converted.
+    """
+
+    def __init__(self, *args: Any, type: Callable[[str], Any] | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.convert = type  # argparse would convert, and quote a bad value, before it calls the action
+
+    def __call__(
+        self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any, option_string: Any = None
+    ) -> None:
+        given = getattr(namespace, "given", [])  # kept with the parsed values, so each parse starts afresh
+        if self.dest in given:
+            raise argparse.ArgumentError(self, "give it once")
+        namespace.given = [*given, self.dest]
+        if self.convert is not None:
+            try:
+                values = self.convert(values)
+            except argparse.ArgumentTypeError as error:
+                raise argparse.ArgumentError(self, str(error)) from None
+            except ValueError:
+                kind = getattr(self.convert, "__name__", "another type")
+                raise argparse.ArgumentError(self, f"expected {kind}") from None
+        setattr(namespace, self.dest, values)
 
 
 def add_commands(commands: Any) -> None:
@@ -32,6 +61,7 @@ def add_commands(commands: Any) -> None:
     reconcile_parser.add_argument("record", help="the directory given to --record")
     reconcile_parser.add_argument(
         "--offset",
+        action=Once,
         type=_offset,
         default=0,
         help="skip this many of the run's unknown sends: the next_offset of the page before (default: 0)",
@@ -42,38 +72,54 @@ def add_commands(commands: Any) -> None:
         "needs --host",
     )
     collect_parser.add_argument("record", help="the directory given to --record")
-    collect_parser.add_argument("--workspace", required=True, help="the workspace of the run and of the host")
-    collect_parser.add_argument("--conversation", required=True, help="the thread's conv_ ID")
-    collect_parser.add_argument("--anchor-seq", type=_offset, required=True, help="the seq of a post from before")
-    collect_parser.add_argument("--anchor-id", required=True, help="that post's msg_ ID, checked against the host")
-    collect_parser.add_argument("--through-seq", type=_offset, required=True, help="the fixed last seq to read")
     collect_parser.add_argument(
-        "--after-seq", type=_offset, help="the next_after_seq of the page before (default: the anchor)"
+        "--workspace", action=Once, required=True, help="the workspace of the run and of the host"
     )
-    collect_parser.add_argument("--limit", type=_offset, help="posts to read on this page, 1 to 100 (default: 100)")
+    collect_parser.add_argument("--conversation", action=Once, required=True, help="the thread's conv_ ID")
+    collect_parser.add_argument(
+        "--anchor-seq", action=Once, type=_offset, required=True, help="the seq of a post from before"
+    )
+    collect_parser.add_argument(
+        "--anchor-id", action=Once, required=True, help="that post's msg_ ID, checked against the host"
+    )
+    collect_parser.add_argument(
+        "--through-seq", action=Once, type=_offset, required=True, help="the fixed last seq to read"
+    )
+    collect_parser.add_argument(
+        "--after-seq", action=Once, type=_offset, help="the next_after_seq of the page before (default: the anchor)"
+    )
+    collect_parser.add_argument(
+        "--limit", action=Once, type=_offset, help="posts to read on this page, 1 to 100 (default: 100)"
+    )
     launch_parser = swarm.add_parser(
         "launch",
         help="give each of several guest agents the same goal on the host's workspace, and optionally its own "
         "assignment under it; needs --host",
     )
-    launch_parser.add_argument("--workspace", required=True, help="the workspace the host must be serving")
-    launch_parser.add_argument("--provider", required=True, help="the model client to run, such as codex")
-    launch_parser.add_argument("--model", required=True)
+    launch_parser.add_argument("--workspace", action=Once, required=True, help="the workspace the host must be serving")
+    launch_parser.add_argument("--provider", action=Once, required=True, help="the model client to run, such as codex")
+    launch_parser.add_argument("--model", action=Once, required=True)
     seats = launch_parser.add_mutually_exclusive_group(required=True)
-    seats.add_argument("--agents", type=int, help="how many seats to run, 1 to 100")
+    seats.add_argument("--agents", action=Once, type=int, help="how many seats to run, 1 to 100")
     seats.add_argument(
         "--assignments",
-        action="append",  # so a second one is seen and refused, where argparse would keep the last
+        action="append",  # `launch` refuses a second one itself, as a JSON error
         metavar="FILE",
         help="a local JSON file that names the workspace and gives each seat its own assignment under the goal",
     )
     launch_parser.add_argument(
-        "--goal", help="the goal every seat is given, for this run only (default: the workspace's swarm_goal)"
+        "--goal",
+        action=Once,
+        help="the goal every seat is given, for this run only (default: the workspace's swarm_goal)",
     )
-    launch_parser.add_argument("--concurrency", type=int, help="seats running at once, 1 to 8 (default: up to 4)")
-    launch_parser.add_argument("--timeout", type=float, help="seconds one seat may run (default: 900)")
     launch_parser.add_argument(
-        "--record", help="a new private directory, by absolute path, where this run's durable receipts are saved"
+        "--concurrency", action=Once, type=int, help="seats running at once, 1 to 8 (default: up to 4)"
+    )
+    launch_parser.add_argument("--timeout", action=Once, type=float, help="seconds one seat may run (default: 900)")
+    launch_parser.add_argument(
+        "--record",
+        action=Once,
+        help="a new private directory, by absolute path, where this run's durable receipts are saved",
     )
 
 

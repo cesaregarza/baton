@@ -46,6 +46,10 @@ recheck, which old evidence can support. Old evidence cannot tell them today's o
 | `--goal` | up to 20,000 characters, not blank | the workspace's `swarm_goal` |
 | `--record` | an absolute path to a new directory under an existing parent. Anything already at the path is refused, even an empty directory | nothing is saved. See [Saved runs](#saved-runs) |
 
+Give each option of `launch`, `reconcile` and `collect` once. A repeat is refused even when both values are the
+same, before the host is asked, a record is made or a client is started. The error names the option and not its
+values. A malformed number is refused the same way, with the type that was expected.
+
 ### Share capacity across local launches
 
 By default each launch uses its own `--concurrency` limit. To cap the combined number of seats across
