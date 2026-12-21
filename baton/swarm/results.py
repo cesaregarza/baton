@@ -1,6 +1,6 @@
 """The one result an assigned seat may post, checked whole by the seat's bridge before anything is sent.
 
-A launch adapter gives a seat a `ResultForm`. The bridge then offers `submit_result` and no tool that writes.
+A launch adapter gives a seat a `ResultForm`. Its only way to post is then `submit_result`.
 The model fills in the form. The supervisor's own values say which assignment, conversation and result type
 the post is about, and the bridge writes them into it. None of them can be set by the model.
 
@@ -121,6 +121,8 @@ class ResultForm:
     `{"type": "integer", "minimum": a, "maximum": b}` and `{"type": "boolean"}`, each with an optional
     `description`. `corrections` is how many times the seat may correct a refused result in its one turn.
     `check` is the command line of the supervisor's own check, by the absolute path of its program.
+    `check_local_read_only` declares that the check only reads local inputs and returns a verdict. The
+    bridge trusts this declaration when describing the tool to clients.
     """
 
     name: str
@@ -129,6 +131,7 @@ class ResultForm:
     corrections: int = 3
     check: tuple[str, ...] | None = None
     format: int = field(default=FORMAT, kw_only=True)
+    check_local_read_only: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.format) is not int or self.format != FORMAT:
@@ -145,6 +148,10 @@ class ResultForm:
         if not all(isinstance(name, str) and NAME.fullmatch(name) and _usable(one) for name, one in given.items()):
             raise InvalidRequest("a result form's field has a lowercase name and one of the documented schemas")
         object.__setattr__(self, "fields", copy.deepcopy(given))
+        if type(self.check_local_read_only) is not bool:
+            raise InvalidRequest("a result form's check_local_read_only must be a boolean")
+        if self.check_local_read_only and self.check is None:
+            raise InvalidRequest("check_local_read_only requires a check")
         if self.check is not None:
             command = () if isinstance(self.check, str | bytes) else tuple(self.check)
             if not command or not all(isinstance(part, str) and "\0" not in part for part in command):
@@ -218,7 +225,10 @@ class AssignedForm:
     def seat_file(self) -> dict[str, Any]:
         """The binding as the seat's private file holds it. The conversation is in the policy beside it."""
         work = {name: getattr(self, name) for name in receipts.WORK}
-        return {"form": asdict(self.form), "workspace": self.workspace, **work}
+        definition = asdict(self.form)
+        if not self.form.check_local_read_only:
+            del definition["check_local_read_only"]
+        return {"form": definition, "workspace": self.workspace, **work}
 
     @classmethod
     def read(cls, saved: Any, policy: Policy | None) -> AssignedForm | None:
@@ -228,7 +238,8 @@ class AssignedForm:
         whole = isinstance(saved, dict) and saved.keys() == {"form", "workspace", *receipts.WORK}
         if not whole or not isinstance(saved["form"], dict):
             raise InvalidRequest("the seat file's result form is not one this bridge can apply")
-        if saved["form"].keys() != {one.name for one in fields(ResultForm)}:
+        expected = {one.name for one in fields(ResultForm)}
+        if saved["form"].keys() not in (expected, expected - {"check_local_read_only"}):
             raise InvalidRequest("the seat file's result form is not one this bridge can apply")
         work = {name: saved[name] for name in receipts.WORK}
         return bind(ResultForm(**saved["form"]), policy, saved["workspace"], work)
@@ -249,8 +260,14 @@ class AssignedForm:
     def tool(self) -> types.Tool:
         """`submit_result` as the model is shown it. The last line of the description is the whole schema."""
         shapes = json.dumps({"oneOf": [self.shape(kind) for kind in KINDS]})
+        annotations = None
+        if self.form.check is None or self.form.check_local_read_only:
+            annotations = types.ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
         return types.Tool(
-            name=TOOL, description=DESCRIPTION + shapes, input_schema=_object({"result": {"type": "string"}})
+            name=TOOL,
+            description=DESCRIPTION + shapes,
+            input_schema=_object({"result": {"type": "string"}}),
+            annotations=annotations,
         )
 
     def accept(self, given: dict[str, Any] | None) -> dict[str, Any]:

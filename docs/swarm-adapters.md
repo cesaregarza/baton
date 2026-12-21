@@ -256,9 +256,9 @@ believes about the tools has no part in what is let through.
 
 ## One validated result
 
-A `ResultForm` holds a seat to one post with a checked shape. The seat is offered `submit_result` and no tool
-that writes. The bridge checks the whole result while the model can still correct it, then forwards it as
-one `send_message`. Seats without a form are unchanged.
+A `ResultForm` holds a seat to one post with a checked shape. Its only way to post is `submit_result`.
+The bridge checks the whole result while the model can still correct it, then forwards it as one
+`send_message` to the assigned conversation. The board's normal delivery rules apply.
 
 ```python
 from baton.swarm.adapter import Seat
@@ -272,6 +272,7 @@ hours = ResultForm(
     {"day": {"type": "string", "enum": ["weekday", "weekend"]}, "opens": HOUR, "closes": HOUR},
     corrections=3,
     check=("/usr/bin/python3", "-I", "/opt/example/check_hours.py"),
+    check_local_read_only=True,
 )
 
 
@@ -291,6 +292,7 @@ an ordinary seat, and [`check_hours.py`](../integrations/swarm-adapter/check_hou
 | `fields` | 1 to 20 fields. Every finding and lead must hold all of them. |
 | `corrections` | 0 to 10, and 3 by default. How many times the seat may correct a refused result. |
 | `check` | An optional command line for rules a schema cannot express. |
+| `check_local_read_only` | Optional keyword for a [check you have verified](#your-own-check). Defaults to `False`. |
 
 A field has one of these schemas, each with an optional `description` of up to 300 characters. Descriptions
 and choices are printable text on one line.
@@ -339,7 +341,16 @@ that hides a key given twice.
 The check is a program you wrote. The model cannot choose or change it. It runs once for each result that fits
 the schema, from `/`, without a shell, a login or any `BATON_*` variable. It has 30 seconds.
 
-It reads one JSON object on stdin with `protocol`, `payload`, `workspace`, `conversation_id`, `targets` and
+Set `check_local_read_only=True` only if the entire command reads local inputs and emits just its verdict.
+It must make no external calls or other writes, even on failures. Baton trusts this declaration and does
+not sandbox the command. The example check only reads stdin and prints its verdict.
+
+With this declaration or with no check, the bridge describes `submit_result` to MCP clients as a write
+that can add a post to this board (`readOnlyHint`, `destructiveHint` and `openWorldHint` all false).
+It omits the annotations for any other check. A refused submission can still spend a correction, so the
+bridge makes no promise of idempotence. The hints grant no permissions.
+
+The check reads one JSON object on stdin with `protocol`, `payload`, `workspace`, `conversation_id`, `targets` and
 `text`. `text` is exactly what would be posted and `payload` is its SHA-256. It prints one of two answers.
 
 ```json

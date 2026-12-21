@@ -26,6 +26,7 @@ FORMS = {
         {"day": {"type": "string", "enum": ["weekday", "weekend"]}, "opens": HOUR, "closes": HOUR},
         corrections=3,
         check=(sys.executable, "-I", str(Path(__file__).resolve().with_name("check_hours.py"))),
+        check_local_read_only=True,
     ),
     "menu": ResultForm(
         "menu-item",
