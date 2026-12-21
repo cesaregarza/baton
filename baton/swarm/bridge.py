@@ -37,6 +37,12 @@ A launch may ask for a record that orders attempts (`receipts.ATTEMPTS`). The se
 bridge saves each `submit_result` as an attempt when it arrives, saves every refused write for every seat,
 and saves a receipt for each `get_message` by ID of a target the record assigns the seat. It starts only when
 that record binds the seat to the policy and form its file holds. A seat on any other run is served as before.
+
+A form may name the kinds of result its seat can submit (`results.ResultForm.kinds`). The tool, its shapes and
+every refusal then name only those, and a result of any other kind is turned away like any other that does not
+fit. Such a form starts a bridge only on a run whose record seals it. On a run that asks for
+`receipts.DIAGNOSTICS`, each rejection is saved with the place of the field (`ResultForm.code`) and each
+blocked submission with its cause. Nothing a model or a check wrote is saved for either.
 """
 
 from __future__ import annotations
@@ -197,7 +203,8 @@ def reply_path(
     revision is. No host is asked.
 
     A seat with a result form answers only through it. That needs the question among the form's targets, the
-    form's conversation, a check that can run, no result posted and a correction left. A log that cannot say
+    form's conversation, a check that can run, no result posted, a correction left and a form that takes a
+    kind which names its subject. A log that cannot say
     what is left gives None. So does `busy`, which says a result of this seat is being submitted right now, and
     a host whose `send_message` does not take the reply the form makes under the seat's binding.
 
@@ -215,6 +222,8 @@ def reply_path(
         if standing is None:
             return None
         left = not standing[1] and standing[0] <= form.form.corrections
+        # Only a kind that names its subject replies to it, so a form that takes none of those links nothing.
+        left = left and any("subject" in results.KINDS[kind] for kind in form.form.allowed)
         if not (left and question in form.targets and form.conversation == conversation and form.form.runnable()):
             return "unavailable"
         return "allowed" if needed | {"reply_to"} <= taken else None
@@ -383,6 +392,13 @@ async def submit(
     the private limits the bridge was given. An accepted result then leaves only for the form's conversation,
     as a reply to one of its targets or to none. The check and the host's answer stay apart: a saved intent
     says the result passed, and only its result says what the host stored.
+
+    Under a form that names its kinds the log counts more strictly (`SendLog._standing`): a send the host
+    refused and a submission cut short each end the submitting, so the host is called at most once.
+
+    What the model is told of a rejection comes from the form: only the kinds it takes, and a correction only
+    while one is left. The log is given the form's name for the field, the check's declared reason and the
+    cause of a blocked submission, and keeps them only on a run that asked for `receipts.DIAGNOSTICS`.
     """
     bound = None
     if log.ordered:
@@ -397,10 +413,10 @@ async def submit(
     spent, posted = standing
     if posted or spent > form.form.corrections:
         if noting is not None:
-            noting.blocked(attempt)
+            noting.blocked(attempt, "settled" if posted else "spent")
         return _refusal(SETTLED if posted else SPENT)
     if log.ordered and not form.assigned(bound):
-        return _refusal(MISBOUND if log.blocked(attempt) else NOT_SAVED)
+        return _refusal(MISBOUND if log.blocked(attempt, "misbound") else NOT_SAVED)
     try:
         value = form.accept(given)
         text = form.text(value)
@@ -412,12 +428,12 @@ async def submit(
     else:
         made = form.send(value, text)
         if log.ordered and not form.assigned(bound, made):
-            return _refusal(MISBOUND if log.blocked(attempt) else NOT_SAVED)
+            return _refusal(MISBOUND if log.blocked(attempt, "misbound") else NOT_SAVED)
         arguments, payload = forwarded(sender, made, binding), receipts.prompt_digest(text)
         return await recorded_send(host, log, arguments, secrets, payload, None, attempt, form.form.corrections)
-    if not log.rejected(turned.problem, attempt):
+    if not log.rejected(turned.problem, attempt, form.form.code(turned.where), turned.reason):
         return _refusal(NOT_SAVED)
-    return _refusal(turned.told(form.form.corrections - spent))
+    return _refusal(turned.told(form.form.corrections - spent, form.form.allowed))
 
 
 def _record_of(log: receipts.SendLog, form: results.AssignedForm) -> dict[str, Any] | None:
@@ -467,10 +483,15 @@ def _formed(
 
     On a run that orders attempts, the run's own record must bind the seat to the policy and form its private
     file holds, by their digest. A file that was changed, or that lost either, starts no bridge.
+
+    A form that names its kinds or its check's reasons starts one only on a run whose record seals or keeps
+    them (`ResultForm.record_schema`), so no seat is served a restriction that nothing holds it to.
     """
     form = results.AssignedForm.read(seat.get("form"), limits)
     if form is not None and (log is None or policy.SEND not in hosted):
         raise InvalidRequest("a result form needs a recorded run and a host that offers send_message")
+    if form is not None and log.schema < form.form.record_schema():
+        raise InvalidRequest("the seat file's result form names kinds or reasons this run's record does not keep")
     if log is not None and log.ordered and log.bound() is None:
         raise InvalidRequest("the seat file's policy and form are not the ones this run's record binds the seat to")
     return form

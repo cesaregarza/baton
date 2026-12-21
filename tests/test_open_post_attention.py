@@ -1048,7 +1048,9 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
     }
     tasks = [{"id": name, "version": 1, "task": f"Synthetic task {name}"} for name in strict]
     tasks[8]["targets"] = [fourth]
-    went, answered, record_strict = launch("strict", strict, calls, tasks, record_schema=receipts.ATTEMPTS)
+    # This run also keeps where each rejection fell (`receipts.DIAGNOSTICS`), and every count below is what it
+    # was under `receipts.ATTEMPTS`, which the run after it still asks for.
+    went, answered, record_strict = launch("strict", strict, calls, tasks, record_schema=receipts.DIAGNOSTICS)
     assert went["completed"] == 10 and went["record"]["saved"]
     said = [answered.note(seat["alias"])["answers"] for seat in went["seats"]]
     assert said[3]["reply"]["created"] and said[6]["close"]["created"] and "is_error" in said[8]["result"]

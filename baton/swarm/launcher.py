@@ -84,9 +84,11 @@ def launch(
     object that runs under the name `provider` without being registered. `docs/swarm-adapters.md` says more.
 
     `record_schema` is the schema `record` is written in. `receipts.ATTEMPTS` also orders each seat's submitted
-    results and saves its exact assigned reads. Ask for it only when everything that reads the record is a
-    Baton whose `receipts.SCHEMAS` lists it. A schema this Baton does not read, and one without `record`, are
-    refused before anything is made or asked.
+    results and saves its exact assigned reads. `receipts.DIAGNOSTICS` also saves the field and reason of each
+    rejected result and the cause of each blocked one. Ask for either only when everything that reads the
+    record is a Baton whose `receipts.SCHEMAS` lists it. A schema this Baton does not read, and one without
+    `record`, are refused before anything is made or asked. So is a result form that needs a later schema
+    than the one asked for (`ResultForm.record_schema`).
     """
     if record_schema not in receipts.SCHEMAS or (record is None and record_schema != receipts.SCHEMA):
         known = ", ".join(map(str, receipts.SCHEMAS))
@@ -105,7 +107,7 @@ def launch(
     if adapter is not None:  # asked here, so its briefs and policies exist before a record, the host or a digest
         if work is None:
             raise InvalidRequest("a launch adapter shapes assigned seats, so give it a launch with --assignments")
-        own = adapter_seats(adapter, run, workspace, work, recorded=record is not None)
+        own = adapter_seats(adapter, run, workspace, work, recorded=record is not None, schema=record_schema)
     shared = queue.configured()
     plan: dict[str, Any] = {"run": run, "workspace": workspace, "provider": provider, "model": model}
     # What every receipt says of each assigned seat. Saved with the plan, so a refused launch keeps it.
@@ -115,7 +117,7 @@ def launch(
     recorder = receipts.Unrecorded()
     if record is not None:
         saved = bound
-        if record_schema == receipts.ATTEMPTS:  # each seat's private policy and form are sealed with the plan
+        if record_schema in receipts.ORDERED:  # each seat's private policy and form are sealed with the plan
             held = [_limits(seated, number, workspace) for number in range(1, len(bound) + 1)]
             sealed = map(receipts.limits_digest, held)
             saved = [one | {"limits": digest} for one, digest in zip(bound, sealed, strict=True)]
@@ -312,12 +314,15 @@ def _prompts(
     """Each seat's prompt, the digest of that prompt and what its receipts say of its assignment.
 
     The digest of the shared prompt is saved for the run. An assigned seat's own prompt adds its assignment,
-    and then the brief a launch adapter gave it. The digest of each such whole prompt is saved with the
-    run's, before any seat is dispatched, and a seat's start marker repeats its own.
+    without the advice on send_message when its result form names its kinds, and then the adapter's brief.
+    The digest of each such whole prompt is saved with the run's, before any seat is dispatched, and a seat's
+    start marker repeats its own.
     """
     if work is None:
         return dict.fromkeys(range(1, agents + 1), (shared_goal, recorder.assign(shared_goal), {}))
-    prompts = [shared_goal + one.prompt() + seat.prompt() for one, seat, _ in work]
+    # Only a form that names its kinds changes the assignment's words, so every other seat's digest is unchanged.
+    sends = [seat.form is None or seat.form.kinds is None for _, seat, _ in work]
+    prompts = [shared_goal + one.prompt(raw) + seat.prompt() for (one, seat, _), raw in zip(work, sends, strict=True)]
     digests = [receipts.prompt_digest(own) for own in prompts]
     recorder.assign(shared_goal, digests)
     return {

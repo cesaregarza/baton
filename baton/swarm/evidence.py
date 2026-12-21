@@ -44,6 +44,18 @@ REASONS = recovery.HOST_FAILURES | {
 }
 INSPECTED = ("observation", "message_id", "opening", "inspector", "reply_path")
 ATTEMPT = ("attempt", "at", "outcome", "problem", "send")  # one submitted result, in the order it was saved
+# How one attempt of a `receipts.DIAGNOSTICS` record ended, from the record alone: the bridge refused the shape,
+# the supervisor's check refused a field, the check gave no verdict, the bridge blocked the submission, the
+# host refused the send, the host stored it, or nothing saved says. An attempt cut short is `unknown`.
+ENDINGS = (
+    "bridge_validation",
+    "check_failed",
+    "check_unavailable",
+    "policy_block",
+    "host_refused",
+    "committed",
+    "unknown",
+)
 SENT = ("send", "request", "request_id", "digest")  # what ties a reconcile entry to one saved send
 SOURCES = ("local_receipt", "host_reconcile", "collected_page")  # what can name a message, in the order listed
 BROKEN = (LookupError, TypeError, ValueError, AttributeError)  # what reading a value that is not whole raises
@@ -69,6 +81,10 @@ def view(
     A record of schema `receipts.ATTEMPTS` also gives each seat `attempts.entries`, `attempts.coverage` and
     `reads`, with the gaps `attempts_unfinished` and `read_conflict`. `attempts.coverage` is `complete` only
     with a `complete` send log, and no entry ever changes with what a host showed.
+
+    A record of schema `receipts.DIAGNOSTICS` gives each entry four more keys: `field`, `check_reason` and
+    `cause` as the line that ended the attempt saved them, null where it saved none, and `ending`, one of
+    `ENDINGS`. An entry of any earlier record has none of the four, so it says nothing it never held.
     """
     fold = _Fold(receipts.inspect(value))
     asked = [fold.reconciled(report) for report in reconciled]
@@ -83,8 +99,11 @@ def view(
     }
 
 
-def _seat(run: dict[str, Any], seat: dict[str, Any], assigned: bool) -> dict[str, Any]:
-    """One planned seat as the record alone shows it. A value the record does not prove is null."""
+def _seat(run: dict[str, Any], seat: dict[str, Any], assigned: bool, detailed: bool = False) -> dict[str, Any]:
+    """One planned seat as the record alone shows it. A value the record does not prove is null.
+
+    `detailed` says the record is of schema `receipts.DIAGNOSTICS`, whose attempts keep `receipts.DETAIL`.
+    """
     coverage = seat["send_log"]
     gaps = ["record_damaged"] if run["state"] == "damaged" else []
     if assigned and "assignment_id" not in seat:
@@ -97,7 +116,12 @@ def _seat(run: dict[str, Any], seat: dict[str, Any], assigned: bool) -> dict[str
     tries = seat.get("attempts")
     attempts: dict[str, Any] = {"ordered": [send["send"] for send in seat["sends"]], "pre_validation": "unavailable"}
     if tries is not None:
-        entries = [{name: one.get(name) for name in ATTEMPT} for one in tries]
+        kept = (*ATTEMPT, *receipts.DETAIL) if detailed else ATTEMPT
+        entries = [{name: one.get(name) for name in kept} for one in tries]
+        if detailed:  # only such a record says where, why and by what cause, so only its entries name an ending
+            statuses = {send["send"]: send["status"] for send in seat["sends"]}
+            for entry in entries:
+                entry["ending"] = _ending(entry, statuses.get(entry["send"], ""))
         whole = "complete" if coverage == "complete" else "incomplete"
         attempts |= {"pre_validation": "recorded", "entries": entries, "coverage": whole}
         if any(one["outcome"] == "interrupted" for one in tries):
@@ -142,6 +166,20 @@ def _seat(run: dict[str, Any], seat: dict[str, Any], assigned: bool) -> dict[str
     }
 
 
+def _ending(entry: dict[str, Any], status: str) -> str:
+    """One of `ENDINGS` for an attempt, from how it ended and the local status of the send it was bound to.
+
+    Only what the run itself saved is read, so an `unknown` send stays `unknown` whatever a host showed later.
+    """
+    if entry["outcome"] == "rejected":
+        checked = {"failed_check": "check_failed", "check_unavailable": "check_unavailable"}
+        return checked.get(entry["problem"], "bridge_validation")
+    if entry["outcome"] == "blocked":
+        return "policy_block"
+    stored = dict.fromkeys(collector.COMMITTED, "committed") | {"refused": "host_refused"}
+    return stored.get(status, "unknown")  # an attempt with no end has no send, and so no status
+
+
 def _gap(seat: dict[str, Any], word: str) -> None:
     if word not in seat["gaps"]:
         seat["gaps"].append(word)
@@ -181,7 +219,8 @@ class _Fold:
         self.digest = collector.record_digest(saved)
         assigned = any("assignment_id" in seat for seat in saved["seats"])
         self.raw: dict[int, dict[str, Any]] = {seat["seat"]: seat for seat in saved["seats"]}
-        self.seats = {number: _seat(self.run, seat, assigned) for number, seat in self.raw.items()}
+        detailed = saved["run"].get("record_schema") == receipts.DIAGNOSTICS
+        self.seats = {number: _seat(self.run, seat, assigned, detailed) for number, seat in self.raw.items()}
         # Each seat's claims by message ID: the sends and sources that name it and every place given for it.
         self.claims: dict[int, dict[str, dict[str, Any]]] = {number: {} for number in self.raw}
         self.stray: set[str] = set()  # messages a page shows under an author that is not the seat it points at

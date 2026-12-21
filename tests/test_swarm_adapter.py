@@ -90,6 +90,8 @@ async def work():
             answers[name] = said(await baton.call_tool(tool, arguments))
     note = {"alias": alias, "prompt": prompt, "tools": tools, "hints": hints, "answers": answers}
     (notes / (alias + ".json")).write_text(json.dumps(note))
+    # Each tool's description is kept apart, so a note holds only what it always held.
+    (notes / (alias + ".described")).write_text(json.dumps({tool.name: tool.description for tool in listed}))
 
 
 anyio.run(work)
@@ -118,6 +120,10 @@ class Probe:
 
     def note(self, alias: str) -> dict:
         return json.loads((self.notes / f"{alias}.json").read_text())
+
+    def described(self, alias: str) -> dict:
+        """Each tool's description as the seat's client was shown it."""
+        return json.loads((self.notes / f"{alias}.described").read_text())
 
 
 class Supervisor(LaunchAdapter):
@@ -773,6 +779,176 @@ def test_two_forms_hold_two_seats_to_one_validated_result_and_a_free_form_seat_p
         assert private.encode() not in kept, private
 
 
+# A supervisor's check: a finding or lead must close after it opens. It names the field and one declared reason.
+ORDER = """
+import json, sys
+
+asked = json.load(sys.stdin)
+fields = json.loads(asked["text"]).get("fields")
+answer = {"payload": asked["payload"], "valid": fields is None or fields["opens"] < fields["closes"]}
+if not answer["valid"]:
+    answer |= {"field": "fields.closes", "reason": "inconsistent"}
+print(json.dumps(answer))
+"""
+
+
+def test_a_form_that_names_its_kinds_offers_and_takes_only_those_beside_an_open_form_and_a_plain_guest(
+    workspace, tmp_path
+):
+    north = workspace("north")
+    thread, question = board_thread(north), "When is the desk staffed?"
+    asked = as_role(north, "planner", "send_message", conversation_id=thread, text=question)["message_id"]
+    hour = {"type": "integer", "minimum": 0, "maximum": 24}
+    checked = {"check": (sys.executable, "-I", "-c", ORDER), "reasons": ("inconsistent",)}
+    narrow = ResultForm("desk-hours", 1, {"opens": hour, "closes": hour}, 0, kinds=("lead", "finding"), **checked)
+    wide = ResultForm("desk-hours", 1, {"opens": hour, "closes": hour}, 1, **checked)
+    forms = {"narrow": narrow, "wide": wide, "lost": narrow, "swapped": narrow}
+
+    class Narrowed(LaunchAdapter):
+        def seat(self, plan: SeatPlan) -> Seat:
+            if plan.assignment.id not in forms:
+                return Seat()
+            targets = plan.assignment.targets
+            reads = Policy("desk-1", tools=("whoami", "get_message"), conversation=thread, messages=targets)
+            return Seat(policy=reads, form=forms[plan.assignment.id])
+
+    def submit(value: dict) -> tuple[str, dict]:
+        return "submit_result", {"result": json.dumps(value)}
+
+    found = {"version": 1, "kind": "finding", "subject": asked, "fields": {"opens": 9, "closes": 17}}
+    lead = {**found, "kind": "lead", "uncertainty": "synthetic doubt"}
+    calls = {
+        "1": {
+            "illegal kind": submit({"version": 1, "kind": "none", "reason": "synthetic reason"}),
+            "spent": submit(found),
+        },
+        "2": {
+            "first rejection": submit({**found, "fields": {"opens": 17, "closes": 9}}),
+            "valid correction": submit(found),
+            "again": submit(found),
+        },
+        "3": {"after a lost reply": submit(lead)},
+        "4": {"never served": submit(found)},
+        "5": {"plain": ("send_message", {"conversation_id": thread, "text": "synthetic free words"})},
+    }
+    lost: list[LosesReply] = []
+
+    def before(seat_file: Path) -> None:
+        """Seat 3's bridge dies after one write whose reply is lost, and seat 4's file is given every kind."""
+        seat = json.loads(seat_file.read_text())
+        if seat["record"]["seat"] == 3:
+            log = receipts.SendLog(seat["record"], {name: seat[name] for name in ("policy", "form")})
+            form = AssignedForm.read(seat["form"], Policy.read(seat["policy"]))
+            lost.append(LosesReply(north, seat["binding"]))
+            assert submitted(lost[0], log, form, lead, seat["bearer"], seat["binding"]) == bridge.LOST
+            log.close()
+        if seat["record"]["seat"] == 4:
+            seat["form"]["form"]["kinds"] = list(results.KINDS)
+            seat_file.write_text(json.dumps(seat))
+
+    work = [{"id": name, "version": 1, "task": "Recheck the desk hours", "targets": [asked]} for name in forms]
+    work.append({"id": "plain", "version": 1, "task": "Say how the visit went"})
+    probe, record = Probe(tmp_path / "notes", calls, before), tmp_path / "record"
+
+    report = launcher.launch(
+        north.base,
+        north.tokens["guest"],
+        workspace="north",
+        provider="probe",
+        client=probe,
+        model="m",
+        assignments=assignments_file(tmp_path / "tasks.json", "north", *work),
+        goal="synthetic goal",
+        timeout=120,
+        record=str(record),
+        record_schema=receipts.DIAGNOSTICS,
+        adapter=Narrowed(),
+    )
+
+    # The widened file is not the form the plan sealed, so that seat gets no bridge and its client no turn.
+    assert [seat["outcome"] for seat in report["seats"]] == ["completed"] * 3 + ["failed", "completed"]
+    assert report["record"]["saved"] is True
+    aliases = [seat["alias"] for seat in report["seats"]]
+    first, second, third, plain = (probe.note(aliases[number]) for number in (0, 1, 2, 4))
+
+    # Each catalog shows only the kinds and the corrections of its own seat's form, in the tool and the prompt.
+    tool_one, tool_two, tool_three = (probe.described(aliases[number])["submit_result"] for number in (0, 1, 2))
+
+    def offered(described: str) -> list[str]:
+        shapes = json.loads(described.rsplit("\n", 1)[1])["oneOf"]
+        return [one["properties"]["kind"]["enum"][0] for one in shapes]
+
+    shown = [offered(described) for described in (tool_one, tool_two, tool_three)]
+    assert shown == [["finding", "lead"], [*results.KINDS], ["finding", "lead"]]
+    for told in (tool_one, first["prompt"], tool_three, third["prompt"]):
+        assert "`none`" not in told and "`contested`" not in told and "cannot be corrected" in told
+    for told in (tool_two, second["prompt"]):
+        assert "`none`" in told and "`contested`" in told and "at most 1 time." in told
+    assert "submit_result" not in plain["tools"] and "send_message" in plain["tools"]
+    assert "submit_result" not in plain["prompt"] and plain["answers"]["plain"]["created"] is True
+    # The whole prompt served to a seat whose form names no kinds is the historical one, word for word, and so
+    # is the digest the record sealed for it. Only a form that names its kinds drops the advice on send_message.
+    shared = plain["prompt"].removesuffix("\nYour assignment plain, version 1:\nSay how the visit went\n")
+    targets = f"Targets, possibly unavailable: {asked}\nget_message, where offered, reads one by ID."
+    refer = " List one in send_message references only to review or correct it."
+
+    def whole(name: str, form: ResultForm, advice: str) -> str:
+        task = f"\nYour assignment {name}, version 1:\nRecheck the desk hours\n"
+        return shared + task + targets + advice + "\n" + adapter.RESULT.format(terms=form.terms())
+
+    assert shared != plain["prompt"] and second["prompt"] == whole("wide", wide, refer)
+    assert (first["prompt"], third["prompt"]) == (whole("narrow", narrow, ""), whole("lost", narrow, ""))
+    assert "send_message" not in first["prompt"] + third["prompt"]
+    sealed = [seat["assignment"] for seat in receipts.inspect(record)["seats"]]
+    assert sealed[:3] == [receipts.prompt_digest(note["prompt"]) for note in (first, second, third)]
+
+    # A kind the form does not take is refused like any other value, and with no correction it is the last word.
+    refused = json.loads(first["answers"]["illegal kind"]["is_error"])
+    assert (refused["field"], refused["problem"], refused["attempts_left"]) == ("kind", "not_allowed", 0)
+    assert (refused["kinds"], refused["expected"]["enum"]) == (["finding", "lead"], ["finding", "lead"])
+    assert refused["detail"] == "No send occurred. Stop here."
+    assert first["answers"]["spent"]["is_error"] == bridge.SPENT
+    # The open form names every kind and its one correction, which is then taken once. The check's reason is
+    # the record's alone.
+    corrected = json.loads(second["answers"]["first rejection"]["is_error"])
+    assert (corrected["field"], corrected["problem"], corrected["attempts_left"]) == (
+        "fields.closes",
+        "failed_check",
+        1,
+    )
+    assert corrected["kinds"] == [*results.KINDS] and "or submit none or contested" in corrected["detail"]
+    assert "inconsistent" not in json.dumps(corrected) and second["answers"]["valid correction"]["created"] is True
+    for closed in (second["answers"]["again"], third["answers"]["after a lost reply"]):
+        assert closed["is_error"] == bridge.SETTLED
+
+    # The host stored one post for the corrected result, one for the lost reply and one for the plain guest.
+    history = as_role(north, "planner", "read_history", conversation_id=thread)["messages"]
+    posted = sorted(post["alias"] for post in history if post.get("alias") in aliases)
+    assert posted == sorted(aliases[number] for number in (1, 2, 4)) and len(lost[0].answers) == 1
+
+    def tried(seat: dict) -> list[tuple]:
+        names = ("outcome", "problem", "field", "check_reason", "cause")
+        return [tuple(one.get(name) for name in names) for one in seat["attempts"]]
+
+    # The record names the refused field by its place among the form's sorted names, and never by its name.
+    seats = receipts.inspect(record)["seats"]
+    saved_intent = ("intent_saved", None, None, None, None)
+    assert tried(seats[0]) == [("rejected", "not_allowed", "kind", None, None), ("blocked", None, None, None, "spent")]
+    assert tried(seats[1]) == [
+        ("rejected", "failed_check", "fields.1", "inconsistent", None),
+        saved_intent,
+        ("blocked", None, None, None, "settled"),
+    ]
+    assert tried(seats[2]) == [saved_intent, ("blocked", None, None, None, "settled")]
+    assert [(send["status"], send["stage"]) for send in seats[2]["sends"]] == [("unknown", "no_reply")]
+    assert (tried(seats[3]), seats[3]["sends"], tried(seats[4])) == ([], [], [])
+    assert [seats[number]["send_log"] for number in (0, 1, 2, 4)] == ["complete"] * 4
+    kept = saved_bytes(record) + json.dumps(report).encode()
+    for private in ("synthetic", question, thread, sys.executable, "opens", "closes", "staffed"):
+        assert private.encode() not in kept, private
+    assert b'"field":"fields.1"' in kept and b'"check_reason":"inconsistent"' in kept
+
+
 def note_form(**changes: Any) -> AssignedForm:
     fields = {
         "mood": {"type": "string", "enum": ["calm", "busy"]},
@@ -845,6 +1021,19 @@ def test_a_result_is_sent_only_whole_in_its_form_and_within_its_corrections(tmp_
         log.close()
         recorder.close()
 
+    # A form that names its kinds shows and describes only those. What its bridge takes and advises is held on
+    # a record that seals such a form, in test_swarm_evidence.
+    assert len(json.loads(form.tool().description.rsplit("\n", 1)[1])["oneOf"]) == len(results.KINDS)
+    assert "at most 3 times" in form.tool().description
+    for corrections in (0, 2):
+        narrow = note_form(kinds=["lead", "finding"], corrections=corrections)
+        shown = narrow.tool().description
+        offered = [one["properties"]["kind"]["enum"] for one in json.loads(shown.rsplit("\n", 1)[1])["oneOf"]]
+        assert offered == [["finding"], ["lead"]] and "`none`" not in shown and "`contested`" not in shown
+        assert ("cannot be corrected" in shown) == (corrections == 0)
+        # A correction is promised only for a result refused before any send, and never after one was tried.
+        assert ("refused before sending" in shown and "Once a send was tried, stop" in shown) == (corrections == 2)
+
     # A rejection and a host refusal each use one attempt, and a restarted bridge counts on from the log.
     once = note_form(corrections=1)
     recorder, log = started_run(tmp_path / "spent", seats=1)
@@ -897,6 +1086,9 @@ def test_a_check_that_gives_no_exact_verdict_on_the_exact_text_sends_nothing(tmp
         "says too much": "print('x' * 100_000)",
         "never ends": "time.sleep(600)",
     }
+    # A form that declares no reasons takes none from its check, even a word every Baton knows.
+    refuses = "print(json.dumps({'payload': payload, 'valid': False, 'field': 'fields.note', 'reason': 'stale'}))"
+    answers["gives a reason the form does not declare"] = refuses
     commands = {name: (sys.executable, "-c", read + code) for name, code in answers.items()}
     commands["is gone"] = (str(tmp_path / "no-such-program"),)
     for number, (name, command) in enumerate(commands.items()):
@@ -919,12 +1111,40 @@ def test_a_form_that_does_not_fit_its_seat_is_refused_before_anything_starts(tmp
         def seat(self, plan: SeatPlan) -> Seat:
             return self.given
 
-    def asked(seat: Seat, targets: tuple[str, ...] = (SEEN,), recorded: bool = True) -> tuple[Seat, ...]:
+    def asked(seat: Seat, targets: tuple[str, ...] = (SEEN,), **launched: Any) -> tuple[Seat, ...]:
         work = (assignments.Assignment("visit-1", 4, "synthetic task", targets),)
-        return adapter.seats(Gives(seat), "0a1b2c3d", "north", work, recorded=recorded)
+        return adapter.seats(Gives(seat), "0a1b2c3d", "north", work, **{"recorded": True} | launched)
 
     fits = Seat(policy=reads, form=good)
     assert asked(fits) == (fits,)
+    # A form that names its kinds starts only under a record that seals it, and one whose check gives reasons
+    # only under a record that keeps them. An adapter reads the least schema from the form before it launches.
+    narrow = Seat(policy=reads, form=note_form(kinds=["finding", "lead"], corrections=0).form)
+    reasoned = Seat(policy=reads, form=note_form(check=[sys.executable], reasons=["stale"]).form)
+    assert (good.record_schema(), narrow.form.record_schema()) == (receipts.SCHEMA, receipts.ATTEMPTS)
+    assert reasoned.form.record_schema() == receipts.DIAGNOSTICS and results.RESTRICTIONS == 1
+    for seat, least in ((narrow, receipts.ATTEMPTS), (reasoned, receipts.DIAGNOSTICS)):
+        assert asked(seat, schema=least) == asked(seat, schema=receipts.DIAGNOSTICS) == (seat,)
+        with pytest.raises(InvalidRequest):
+            asked(seat, schema=least - 1)
+    assert "`none`" not in narrow.prompt() and "cannot be corrected" in narrow.prompt()
+    assert "`contested`" in fits.prompt() and "at most 3 times" in fits.prompt()
+    # The bridge holds the same line as it starts, whatever launched it: on a plain record a seat file whose
+    # form names kinds starts none, and a plain form starts as it always did.
+    recorder, log = started_run(tmp_path / "plain-record", seats=1)
+    for held in (note_form(), note_form(kinds=["finding", "lead"], corrections=0)):
+        seat_file = {"form": json.loads(json.dumps(held.seat_file()))}
+        if held.form.record_schema() == receipts.SCHEMA:
+            assert bridge._formed(seat_file, reads, log, {"send_message": SENDER}) == held
+        else:
+            with pytest.raises(InvalidRequest, match="kinds or reasons"):
+                bridge._formed(seat_file, reads, log, {"send_message": SENDER})
+    log.close()
+    recorder.close()
+    # Only a seat that may be offered send_message is told how to list a target in its references.
+    targeted = assignments.Assignment("visit-1", 4, "synthetic task", (SEEN,))
+    assert "send_message references" in targeted.prompt() and SEEN in targeted.prompt(False)
+    assert "send_message" not in targeted.prompt(False) and "get_message" in targeted.prompt(False)
     gone = note_form(check=[str(tmp_path / "no-such-program")]).form
     for bad in (
         Seat(form=good),
@@ -956,12 +1176,37 @@ def test_a_form_that_does_not_fit_its_seat_is_refused_before_anything_starts(tmp
         {"check": ["check.py"]},
         {"check_local_read_only": True},
         {"check": [sys.executable], "check_local_read_only": 1},
+        {"kinds": []},
+        {"kinds": "finding"},
+        {"kinds": ["finding", "finding"]},
+        {"kinds": ["finding", "verdict"]},
+        {"kinds": [["finding"]]},
+        {"reasons": ["stale"]},
+        {"check": [sys.executable], "reasons": []},
+        {"check": [sys.executable], "reasons": "stale"},
+        {"check": [sys.executable], "reasons": ["stale", "stale"]},
+        {"check": [sys.executable], "reasons": ["stale", "private_token"]},  # a word of the supervisor's own
     ):
         with pytest.raises(InvalidRequest):
             note_form(**changes)
     # The bridge checks the seat file's copy again, and refuses one from another format.
     saved = json.loads(json.dumps(note_form().seat_file()))
     assert AssignedForm.read(saved, reads) == note_form() and AssignedForm.read(None, None) is None
+    # An unrestricted form's file is what it always was. A restricted one names its kinds in one order and the
+    # revision they were named under, and is refused without it, under another or with a kind this Baton lacks.
+    assert saved.keys() == {"form", "workspace", *receipts.WORK} and not {"kinds", "reasons"} & saved["form"].keys()
+    held = json.loads(json.dumps(note_form(kinds=["lead", "finding"], corrections=0).seat_file()))
+    assert (held["form"]["kinds"], held["restriction"]) == (["finding", "lead"], results.RESTRICTIONS)
+    assert AssignedForm.read(held, reads).form == narrow.form
+    for bad in (
+        {name: value for name, value in held.items() if name != "restriction"},
+        {**held, "restriction": results.RESTRICTIONS + 1},
+        {**held, "restriction": True},
+        {**held, "form": {**held["form"], "kinds": ["finding", "verdict"]}},
+        {**saved, "restriction": results.RESTRICTIONS},
+    ):
+        with pytest.raises(InvalidRequest):
+            AssignedForm.read(bad, reads)
     checked = note_form(check=[sys.executable])
     private = json.loads(json.dumps(checked.seat_file()))
     assert "check_local_read_only" not in private["form"]

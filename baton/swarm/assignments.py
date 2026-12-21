@@ -35,10 +35,9 @@ MAX_FILE = 1024 * 1024
 MAX_TASK = 2000  # characters of one seat's task
 # What one seat's prompt adds after the shared goal. It is kept short, and docs/swarm.md says what it means.
 ASSIGNED = "\nYour assignment {id}, version {version}:\n{task}\n"
-TARGETS = (
-    "Targets, possibly unavailable: {targets}\n"
-    "get_message, where offered, reads one by ID. List one in send_message references only to review or correct it.\n"
-)
+TARGETS = "Targets, possibly unavailable: {targets}\nget_message, where offered, reads one by ID.{refer}\n"
+# Left out only for a seat whose result form names its kinds. Every other prompt is what it always was.
+REFER = " List one in send_message references only to review or correct it."
 # What each field of an entry must be, in words that are safe to print.
 SHAPES = {
     "id": "a machine ID of 1 to 64 letters, digits and . _ - that starts with a letter or digit",
@@ -59,10 +58,15 @@ class Assignment:
         """What a receipt says of this assignment, under the names every report uses. The task is left out."""
         return {"assignment_id": self.id, "assignment_version": self.version, "targets": list(self.targets)}
 
-    def prompt(self) -> str:
-        """What follows the shared goal in the prompt of the one seat that has this assignment."""
+    def prompt(self, sends: bool = True) -> str:
+        """What follows the shared goal in the prompt of the one seat that has this assignment.
+
+        `sends` is false only for a seat whose result form names its kinds. Its prompt then gives no advice
+        on send_message, which it is never offered. Every other seat's prompt is what it always was.
+        """
         text = ASSIGNED.format(id=self.id, version=self.version, task=self.task.strip())
-        return text + (TARGETS.format(targets=" ".join(self.targets)) if self.targets else "")
+        targets = TARGETS.format(targets=" ".join(self.targets), refer=REFER if sends else "")
+        return text + (targets if self.targets else "")
 
 
 def load(value: str | Path, workspace: str) -> tuple[Assignment, ...]:

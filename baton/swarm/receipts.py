@@ -29,6 +29,14 @@ the post, its place and a digest of the text that came back. The closing line of
 notes and its attempts and seals a digest of the lines before it. A Baton from before this schema refuses such
 a plan, so it reads nothing of the record, and a record of schema 1 is written and read as it always was.
 
+A launch that asks for schema `DIAGNOSTICS` gets all of that, and its bridges also say where and why. A
+`rejected` line names the `field` that was refused, a fixed part of a result or a field of the form by its
+place (`FIELD`), and, when the seat's check gave one the form declares, the `check_reason` from `REASONS`. A
+`blocked` line that ends an attempt gives its `cause` from `BLOCKS`. Each is a word from a fixed list, so a
+line holds no name or word of a form's, a check's or a model's, and one with any other value is damaged and
+never echoed. A bridge saves a field or reason only when the seat's sealed form has it. A log of any other
+schema that holds one is damaged, and a Baton from before the schema refuses the plan.
+
 Only numbers, digests, identifiers of a checked shape and words from fixed lists are written. A line that is
 not exactly one of the known events, or that does not follow from the lines before it, is counted as damaged
 on the way back in and is never echoed. A record holds no prompt, message text, login, binding, host address
@@ -62,7 +70,12 @@ SCHEMA = 1
 # The schema a launch must ask for by name. Its send logs order every submitted result as an attempt, saved
 # before it is validated, and hold a receipt for each exact assigned read. Only a reader that knows it reads it.
 ATTEMPTS = 2
-SCHEMAS = (SCHEMA, ATTEMPTS)  # what this Baton reads, and so the only schemas it will write
+# `ATTEMPTS`, with the field and reason of each rejected result and the cause of each blocked attempt (`DETAIL`).
+# It is asked for by name too, and a Baton that lists only the two before it refuses the record whole.
+DIAGNOSTICS = 3
+SCHEMAS = (SCHEMA, ATTEMPTS, DIAGNOSTICS)  # what this Baton reads, and so the only schemas it will write
+# The schemas whose send logs order attempts and whose plans seal each seat's private limits.
+ORDERED = (ATTEMPTS, DIAGNOSTICS)
 RUN_LOG = "run.jsonl"
 SEND_LOG = re.compile(r"sends-([1-9][0-9]{0,2})\.jsonl")
 MARKER = re.compile(r"intact-([1-9][0-9]{0,2})")
@@ -145,6 +158,33 @@ PROBLEMS = (
     "failed_check",
     "check_unavailable",
 )
+# Where a result was refused, as a `DIAGNOSTICS` log saves it: the whole result, one of its fixed parts, or a
+# field of the supervisor's form by its place among the form's field names in sorted order, from 1 to
+# `results.MAX_FIELDS`. No name is saved, the form's own or any other, so a line can hold no word of anyone's.
+FIELD = re.compile(r"result|version|kind|subject|uncertainty|reason|fields(?:\.([1-9]|1[0-9]|20))?")
+# Every reason a check may give for a field it refuses. A form declares the ones its check uses, and no other
+# word is saved or read back as one.
+REASONS = (
+    "ambiguous",
+    "duplicate",
+    "incomplete",
+    "inconsistent",
+    "out_of_scope",
+    "stale",
+    "unsupported",
+    "unverified",
+    "other",
+)
+# Why a bridge blocked a submitted result before it read it: one is posted or may be, no correction is left, or
+# the run's record does not assign the seat that result.
+BLOCKS = ("settled", "spent", "misbound")
+# What one attempt counts as spent when it ends the submitting under a form that names its kinds: more than
+# any form's corrections.
+NO_MORE = 10**6
+# What only a `DIAGNOSTICS` log holds, on the line that ends an attempt. `check_reason` is a word from `REASONS`
+# that the seat's form declares and its check gave. An attempt without one of these says nothing of it, and
+# that is unknown.
+DETAIL = ("field", "check_reason", "cause")
 # Whether a seat's own tools, policy and result form left it a linked answer to a question it inspected.
 REPLY_PATHS = ("allowed", "unavailable")
 ASSIGNMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -210,6 +250,9 @@ FIELDS: dict[str, Any] = {
     "clock": _matches(_DIGEST),
     "ticks": _whole(0, 2**63 - 1),
     "problem": _one_of(PROBLEMS),
+    "field": _matches(FIELD),
+    "check_reason": _one_of(REASONS),
+    "cause": _one_of(BLOCKS),
     "payload": _matches(_DIGEST),
     "bindings": _digests,
     "assignments": _digests,
@@ -234,7 +277,7 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # An assigned run's plan seals each seat's binding, and its `assigned` line holds each seat's prompt digest.
     "plan": (frozenset({"schema", "workspace", "provider", "model", "agents"}), frozenset({"bindings"})),
     "assigned": (frozenset({"assignment"}), frozenset({"assignments"})),
-    # `limits` is `limits_digest` of the policy and form in the seat's private file, on an `ATTEMPTS` run only.
+    # `limits` is `limits_digest` of the policy and form in the seat's private file, on an `ORDERED` run only.
     "bound": (frozenset({"seat", *WORK}), frozenset({*POLICY, SELECTION, "limits"})),
     "admitted": (frozenset({"seat"}), frozenset()),
     "identity": (frozenset({"seat", "alias", "code"}), frozenset()),
@@ -243,13 +286,14 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "finished": (frozenset(), frozenset()),
     "aborted": (frozenset(), frozenset()),
     # `saves` on the opening line says each settling result in this log counts only with a `saved` line after it.
-    # `schema` is there only as `ATTEMPTS`, and marks a log whose submissions are ordered as attempts.
+    # `schema` is there only as one of `ORDERED`, and marks a log whose submissions are ordered as attempts.
     "opened": (frozenset({"seat"}), frozenset({"saves", "schema"})),
     "saved": (frozenset({"seat", "send"}), frozenset()),
     # Only a seat with a result form has these two: a result that was turned away, and the digest of an accepted one.
-    # In an `ATTEMPTS` log each also names the `attempt` it ends, which was saved before the result was validated.
+    # In an ordered log each also names the `attempt` it ends, which was saved before the result was validated.
+    # In a `DIAGNOSTICS` log a rejection also names the `field`, and the `check_reason` when the check gave one.
     "attempt": (frozenset({"seat", "attempt"}), frozenset()),
-    "rejected": (frozenset({"seat", "problem"}), frozenset({"attempt"})),
+    "rejected": (frozenset({"seat", "problem"}), frozenset({"attempt", "field", "check_reason"})),
     "intent": (frozenset({"seat", "send", "request", "request_id", "digest"}), frozenset({"payload", "attempt"})),
     # A record from before `stage` has none, and its unknown sends read as `unestablished`.
     "result": (frozenset({"seat", "send", "status"}), frozenset({"message_id", "refusal", "stage"})),
@@ -257,7 +301,7 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # the count, so a log with nothing but `rejected` lines closes as it did before inspections. `clock` and
     # `ticks` are the launcher's reading of `baton.monotonic` once the seat's turn was over, kept only for a log
     # that holds an `inspected` line and only where the machine has such a clock.
-    # An `ATTEMPTS` log always closes with `notes`, which may be 0, with `attempts`, the number of its attempts,
+    # An `ORDERED` log always closes with `notes`, which may be 0, with `attempts`, the number of its attempts,
     # and with `log`, `log_digest` of every line before the close, so one line put in another's place is seen.
     "closed": (frozenset({"seat", "sends"}), frozenset({"notes", "attempts", "log", "clock", "ticks"})),
     # An inspection of an open post that the host answered with its receipt: the observation's ID, the post, the
@@ -265,9 +309,10 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # which is not known to have been made. A record from before either has none. `reply_path` is whether the
     # seat's bridge left it a way to answer that question when it inspected, and is absent when that is unknown.
     "inspected": (frozenset({"seat", "observation", "message_id", "opening", "inspector"}), frozenset({"reply_path"})),
-    "blocked": (frozenset({"seat"}), frozenset({"attempt"})),
+    # In a `DIAGNOSTICS` log, one that ends an attempt also gives its `cause`.
+    "blocked": (frozenset({"seat"}), frozenset({"attempt", "cause"})),
     # One `get_message` that the seat's policy held to exact posts, as the host answered it: the post that was
-    # asked for, its place and a digest of its text. Only an `ATTEMPTS` log has it. No inspection is one.
+    # asked for, its place and a digest of its text. Only an `ORDERED` log has it. No inspection is one.
     "read": (frozenset({"seat", "message_id", "seq", "content"}), frozenset()),
 }
 SEND_EVENTS = ("opened", "attempt", "rejected", "intent", "result", "saved", "closed", "inspected", "blocked", "read")
@@ -321,7 +366,13 @@ def _coherent(record: dict[str, Any]) -> bool:
         formed = "attempt" not in record or "payload" in record  # only a submitted result is an attempt
         return formed and (made is None or request_hash(made) == record["request"])
     if record["event"] == "opened":
-        return "schema" not in record or (record["schema"] == ATTEMPTS and "saves" in record)
+        return "schema" not in record or (record["schema"] in ORDERED and "saves" in record)
+    if record["event"] == "rejected":  # a detail is of an attempt, and a check's reason is of the field it refused
+        told = record.keys() & set(DETAIL)
+        reasoned = "check_reason" not in told or (record["problem"] == "failed_check" and "field" in told)
+        return reasoned and (not told or "attempt" in record)
+    if record["event"] == "blocked":
+        return "cause" not in record or "attempt" in record
     if record["event"] == "closed":  # a count of no notes and a digest are written only beside a count of attempts
         if "attempts" in record:
             return {"notes", "log"} <= record.keys()
@@ -535,7 +586,7 @@ class Recorder(_Log):
                 self.close()
                 return False
             log = _Log(self.path, f"sends-{seat}.jsonl", self.run, os.O_CREAT | os.O_EXCL)
-            ordered = {"schema": ATTEMPTS} if self.schema == ATTEMPTS else {}
+            ordered = {"schema": self.schema} if self.schema in ORDERED else {}
             opened = log.note("opened", seat=seat, saves=True, **ordered)
             log.close()
             if not opened:
@@ -604,13 +655,13 @@ class Recorder(_Log):
                 log = (*_read(directory, f"sends-{seat}.jsonl", self.path), _marked(directory, seat))
         except (OSError, datadir.UnsafeDataDir, Unavailable):
             return {}
-        sends, coverage, _, _ = _sends(self.run, seat, log, self.schema == ATTEMPTS)
+        sends, coverage, _, _ = _sends(self.run, seat, log, self.schema)
         turned = {"rejected": len(_rejected(self.run, seat, log[0]))} if formed else {}
         return {"send_log": coverage, "sends": _counts(sends), **turned}
 
     def seat_file(self, seat: int, alias_id: str) -> dict[str, Any]:
         """What the seat's bridge is told, in the private seat file. The model never sees or sets any of it."""
-        ordered = {"schema": ATTEMPTS} if self.schema == ATTEMPTS else {}
+        ordered = {"schema": self.schema} if self.schema in ORDERED else {}
         return {"record": {"path": str(self.path), "run": self.run, "seat": seat, "alias_id": alias_id, **ordered}}
 
     def report(self) -> dict[str, Any]:
@@ -659,9 +710,9 @@ def create(
 ) -> Recorder:
     """Make the new private directory for this one run and save its plan.
 
-    `schema` is the record's own, one of `SCHEMAS`. A caller asks for `ATTEMPTS` only once every reader of the
-    record is a Baton that lists it there, since an earlier one refuses the plan. Anything else is refused
-    before a directory is made.
+    `schema` is the record's own, one of `SCHEMAS`. A caller asks for `ATTEMPTS` or `DIAGNOSTICS` only once
+    every reader of the record is a Baton that lists it there, since an earlier one refuses the plan. Anything
+    else is refused before a directory is made.
 
     `work` is an assigned run's `WORK` values for each seat, in seat order, with the `POLICY` values a seat has.
     The plan then holds a digest of each seat's binding, which marks the run as assigned. The values follow
@@ -1032,9 +1083,14 @@ def _sealed(records: list[dict]) -> bool:
     return bool(records) and records[0]["event"] == "opened" and records[0].get("saves") is True
 
 
+def _schema(records: list[dict]) -> int:
+    """The schema a log's opening line marks it with. A log with no such mark is of the first."""
+    return records[0].get("schema", SCHEMA) if _sealed(records) else SCHEMA
+
+
 def _ordered(records: list[dict]) -> bool:
     """Whether a log's opening line marks it as one whose submissions are ordered as attempts."""
-    return _sealed(records) and records[0].get("schema") == ATTEMPTS
+    return _schema(records) in ORDERED
 
 
 def _cut(tries: list[dict[str, Any]] | None) -> bool:
@@ -1063,7 +1119,7 @@ def _in_turn(tries: dict[int, dict[str, Any]], ordered: bool, record: dict) -> b
 def _end(tries: dict[int, dict[str, Any]], record: dict) -> None:
     """Take a line that is in place as the one end of the attempt it names, if it names one."""
     if "attempt" in record:
-        ended = {name: record[name] for name in ("problem", "send") if name in record}
+        ended = {name: record[name] for name in ("problem", "send", *DETAIL) if name in record}
         tries[record["attempt"]] |= {"outcome": ATTEMPT_ENDS[record["event"]], **ended}
 
 
@@ -1094,12 +1150,15 @@ def _scan(run: str, seat: int, records: list[dict]) -> Scan:
     `rejected` line and every intent of a result names one attempt that no earlier line ended, and a `blocked`
     line may. A repeat, a second ending, a number out of turn and a result with no attempt are all out of
     place. An attempt that no line ends is `interrupted`.
+
+    Only a log of schema `DIAGNOSTICS` holds a line with any of `DETAIL`, and in any other such a line is out
+    of place. There an attempt keeps what the line that ended it says of its field, reason or cause.
     """
     listed: dict[str, dict[str, Any]] = {}
     tries: dict[int, dict[str, Any]] = {}
     closed, rejections, counted = False, 0, 0
     damaged = int(not records)
-    sealed, ordered = _sealed(records), _ordered(records)
+    sealed, ordered, detailed = _sealed(records), _ordered(records), _schema(records) == DIAGNOSTICS
     for position, record in enumerate(records):
         event, key = record["event"], str(record.get("send"))
         ours = event in SEND_EVENTS and record["run"] == run and record.get("seat") == seat
@@ -1107,7 +1166,7 @@ def _scan(run: str, seat: int, records: list[dict]) -> Scan:
         entry = listed.get(key) if placed else None
         # With an inspection or a refused write in the log, the close counts every note, rejections too.
         closing = (len(listed), rejections + counted if counted or ordered else 0, len(tries))
-        if placed and not _in_turn(tries, ordered, record):
+        if placed and not (_in_turn(tries, ordered, record) and (detailed or not record.keys() & set(DETAIL))):
             damaged += 1
         elif placed and event == "intent" and key not in listed:
             saved = ("at", "request_id", "request", "digest", "payload")
@@ -1197,8 +1256,17 @@ class SendLog(_Log):
 
     def __init__(self, record: dict[str, Any], limits: dict[str, Any] | None = None) -> None:
         self.seat, self.alias_id = int(record["seat"]), str(record["alias_id"])
-        self.ordered = record.get("schema") == ATTEMPTS  # the launcher's choice, which the log itself must repeat
+        self.schema = record.get("schema", SCHEMA)  # the launcher's choice, which the log itself must repeat
+        self.ordered = self.schema in ORDERED
+        self.detailed = self.schema == DIAGNOSTICS  # only then is any of `DETAIL` saved
         self.limits = limits or {}  # the `policy` and `form` of the seat's private file, which `bound` checks
+        # A form that names its kinds is written with `restriction`, and leaves a correction only after a
+        # refusal before any send. `bound` holds the file to the plan's digest, so the key cannot be dropped.
+        held = self.limits.get("form")
+        self.strict = isinstance(held, dict) and "restriction" in held
+        # The form's own definition in that sealed file, which `rejected` holds a field and a reason to.
+        form = held.get("form") if isinstance(held, dict) else None
+        self._form: dict[str, Any] = form if isinstance(form, dict) else {}
         self._first_bound: dict[str, Any] | None = None  # the first binding `bound` read, which each later one must be
         super().__init__(Path(record["path"]), f"sends-{self.seat}.jsonl", str(record["run"]))
 
@@ -1234,7 +1302,7 @@ class SendLog(_Log):
         _, damaged, closed, _ = _scan(self.run, self.seat, records)
         if torn or damaged or not _sealed(records) or not _marked(self._directory, self.seat):
             raise OSError("the send log is not the one the launcher opened for this seat")
-        if _ordered(records) != self.ordered:  # a bridge and a launcher that do not agree on the schema save nothing
+        if _schema(records) != self.schema:  # a bridge and a launcher that do not agree on the schema save nothing
             raise OSError("the send log is not in the schema this seat's bridge was told")
         return None if closed else {}
 
@@ -1244,6 +1312,13 @@ class SendLog(_Log):
         A result the bridge turned away and a send the host refused both came to nothing. In an ordered log
         only the attempts before the `current` one are counted, and one of those with no end came to nothing
         too. So an attempt that arrived later and still waits takes nothing from the one under way.
+
+        Under a form that names its kinds (`strict`), only a result the bridge turned away and saved leaves a
+        correction. An earlier attempt whose send the host refused, one with no end and one the bridge
+        blocked each count as `NO_MORE`, which is over any allowance. So no second send follows one that was
+        dispatched, a restarted bridge grants nothing after a submission that was cut short, and a submitted
+        result that was blocked, as when the record did not assign it, is the last. A blocked call that was
+        no submitted result names no attempt and is not counted.
         """
         records, _ = _parsed(fd)
         sends, _, _, tries = _scan(self.run, self.seat, records)
@@ -1251,8 +1326,10 @@ class SendLog(_Log):
         if tries is None:
             return len(refused) + len(_rejected(self.run, self.seat, records)), len(refused) < len(sends)
         earlier = [one for one in tries if current is None or one["attempt"] < current]
-        nothing = ("rejected", "interrupted")
-        spent = sum(one["outcome"] in nothing or one.get("send") in refused for one in earlier)
+        ended = sum(one["outcome"] == "interrupted" or one.get("send") in refused for one in earlier)
+        spent = sum(one["outcome"] == "rejected" for one in earlier) + ended * (NO_MORE if self.strict else 1)
+        if self.strict and any(one["outcome"] == "blocked" for one in earlier):
+            spent += NO_MORE
         return spent, len(refused) < len(sends)
 
     def _only(self, fd: int) -> dict[str, Any] | None:
@@ -1309,7 +1386,7 @@ class SendLog(_Log):
     def bound(self) -> dict[str, Any] | None:
         """What the run's own record binds this seat to: its sound `bound` line and the plan's workspace.
 
-        Read from `run.jsonl` as `inspect` reads it, for a plan of this run in schema `ATTEMPTS`. A seat of a
+        Read from `run.jsonl` as `inspect` reads it, for a plan of this run in this log's own schema. A seat of a
         plan with no assignments is bound to the workspace alone. None when the plan is any other, when an
         assigned plan gives this seat no sound line, and when that line's `limits` is not the digest of the
         policy and form this bridge was given. A line without `limits` stands for a seat with neither.
@@ -1329,7 +1406,7 @@ class SendLog(_Log):
         return found if found == self._first_bound else None
 
     def _run(self) -> list[dict] | None:
-        """`run.jsonl` as `inspect` reads it, only under a plan of this run in schema `ATTEMPTS`. Else None."""
+        """`run.jsonl` as `inspect` reads it, only under a plan of this run in this log's ordered schema."""
         try:
             if self._directory is None:
                 return None
@@ -1337,8 +1414,8 @@ class SendLog(_Log):
         except (OSError, datadir.UnsafeDataDir, Unavailable):
             return None
         plan = records[0] if records else {"event": None}
-        sound = plan["event"] == "plan" and plan["run"] == self.run and plan["schema"] == ATTEMPTS
-        return records if sound else None
+        sound = plan["event"] == "plan" and plan["run"] == self.run and plan["schema"] == self.schema
+        return records if sound and self.ordered else None
 
     def seated(self, me: Any) -> bool:
         """Whether the host's `whoami` for the credentials a bridge was handed is the seat the run's record saved.
@@ -1358,19 +1435,36 @@ class SendLog(_Log):
     def _ended(self, attempt: int | None) -> dict[str, Any]:
         return {"seat": self.seat, **({} if attempt is None else {"attempt": attempt})}
 
-    def rejected(self, problem: str, attempt: int | None = None) -> bool:
-        """Save that a submitted result was turned away, by a word from `PROBLEMS`, and the `attempt` that ends."""
-        return self._save("rejected", {**self._ended(attempt), "problem": problem}, self._open)
+    def rejected(
+        self, problem: str, attempt: int | None = None, field: str | None = None, reason: str | None = None
+    ) -> bool:
+        """Save that a submitted result was turned away, by a word from `PROBLEMS`, and the `attempt` that ends.
 
-    def blocked(self, attempt: int | None = None) -> bool:
+        `field` is where the form refused it, as `FIELD` spells it, and `reason` the word its check gave. Only
+        a log of schema `DIAGNOSTICS` keeps them, beside the attempt, and only what the seat's sealed form has:
+        a field within the number it defines, and beside it a reason it declares for a failed check. Anything
+        else is left out and the line is saved without it, so the attempt's detail is unknown.
+        """
+        detail: dict[str, str] = {}
+        place = FIELD.fullmatch(field) if self.detailed and attempt is not None and isinstance(field, str) else None
+        if place and int(place[1] or 0) <= len(self._form.get("fields") or ()):
+            detail["field"] = place[0]
+            declared = self._form.get("reasons") or ()
+            if problem == "failed_check" and isinstance(reason, str) and reason in REASONS and reason in declared:
+                detail["check_reason"] = reason
+        return self._save("rejected", {**self._ended(attempt), "problem": problem, **detail}, self._open)
+
+    def blocked(self, attempt: int | None = None, cause: str | None = None) -> bool:
         """Save that a call to a tool that writes was refused, or is not known to have been made.
 
         The bridge refused it before anything reached the host, or the host refused it, or its answer was lost
         or proves nothing. Nothing of the call is kept. The line only says that this seat tried to write and
         is not known to have, so its turn is never read as one that chose to say nothing. `attempt` is the
-        submitted result it ends, when it is one.
+        submitted result it ends, when it is one, and `cause` the word from `BLOCKS` for why, which only a log
+        of schema `DIAGNOSTICS` keeps.
         """
-        return self._save("blocked", self._ended(attempt), self._open)
+        known = {"cause": cause} if self.detailed and attempt is not None and cause is not None else {}
+        return self._save("blocked", {**self._ended(attempt), **known}, self._open)
 
     def read_exact(self, receipt: dict[str, Any]) -> bool:
         """Save `exact_read` of the host's answer to a `get_message`, only for a target the run's record assigns.
@@ -1567,15 +1661,15 @@ Read = tuple[list[dict], int, bool]
 
 
 def _sends(
-    run: str, seat: int, log: Read | None, ordered: bool = False
+    run: str, seat: int, log: Read | None, schema: int = SCHEMA
 ) -> tuple[list[dict], str | None, bool, list[dict[str, Any]] | None]:
     """One seat's sends in order, how far its log can be trusted, whether it shows more than the launcher's hand,
     and its attempts, which are None for a log that orders none.
 
     An intent with no saved answer stays `unknown`. The log is `complete` only when the launcher opened it,
     every send in it has its answer, the launcher closed it with the right count and nothing is out of place.
-    `ordered` says the run's plan asked for attempts. A log that does not agree with its plan is `damaged`,
-    and an attempt that no line ends leaves an ordered log `incomplete`.
+    `schema` is the one the run's plan asked for. A log that is marked with any other is `damaged`, and an
+    attempt that no line ends leaves an ordered log `incomplete`.
 
     Each send's `stage` is how far the record shows it came. A settled send is `answered`. An `unknown` one
     keeps the stage its bridge saved. With no saved answer it is `result_unsaved` where the bridge is known
@@ -1586,7 +1680,7 @@ def _sends(
     records, torn, marked = log
     sends, damaged, closed, tries = _scan(run, seat, records)
     answered = [send.pop("answered") for send in sends]
-    if torn or damaged or (tries is not None) != ordered:
+    if torn or damaged or _schema(records) != schema:
         coverage = "damaged"
     elif not marked:  # the seat's bridge removed the marker when it could not keep the log
         coverage = "failed"
@@ -1620,8 +1714,8 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
     stopped = {number: len(_noted(plan["run"], number, log[0], "blocked")) for number, log in logs.items()}
     settled = {number: _settled(plan["run"], number, log[0]) for number, log in logs.items()}
     reads = {number: _exact_reads(plan["run"], number, log[0]) for number, log in logs.items()}
-    ordered = plan["schema"] == ATTEMPTS
-    read = {number: _sends(plan["run"], number, logs.pop(number, None), ordered) for number in seats}
+    ordered = plan["schema"] in ORDERED
+    read = {number: _sends(plan["run"], number, logs.pop(number, None), plan["schema"]) for number in seats}
     # Sends where the launcher's lines say no client ran, and files for seats the plan lacks, are damage too.
     written = [known for number, known in seats.items() if read[number][2]]
     contradicted = sum("outcome" in known and not _ran(known) for known in written)
@@ -1666,7 +1760,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
             "id": plan["run"],
             "state": "damaged" if damaged else ended,
             "damaged_records": damaged,
-            **({"record_schema": ATTEMPTS} if ordered else {}),  # absent for schema 1, which reads as it did
+            **({"record_schema": plan["schema"]} if ordered else {}),  # absent for schema 1, which reads as it did
             **{name: plan[name] for name in ("workspace", "provider", "model", "agents")},
             "assignment": run["assigned"]["assignment"] if "assigned" in run else None,
             "planned_at": plan["at"],

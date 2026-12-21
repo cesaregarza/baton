@@ -31,14 +31,15 @@ from baton.errors import InvalidRequest
 from baton.swarm.assignments import Assignment
 from baton.swarm.bridge import TOOLS
 from baton.swarm.policy import Policy
-from baton.swarm.receipts import SELECTION, SELECTIONS
+from baton.swarm.receipts import SCHEMA, SELECTION, SELECTIONS
 from baton.swarm.results import TOOL, ResultForm, bind
 
 # Raised when `seat`, `observe`, an event or a `Policy` field changes meaning. An adapter names the one it knows.
 INTERFACE = 1
 MAX_BRIEF = 20_000  # characters of one seat's brief
 BRIEF = "\nYour brief:\n{brief}\n"
-RESULT = f"\nPost only through {TOOL}, which takes your assignment's one result.\n"
+# What a seat with a form is told, then `ResultForm.terms`: the kinds its form takes and its corrections.
+RESULT = f"\nPost only through {TOOL}, which takes your assignment's one result.\n{{terms}}\n"
 # Every step `observe` is told, in the order a seat can reach them. docs/swarm-adapters.md gives their fields.
 EVENTS = ("planned", "queued", "admitted", "cancelled", "bound", "starting", "outcome")
 
@@ -70,7 +71,8 @@ class Seat:
 
     def prompt(self) -> str:
         """What follows the seat's assignment in its prompt."""
-        return (RESULT if self.form else "") + (BRIEF.format(brief=self.brief.strip()) if self.brief else "")
+        told = RESULT.format(terms=self.form.terms()) if self.form else ""
+        return told + (BRIEF.format(brief=self.brief.strip()) if self.brief else "")
 
     def identity(self) -> dict[str, Any]:
         """What a receipt says of this seat: its policy's revision, its form's name and version, its selection."""
@@ -98,11 +100,18 @@ class LaunchAdapter:
 
 
 def seats(
-    adapter: Any, run: str, workspace: str, work: tuple[Assignment, ...], recorded: bool = False
+    adapter: Any,
+    run: str,
+    workspace: str,
+    work: tuple[Assignment, ...],
+    recorded: bool = False,
+    schema: int = SCHEMA,
 ) -> tuple[Seat, ...]:
     """Ask a compatible adapter about every seat, and refuse an answer the launcher cannot apply.
 
-    A result form needs a `recorded` run, since the seat's send log is what counts its results.
+    A result form needs a `recorded` run, since the seat's send log is what counts its results. `schema` is
+    the one that record is written in. A form that names its `kinds` or its check's `reasons` is refused under
+    a schema that would not seal or keep them (`ResultForm.record_schema`).
     """
     known = getattr(adapter, "interface", None) == INTERFACE
     if not (known and all(callable(getattr(adapter, name, None)) for name in ("seat", "observe"))):
@@ -127,6 +136,11 @@ def seats(
             if not recorded or not own.form.runnable():
                 raise InvalidRequest(
                     f"the result form of seat {number} needs a recorded launch and a check that can run"
+                )
+            if schema < own.form.record_schema():
+                raise InvalidRequest(
+                    f"the result form of seat {number} names kinds or reasons, which need "
+                    f"record_schema {own.form.record_schema()} or later"
                 )
         made.append(own)
     return tuple(made)
