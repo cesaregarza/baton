@@ -66,22 +66,70 @@ def check_dag(edges, statements):
     require(visited == len(statements), "semantic edge cycle")
 
 
-def add_statements(state, proposal, source, start, end):
+def statement_id(seq, ordinal):
+    return f"{seq}-{ordinal}"
+
+
+def assign_statement_ids(proposal, state):
+    """A copy of the proposal with its new statements' local labels replaced by the IDs the contract requires.
+
+    Each post's statements are numbered from 1 in the order listed, and every reference to a label follows it.
+    Published statements keep their IDs. A label used twice, or one that could also mean a published statement,
+    a post or the ID given to another new statement, is refused. So is a reference that names nothing known.
+    """
+    validate_shape(proposal)
+    result, published = copy.deepcopy(proposal), state["statements"]
+    labels = indexed(result["statements"], "statement")
+    require(not labels.keys() & published.keys(), "statement label is already a published statement ID")
+    require(not any(label.startswith("post:") for label in labels), "statement label reads as a post reference")
+    counts, ids = {}, {}
+    for label, item in labels.items():
+        seq = item["seq"]
+        counts[seq] = counts.get(seq, 0) + 1
+        ids[label] = statement_id(seq, counts[seq])
+    require(not set(ids.values()) & published.keys(), "statement IDs are immutable")
+    require(all(ids.get(new, new) == new for new in ids.values()), "statement label is the ID of another statement")
+
+    def resolve(ref):
+        require(ref in ids or ref in published or ref.startswith("post:"), "reference names no known statement")
+        return ids.get(ref, ref)
+
+    for kind in ("statements", "relevance_updates", "strands", "decisions", "edges"):
+        for item in result[kind]:
+            item["evidence"] = [resolve(ref) for ref in item["evidence"]]
+    for item in result["statements"] + result["relevance_updates"]:
+        item["id"] = resolve(item["id"])
+    for edge in result["edges"]:
+        edge["from"], edge["to"] = resolve(edge["from"]), resolve(edge["to"])
+    return result
+
+
+def check_quotes(index, item, text, misses):
+    """Refuse a quote that is not in its post, or add its `(statement index, quote index)` to `misses` if given."""
+    for position, quote in enumerate(item["quotes"]):
+        if misses is None:
+            require(quote in text, "quote is not exact source text")
+        elif quote not in text:
+            misses.append((index, position))
+
+
+def add_statements(state, proposal, source, start, end, misses=None):
     additions = indexed(proposal["statements"], "statement")
     require(not additions.keys() & state["statements"].keys(), "statement IDs are immutable")
     by_seq = {}
-    for item in additions.values():
+    for index, item in enumerate(additions.values()):
         seq = item["seq"]
         require(start <= seq <= end, "statement outside batch")
         by_seq.setdefault(seq, []).append(item["id"])
         check_relevance(item)
         post = source["messages"][seq - 1]
-        require(all(quote in post["text"] for quote in item["quotes"]), "quote is not exact source text")
+        check_quotes(index, item, post["text"], misses)
         item["source"] = {key: value for key, value in post.items() if key != "text"}
         item["relevance_evidence"] = item["evidence"][:]
         item["relevance_history"] = []
     for seq, ids in by_seq.items():
-        require(set(ids) == {f"{seq}-{i}" for i in range(1, len(ids) + 1)}, "statement ordinals must start at 1")
+        expected = {statement_id(seq, i) for i in range(1, len(ids) + 1)}
+        require(set(ids) == expected, "statement ordinals must start at 1")
     dispositions = {item["seq"]: item for item in proposal["dispositions"]}
     require(len(dispositions) == len(proposal["dispositions"]), "duplicate disposition")
     require(not dispositions.keys() & by_seq.keys(), "post has both statements and disposition")
@@ -174,16 +222,18 @@ def update_decisions(state, proposal, shown, end):
     state["decisions"].update(decisions)
 
 
-def build_patch(current, proposal, source, shown):
+def build_patch(current, proposal, source, shown, misses=None):
     """The state after this proposal, or a GraphError that leaves the current state as it was.
 
     `shown` holds every id the request showed whole. A proposal may change only those and what it adds itself:
     the model reads part of the graph, and a change to something it could not read would be a guess.
+    Preflight passes a list as `misses` to collect the inexact quotes and still reach every later check. The
+    state returned with any miss is not valid and must be discarded.
     """
     validate_shape(proposal)
     state, patch = copy.deepcopy(current), copy.deepcopy(proposal)
     start, end = (patch["binding"]["batch"][key] for key in ("start", "end"))
-    added = add_statements(state, patch, source, start, end)
+    added = add_statements(state, patch, source, start, end, misses)
     updated = update_relevance(state, patch, added, shown)
     check_evidence(
         patch["statements"] + patch["relevance_updates"] + patch["strands"] + patch["decisions"] + patch["edges"],

@@ -11,9 +11,11 @@ import pytest
 
 import baton.graph.cli as graph_cli
 from baton.graph.contract import GraphError
-from baton.graph.operations import apply, prepare, raw, read
+from baton.graph.operations import apply, preflight, prepare, raw, read, select_evidence
 from baton.graph.provider import ProviderOptions, run
 from baton.graph.source import load_json, load_source
+from baton.graph.storage import initial_state, load_state
+from baton.graph.validation import assign_statement_ids
 
 
 def save(path, value):
@@ -278,6 +280,191 @@ def test_rejections_leave_state_bytes_unchanged_and_allow_correction(tmp_path):
         "Open work:\n(none)\nEvidence: post:5"
     )
     assert request3["context"]["next_ids"] == {"strand": "S3", "decision": "D3"}
+
+
+def third_batch(tmp_path):
+    """The files, loaded values and valid proposal for posts 6 and 7, prepared after two accepted batches."""
+    source, state, _, _ = paths(tmp_path)
+    posts = snapshot()
+    posts["messages"].append(
+        {**posts["messages"][-1], "seq": 7, "message_id": "m7", "text": "Keep the old reader until then."}
+    )
+    posts["through_seq"] = posts["conversation"]["last_seq"] = 7
+    save(source, posts)
+    for number, size in ((1, 2), (2, 3)):
+        request_path, proposal_path = tmp_path / f"r{number}.json", tmp_path / f"p{number}.json"
+        save(proposal_path, proposal(prepare(source, state, request_path, batch_size=size)))
+        apply(source, state, request_path, proposal_path)
+    request = prepare(source, state, tmp_path / "r3.json")
+    valid = {
+        "binding": request["binding"],
+        "statements": [
+            statement(6, "New unprocessed question?", ["S2"]),
+            statement(7, "Keep the old reader until then.", ["S2"]),
+        ],
+        "relevance_updates": [],
+        "strands": [strand("S2", 7)],
+        "decisions": [],
+        "edges": [edge("7-1", "6-1", seq=7)],
+        "dispositions": [],
+    }
+    loaded = load_source(source)
+    files = (source, state, tmp_path / "r3.json", tmp_path / "p3.json")
+    return files, (request, loaded, load_state(state, loaded)), valid
+
+
+def test_preflight_finds_structural_defects_behind_a_bad_quote(tmp_path, monkeypatch):
+    files, (request, source, state), valid = third_batch(tmp_path)
+
+    def update(sid):
+        return {
+            "id": sid,
+            "relevance": "completely_superseded",
+            "surviving_text": None,
+            "evidence": ["post:7"],
+        }
+
+    # The last value says whether an earlier bad quote hides the defect from an ordinary apply.
+    cases = [
+        (lambda p: p["statements"][1].update(id="6-1"), "duplicate statement ID", False),
+        (lambda p: p["statements"][1].update(id="1-1"), "statement IDs are immutable", False),
+        (lambda p: p["statements"][1].update(id="7-2"), "statement ordinals must start at 1", True),
+        (lambda p: p["statements"].pop(), "incomplete or extra batch coverage", True),
+        (
+            lambda p: p["dispositions"].append({"seq": 8, "reason": "Ceremony."}),
+            "incomplete or extra batch coverage",
+            True,
+        ),
+        (
+            lambda p: p["dispositions"].append({"seq": 7, "reason": "Ceremony."}),
+            "post has both statements and disposition",
+            True,
+        ),
+        (
+            lambda p: p["relevance_updates"].append(update("7-1")),
+            "new statements cannot also have relevance updates",
+            True,
+        ),
+        (
+            lambda p: p["relevance_updates"].append(update("2-1")),
+            "relevance update targets a statement the request did not show",
+            True,
+        ),
+    ]
+
+    def refuse(*args, **kwargs):
+        pytest.fail("preflight made a call")
+
+    committed = files[1].read_bytes()
+    for mutate, diagnostic, hidden in cases:
+        for bad_quote in (False, True):
+            bad = copy.deepcopy(valid)
+            mutate(bad)
+            if bad_quote:
+                bad["statements"][0]["quotes"] = ["invented quote"]
+            arguments = (request, bad, source, state)
+            before = copy.deepcopy(arguments)
+            on_disk = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+            with monkeypatch.context() as patched:
+                patched.setattr(httpx.AsyncClient, "send", refuse)
+                patched.setattr(subprocess, "Popen", refuse)
+                outcome = preflight(*arguments)
+            assert outcome == {"version": 1, "status": "invalid", "error": diagnostic, "repairs": []}
+            assert arguments == before
+            assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == on_disk
+            save(files[3], bad)
+            expected = "quote is not exact source text" if bad_quote and hidden else diagnostic
+            with pytest.raises(GraphError, match=expected):
+                apply(*files)
+            assert files[1].read_bytes() == committed
+
+    # The request, source and state are held to the same bindings as in apply.
+    edited = copy.deepcopy(source)
+    edited["messages"][0]["text"] = "Edited."
+    assert preflight(request, valid, edited, state)["error"] == "prepared source prefix was edited"
+    assert "stale" in preflight(request, valid, source, initial_state(source))["error"]
+    altered = {**request, "context": {**request["context"], "entries": []}}
+    assert preflight(altered, valid, source, state)["error"] == "request artifact was modified"
+
+
+def test_selected_evidence_repairs_only_its_own_post_and_applies_unchanged(tmp_path):
+    files, (request, source, state), valid = third_batch(tmp_path)
+    text = source["messages"][5]["text"]
+    bad = copy.deepcopy(valid)
+    bad["statements"][0]["quotes"] = ["invented quote"]
+    original = copy.deepcopy(bad)
+    outcome = preflight(request, bad, source, state)
+    [repair] = outcome["repairs"]
+    assert outcome["status"] == "repairable"
+    assert {key: value for key, value in repair.items() if key != "id"} == {
+        "field": "statements[0].quotes[0]",
+        "statement_id": "6-1",
+        "seq": 6,
+        "message_id": "m6",
+        "quote": "invented quote",
+    }
+    span = {"id": repair["id"], "seq": 6, "start": 0, "end": len(text)}
+    for selections, diagnostic in (
+        ([{**span, "seq": 7}], "different source post"),
+        ([span, span], "duplicate selection"),
+        ([{**span, "end": len(text) + 1}], "outside its source post"),
+        ([{**span, "id": repair["id"].replace("quotes[0]", "quotes[1]")}], "names no repair"),
+    ):
+        with pytest.raises(GraphError, match=diagnostic):
+            select_evidence(request, bad, source, state, selections)
+    later = copy.deepcopy(bad)
+    later["statements"][0]["text"] = "A reworded claim."
+    with pytest.raises(GraphError, match="stale selection"):
+        select_evidence(request, later, source, state, [span])
+
+    # A span the statement already quotes passes selection and fails the full check that follows it.
+    repeated = copy.deepcopy(bad)
+    repeated["statements"][0]["quotes"] = [text, "invented quote"]
+    [second] = preflight(request, repeated, source, state)["repairs"]
+    _, outcome = select_evidence(request, repeated, source, state, [{**span, "id": second["id"]}])
+    assert outcome["status"] == "invalid" and "duplicate values" in outcome["error"]
+
+    kept, outcome = select_evidence(request, bad, source, state, [{"id": repair["id"], "unsupported": True}])
+    assert kept == bad and (outcome["status"], outcome["repairs"]) == ("unsupported", [repair])
+
+    repaired, outcome = select_evidence(request, bad, source, state, [span])
+    assert repaired == valid and bad == original
+    assert outcome == {"version": 1, "status": "ready", "error": None, "repairs": []}
+    plain = tmp_path / "plain-state.json"
+    plain.write_bytes(files[1].read_bytes())
+    save(files[3], valid)
+    receipt = apply(files[0], plain, files[2], files[3])
+    save(files[3], repaired)
+    assert apply(*files) == receipt
+    assert files[1].read_bytes() == plain.read_bytes()
+
+
+def test_local_statement_labels_become_contract_ids_or_are_refused(tmp_path):
+    _, (request, source, state), valid = third_batch(tmp_path)
+    valid["edges"].append(edge("6-1", "5-1", seq=6))
+    valid["strands"][0]["evidence"] = ["7-1", "post:6"]
+    labelled = copy.deepcopy(valid)
+    for item, label in zip(labelled["statements"], ("question", "keep"), strict=True):
+        item["id"] = label
+    labelled["edges"][0].update({"from": "keep", "to": "question"})
+    labelled["edges"][1]["from"] = "question"
+    labelled["strands"][0]["evidence"] = ["keep", "post:6"]
+    original = copy.deepcopy(labelled)
+    assert assign_statement_ids(labelled, state) == valid and labelled == original
+    assert preflight(request, valid, source, state)["status"] == "ready"
+    for mutate, diagnostic in (
+        (lambda p: p["statements"][1].update(id="question"), "duplicate statement ID"),
+        (lambda p: p["statements"][1].update(id="5-1"), "already a published statement ID"),
+        (lambda p: p["statements"][1].update(id="post:7"), "post reference"),
+        (lambda p: p["statements"][1].update(id="6-1"), "ID of another statement"),
+        # An ID the mapping would create is not a name the producer used.
+        (lambda p: p["edges"][0].update({"from": "7-1"}), "names no known statement"),
+        (lambda p: p["statements"][1].update(seq=5), "statement IDs are immutable"),
+    ):
+        bad = copy.deepcopy(labelled)
+        mutate(bad)
+        with pytest.raises(GraphError, match=diagnostic):
+            assign_statement_ids(bad, state)
 
 
 def test_command_line_prepares_a_request_and_forwards_run_limits(tmp_path, monkeypatch):
