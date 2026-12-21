@@ -32,6 +32,11 @@ is offered the inspection, a call to a tool that writes which comes to nothing i
 nothing of the call in it. That is a call refused here, by the seat's policy, for references with no one reading
 or because the seat is not offered the tool. It is also a `create_conversation` or `edit_wiki` the host refused or
 whose answer does not show it was made.
+
+A launch may ask for a record that orders attempts (`receipts.ATTEMPTS`). The seat file then says so, and the
+bridge saves each `submit_result` as an attempt when it arrives, saves every refused write for every seat,
+and saves a receipt for each `get_message` by ID of a target the record assigns the seat. It starts only when
+that record binds the seat to the policy and form its file holds. A seat on any other run is served as before.
 """
 
 from __future__ import annotations
@@ -140,6 +145,7 @@ SETTLED = (
     "supervisor can reconcile it"
 )
 SPENT = "no send occurred: this seat has no corrections left. Stop here"
+MISBOUND = "no send occurred: this run's record does not assign this seat that result. Stop here"
 # What a seat is told about an inspection whose answer is not the host's receipt for it. Fixed words too.
 INSPECTION_LOST = (
     "the host's reply to this inspection was lost. The host may have recorded it. Call again with the same "
@@ -290,6 +296,24 @@ async def unrecorded_write(
     return result
 
 
+async def assigned_read(
+    host: Any, log: Any, arguments: dict[str, Any], secrets: tuple[str, ...]
+) -> types.CallToolResult:
+    """Forward one `get_message` on a run that orders attempts, and save what came back for an assigned target.
+
+    The answer is passed on as `relay` gives it. When the call named one post by its ID, the answer is that
+    post and no error, and the run's record names the post among this seat's targets, the log keeps its ID,
+    its place and a digest of its text, and nothing else. A post a policy pins outside the assignment, an
+    answer that is anything else and a read by conversation and place leave no line. A line that cannot be
+    saved still passes the answer on. This is a read and never an inspection.
+    """
+    result = await relay(host, "get_message", arguments, secrets)
+    receipt = receipts.exact_read(receipts.answer_of(result), bool(result.is_error), arguments)
+    if receipt is not None:
+        log.read_exact(receipt)
+    return result
+
+
 async def recorded_send(
     host: Any,
     log: Any,
@@ -297,6 +321,8 @@ async def recorded_send(
     secrets: tuple[str, ...],
     payload: str | None = None,
     noting: Any = None,
+    attempt: int | None = None,
+    allowed: int = 0,
 ) -> types.CallToolResult:
     """Forward one `send_message` on a recorded run: the intent is saved first and the host's answer after.
 
@@ -307,9 +333,11 @@ async def recorded_send(
     is read, so an echo of one is never classified, saved or passed on. `payload` is the digest of an accepted
     result's text, and is saved with the intent. `noting` is the log again for a seat that may inspect. A send
     refused here for its unreadable references is then saved as a refused write, with nothing of the send.
+    `attempt` is the saved attempt of a submitted result, which the intent is bound to before the host is called,
+    and `allowed` its form's corrections. The log checks both again under the lock it saves the intent with.
     """
     try:
-        arguments, send = log.intent(arguments, payload)
+        arguments, send = log.intent(arguments, payload, attempt, allowed)
     except receipts.RepeatedKey:  # before any intent is saved or anything is sent
         note_blocked(noting, policy.SEND)
         return _refusal(UNREADABLE)
@@ -335,6 +363,7 @@ async def submit(
     binding: str,
     secrets: tuple[str, ...],
     noting: Any = None,
+    attempt: int | None = None,
 ) -> types.CallToolResult:
     """Check one submitted result and forward it, or say why nothing was sent.
 
@@ -345,14 +374,33 @@ async def submit(
     posted or may have been, no other is taken. A result that is turned away is saved as one fixed word, never
     calls the host, and uses one attempt. So does a check that is unavailable or anything else that goes wrong
     before the send. A send the host refused stored nothing and uses one attempt too.
+
+    On a run whose record orders attempts, the attempt is saved first, before the result is read at all, and
+    every way out then saves the one line that ends it. `attempt` is one that `in_turn` already saved when the
+    call arrived. A submission that dies in between is left as an attempt with no end, which uses one
+    correction and is never read as silence. Before the result is read or the check is run, the run's own
+    record must assign this seat that workspace, assignment, policy and form, by the names and by the digest of
+    the private limits the bridge was given. An accepted result then leaves only for the form's conversation,
+    as a reply to one of its targets or to none. The check and the host's answer stay apart: a saved intent
+    says the result passed, and only its result says what the host stored.
     """
-    standing = log.standing()
+    bound = None
+    if log.ordered:
+        attempt = log.attempt() if attempt is None else attempt
+        if attempt is None:
+            return _refusal(NOT_SAVED)
+        noting = log  # an ordered log keeps every refused write, whatever the seat is offered
+        bound = _record_of(log, form)
+    standing = log.standing(attempt)
     if standing is None:
         return _refusal(NOT_SAVED)
     spent, posted = standing
     if posted or spent > form.form.corrections:
-        note_blocked(noting, results.TOOL)
+        if noting is not None:
+            noting.blocked(attempt)
         return _refusal(SETTLED if posted else SPENT)
+    if log.ordered and not form.assigned(bound):
+        return _refusal(MISBOUND if log.blocked(attempt) else NOT_SAVED)
     try:
         value = form.accept(given)
         text = form.text(value)
@@ -362,20 +410,69 @@ async def submit(
     except Exception:  # a check that broke in a way of its own is a check that is unavailable
         turned = results.Rejected("result", "check_unavailable")
     else:
-        arguments = forwarded(sender, form.send(value, text), binding)
-        return await recorded_send(host, log, arguments, secrets, receipts.prompt_digest(text))
-    if not log.rejected(turned.problem):
+        made = form.send(value, text)
+        if log.ordered and not form.assigned(bound, made):
+            return _refusal(MISBOUND if log.blocked(attempt) else NOT_SAVED)
+        arguments, payload = forwarded(sender, made, binding), receipts.prompt_digest(text)
+        return await recorded_send(host, log, arguments, secrets, payload, None, attempt, form.form.corrections)
+    if not log.rejected(turned.problem, attempt):
         return _refusal(NOT_SAVED)
     return _refusal(turned.told(form.form.corrections - spent))
+
+
+def _record_of(log: receipts.SendLog, form: results.AssignedForm) -> dict[str, Any] | None:
+    """The record's binding of this seat, only while `form` is the one in the limits the log checks it by."""
+    held, pinned = log.limits.get("form"), (log.limits.get("policy") or {}).get("conversation")
+    same = receipts.written(held) == receipts.written(form.seat_file()) and pinned == form.conversation
+    return log.bound() if same else None
+
+
+async def in_turn(turn: anyio.Lock, host: Any, log: receipts.SendLog, *call: Any) -> types.CallToolResult:
+    """One `submit_result` call: its arrival is saved before it waits for any submission ahead of it.
+
+    `call` is the rest of what `submit` takes. On a run that orders attempts the attempt is saved here, so a
+    call that is cancelled while it waits stays on record as an attempt with no end. One that cannot be saved
+    never waits, validates or sends. Arrivals are saved one after another, in the order they then run.
+    """
+    attempt = log.attempt() if log.ordered else None
+    if log.ordered and attempt is None:
+        return _refusal(NOT_SAVED)
+    async with turn:
+        return await submit(host, log, *call, attempt=attempt)
+
+
+async def seated(host: Any, log: receipts.SendLog | None, binding: str) -> None:
+    """Refuse to serve a seat of a run that orders attempts unless the host says its credentials are that seat's.
+
+    Any other seat is served as it always was, and the host is not asked.
+
+    The host's own `whoami` for the login and binding the bridge was handed must be the guest alias, code and
+    workspace the run's record saved for this seat (`SendLog.seated`). So a file that holds another seat's
+    binding starts no bridge, and no post of that seat can be saved as this one's. Nothing of the answer is kept.
+    """
+    if log is None or not log.ordered:
+        return
+    try:
+        answer = await host.call_tool("whoami", {"token": binding})
+    except Exception:
+        answer = None
+    if answer is None or answer.is_error or not log.seated(receipts.answer_of(answer)):
+        raise InvalidRequest("the host does not confirm the seat file's credentials as this run's seat")
 
 
 def _formed(
     seat: dict[str, Any], limits: policy.Policy | None, log: Any, hosted: dict[str, types.Tool]
 ) -> results.AssignedForm | None:
-    """The seat's result form, checked again, or None for a seat with none. One that cannot be kept to raises."""
+    """The seat's result form, checked again, or None for a seat with none. One that cannot be kept to raises.
+
+    On a run that orders attempts, the run's own record must bind the seat to the policy and form its private
+    file holds, by their digest. A file that was changed, or that lost either, starts no bridge.
+    """
     form = results.AssignedForm.read(seat.get("form"), limits)
     if form is not None and (log is None or policy.SEND not in hosted):
         raise InvalidRequest("a result form needs a recorded run and a host that offers send_message")
+    if log is not None and log.ordered and log.bound() is None:
+        raise InvalidRequest("the seat file's policy and form are not the ones this run's record binds the seat to")
     return form
 
 
@@ -383,18 +480,21 @@ async def serve(seat: dict[str, Any]) -> None:
     http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {seat['bearer']}"}, timeout=60)
     log = None
     if "record" in seat:  # the launcher's choice, in the seat file. Nothing the model sends reaches it
-        log = receipts.SendLog(seat["record"])
+        log = receipts.SendLog(seat["record"], {name: seat[name] for name in ("policy", "form") if name in seat})
     limits = policy.Policy.read(seat.get("policy"))  # the launcher's choice too. A malformed one starts no bridge
     async with Client(streamable_http_client(seat["url"], http_client=http)) as host:
         hosted = {tool.name: tool for tool in (await host.list_tools()).tools if tool.name in TOOLS}
         form = _formed(seat, limits, log, hosted)
+        await seated(host, log, seat["binding"])  # the last private handoff, for a seat of an ordered run
         sender = hosted.get(policy.SEND)
         shown = restricted(hosted, limits)
         hosted = {name: hosted[name] for name in shown}
         tools = [*shown.values(), *([] if form is None else [form.tool()])]
         secrets = (seat["bearer"], seat["binding"])
         # Only a seat that may inspect has its refused writes saved. Any other seat's log reads as it always did.
-        noting = log if policy.INSPECT in hosted else None
+        # A log that orders attempts keeps them for every seat, so a write that went round a form is on record.
+        ordered = log is not None and log.ordered
+        noting = log if policy.INSPECT in hosted or ordered else None
         one_result = anyio.Lock()  # a client may call twice at once, and the second must see what the first did
 
         def replies(question: str, conversation: str) -> str | None:
@@ -407,8 +507,8 @@ async def serve(seat: dict[str, Any]) -> None:
         async def call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
             if form is not None and params.name == results.TOOL:
                 assert log is not None and sender is not None  # `_formed` saw both
-                async with one_result:
-                    return await submit(host, log, form, params.arguments, sender, seat["binding"], secrets, noting)
+                call = (form, params.arguments, sender, seat["binding"], secrets, noting)
+                return await in_turn(one_result, host, log, *call)
             if params.name not in hosted:
                 note_blocked(noting, params.name)
                 refusal = types.TextContent(type="text", text=f"{params.name} is not offered to a swarm seat")
@@ -421,6 +521,8 @@ async def serve(seat: dict[str, Any]) -> None:
             arguments = forwarded(hosted[params.name], given, seat["binding"])
             if params.name == policy.INSPECT:
                 return await inspect(host, log, arguments, secrets, replies)
+            if ordered and params.name == "get_message":
+                return await assigned_read(host, log, arguments, secrets)
             if log is not None and params.name == "send_message":
                 return await recorded_send(host, log, arguments, secrets, noting=noting)
             if params.name in WRITES:

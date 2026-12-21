@@ -221,6 +221,24 @@ class AssignedForm:
     assignment_id: str
     assignment_version: int
     targets: tuple[str, ...]
+    revision: str  # of the policy it was bound under
+
+    def assigned(self, bound: dict[str, Any] | None, send: dict[str, Any] | None = None) -> bool:
+        """Whether this form, and `send` when it made one, is what the run's own record assigns this seat.
+
+        `bound` is `receipts.SendLog.bound`: the seat's saved binding with the plan's workspace. It must give
+        this form's workspace, assignment ID, version and targets, its policy's revision and its own name and
+        version. The send must go to the form's conversation with its text alone, as a reply to one of the
+        targets or to none. Anything else, and a record with no sound binding for the seat, is not assigned.
+        """
+        about = {name: getattr(self, name) for name in ("workspace", *receipts.WORK[:2])} | self.form.identity()
+        about |= {"targets": list(self.targets), "policy_revision": self.revision}
+        if bound is None or any(bound.get(name) != value for name, value in about.items()):
+            return False
+        if send is None:
+            return True
+        placed = send.get("conversation_id") == self.conversation and send.get("reply_to") in (None, *self.targets)
+        return placed and send.keys() <= {"conversation_id", "text", "reply_to"}
 
     def seat_file(self) -> dict[str, Any]:
         """The binding as the seat's private file holds it. The conversation is in the policy beside it."""
@@ -376,6 +394,5 @@ def bind(form: Any, policy: Policy | None, workspace: str, work: dict[str, Any])
         raise InvalidRequest("a result form needs an assignment as the assignments file gives one")
     if not work["targets"]:
         raise InvalidRequest("a result form needs an assignment with at least one target to be about")
-    return AssignedForm(
-        form, workspace, policy.conversation, work["assignment_id"], work["assignment_version"], tuple(work["targets"])
-    )
+    work = {name: work[name] for name in receipts.WORK} | {"targets": tuple(work["targets"])}
+    return AssignedForm(form, workspace, policy.conversation, **work, revision=policy.revision)

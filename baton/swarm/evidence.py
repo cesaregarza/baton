@@ -28,7 +28,8 @@ from baton.swarm import collector, receipts, recovery
 VIEW = "seat-evidence/v1"
 # What neither a record, a reconcile report nor a collected page establishes. A post's `parent`, `references`
 # and `resolution` are always null for now, and a result turned away before it was validated has no place among
-# the sends in `attempts.ordered`.
+# the sends in `attempts.ordered`. A record that orders attempts (`receipts.ATTEMPTS`) has them, so the first
+# word is left out for it.
 UNAVAILABLE = ("pre_validation_attempts", "parent", "references", "resolution")
 # A send log that cannot vouch for the whole of what its seat sent. Each is a gap, `send_log_` and the word.
 PARTIAL_LOGS = ("incomplete", "failed", "damaged", "missing")
@@ -42,6 +43,7 @@ REASONS = recovery.HOST_FAILURES | {
     "host_error",
 }
 INSPECTED = ("observation", "message_id", "opening", "inspector", "reply_path")
+ATTEMPT = ("attempt", "at", "outcome", "problem", "send")  # one submitted result, in the order it was saved
 SENT = ("send", "request", "request_id", "digest")  # what ties a reconcile entry to one saved send
 SOURCES = ("local_receipt", "host_reconcile", "collected_page")  # what can name a message, in the order listed
 BROKEN = (LookupError, TypeError, ValueError, AttributeError)  # what reading a value that is not whole raises
@@ -63,6 +65,10 @@ def view(
     its hash and digest, on a seat with its alias, code and start. A seat's `gaps` are `record_damaged`,
     `assignment_missing`, `execution_uncertain`, `send_log_incomplete`, `send_log_failed`, `send_log_damaged`,
     `send_log_missing`, `proof_unmatched`, `proof_malformed`, `proof_conflict` and `inspection_conflict`.
+
+    A record of schema `receipts.ATTEMPTS` also gives each seat `attempts.entries`, `attempts.coverage` and
+    `reads`, with the gaps `attempts_unfinished` and `read_conflict`. `attempts.coverage` is `complete` only
+    with a `complete` send log, and no entry ever changes with what a host showed.
     """
     fold = _Fold(receipts.inspect(value))
     asked = [fold.reconciled(report) for report in reconciled]
@@ -71,7 +77,7 @@ def view(
         "view": VIEW,
         "run": fold.run,
         "provenance": {"record": "swarm_inspect", "reconciled": asked, "collected": read},
-        "unavailable": list(UNAVAILABLE),
+        "unavailable": list(UNAVAILABLE[fold.ordered :]),
         "released": 0,
         "seats": fold.finish(),
     }
@@ -87,6 +93,15 @@ def _seat(run: dict[str, Any], seat: dict[str, Any], assigned: bool) -> dict[str
         gaps.append("execution_uncertain")
     if coverage in PARTIAL_LOGS:
         gaps.append(f"send_log_{coverage}")
+    # Only a record that orders attempts has them. Each keeps how it ended locally, whatever a host shows later.
+    tries = seat.get("attempts")
+    attempts: dict[str, Any] = {"ordered": [send["send"] for send in seat["sends"]], "pre_validation": "unavailable"}
+    if tries is not None:
+        entries = [{name: one.get(name) for name in ATTEMPT} for one in tries]
+        whole = "complete" if coverage == "complete" else "incomplete"
+        attempts |= {"pre_validation": "recorded", "entries": entries, "coverage": whole}
+        if any(one["outcome"] == "interrupted" for one in tries):
+            gaps.append("attempts_unfinished")
     trusted = (*receipts.WORK, "alias", "code", "policy_revision", receipts.SELECTION)
     return {
         "seat": seat["seat"],
@@ -102,7 +117,9 @@ def _seat(run: dict[str, Any], seat: dict[str, Any], assigned: bool) -> dict[str
             **{name: seat.get(name) for name in ("outcome", "reason", "seconds", "settled")},
         },
         "inspections": [{name: looked.get(name) for name in INSPECTED} for looked in seat.get("inspections", ())],
-        "attempts": {"ordered": [send["send"] for send in seat["sends"]], "pre_validation": "unavailable"},
+        "attempts": attempts,
+        # Each exact assigned read, apart from the inspections. Absent for a record that saves none.
+        **({} if tries is None else {"reads": seat["reads"]}),
         "rejected": seat.get("rejected"),  # null for a seat with no result form
         "blocked_writes": seat.get("blocked_writes"),  # null when the record holds no such line
         "intents": [
@@ -136,14 +153,23 @@ def _worst(words: set[str]) -> str:
 
 
 def _inspections(seats: dict[int, dict[str, Any]]) -> None:
-    """Mark each seat that holds an observation which two receipts give differently, inspector included."""
+    """Mark each seat that holds an observation which two receipts give differently, inspector included.
+
+    And each seat that read a post which two receipts, its own or another seat's, give another place or text.
+    """
     told: dict[str, set[tuple[Any, ...]]] = {}
     for seat in seats.values():
         for looked in seat["inspections"]:
             told.setdefault(looked["observation"], set()).add(tuple(looked[name] for name in INSPECTED[1:4]))
+    shown: dict[str, set[tuple[Any, ...]]] = {}  # each post an exact read returned, by every place and text given
+    for seat in seats.values():
+        for read in seat.get("reads", ()):
+            shown.setdefault(read["message_id"], set()).add((read["seq"], read["content"]))
     for seat in seats.values():
         if any(len(told[looked["observation"]]) > 1 for looked in seat["inspections"]):
             _gap(seat, "inspection_conflict")
+        if any(len(shown[read["message_id"]]) > 1 for read in seat.get("reads", ())):
+            _gap(seat, "read_conflict")
 
 
 class _Fold:
@@ -151,6 +177,7 @@ class _Fold:
 
     def __init__(self, saved: dict[str, Any]) -> None:
         self.run = {name: saved["run"][name] for name in ("id", "workspace", "state", "damaged_records", "agents")}
+        self.ordered = "record_schema" in saved["run"]  # the record orders attempts, so they are not unavailable
         self.digest = collector.record_digest(saved)
         assigned = any("assignment_id" in seat for seat in saved["seats"])
         self.raw: dict[int, dict[str, Any]] = {seat["seat"]: seat for seat in saved["seats"]}

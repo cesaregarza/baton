@@ -31,6 +31,7 @@ underscore, can change without notice.
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
 | `baton.swarm.queue.tickets()` | Each live reservation in the [shared local queue](swarm.md#share-capacity-across-local-launches), by its local ID. |
 | `baton.swarm.receipts.inspect` and `summary` | The offline reads behind `swarm inspect` and `swarm status`. |
+| `launch(..., record_schema=receipts.ATTEMPTS)` | Opt-in schema 2 of the record. It saves each `submit_result` when it arrives, each read by ID of an assigned target, and a digest of each seat's policy and form that its bridge must match. Upgrade every reader first. See [Ordered attempts and exact reads](swarm.md#ordered-attempts-and-exact-reads). |
 
 ## A small supervisor
 
@@ -381,6 +382,7 @@ Nothing is sent again.
 | An accepted form | An entry in `sends` with a `payload`. |
 | A committed message | That entry is `confirmed` or `replayed` and has its `message_id`. |
 | An unknown send | That entry is `unknown`. |
+| A submission cut short, with `record_schema=receipts.ATTEMPTS` | An entry in `attempts` with the outcome `interrupted`. Each other attempt is `rejected`, `blocked` or `intent_saved`, and what the host did with a saved intent is its send's own status. |
 
 `payload` is the SHA-256 of the exact text that was checked and forwarded. Hash the stored post's text and
 compare. A call to a hidden tool is refused. For a seat that is offered `inspect_open_post`, the log keeps
