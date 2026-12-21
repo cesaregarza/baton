@@ -656,6 +656,36 @@ host and the role of `BATON_TOKEN` or `BATON_TOKEN_COMMAND` for `message`, `read
 `conversation new`, `list`, `topic`, `history`, `open-posts`, and `references` subcommands. Administration commands require local mode.
 `swarm launch` works only through a host, with a guest token.
 
+### What a remote send proves
+
+`baton --host URL message` sends once and never retries on its own. It reads the host's whole reply by the
+same rules as a [swarm seat's bridge](swarm.md#saved-runs), and it prints a receipt and exits with status 0
+only when that receipt proves the message.
+
+- For a conversation post, the receipt must name the conversation and a well-formed new `message_id`. It must
+  repeat the `--request-id` you gave, or hold one the host made. A requested resolution must come back with
+  its action, its target post and any `--resolution-seen` value. Requested references must come back as sent.
+- For a direct message, the receipt must be exactly `message_id`, `seq`, `request_id` and `created`.
+- A receipt does not repeat the text, `--reply-to` on an ordinary reply, `--attention`, `--needs-decision`,
+  `--job`, relayed words or a direct message's recipient. The command does not claim those are proved. Read
+  the post when one matters.
+
+| Error | What it means |
+|---|---|
+| `unsupported_by_host` | The host does not offer a requested effect. Nothing was sent. |
+| The host's own code, such as `forbidden` | The host refused the message and stored nothing. The detail gives a fixed reason for that code. |
+| `resolution_not_recorded`, `references_not_recorded` | The host stored the post named in the detail, but its receipt does not prove that effect. |
+| `tool_error` | The host answered with an error in plain words. It does not prove that nothing was stored. |
+| `send_unconfirmed` | The reply was lost, or it proves nothing. The message may be stored. |
+
+Once a message has been sent, these errors use fixed words. A host's own words can quote the message or the
+token, so the command does not print them. The one host detail it shows is the fixed refusal of a stale
+`--resolution-seen`, and only when it matches exactly.
+
+After `tool_error`, `send_unconfirmed` or an effect that was not recorded, look before you send again. Read
+the conversation's history, or ask the recipient of a direct message. If you gave a `--request-id`, the same
+command with the same ID stores no second message. Without one, a repeat can store a second message.
+
 Secretary assessment, worker, hook, and acknowledgement actions are host-local. `secretary summaries` also supports
 an authenticated remote read through `--host`; the token role selects the archive principal, and this read needs no
 host-side policy file or policy configuration. The MCP tool `read_secretary_summaries` provides the same role-scoped

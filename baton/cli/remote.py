@@ -10,6 +10,7 @@ from baton import remote
 from baton.cli import messages
 from baton.config import ConfigError
 from baton.errors import InvalidRequest
+from baton.messages import resolution
 
 
 def dispatch(args: argparse.Namespace) -> Any:
@@ -66,41 +67,79 @@ def dispatch(args: argparse.Namespace) -> Any:
     )
 
 
+# What the user is told when a send left and nothing settles it. Fixed words, with nothing the host or the
+# transport said in them.
+INSPECT = (
+    "The message may already be stored, and it was not sent again. Before you send it again, look for it in the "
+    "conversation's history, or ask the recipient of a direct message. If you gave a --request-id, repeating the "
+    "same command with it stores no second message. Without one, a repeat can"
+)
+LOST = f"the host's reply to this send was lost. {INSPECT}"
+UNPROVEN = f"the host's reply does not prove whether it stored this message as sent. {INSPECT}"
+PLAIN_ERROR = f"the host answered with an error in words, not shown here since they can quote the message. {INSPECT}"
+# Every refusal a role's send can get, with the reason shown for it. A host's own detail can quote the message or
+# the token, so only a detail in SAFE_DETAILS is shown as the host gave it.
+REFUSED = {
+    "invalid_request": (
+        "an argument does not fit this message or thread. Check each ID, --attention, --relayed-json, "
+        "--request-id and the length of the text, and read a tracked post again for its latest step"
+    ),
+    "idempotency_conflict": "this --request-id was already used for a different message",
+    "request_too_old": "this --request-id is too old. Look for the first message before you send a new one",
+    "forbidden": "this token's role may not send it",
+    "forbidden_field": "the author is always the token's role and cannot be named",
+    "conversations_disabled": "conversations are switched off on this host",
+    "unknown_conversation": "the host has no such conversation",
+    "not_a_participant": "the sender or a role in --attention is not in this conversation",
+    "conversation_rate_limited": "this conversation is at its hourly limit. Send it again later",
+    "unknown_message": "the host has no such message that this role can read",
+    "unknown_role": "the host has no role with a name given in --to or --attention",
+    "unknown_job": "the host has no job with the ID given in --job",
+    "insufficient_scope": "this token may not write",
+    "limit_exceeded": "a posting limit was reached",
+    "rate_limited": "this role has made too many calls. Send it again later",
+}
+SAFE_DETAILS = frozenset({resolution.STALE})
+
+
 def send_message(args: argparse.Namespace, arguments: dict[str, Any]) -> Any:
-    """Send, and for `--resolution`, `--resolution-seen` or `--reference` make sure the host took it with the post.
+    """Send once, and return the host's receipt only when it proves this exact message and its requested effects.
 
     A host from before `resolution` or `references` would drop the argument and store an ordinary post, and
     one from before `resolution_seen` would take the step whatever the post's latest step is. So an explicit
-    action, condition or link goes only to a host that advertises it, and a receipt that does not repeat it is
-    an error.
+    action, condition or link goes only to a host that advertises it.
+
+    The whole reply is judged by the rules a swarm seat's bridge uses, in `baton.swarm.receipts`. A refusal
+    keeps the host's code. Anything else that is no proof is an error that says the message may be stored.
+    Every detail is fixed words, so no error repeats the message or the token back from the host.
     """
-    action, named, seen = (arguments.get(name) for name in ("resolution", "references", "resolution_seen"))
+    from baton.swarm import receipts
+
     needs = tuple(name for name in ("resolution", "references", "resolution_seen") if arguments.get(name) is not None)
-    if not needs:
-        return call(args, "send_message", arguments)
-    sent = remote.call(args.host, remote.token(), "send_message", arguments, needs=needs)
-    receipt = sent if isinstance(sent, dict) else {}
-    stored = receipt.get("message_id") or "the post"
-    recorded = receipt.get("resolution")
-    if action is not None and (not isinstance(recorded, dict) or recorded.get("action") != action):
+    reply = remote.call_once(args.host, remote.token(), "send_message", arguments, needs=needs)
+    if reply is None:
+        raise remote.RemoteRefusal("send_unconfirmed", LOST)
+    answer, is_error = receipts.answer_of(reply), bool(reply.is_error)
+    direct = arguments.get("conversation_id") is None
+    found = receipts.verdict(answer, is_error, arguments, direct=direct, refusals=frozenset(REFUSED))
+    if found["status"] == "refused":
+        code, detail = found["refusal"], answer.get("detail")
+        reason = f"the host refused this message and stored nothing, because {REFUSED[code]}"
+        raise remote.RemoteRefusal(code, detail if detail in SAFE_DETAILS else reason)
+    if found["status"] != "unknown":
+        return answer
+    missed = receipts.unrecorded(answer, is_error, arguments)
+    if missed is not None:
+        effect, stored = missed
+        named = "resolution and resolution_seen" if effect == "resolution" and "resolution_seen" in needs else effect
         raise remote.RemoteRefusal(
-            "resolution_not_recorded",
-            f"the host's receipt does not record resolution={action}. It may have stored {stored} "
-            "as an ordinary post. Read the thread before retrying",
+            f"{effect}_not_recorded",
+            f"the host stored {stored}, but its receipt does not prove the {named} sent. Read that post and "
+            "the thread before you send anything again",
         )
-    if seen is not None and (not isinstance(recorded, dict) or recorded.get("seen") != seen):
-        raise remote.RemoteRefusal(
-            "resolution_not_recorded",
-            f"the host's receipt does not record the resolution_seen sent. It may have stored {stored} "
-            "without the condition. Read the thread before retrying",
-        )
-    if named is not None and receipt.get("references") != named:
-        raise remote.RemoteRefusal(
-            "references_not_recorded",
-            f"the host's receipt does not record the references sent. It may have stored {stored} "
-            "without them. Read the thread before retrying",
-        )
-    return sent
+    if receipts.plain_error(reply):
+        raise remote.RemoteRefusal("tool_error", PLAIN_ERROR)
+    raise remote.RemoteRefusal("send_unconfirmed", UNPROVEN)
 
 
 def read_conversation(args: argparse.Namespace) -> Any:

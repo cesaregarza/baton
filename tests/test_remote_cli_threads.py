@@ -268,7 +268,9 @@ def test_remote_resolution_is_refused_before_sending_to_a_host_that_does_not_off
     import mcp.client.streamable_http as transport
 
     offered = {"text": {}, "conversation_id": {}, "reply_to": {}, "request_id": {}}
-    receipt = {"message_id": "msg_stored", "conversation_id": "conv_x", "seqs": {}, "created": True}
+    new, lead, elsewhere = ("msg_" + pair * 8 for pair in ("ab", "cd", "ef"))
+    receipt = {"message_id": new, "conversation_id": "conv_x", "seqs": {}, "created": True}
+    receipt["request_id"] = "20261220T000000Z-0123456789ab"
     sent: list[dict[str, Any]] = []
 
     class OlderHost:
@@ -292,7 +294,7 @@ def test_remote_resolution_is_refused_before_sending_to_a_host_that_does_not_off
     monkeypatch.setattr(mcp, "Client", OlderHost)
     monkeypatch.setattr(transport, "streamable_http_client", lambda *_args, **_kwargs: contextlib.nullcontext())
     host = SimpleNamespace(base="http://127.0.0.1:9", tokens={"operator": "synthetic-token"})
-    reply = ("message", "--conversation", "conv_x", "--text", "settled", "--reply-to", "msg_lead")
+    reply = ("message", "--conversation", "conv_x", "--text", "settled", "--reply-to", lead)
 
     code, refused = remote(host, capsys, monkeypatch, *reply, "--resolution", "resolve")
     assert (code, refused["error"]) == (1, "unsupported_by_host") and "Nothing was sent" in refused["detail"], refused
@@ -300,51 +302,55 @@ def test_remote_resolution_is_refused_before_sending_to_a_host_that_does_not_off
     code, ordinary = remote(host, capsys, monkeypatch, *reply)
     assert code == 0 and ordinary == receipt and "resolution" not in sent[0], ordinary
 
-    # A host that offers the argument must also name the action in its receipt, and name the same one.
+    # A host that offers the argument must also name the action in its receipt, the same one on the same post.
     offered["resolution"] = {}
-    for answered in ({}, {"resolution": {"action": "reopen", "message_id": "msg_lead"}}):
+    for answered in (
+        {},
+        {"resolution": {"action": "reopen", "message_id": lead}},
+        {"resolution": {"action": "resolve", "message_id": elsewhere}},
+    ):
         receipt.pop("resolution", None)
         receipt.update(answered)
         code, refused = remote(host, capsys, monkeypatch, *reply, "--resolution", "resolve")
         assert (code, refused["error"]) == (1, "resolution_not_recorded"), refused
-        assert "msg_stored" in refused["detail"]
-    receipt["resolution"] = {"action": "resolve", "message_id": "msg_lead"}
+        assert new in refused["detail"]
+    receipt["resolution"] = {"action": "resolve", "message_id": lead}
     code, settled = remote(host, capsys, monkeypatch, *reply, "--resolution", "resolve")
     assert code == 0 and settled == receipt and sent[-1]["resolution"] == "resolve", settled
 
     # `--resolution-seen` is a condition, and a host from before it would take the step without one. It is
     # never sent to such a host, and a receipt that does not repeat it is an error.
-    conditional, calls = (*reply, "--resolution", "resolve", "--resolution-seen", "msg_lead"), len(sent)
+    conditional, calls = (*reply, "--resolution", "resolve", "--resolution-seen", lead), len(sent)
     code, refused = remote(host, capsys, monkeypatch, *conditional)
     assert (code, refused["error"]) == (1, "unsupported_by_host") and "resolution_seen" in refused["detail"], refused
     assert len(sent) == calls
     offered["resolution_seen"] = {}
-    for answered in ({}, {"seen": "msg_other"}):
-        receipt["resolution"] = {"action": "resolve", "message_id": "msg_lead", **answered}
+    for answered in ({}, {"seen": elsewhere}):
+        receipt["resolution"] = {"action": "resolve", "message_id": lead, **answered}
         code, refused = remote(host, capsys, monkeypatch, *conditional)
         assert (code, refused["error"]) == (1, "resolution_not_recorded"), refused
-        assert "resolution_seen" in refused["detail"] and "msg_stored" in refused["detail"]
-    receipt["resolution"] = {"action": "resolve", "message_id": "msg_lead", "seen": "msg_lead"}
+        assert "resolution_seen" in refused["detail"] and new in refused["detail"]
+    receipt["resolution"] = {"action": "resolve", "message_id": lead, "seen": lead}
     code, settled = remote(host, capsys, monkeypatch, *conditional)
-    assert code == 0 and settled == receipt and sent[-1]["resolution_seen"] == "msg_lead", settled
+    assert code == 0 and settled == receipt and sent[-1]["resolution_seen"] == lead, settled
     # The open list's activity order is never asked of a host that does not offer it.
     code, refused = remote(host, capsys, monkeypatch, "conversation", "open-posts", "--order", "activity")
     assert (code, refused["error"]) == (1, "unsupported_by_host") and "order" in refused["detail"], refused
-    receipt["resolution"] = {"action": "resolve", "message_id": "msg_lead"}
+    del receipt["resolution"]
 
     # `--reference` is held to the same two checks: never sent to a host that does not offer it, and refused as
     # an error when the receipt does not repeat the links sent.
-    link, calls = ("--reference", "review:msg_lead"), len(sent)
+    link, calls = ("--reference", f"review:{lead}"), len(sent)
     code, refused = remote(host, capsys, monkeypatch, *reply, *link)
     assert (code, refused["error"]) == (1, "unsupported_by_host") and "references" in refused["detail"], refused
     assert len(sent) == calls
     offered["references"] = {}
-    for answered in (None, [{"kind": "correction", "message_id": "msg_lead"}]):
+    for answered in (None, [{"kind": "correction", "message_id": lead}]):
         receipt["references"] = answered
         code, refused = remote(host, capsys, monkeypatch, *reply, *link)
         assert (code, refused["error"]) == (1, "references_not_recorded"), refused
-        assert "msg_stored" in refused["detail"]
-    receipt["references"] = [{"kind": "review", "message_id": "msg_lead"}]
+        assert new in refused["detail"]
+    receipt["references"] = [{"kind": "review", "message_id": lead}]
     code, linked = remote(host, capsys, monkeypatch, *reply, *link)
     assert code == 0 and linked == receipt and sent[-1]["references"] == receipt["references"], linked
 
