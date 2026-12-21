@@ -12,14 +12,16 @@ import re
 import time
 
 import anyio
+import pytest
 import test_swarm as swarm
 from mcp import types
 
 from baton import remote
 from baton.cli.main import main
 from baton.database import connection
+from baton.errors import InvalidRequest
 from baton.messages.content import new_request_id
-from baton.swarm import bridge, receipts, recovery
+from baton.swarm import attention, bridge, policy, receipts, recovery, results
 
 workspace = swarm.workspace  # the fixture that starts a real host for one named workspace
 
@@ -75,6 +77,28 @@ def seated(north, record) -> tuple[receipts.Recorder, receipts.SendLog, dict]:
     recorder.admit(1)
     assert recorder.identity(1, bound["alias"], bound["code"]) and recorder.start(1, version)
     return recorder, receipts.SendLog(recorder.seat_file(1, bound["alias_id"])["record"]), bound
+
+
+def completed(record, bound: dict, acts, alias_id: str | None = None, work: dict | None = None) -> str:
+    """A saved run of one seat bound as `bound`, whose client did `acts` with its send log and then completed.
+
+    `alias_id` is what the seat's bridge was told its alias is, when that is not the alias the host bound.
+    """
+    recorder = receipts.create(record, agents=1, work=[work] if work else None, **swarm.PLAN)
+    version = recorder.assign("the prompt", [receipts.prompt_digest("the prompt")] if work else None)
+    recorder.admit(1)
+    assert recorder.identity(1, bound["alias"], bound["code"]) and recorder.start(1, version)
+    log = receipts.SendLog(recorder.seat_file(1, alias_id or bound["alias_id"])["record"])
+    acts(log)
+    log.close()
+    recorder.settle(1, False)
+    assert recorder.outcome(1, {"outcome": "completed"}) and recorder.note("finished")
+    recorder.close()
+    return str(record)
+
+
+# The stock parser would keep the last of the two targets and send a list the model never plainly named.
+TWICE = '[{"kind":"review","message_id":"' + swarm.ASKED + '","message_id":"' + swarm.SEEN + '"}]'
 
 
 def interrupted(recorder: receipts.Recorder) -> None:
@@ -630,6 +654,279 @@ def test_references_that_give_a_key_twice_are_never_sent(tmp_path):
     once = json.dumps([{"kind": "review", "message_id": swarm.SEEN}])
     assert not swarm.bridge_send(swarm.RecordedHost(swarm.echoed), log, swarm.POST | {"references": once}).is_error
     recorder.close()
+
+
+def test_only_a_whole_receipt_for_the_open_question_is_an_inspection_and_the_close_counts_every_note(tmp_path):
+    record = tmp_path / "run"
+    recorder, log = swarm.started_run(record, seats=1)
+    asked = {"message_id": swarm.ASKED, "resolution_seen": swarm.SEEN, "conversation_id": "conv_1"}
+    step = {"state": "open", "by": {"message_id": swarm.SEEN, "seq": 6}}
+    post = {"message_id": swarm.ASKED, "conversation_id": "conv_1", "seq": 4, "text": "private words"}
+    post |= {"resolution": step}
+    whole = {"observation_id": "obs_" + "0a" * 16, **asked, "post": post}
+    del whole["conversation_id"]
+
+    def inspected(answer: dict) -> types.CallToolResult:
+        return anyio.run(bridge.inspect, Replies(lambda sent: replied(answer)), log, asked, SECRETS)
+
+    # A reply that is not the question itself, as it stands open at the opening asked for, is no inspection.
+    malformed = {
+        "another post": post | {"message_id": swarm.NEW},
+        "another conversation": post | {"conversation_id": "conv_2"},
+        "no conversation": post | {"conversation_id": None},
+        "no text": {name: value for name, value in post.items() if name != "text"},
+        "no place on the board": post | {"seq": True},
+        "no state": {name: value for name, value in post.items() if name != "resolution"},
+        "a resolved post": post | {"resolution": step | {"state": "resolved"}},
+        "another round": post | {"resolution": step | {"by": {"message_id": swarm.NEW}}},
+        "the first round": post | {"resolution": {"state": "open"}},
+        "a step that names no post": post | {"resolution": step | {"by": None}},
+    }
+    answers = {name: whole | {"post": shown} for name, shown in malformed.items()}
+    answers |= {"another opening": whole | {"resolution_seen": swarm.NEW}, "one more key": whole | {"status": "ok"}}
+    before = swarm.saved_bytes(record)
+    for name, answer in answers.items():
+        told = inspected(answer)
+        assert told.is_error and told.content[0].text == bridge.NOT_RECORDED, name
+    assert swarm.saved_bytes(record) == before and "private words" not in bridge.NOT_RECORDED
+
+    # The whole receipt is passed on as the host gave it. A retry is saved again and is still one inspection.
+    assert inspected(whole) == replied(whole) and not inspected(whole).is_error
+    # A send refused here for its references is saved as a refused write only for a seat that may inspect.
+    unreadable = swarm.POST | {"references": TWICE}
+    host = swarm.RecordedHost(swarm.stored)
+    noted = swarm.saved_bytes(record)
+    assert swarm.bridge_send(host, log, unreadable).content[0].text == bridge.UNREADABLE
+    assert swarm.saved_bytes(record) == noted
+    told = anyio.run(bridge.recorded_send, host, log, unreadable, SECRETS, None, log)
+    assert told.content[0].text == bridge.UNREADABLE and not host.calls
+
+    # A seat with a result form has one result turned away and posts another. A third is refused as settled.
+    # That refusal is saved as a refused write only for a seat that may inspect.
+    limits = policy.Policy("r1", tools={"read_history"}, conversation="conv_1")
+    work = {"assignment_id": "a-1", "assignment_version": 1, "targets": [swarm.ASKED]}
+    form = results.bind(results.ResultForm("review", 1, {"sound": {"type": "boolean"}}), limits, "north", work)
+    sender = types.Tool(name="send_message", input_schema={"type": "object", "properties": {}})
+    none = {"result": json.dumps({"version": 1, "kind": "none", "reason": "synthetic reason"})}
+
+    def submitted(given: dict, noting=None, to: receipts.SendLog = log) -> str:
+        told = anyio.run(bridge.submit, host, to, form, given, sender, "the-binding", SECRETS, noting)
+        return told.content[0].text if told.is_error else ""
+
+    assert "result_rejected" in submitted({"result": "{"}) and not submitted(none) and len(host.calls) == 1
+    noted = swarm.saved_bytes(record)
+    assert submitted(none) == bridge.SETTLED and swarm.saved_bytes(record) == noted
+    assert submitted(none, log) == bridge.SETTLED and len(host.calls) == 1
+    log.close()
+    recorder.settle(1, False)
+    assert recorder.outcome(1, {"outcome": "completed"})
+    recorder.close()
+
+    [seat] = receipts.inspect(record)["seats"]
+    kept_as = {"observation": whole["observation_id"], "message_id": swarm.ASKED, "opening": swarm.SEEN}
+    kept_as["inspector"] = receipts.inspector_digest("synthetic-alias-id")
+    assert (seat["send_log"], seat["inspections"], seat["blocked_writes"]) == ("complete", [kept_as], 2)
+    files = swarm.saved_bytes(record)
+    assert not any(private in files for private in (b"private words", b"synthetic-alias-id", b"conv_1"))
+    # The closing line counts every note, rejections too. A log that lost one, or gained one after the close,
+    # is not whole. Neither is one whose opening line is an older launcher's, which never held an inspection.
+    path = record / "sends-1.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    events = ["opened", "inspected", "inspected", "blocked", "rejected", "intent", "result", "saved", "blocked"]
+    assert [json.loads(line)["event"] for line in lines] == [*events, "closed"]
+    assert json.loads(lines[-1])["notes"] == 5
+    changed = {
+        "a lost refused write": lines[:3] + lines[4:],
+        "a lost receipt": lines[:1] + lines[2:],
+        "a lost rejection": lines[:4] + lines[5:],
+        "a receipt after the close": [*lines, lines[1]],
+        "a torn closing line": [*lines[:-1], lines[-1][:-9]],
+        "an older opening line": [lines[0].replace(b',"saves":true', b""), *lines[1:]],
+    }
+    for name, kept_lines in changed.items():
+        path.write_bytes(b"".join(kept_lines))
+        assert receipts.inspect(record)["seats"][0]["send_log"] == "damaged", name
+
+    # A seat with no corrections left is refused too, and that is saved the same way. A log with rejections
+    # and nothing else closes with no count, as it did before inspections.
+    for name, noting, counted in (("spent", True, {"notes": 2}), ("older", False, {})):
+        recorder, spent = swarm.started_run(tmp_path / name, seats=1)
+        strict = results.bind(results.ResultForm("review", 1, form.form.fields, 0), limits, "north", work)
+        told = [
+            anyio.run(bridge.submit, host, spent, strict, {"result": "{"}, sender, "the-binding", SECRETS, noted)
+            for noted in (None, spent if noting else None)
+        ]
+        assert "result_rejected" in told[0].content[0].text and told[1].content[0].text == bridge.SPENT
+        spent.close()
+        recorder.settle(1, False)
+        closing = json.loads((tmp_path / name / "sends-1.jsonl").read_bytes().splitlines()[-1])
+        assert {key: value for key, value in closing.items() if key == "notes"} == counted, name
+        assert recorder.saved and len(host.calls) == 1
+        recorder.close()
+
+
+def test_a_quiet_turn_needs_whole_evidence_of_the_seats_own_alias_and_a_cursor_is_taken_only_as_given(
+    workspace, tmp_path
+):
+    north = workspace("north")
+    thread = thread_on(north, "Questions")
+    opened = {"conversation_id": thread, "resolution": "open"}
+    first, second = (
+        swarm.as_role(north, "planner", "send_message", text=f"synthetic question {number}", **opened)["message_id"]
+        for number in (1, 2)
+    )
+    bound = swarm.as_role(north, "guest", "claim_alias", name="swarm-0a1b2c3d-1", passphrase="synthetic words")
+    host = Through(north, bound["binding_token"])
+    asked = {"message_id": first, "resolution_seen": first}
+
+    def judged(*names: str) -> dict:
+        """The first question's one round, from the board and the records of those names. Only a read."""
+        records = [str(tmp_path / name) for name in names]
+        with connection(north.config.db_path) as db:
+            report = attention.report(db, north.config, thread, message_id=first, records=records)
+        [row] = report["rounds"]
+        assert row["inspectors"] == 1  # one alias, however many seats, records and retries claim its inspection
+        return row
+
+    def unknown(*names: str) -> tuple:
+        row = judged(*names)
+        assert (row["completed_without_follow_up"]["total"], row["possible_passes"]) == (0, 0), names
+        return row["other_or_unknown"]["reasons"], row["run_coverage"]["verified"], sorted(row["by_model"])
+
+    def inspects_twice(log: receipts.SendLog) -> None:
+        for _ in range(2):
+            assert not anyio.run(bridge.inspect, host, log, asked, (host.binding,)).is_error
+
+    # The seat inspected through its own bridge, twice, and completed. One receipt ties it to the host's row.
+    completed(tmp_path / "silent", bound, inspects_twice)
+    receipt = receipts.inspection(receipts.answer_of(host.results[0]), False, asked)
+    assert receipt is not None and receipts.answer_of(host.results[1])["observation_id"] == receipt["observation"]
+    row = judged("silent")
+    assert row["completed_without_follow_up"] == {"total": 1, "silent": 1, "abstained": 0, "contested": 0}
+    assert (sorted(row["by_model"]), row["model_unverified"]["inspectors"]) == (["m"], 0)
+
+    def then(act):
+        return lambda log: (log.inspected(receipt), act(log))
+
+    def writes(to, name: str):
+        return then(lambda log: anyio.run(bridge.unrecorded_write, to, log, name, {"title": "synthetic"}, SECRETS))
+
+    elsewhere = dict(receipt, opening=second)
+    denied = Replies(lambda sent: replied({"error": "forbidden"}, is_error=True))
+    made = Replies(lambda sent: replied({"conversation_id": "conv_1", "created": True}))
+    unreadable = swarm.POST | {"references": TWICE}
+    turns = {
+        # The same run, seat, alias name and code, whose bridge was bound to some other alias.
+        "another-alias": (lambda log: log.inspected(receipt), "another-alias-id"),
+        # One observation with two readings, in either order.
+        "contradicted": (then(lambda log: log.inspected(elsewhere)), None),
+        "contradicted-first": (lambda log: (log.inspected(elsewhere), log.inspected(receipt)), None),
+        # A write that came to nothing: refused here, refused by the host, or with no answer.
+        "unreadable-send": (
+            then(lambda log: anyio.run(bridge.recorded_send, denied, log, unreadable, SECRETS, None, log)),
+            None,
+        ),
+        "denied-thread": (writes(denied, "create_conversation"), None),
+        "lost-edit": (writes(swarm.RecordedHost(), "edit_wiki"), None),
+        "made-thread": (writes(made, "create_conversation"), None),
+    }
+    for name, (acts, alias_id) in turns.items():
+        completed(tmp_path / name, bound, acts, alias_id)
+    for name in ("another-alias", "contradicted", "contradicted-first"):
+        assert unknown(name) == ({"conflicting_record": 1}, 0, []), name  # and no model is credited from it
+        assert judged(name)["model_unverified"]["inspectors"] == 1, name
+    for name in ("unreadable-send", "denied-thread", "lost-edit"):
+        assert unknown(name) == ({"write_refused": 1}, 1, ["m"]), name
+    assert judged("made-thread")["completed_without_follow_up"]["silent"] == 1
+    assert len(denied.calls) == 1  # the unreadable send never reached a host
+    # A second record of the same run that names some other observation. Neither is the launcher's one record.
+    completed(tmp_path / "copy", bound, lambda log: log.inspected(dict(receipt, observation="obs_" + "0c" * 16)))
+    assert unknown("made-thread", "copy") == ({"duplicate_run": 1}, 0, [])
+    assert judged("made-thread", "no-such-record")["completed_without_follow_up"]["silent"] == 1
+
+    # A checked `none` is an abstention only as the one post the seat's bridge formed, about its one question.
+    work = {"assignment_id": "a-1", "assignment_version": 1, "targets": [first], "policy_revision": "r1"}
+    work |= {"result_type": "review", "result_version": 1, "selection": "choice"}
+    about = {name: work[name] for name in ("assignment_id", "assignment_version", "result_type", "result_version")}
+    also = dict(receipt, observation="obs_" + "0b" * 16, message_id=second, opening=second)
+
+    def submits(number: int, digest=receipts.prompt_digest, more=lambda log: None):
+        text = json.dumps({"baton_result": 1, **about, "kind": "none", "reason": f"synthetic reason {number}"})
+        post = {"conversation_id": thread, "text": text}
+
+        def send(log: receipts.SendLog) -> None:
+            more(log)
+            assert not anyio.run(bridge.recorded_send, host, log, post, (host.binding,), digest(text)).is_error
+
+        return then(send)
+
+    completed(tmp_path / "abstained", bound, submits(1), work=work)
+    completed(tmp_path / "other-text", bound, submits(2, lambda text: receipts.prompt_digest("other")), work=work)
+    completed(tmp_path / "two-questions", bound, submits(3, more=lambda log: log.inspected(also)), work=work)
+    completed(tmp_path / "two-targets", bound, submits(4), work=work | {"targets": [first, second]})
+    completed(tmp_path / "corrected", bound, submits(5, more=lambda log: log.rejected("missing")), work=work)
+    assert unknown("two-targets")[0] == {"result_ambiguous": 1}
+    # A result that was turned away counts against silence even when a corrected one was then posted.
+    assert unknown("corrected")[0] == {"result_rejected": 1}
+    row = judged("abstained")
+    assert (row["completed_without_follow_up"]["abstained"], row["possible_passes"]) == (1, 0)
+    assert row["by_selection"]["choice"]["completed_without_follow_up"] == 1
+    assert unknown("other-text")[0] == {"result_unproven": 1}  # a proof that fails is never read as silence
+    assert unknown("two-questions")[0] == {"result_ambiguous": 1}
+
+    # A later page is the same snapshot from the place the first ended. Any other cursor starts again.
+    def page(cursor=None) -> dict:
+        records = [str(tmp_path / "silent")]
+        with connection(north.config.db_path) as db:
+            return attention.report(db, north.config, thread, limit=1, records=records, cursor=cursor)
+
+    start = page()
+    cursor = start["page"]["next_cursor"]
+    rest = page(cursor)
+    assert {start["rounds"][0]["message_id"], rest["rounds"][0]["message_id"]} == {first, second}
+    assert (rest["snapshot"], rest["page"]["next_cursor"]) == (start["snapshot"], None)
+    head, last, place, seal = cursor.split(".")
+    refused = {
+        "another place": f"{head}.{last}.{rest['rounds'][0]['message_id']}.{seal}",
+        "a step where a post belongs": f"{head}.{last}.1.{seal}",
+        "an earlier head": f"{int(head) - 1}.{last}.{place}.{seal}",
+        "an earlier last inspection": f"{head}.{int(last) - 1}.{place}.{seal}",
+        "a head no database holds": f"{'9' * 19}.{last}.{place}.{seal}",
+        "a head too long to read": f"{'9' * 5000}.{last}.{place}.{seal}",
+        "a leading zero": f"0{cursor}",
+        "digits of another script": "".join(chr(0x660 + int(digit)) for digit in head) + cursor[len(head) :],
+        "another seal": cursor[:-1] + ("0" if cursor[-1] != "0" else "1"),
+        "a line after it": cursor + "\n",
+        "the old shape": f"{head}.{last}.{seal}.{place}",
+        "nothing": "",
+        "a number": 7,
+    }
+    for name, given in refused.items():
+        with pytest.raises(InvalidRequest, match="Start again without --cursor"):
+            page(given)
+        assert page(cursor) == rest, name
+
+    # A lost note, a torn close and another reading added after the close each leave a log that ties nothing
+    # to anyone, and no model is credited from it.
+    path = tmp_path / "silent" / "sends-1.jsonl"
+    sound = path.read_bytes()
+    lines = sound.splitlines(keepends=True)
+    late = json.dumps(json.loads(lines[1]) | {"opening": second}, separators=(",", ":")).encode() + b"\n"
+    damage = {
+        "a lost receipt": (lines[0] + b"".join(lines[2:]), "damaged_record"),
+        "a torn closing line": (sound[:-9], "damaged_record"),
+        "another reading after the close": (sound + late, "conflicting_record"),
+    }
+    for name, (changed, reason) in damage.items():
+        path.write_bytes(changed)
+        assert unknown("silent") == ({reason: 1}, 0, []), name
+    # A linked reply by the same alias still wins, whatever any record says.
+    reply = {"conversation_id": thread, "text": "synthetic answer", "reply_to": first}
+    assert swarm.as_role(north, "guest", "send_message", **reply, token=bound["binding_token"])["created"]
+    for name in ("silent", "another-alias", "abstained"):
+        row = judged(name)
+        assert (row["linked_responders"], row["other_or_unknown"]["total"]) == (1, 0), name
+        assert row["completed_without_follow_up"]["total"] == 0, name
 
 
 def test_a_reconcile_answer_in_an_equivocal_envelope_is_no_proof():

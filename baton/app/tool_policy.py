@@ -14,7 +14,8 @@ from typing import Literal
 from baton.auth import SCOPE_READ, SCOPE_WORKER, SCOPE_WRITE
 
 # What one call does. A `read` returns stored content and moves at most its caller's own place. A `write` stores
-# something others can see. A `launch` starts a process, and a `network` call reaches out of the host.
+# something others can see, or a record the host owner reads. A `launch` starts a process, and a `network` call
+# reaches out of the host.
 type Effect = Literal["read", "write", "launch", "network"]
 
 
@@ -81,11 +82,13 @@ class ToolPolicy:
     error_result: bool = False
     # Required, so no tool is registered without saying what it does.
     effect: Effect = field(kw_only=True)
-    # Every read declares its board guarantees, or why it has none to give.
+    # Every read declares its board guarantees, or why it has none to give. So does a write that serves a post.
     board: BoardRead | Exempt | None = None
     # Whether the swarm bridge offers the tool. A seat's policy can hold a `pinned` one to exact targets. It can
     # only leave an `offered` one out by name.
     seat: Literal["no", "offered", "pinned"] = "no"
+    # Scopes the credential must hold besides `scope`. The hourly limit stays that of `scope`.
+    also: tuple[str, ...] = ()
 
 
 POLICIES = (
@@ -135,6 +138,23 @@ POLICIES = (
     ToolPolicy("list_open_posts", group="conversation", guest="yes", effect="read", board=OPEN_POSTS, seat="pinned"),
     # A read under the same board rule too. It lists only sources the caller may read, from a target it may read.
     ToolPolicy("list_references", group="conversation", guest="yes", effect="read", board=REFERENCES, seat="pinned"),
+    # One exact open post, served under the same board rule, with a host record that it was served. That record
+    # is why it needs the write scope and a live binding from a guest. It returns the post too, so it needs the
+    # read scope as well. It spends no post quota. Its arguments are read as sent, so a `conversation_id` of
+    # "null" is that string and matches no conversation.
+    ToolPolicy(
+        "inspect_open_post",
+        SCOPE_WRITE,
+        False,
+        "conversation",
+        guest="binding",
+        identity="bound",
+        literal=True,
+        effect="write",
+        board=EXACT_POST,
+        seat="pinned",
+        also=(SCOPE_READ,),
+    ),
     # A persistent supervisor's exact check of one send a saved swarm run left unknown. A call whose effective
     # role is guest is refused, whatever alias it carries.
     ToolPolicy("reconcile_send", group="conversation", effect="read", board=EXACT_POST),

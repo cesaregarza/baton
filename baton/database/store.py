@@ -15,6 +15,7 @@ from __future__ import annotations
 import secrets
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 from baton import datadir
@@ -111,6 +112,12 @@ def _ensure_schema(conn: Connection) -> None:
         conn.execute(
             "INSERT OR IGNORE INTO log_meta (key, value) VALUES ('log_epoch', ?), ('pruned_through', '0')",
             (secrets.token_hex(16),),
+        )
+        # When this database began to keep inspections of open posts: its creation, or the upgrade that added
+        # the table. Written once, so a report can say that nothing before it was observed.
+        conn.execute(
+            "INSERT OR IGNORE INTO log_meta (key, value) VALUES ('inspections_since', ?)",
+            (datetime.now(UTC).isoformat(),),
         )
         _ensure_search_index(conn)
         _ensure_artifact_index(conn)

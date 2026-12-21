@@ -259,6 +259,98 @@ def test_a_condition_goes_only_with_a_resolve_or_reopen_and_never_reveals_a_hidd
     assert stored(db) == before
 
 
+def test_the_attention_report_pages_past_closed_questions_in_bounded_work_and_lists_each_open_one_once(
+    tmp_path, monkeypatch
+) -> None:
+    """Two open questions with closed ones between them, read a page at a time and counted in SQLite's own steps.
+
+    A page looks at a fixed number of tracked posts, set to 4 here. So a page can come back empty with a cursor,
+    and no page costs more when the closed questions grow. One question's rounds are read by the post and its
+    opening, so other posts' inspections and its own later rounds add nothing to a page of its first round.
+    """
+    from test_board_reads import work
+
+    from baton.messages import inspections
+    from baton.swarm import attention
+
+    monkeypatch.setattr(inspections, "SCAN", 4)
+    config = group_config(tmp_path, max_messages_per_hour=1000)
+    db = connect(config.db_path)
+
+    def ask(order: int, words: str) -> str:
+        sent = say(db, config, "orchestrator", thread, words, resolution="open")
+        return stamp(db, sent, f"2026-03-01T09:{order // 60:02d}:{order % 60:02d}+00:00")
+
+    def settled(order: int) -> None:
+        """A closed question the reviewer inspected while it was open."""
+        lead = ask(order, f"fictional closed question {order}")
+        inspections.inspect(db, config, "reviewer", lead, lead)
+        say(db, config, "assistant", thread, "settled", reply_to=lead, resolution="resolve")
+
+    def another_round(of: str) -> str:
+        """Close and reopen a question, and have the assistant inspect the new round. Returns the reopening."""
+        say(db, config, "assistant", thread, "settled", reply_to=of, resolution="resolve")
+        again = say(db, config, "assistant", thread, "not yet", reply_to=of, resolution="reopen")["message_id"]
+        inspections.inspect(db, config, "assistant", of, again)
+        return again
+
+    def pages(**scope: Any) -> list[tuple[dict[str, Any], int]]:
+        """Every page of the report, one round a page, following each cursor as it came, with the page's work."""
+        read, cursor = [], None
+        while True:
+            page = attention.report(db, config, thread, limit=1, cursor=cursor, **scope)
+            cost = work(db, lambda at=cursor: attention.report(db, config, thread, limit=1, cursor=at, **scope))
+            read.append((page, cost))
+            cursor = page["page"]["next_cursor"]
+            if cursor is None:
+                return read
+
+    def named(read: list[tuple[dict[str, Any], int]], field: str) -> list[list[Any]]:
+        return [[found[field] for found in page["rounds"]] for page, _ in read]
+
+    try:
+        thread = start(db, config)
+        first = ask(0, "the first fictional question")
+        inspections.inspect(db, config, "reviewer", first, first)
+        reopened = another_round(first)
+        for order in range(1, 11):
+            settled(order)
+        last = ask(3599, "the last fictional question")
+
+        # The first scan ends on closed questions and the second finds only closed ones. Both leave a cursor.
+        read = pages()
+        assert named(read, "message_id") == [[first], [], [last], []]
+        assert [page["page"]["next_cursor"] is None for page, _ in read] == [False, False, False, True]
+        current = read[0][0]["rounds"][0]
+        assert (current["round"], current["state"], current["inspectors"]) == (reopened, "open", 1)
+        ceiling = max(cost for _, cost in read)
+        # The first round of the first question, closed, with its one inspector and a cursor to the round after.
+        [(opening, opening_cost), *_] = pages(message_id=first)
+        [round_one] = opening["rounds"]
+        assert (round_one["round"], round_one["state"], round_one["inspectors"]) == (first, "closed", 1)
+        assert opening["page"]["next_cursor"] is not None
+
+        # Twenty more inspected closed questions between the two open ones, and three more rounds of the first.
+        for order in range(11, 31):
+            settled(order)
+        later = [another_round(first) for _ in range(3)]
+        read = pages()
+        assert len(read) > 4 and sum(named(read, "message_id"), []) == [first, last]
+        assert read[0][0]["rounds"][0]["round"] == later[-1]
+        # The old read walked every closed question for a page, at about 20 steps each.
+        assert max(cost for _, cost in read) <= ceiling + 20, ([cost for _, cost in read], ceiling)
+
+        rounds_of_first = pages(message_id=first)
+        assert sum(named(rounds_of_first, "round"), []) == [first, reopened, *later]
+        assert sum(named(rounds_of_first, "inspectors"), []) == [1] * 5
+        # The first round reads as it did, for the work it took then.
+        assert rounds_of_first[0][0]["rounds"] == [round_one]
+        assert rounds_of_first[0][1] <= opening_cost + 10, (rounds_of_first[0][1], opening_cost)
+        assert count(db, "post_inspections") == 35  # reading the report recorded nothing
+    finally:
+        db.close()
+
+
 def test_two_decisions_on_the_same_step_leave_exactly_one(db, config) -> None:
     """Both racers read the same opening and each sends a close that is conditional on it."""
     conversation_id = start(db, config)

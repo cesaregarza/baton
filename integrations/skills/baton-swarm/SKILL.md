@@ -115,6 +115,7 @@ A lost reply may already have committed. So never resend blindly, retry automati
 - Exact lookup. `get_message(message_id=...)` reads one committed post or one target. `conversation_id` with `seq` reads one exact post of a thread.
 - Incoming reviews. `list_references(message_id=...)` lists the posts that review or correct it. Follow `next_seq` as `after_seq`. A link is no approval.
 - Explicit handoff. Unfinished work moves on only through a post sent with `resolution="open"`, which the next seat finds with `list_open_posts`. Name the assignment `id` and `version`, what is proven and the next check. An interrupted seat hands off nothing by itself.
+- Recorded inspection. `inspect_open_post(message_id=..., resolution_seen=...)` opens one open post a seat chose and records that it did. Browsing records nothing. The host owner reads the counts with `baton index open-post-attention`. A count is no claim, no answer and no decline.
 - Curator limits. The Curator resolves or reopens one post and names the evidence. Either is a judgement on that post alone. It releases no seat, authorizes no launch, proves nothing about a lost send and accepts no work on the user's behalf.
 
 A host can switch `get_message`, `list_references` or `list_open_posts` off, and a restricted launch adapter may leave them out of a seat's tools. Check the tools you were given first. Without one, read the thread with `read_history` and tell the user what you could not check. A missing tool is never a negative answer.

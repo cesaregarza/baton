@@ -23,6 +23,14 @@ holds those rules.
 A seat with a result form is offered `submit_result` in place of every tool that writes. The bridge checks the
 whole result, writes the supervisor's identity into the post and forwards it as one recorded `send_message`.
 `baton/swarm/results.py` holds the form. `submit` holds the order: check, save, send, and nothing after that.
+
+`inspect_open_post` is offered only when the host offers it, and nothing here stands in for it. Its answer is
+passed on only when it is the host's whole receipt for that inspection. On a recorded run the receipt is then
+saved in the seat's log, which ties the host's observation to this run and seat. For a seat that is offered the
+inspection, a call to a tool that writes which comes to nothing is saved too, as one line with nothing of the
+call in it. That is a call refused here, by the seat's policy, for references with no one reading or because the
+seat is not offered the tool. It is also a `create_conversation` or `edit_wiki` the host refused or whose answer
+does not show it was made.
 """
 
 from __future__ import annotations
@@ -52,6 +60,7 @@ TOOLS = (
     "read_history",
     "list_open_posts",
     "list_references",
+    "inspect_open_post",
     "read_for_you",
     "search",
     "get_message",
@@ -130,6 +139,17 @@ SETTLED = (
     "supervisor can reconcile it"
 )
 SPENT = "no send occurred: this seat has no corrections left. Stop here"
+# What a seat is told about an inspection whose answer is not the host's receipt for it. Fixed words too.
+INSPECTION_LOST = (
+    "the host's reply to this inspection was lost. The host may have recorded it. Call again with the same "
+    "arguments to open the post"
+)
+NOT_RECORDED = (
+    "the host's reply is not its receipt for a recorded inspection, so the post was not opened here. This "
+    "host may not record inspections. An ordinary read is not an inspection"
+)
+# The tools that write to the board or the wiki. A call to one that the bridge itself refuses is noted in a record.
+WRITES = results.WRITERS | {results.TOOL}
 
 
 async def relay(host: Any, name: str, arguments: dict[str, Any], secrets: tuple[str, ...]) -> types.CallToolResult:
@@ -153,8 +173,60 @@ async def relay(host: Any, name: str, arguments: dict[str, Any], secrets: tuple[
     return result
 
 
+async def inspect(host: Any, log: Any, arguments: dict[str, Any], secrets: tuple[str, ...]) -> types.CallToolResult:
+    """Forward one `inspect_open_post`, and pass the answer on only when it is the host's receipt or its refusal.
+
+    The host records the inspection before it answers, so a lost reply may have left one. A repeat finds the
+    same observation and adds nothing, so the model is told it may call again. A refusal in the host's fixed
+    shape is passed on as given. Any other answer, such as a post served without a receipt, is replaced by
+    fixed words and is never shown as an inspection. On a recorded run, `log` saves the receipt. A receipt that
+    cannot be saved is still passed on, and the record then holds no proof that this seat inspected.
+    """
+    try:
+        result = scrubbed(await host.call_tool(policy.INSPECT, arguments), secrets)
+    except Exception:
+        return _refusal(INSPECTION_LOST)
+    answer = receipts.answer_of(result)
+    receipt = receipts.inspection(answer, bool(result.is_error), arguments)
+    if receipt is None:
+        refused = isinstance(answer, dict) and isinstance(answer.get("error"), str) and "post" not in answer
+        return result if refused else _refusal(NOT_RECORDED)
+    if log is not None:
+        log.inspected(receipt)
+    return result
+
+
+def note_blocked(log: Any, name: str) -> None:
+    """On a recorded run, save that a call to a tool that writes came to nothing. Nothing of the call is kept.
+
+    `log` is None for a seat that is not offered `inspect_open_post`, whose log then reads as it always did.
+    """
+    if log is not None and name in WRITES:
+        log.blocked()
+
+
+async def unrecorded_write(
+    host: Any, noting: Any, name: str, arguments: dict[str, Any], secrets: tuple[str, ...]
+) -> types.CallToolResult:
+    """Forward one call to a tool that writes and that no send log covers, such as `create_conversation`.
+
+    The answer is passed on as `relay` gives it. Unless it is one whole answer that is no error, the host
+    refused the write or nothing shows it was made, and `noting` saves that as a refused write is saved.
+    """
+    result = await relay(host, name, arguments, secrets)
+    answer = receipts.answer_of(result)
+    if result.is_error or not isinstance(answer, dict) or "error" in answer:
+        note_blocked(noting, name)
+    return result
+
+
 async def recorded_send(
-    host: Any, log: Any, arguments: dict[str, Any], secrets: tuple[str, ...], payload: str | None = None
+    host: Any,
+    log: Any,
+    arguments: dict[str, Any],
+    secrets: tuple[str, ...],
+    payload: str | None = None,
+    noting: Any = None,
 ) -> types.CallToolResult:
     """Forward one `send_message` on a recorded run: the intent is saved first and the host's answer after.
 
@@ -163,11 +235,13 @@ async def recorded_send(
     that is lost, that proves nothing or that cannot be saved leaves the send unknown in the record, and the
     model is told the post may exist and to stop. The reply is scrubbed of the seat's credentials before it
     is read, so an echo of one is never classified, saved or passed on. `payload` is the digest of an accepted
-    result's text, and is saved with the intent.
+    result's text, and is saved with the intent. `noting` is the log again for a seat that may inspect. A send
+    refused here for its unreadable references is then saved as a refused write, with nothing of the send.
     """
     try:
         arguments, send = log.intent(arguments, payload)
-    except receipts.RepeatedKey:  # before anything is saved or sent
+    except receipts.RepeatedKey:  # before any intent is saved or anything is sent
+        note_blocked(noting, policy.SEND)
         return _refusal(UNREADABLE)
     if send is None:
         return _refusal(NOT_SAVED)
@@ -190,8 +264,12 @@ async def submit(
     sender: types.Tool,
     binding: str,
     secrets: tuple[str, ...],
+    noting: Any = None,
 ) -> types.CallToolResult:
     """Check one submitted result and forward it, or say why nothing was sent.
+
+    `noting` is the log again for a seat that may inspect. A result refused because one is already posted or
+    no corrections are left is then saved as a refused write, so the turn never reads as one that said nothing.
 
     The seat's own log decides what is left to it, so a restarted bridge starts no new count. Once a result is
     posted or may have been, no other is taken. A result that is turned away is saved as one fixed word, never
@@ -202,10 +280,9 @@ async def submit(
     if standing is None:
         return _refusal(NOT_SAVED)
     spent, posted = standing
-    if posted:
-        return _refusal(SETTLED)
-    if spent > form.form.corrections:
-        return _refusal(SPENT)
+    if posted or spent > form.form.corrections:
+        note_blocked(noting, results.TOOL)
+        return _refusal(SETTLED if posted else SPENT)
     try:
         value = form.accept(given)
         text = form.text(value)
@@ -246,6 +323,8 @@ async def serve(seat: dict[str, Any]) -> None:
         hosted = {name: hosted[name] for name in shown}
         tools = [*shown.values(), *([] if form is None else [form.tool()])]
         secrets = (seat["bearer"], seat["binding"])
+        # Only a seat that may inspect has its refused writes saved. Any other seat's log reads as it always did.
+        noting = log if policy.INSPECT in hosted else None
         one_result = anyio.Lock()  # a client may call twice at once, and the second must see what the first did
 
         async def list_tools(ctx: Any, params: Any) -> types.ListToolsResult:
@@ -255,17 +334,23 @@ async def serve(seat: dict[str, Any]) -> None:
             if form is not None and params.name == results.TOOL:
                 assert log is not None and sender is not None  # `_formed` saw both
                 async with one_result:
-                    return await submit(host, log, form, params.arguments, sender, seat["binding"], secrets)
+                    return await submit(host, log, form, params.arguments, sender, seat["binding"], secrets, noting)
             if params.name not in hosted:
+                note_blocked(noting, params.name)
                 refusal = types.TextContent(type="text", text=f"{params.name} is not offered to a swarm seat")
                 return types.CallToolResult(content=[refusal], is_error=True)
             try:
                 given = permitted(limits, shown[params.name], params.arguments)
             except policy.Refused as outside:
+                note_blocked(noting, params.name)
                 return _refusal(str(outside))
             arguments = forwarded(hosted[params.name], given, seat["binding"])
+            if params.name == policy.INSPECT:
+                return await inspect(host, log, arguments, secrets)
             if log is not None and params.name == "send_message":
-                return await recorded_send(host, log, arguments, secrets)
+                return await recorded_send(host, log, arguments, secrets, noting=noting)
+            if params.name in WRITES:
+                return await unrecorded_write(host, noting, params.name, arguments, secrets)
             return await relay(host, params.name, arguments, secrets)
 
         server = Server("baton", on_list_tools=list_tools, on_call_tool=call_tool)

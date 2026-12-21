@@ -52,8 +52,10 @@ PEER_WORKER_TOOLS = ("ask_assignment_peer", "answer_assignment_peer")
 WORKER_TOOLS = frozenset(LEGACY_WORKER_TOOLS + RESULT_WORKER_TOOLS + PEER_WORKER_TOOLS)
 
 
-def _has_scope(principal: Any, call: dict[str, Any], scope: str) -> bool:
-    return principal is not None and call["credential_role"] is not None and scope in principal.scopes
+def _missing_scope(principal: Any, call: dict[str, Any], scopes: tuple[str, ...]) -> str | None:
+    """The first of `scopes` this credential does not hold, or None when it holds them all."""
+    held = principal.scopes if principal is not None and call["credential_role"] is not None else ()
+    return next((scope for scope in scopes if scope not in held), None)
 
 
 def registered_worker_tools(config: Config) -> tuple[str, ...]:
@@ -161,8 +163,9 @@ class Guard:
                 return CallToolResult(content=[TextContent(type="text", text=json.dumps(refusal))], is_error=True)
             return refusal
 
-        if not _has_scope(principal, call, scope):
-            return refuse("insufficient_scope", f"{name} needs {scope}")
+        missing = _missing_scope(principal, call, (scope, *policy.also))
+        if missing is not None:
+            return refuse("insufficient_scope", f"{name} needs {missing}")
         try:
             refusal = self._bind_and_check(name, policy, principal, call, kwargs, proof)
         except BatonError as error:
@@ -241,6 +244,9 @@ class Guard:
         if self._config.agent_kind(role) is None:
             raise Forbidden("this alias is no longer mapped to a configured agent")
         call["role"] = role
+        # For a body that must find the binding still live inside its own transaction. The proof stays in here,
+        # out of the arguments and of anything that copies the context's values.
+        call["rebind"] = lambda conn: aliases.resolve_binding(conn, proof)
 
     def _capability(self, name: str, call: dict[str, Any], kwargs: dict[str, Any]) -> str | None:
         """Why the role this call runs as may not make it, or None."""
@@ -374,7 +380,10 @@ class Guard:
                 for key in AUDITED_IDS
                 if kwargs.get(key) is not None and not (key == "topic" and name in topics.AUDIT_TOOLS)
             }  # the topic tools' fields come below
-            if name != "claim_alias" and not (name == "send_message" and role == "guest")
+            if name != "claim_alias"
+            and not (name == "send_message" and role == "guest")
+            # A refused inspection's arguments are whatever was sent. Only a recorded one names its conversation.
+            and not (name == "inspect_open_post" and outcome != "ok")
             else {}
         )
         ids.update(topics.audit_fields(name, kwargs, outcome, call.get("topic", {})))

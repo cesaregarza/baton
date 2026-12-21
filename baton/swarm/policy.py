@@ -29,11 +29,15 @@ MESSAGE_ID = re.compile(r"msg_[a-f0-9]{16}")
 MAX_IDS = 20  # of the posts one limit may name
 SEND = "send_message"
 OPEN = "list_open_posts"
-BY_ID = ("get_message", "list_references")  # the tools that read around one post named by `message_id`
+INSPECT = "inspect_open_post"
+# The tools that read around one post named by `message_id`.
+BY_ID = ("get_message", "list_references", INSPECT)
 # What every send needs. A policy cannot take these two away.
 ALWAYS = frozenset({"conversation_id", "text"})
 # What a pinned read keeps beside its pinned argument. Any other way to name a target is taken out.
 PAGING = frozenset({"limit", "after_seq", "cursor"})
+# What a narrowed inspection keeps whichever of its arguments is pinned: the post and the opening it was chosen at.
+INSPECTED = frozenset({"message_id", "resolution_seen"})
 
 
 class Refused(Exception):
@@ -68,8 +72,10 @@ class Policy:
     `tools` are the only bridge tools the seat is offered. `send_fields` are the only `send_message`
     arguments the seat may give besides `conversation_id` and `text`. `conversation` is the one conversation
     it may post to and list open posts in. `parents` are the only posts it may reply to, and with them every
-    send must be a reply. `messages` are the only posts `get_message` and `list_references` may name.
-    `reviews` are the only posts a send's `references` may name, each as a review and never a correction.
+    send must be a reply. `messages` are the only posts `get_message`, `list_references` and
+    `inspect_open_post` may name. `reviews` are the only posts a send's `references` may name, each as a
+    review and never a correction. `inspect_open_post` is offered only when `tools` names it, and then only in
+    `conversation` when that is set.
     """
 
     revision: str
@@ -114,12 +120,19 @@ class Policy:
         return cls(**saved)
 
     def offers(self, tool: str) -> bool:
+        """Whether the seat is offered `tool`. An inspection is recorded, so only a policy that names it offers it.
+
+        A policy with no `tools` therefore leaves every other tool in and `inspect_open_post` out, and a policy
+        written before that tool existed offers what it always did.
+        """
+        if tool == INSPECT:
+            return self.tools is not None and tool in self.tools
         return self.tools is None or tool in self.tools
 
     def _pins(self, tool: str) -> dict[str, tuple[str, ...]]:
         """The arguments of `tool` that this policy holds to exact values, each with the values it may take."""
         pins: dict[str, tuple[str, ...] | None] = {}
-        if tool in (SEND, OPEN):
+        if tool in (SEND, OPEN, INSPECT):
             pins["conversation_id"] = None if self.conversation is None else (self.conversation,)
         if tool == SEND:
             pins["reply_to"] = self.parents
@@ -141,7 +154,8 @@ class Policy:
         pins = self._pins(tool)
         properties = dict(schema.get("properties", {}))
         if tool != SEND:
-            properties = {name: value for name, value in properties.items() if name in pins.keys() | PAGING}
+            kept = pins.keys() | PAGING | (INSPECTED if tool == INSPECT else frozenset())
+            properties = {name: value for name, value in properties.items() if name in kept}
         elif self.send_fields is not None:
             properties = {name: value for name, value in properties.items() if name in ALWAYS | self.send_fields}
         if tool == SEND and self.conversation is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import sqlite3
 from dataclasses import replace
@@ -400,6 +401,8 @@ def test_valid_proof_does_not_allow_guest_authority_or_forged_identity(posting_h
             "read_history",
             "list_open_posts",
             "list_references",
+            # A recorded inspection of one open post, for an alias with a live binding.
+            "inspect_open_post",
             "get_message",
             "search",
             "send_message",
@@ -1047,6 +1050,73 @@ def test_a_guest_leaves_an_open_post_that_another_agent_finds_and_the_curator_se
         assert bad_cursor["error"] == "invalid_request"
 
     dispatch(posting_host, scenario)
+
+
+def test_an_inspection_needs_both_scopes_and_a_binding_still_live_when_it_is_written(posting_host, monkeypatch):
+    """An inspection returns a post and stores a row, so one scope alone is refused. A binding that ends after
+    the guard read it stores nothing. A refused call's arguments stay out of the audit log."""
+    from baton import auth, conversations
+    from baton.app import guard
+
+    real = guard.get_access_token
+    probe = "conv_synthetic_probe"
+
+    def count(table):
+        conn = store.connect(posting_host.config.db_path)
+        try:
+            return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        finally:
+            conn.close()
+
+    def expire(config):
+        conn = store.connect(posting_host.config.db_path)
+        try:
+            conn.execute("UPDATE alias_bindings SET expires_at = 0")
+        finally:
+            conn.close()
+
+    async def scenario(client):
+        conv = await board(client, posting_host)
+        finder = await claim(client, posting_host, "lane-a")
+        helper = await claim(client, posting_host, "lane-b")
+        lead = {"conversation_id": conv, "text": "Which mirror?", "resolution": "open"}
+        opened = await call(client, posting_host, "send_message", {**lead, "token": finder["binding_token"]})
+        chosen = {"message_id": opened["message_id"], "resolution_seen": opened["message_id"]}
+
+        async def inspect(bound, **fields):
+            arguments = {**chosen, "token": bound["binding_token"], **fields}
+            return await call(client, posting_host, "inspect_open_post", arguments)
+
+        for scope in (auth.SCOPE_WRITE, auth.SCOPE_READ):
+            limited = functools.partial(lambda held: real().model_copy(update={"scopes": [held]}), scope)
+            with monkeypatch.context() as patch:
+                patch.setattr(guard, "get_access_token", limited)
+                refused = await inspect(helper, conversation_id=probe)
+            assert refused["error"] == "insufficient_scope" and "post" not in refused, (scope, refused)
+        # The string "null" on the wire names a conversation, as any other string does. It is never read as absent.
+        for named in (probe, "null"):
+            assert (await inspect(helper, conversation_id=named))["error"] == "unknown_message", named
+        with monkeypatch.context() as patch:
+            # The tool body asks this after the guard has resolved the binding and before it opens the database.
+            patch.setattr(conversations, "require_enabled", expire)
+            lapsed = await inspect(helper)
+        assert lapsed["error"] == "forbidden" and "post" not in lapsed, lapsed
+        assert count("post_inspections") == 0
+
+        renewed = await claim(client, posting_host, "lane-b")
+        first = await inspect(renewed, conversation_id=conv)
+        assert first["post"]["message_id"] == opened["message_id"], first
+        assert (await inspect(renewed))["observation_id"] == first["observation_id"]
+        assert count("post_inspections") == 1
+        assert count("alias_posts") == 1, "only the finder's post spends post quota"
+
+    dispatch(posting_host, scenario)
+    text = posting_host.config.audit_path.read_text()
+    lines = [line for line in map(json.loads, text.splitlines()) if line["tool"] == "inspect_open_post"]
+    assert probe not in text
+    refused = ["insufficient_scope", "insufficient_scope", "unknown_message", "unknown_message", "forbidden"]
+    assert [line["outcome"] for line in lines] == [*refused, "ok", "ok"]
+    assert ["conversation_id" in line for line in lines] == [False] * 5 + [True, False]
 
 
 def test_a_guest_reply_to_one_post_reviews_two_others_and_a_guest_finds_and_fetches_it_from_each(posting_host):

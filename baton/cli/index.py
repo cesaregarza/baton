@@ -102,6 +102,25 @@ def add_commands(commands: Any) -> None:
         )
     )
     _add_graph_commands(index)
+    attention = index.add_parser(
+        "open-post-attention",
+        help="which open questions drew a recorded inspection and what followed; read-only",
+    )
+    attention.add_argument("--conversation", required=True)
+    attention.add_argument("--message-id", help="every round of this one tracked post, open or closed")
+    attention.add_argument(
+        "--record",
+        action="append",
+        default=[],
+        help="a saved swarm run, by its absolute directory, for what its seats did next; repeat for more",
+    )
+    attention.add_argument("--limit", type=int, default=20)
+    attention.add_argument("--cursor", help="the next_cursor of the page before; omit to start")
+    attention.set_defaults(handler=_attention)
+    _add_generation_commands(index)
+
+
+def _add_generation_commands(index: Any) -> None:
     generation = index.add_parser(
         "generation", help="make, switch to, or drop a producer's generations"
     ).add_subparsers(dest="generation_command", required=True)
@@ -144,6 +163,24 @@ def _json_file(path: str, flag: str = "--file") -> Any:
         return json.loads(sys.stdin.read() if path == "-" else Path(path).read_text())
     except (OSError, ValueError) as error:
         raise InvalidRequest(f"{flag} must name readable JSON: {type(error).__name__}") from None
+
+
+def _attention(config: Config, args: Any) -> Any:
+    from baton.swarm import attention
+
+    return _index(
+        config,
+        lambda conn: attention.report(
+            conn,
+            config,
+            args.conversation,
+            message_id=args.message_id,
+            records=args.record,
+            limit=args.limit,
+            cursor=args.cursor,
+        ),
+        read_only=True,
+    )
 
 
 def _graph_export(config: Config, args: Any) -> Any:

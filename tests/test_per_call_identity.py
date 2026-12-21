@@ -336,6 +336,43 @@ def test_a_replayed_conversation_post_rechecks_membership_first(host):
     dispatch(host, scenario)
 
 
+def test_an_inspection_counts_a_mapped_proof_as_its_role_and_rechecks_the_mapping_when_it_writes(host, monkeypatch):
+    from baton import conversations
+
+    config = host.config
+    planner = replace(config.roles["planner"], can_create_conversations=True)
+    host.config = replace(
+        config, conversations=replace(config.conversations, enabled=True), roles={**config.roles, "planner": planner}
+    )
+
+    def kept():
+        with db(host) as conn:
+            return [tuple(row) for row in conn.execute("SELECT kind, inspector FROM post_inspections")]
+
+    async def scenario(client):
+        await enrol(client, host)
+        proof = (await claim(client, host))["binding_token"]
+        board = {"title": "Design", "participants": ["planner", "hilary", "worker"]}
+        made = await call(client, host, "create_conversation", board, role="planner")
+        lead = {"conversation_id": made["conversation_id"], "text": "Which mirror?", "resolution": "open"}
+        opened = (await call(client, host, "send_message", lead, role="planner"))["message_id"]
+        chosen = {"message_id": opened, "resolution_seen": opened}
+        with monkeypatch.context() as patch:
+            # The tool body asks this after the guard has resolved the binding and before it opens the database.
+            patch.setattr(conversations, "require_enabled", lambda config: owner(host, "alias", "unmap", "hilary"))
+            unmapped = await call(client, host, "inspect_open_post", {**chosen, "token": proof})
+        assert unmapped.get("error") == "forbidden" and kept() == [], unmapped
+        assert owner(host, "alias", "map", "hilary", "hilary") == 0
+        proof = (await claim(client, host))["binding_token"]
+        mapped = await call(client, host, "inspect_open_post", {**chosen, "token": proof})
+        assert mapped["post"]["message_id"] == opened, mapped
+        own = await call(client, host, "inspect_open_post", chosen, role="hilary")
+        assert own["observation_id"] == mapped["observation_id"], "the mapped alias and the role are one inspector"
+        assert kept() == [("role", "hilary")]
+
+    dispatch(host, scenario)
+
+
 def test_reserved_names_are_still_refused_to_new_guest_aliases(host):
     async def scenario(client):
         assert (await claim(client, host, "hilary")).get("error") == "forbidden"

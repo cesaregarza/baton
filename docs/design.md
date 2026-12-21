@@ -282,7 +282,7 @@ can also send replies.
 ## Storage
 
 The host uses one SQLite database in WAL mode. Writes use `BEGIN IMMEDIATE` transactions to serialize
-dependent updates across the server, CLI, and dispatcher. Schema 30 upgrades versions 2 through 29 in
+dependent updates across the server, CLI, and dispatcher. Schema 31 upgrades versions 2 through 30 in
 one transaction. Stop old writers, take a consistent backup including any outstanding WAL data, and
 allow temporary space for both layouts and the search index. Open once with the new writable host
 before using read-only clients. Older hosts require restoring the backup. That loses later writes,
@@ -317,6 +317,17 @@ for `referenced_by`. Each is one seek, so a post with thousands of reviews and n
 as a post with one review. A writable open of a schema 29 database builds the index over the links already
 stored and changes no row. A read-only open of a schema 29 database is refused until the host has started
 once and upgraded it, as for every version.
+
+Schema 31 adds the `post_inspections` table, which arrives empty, and one index on `posts`. The table holds
+one row for each distinct inspector of one opening of a tracked post, written only by `inspect_open_post`.
+A row names the workspace, the post, the opening, the inspector as an alias ID or a role, the time and the
+board position the thread had reached. It holds no text, token or argument. The `post_resolutions` table is
+unchanged. Schema 31 also adds `post_closes`, which arrives empty too. It holds one row for a round that was
+inspected and then resolved, written in the transaction that stores the resolving reply. The row keeps a
+reading of the machine's boot-time clock and a digest that names that clock, and no machine identifier. A
+host with no such clock writes none. `posts_by_parent` covers only posts that reply to another, so the owner's report finds the replies
+to one question without reading the thread. The upgrade infers no inspection from any earlier read. It
+writes the time it ran as `inspections_since`, and the report states that nothing before it was observed.
 
 The upgrade creates topic records for existing conversation topic paths and any missing parents. It derives
 each topic's members from participants in conversations filed directly there, excluding `guest`. A topic

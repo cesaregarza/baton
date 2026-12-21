@@ -40,6 +40,7 @@ CONVERSATION_TOOLS = {
     "read_history",
     "list_open_posts",
     "list_references",
+    "inspect_open_post",
     "reconcile_send",
     "read_context",
     "add_participant",

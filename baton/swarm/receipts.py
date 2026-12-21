@@ -14,6 +14,12 @@ A seat that a launch adapter gave a policy also has that policy's revision in it
 So does a seat with a result form, for the form's name and version. Its send log also holds one `rejected`
 line for each result its bridge turned away, and the digest of the exact text of the one it forwarded.
 
+A seat whose supervisor declared how it came to its question has that `selection` in its `bound` line and its
+digest, under its own name. A send log also holds one `inspected` line for each `inspect_open_post` the host
+answered with its receipt, and one `blocked` line for each call to a tool that writes which was refused or is not
+known to have been made. Its closing line then counts those two kinds of line, so a log that lost one is not whole.
+A Baton from before these lines counts them as damage, so a record that holds them is read with this version.
+
 Only numbers, digests, identifiers of a checked shape and words from fixed lists are written. A line that is
 not exactly one of the known events, or that does not follow from the lines before it, is counted as damaged
 on the way back in and is never echoed. A record holds no prompt, message text, login, binding, host address
@@ -37,10 +43,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from baton import datadir, events
+from baton import datadir, events, monotonic
 from baton.config import ROLE_NAME, ConfigError
 from baton.messages.content import new_request_id
-from baton.swarm.policy import REVISION
+from baton.swarm.policy import CONVERSATION_ID, REVISION
 
 SCHEMA = 1
 RUN_LOG = "run.jsonl"
@@ -104,6 +110,12 @@ WORK = ("assignment_id", "assignment_version", "targets")
 # The names a launch adapter's supervisor gave the rules and the result form one seat ran under. Each is saved
 # only for a seat that has one.
 POLICY = ("policy_revision", "result_type", "result_version")
+# What a launch adapter's supervisor may say of how a seat came to its question: it had a choice of them, or was
+# given one. It is saved under its own name, only for a seat that has it, and a seat without it reads as unknown.
+SELECTION = "selection"
+SELECTIONS = ("choice", "assigned")
+# The opaque ID the host gives a recorded inspection of an open post (`baton.messages.inspections`).
+OBSERVATION = re.compile(r"obs_[a-f0-9]{32}")
 # Why a bridge turned a submitted result away. `baton.swarm.results` holds a value to its form in these words.
 PROBLEMS = (
     "unreadable",
@@ -167,6 +179,13 @@ FIELDS: dict[str, Any] = {
     "policy_revision": _matches(REVISION),
     "result_type": _matches(REVISION),
     "result_version": _whole(1, MAX_VERSION),
+    "selection": _one_of(SELECTIONS),
+    "observation": _matches(OBSERVATION),
+    "opening": _matches(MESSAGE_ID),
+    "inspector": _matches(_DIGEST),
+    "notes": _whole(1, 10**9),
+    "clock": _matches(_DIGEST),
+    "ticks": _whole(0, 2**63 - 1),
     "problem": _one_of(PROBLEMS),
     "payload": _matches(_DIGEST),
     "bindings": _digests,
@@ -192,7 +211,7 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # An assigned run's plan seals each seat's binding, and its `assigned` line holds each seat's prompt digest.
     "plan": (frozenset({"schema", "workspace", "provider", "model", "agents"}), frozenset({"bindings"})),
     "assigned": (frozenset({"assignment"}), frozenset({"assignments"})),
-    "bound": (frozenset({"seat", *WORK}), frozenset(POLICY)),
+    "bound": (frozenset({"seat", *WORK}), frozenset({*POLICY, SELECTION})),
     "admitted": (frozenset({"seat"}), frozenset()),
     "identity": (frozenset({"seat", "alias", "code"}), frozenset()),
     "starting": (frozenset({"seat", "assignment"}), frozenset()),
@@ -207,9 +226,22 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "intent": (frozenset({"seat", "send", "request", "request_id", "digest"}), frozenset({"payload"})),
     # A record from before `stage` has none, and its unknown sends read as `unestablished`.
     "result": (frozenset({"seat", "send", "status"}), frozenset({"message_id", "refusal", "stage"})),
-    "closed": (frozenset({"seat", "sends"}), frozenset()),
+    # `notes` is how many `NOTES` lines the log held when it was closed. Only a log that held a `COUNTED` line has
+    # the count, so a log with nothing but `rejected` lines closes as it did before inspections. `clock` and
+    # `ticks` are the launcher's reading of `baton.monotonic` once the seat's turn was over, kept only for a log
+    # that holds an `inspected` line and only where the machine has such a clock.
+    "closed": (frozenset({"seat", "sends"}), frozenset({"notes", "clock", "ticks"})),
+    # An inspection of an open post that the host answered with its receipt: the observation's ID, the post, the
+    # opening and a digest of the seat's own alias ID. And a call to a tool that writes which was refused, or
+    # which is not known to have been made. A record from before either has none.
+    "inspected": (frozenset({"seat", "observation", "message_id", "opening", "inspector"}), frozenset()),
+    "blocked": (frozenset({"seat"}), frozenset()),
 }
-SEND_EVENTS = ("opened", "rejected", "intent", "result", "saved", "closed")
+SEND_EVENTS = ("opened", "rejected", "intent", "result", "saved", "closed", "inspected", "blocked")
+# The send log's lines that are no part of any one send. `_noted` reads them.
+NOTES = ("rejected", "inspected", "blocked")
+# The notes that make a closing line count every note, so a log that lost one of them is not read as whole.
+COUNTED = NOTES[1:]
 RUN_EVENTS = tuple(name for name in EVENTS if name not in SEND_EVENTS)
 # How far a seat has come, by the last of these the launcher saved for it.
 STAGES = {"admitted": 1, "identity": 2, "starting": 3}
@@ -472,7 +504,11 @@ class Recorder(_Log):
         also have its answer saved, unless the launcher `killed` the client and so cut a send short itself. A
         close that is not clean ends the record: the seat's outcome is not saved, no later seat starts, and
         the launch reports an unsaved record.
+
+        The closing line of a log that holds an inspection also keeps a reading of `baton.monotonic`, taken
+        here after the client returned. A report compares it with the host's reading of a round's close.
         """
+        read = monotonic.now()  # before any wait for a lock, and always after the turn it speaks of
         with self._lock:
             if not self.saved:
                 return
@@ -485,7 +521,11 @@ class Recorder(_Log):
                 answered = killed or all(send["answered"] for send in sends)
                 marked = _marked(log._directory, seat, self._markers.get(seat, (-1, -1)))
                 clean.append(answered and marked and not (torn or damaged or closed))
-                return {"sends": len(sends)}
+                noted = sum(len(_noted(self.run, seat, records, event)) for event in COUNTED)
+                noted += len(_rejected(self.run, seat, records)) if noted else 0
+                looked = _noted(self.run, seat, records, "inspected")
+                at = {"clock": read[0], "ticks": read[1]} if read is not None and looked else {}
+                return {"sends": len(sends), **({"notes": noted} if noted else {}), **at}
 
             closed = log._save("closed", {"seat": seat}, counted)
             log.close()
@@ -611,8 +651,12 @@ def binding_digest(bound: dict[str, Any]) -> str:
     """What an assigned run's plan saves for one seat: a digest of its number, assignment ID, version and targets.
 
     A seat with a policy revision or a result form has them in the digest too. Any other keeps the digest it had.
+    A seat's selection is sealed last as an object under its own name. The values before it are all strings,
+    numbers and lists, so no policy revision or form name can stand in for a selection or the reverse.
     """
     sealed = [bound.get(name) for name in ("seat", *WORK)] + [bound[name] for name in POLICY if name in bound]
+    if SELECTION in bound:
+        sealed.append({SELECTION: bound[SELECTION]})
     return prompt_digest(json.dumps(sealed, separators=(",", ":")))
 
 
@@ -758,6 +802,40 @@ def verdict(
     return {"status": "confirmed" if answer["created"] else "replayed", "message_id": answer["message_id"]}
 
 
+def inspection(answer: Any, is_error: bool, sent: dict[str, Any]) -> dict[str, str] | None:
+    """The host's receipt for one `inspect_open_post` call, as a record saves it. None unless it is exactly that.
+
+    The receipt holds the observation's ID, the post and the opening that were asked for, and the post as the
+    host shows it. An answer with any other key, an ID of another shape or another post is no receipt. So an
+    answer from a host that served an ordinary read in place of a recorded inspection is never taken for one.
+
+    The post shown must be the question itself: its ID, a conversation, the one asked for when one was, a place
+    on the board, its text, and a state of `open` at the opening asked for. That opening is `by.message_id`, or
+    the post's own ID while nothing has moved it. Only the three IDs are returned. Nothing else is kept.
+    """
+    if is_error or not isinstance(answer, dict):
+        return None
+    if answer.keys() != {"observation_id", "message_id", "resolution_seen", "post"}:
+        return None
+    observation, post = answer["observation_id"], answer["post"]
+    message_id, seen, thread = (sent.get(name) for name in ("message_id", "resolution_seen", "conversation_id"))
+    if not (isinstance(observation, str) and isinstance(message_id, str) and isinstance(seen, str)):
+        return None
+    if not (OBSERVATION.fullmatch(observation) and MESSAGE_ID.fullmatch(message_id) and MESSAGE_ID.fullmatch(seen)):
+        return None
+    if (answer["message_id"], answer["resolution_seen"]) != (message_id, seen) or not isinstance(post, dict):
+        return None
+    state, held = post.get("resolution"), post.get("conversation_id")
+    if not isinstance(state, dict) or state.get("state") != "open":
+        return None
+    moved = state.get("by")
+    opening = moved.get("message_id") if isinstance(moved, dict) else None if "by" in state else message_id
+    placed = _matches(CONVERSATION_ID)(held) and thread in (None, held) and _whole(1, 2**63 - 1)(post.get("seq"))
+    if not placed or post.get("message_id") != message_id or not isinstance(post.get("text"), str) or opening != seen:
+        return None
+    return {"observation": observation, "message_id": message_id, "opening": seen}
+
+
 def unrecorded(answer: Any, is_error: bool, sent: dict[str, Any]) -> tuple[str, str] | None:
     """The requested effect an otherwise whole conversation receipt fails to prove, and the stored post's ID.
 
@@ -876,7 +954,7 @@ def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]
     `result_unsaved`. A log from before `saves` has no such lines, and its results count as they always did.
     """
     listed: dict[str, dict[str, Any]] = {}
-    closed = False
+    closed, rejections, counted = False, 0, 0
     damaged = int(not records)
     sealed = _sealed(records)
     for position, record in enumerate(records):
@@ -884,6 +962,8 @@ def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]
         ours = event in SEND_EVENTS and record["run"] == run and record.get("seat") == seat
         placed = ours and not closed and (event == "opened") == (position == 0)
         entry = listed.get(key) if placed else None
+        # With an inspection or a refused write in the log, the close counts every note, rejections too.
+        closing = (len(listed), rejections + counted if counted else 0)
         if placed and event == "intent" and key not in listed:
             saved = ("at", "request_id", "request", "digest", "payload")
             kept = {name: record[name] for name in saved if name in record}
@@ -897,20 +977,52 @@ def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]
                 entry |= {**found, "answered": True}
         elif entry and event == "saved" and ("held" in entry or not sealed):
             entry |= {**entry.pop("held", {}), "answered": sealed or entry["answered"]}
-        elif placed and event == "closed" and record["sends"] == len(listed):
+        elif placed and event == "closed" and (record["sends"], record.get("notes", 0)) == closing:
             closed = True
-        elif not (placed and event in ("opened", "rejected")):  # `_rejected` reads the second
+        elif placed and event in NOTES:  # `_noted` reads the notes
+            counted += event in COUNTED
+            rejections += event == "rejected"
+        elif not (placed and event == "opened"):
             damaged += 1
+    damaged += int(counted > 0 and not sealed)  # no log from before `saves` holds an inspection or a refused write
     for entry in listed.values():
         if entry.pop("held", None):
             entry["stage"] = "result_unsaved"
     return list(listed.values()), damaged, closed
 
 
+def _noted(run: str, seat: int, records: list[dict], event: str) -> list[dict]:
+    """This seat's lines of one event of its send log, in order. `_scan` says whether each is in place."""
+    ours = [record for record in records if record["run"] == run and record.get("seat") == seat]
+    return [record for record in ours if record["event"] == event]
+
+
 def _rejected(run: str, seat: int, records: list[dict]) -> list[str]:
     """Why each result this seat's bridge turned away was, in order."""
-    ours = [record for record in records if record["run"] == run and record.get("seat") == seat]
-    return [record["problem"] for record in ours if record["event"] == "rejected"]
+    return [record["problem"] for record in _noted(run, seat, records, "rejected")]
+
+
+def _inspected(run: str, seat: int, records: list[dict]) -> list[dict[str, str]]:
+    """Each distinct inspection receipt this seat's bridge saved, in order. Only an exact repeat is one receipt.
+
+    Two receipts that share an observation and differ in anything else are both kept, so a reader sees that
+    they disagree and trusts neither.
+    """
+    names = ("observation", "message_id", "opening", "inspector")
+    kept = dict.fromkeys(tuple(record[name] for name in names) for record in _noted(run, seat, records, "inspected"))
+    return [dict(zip(names, values, strict=True)) for values in kept]
+
+
+def _settled(run: str, seat: int, records: list[dict]) -> dict[str, Any] | None:
+    """The clock reading the launcher kept as it closed this seat's log, or None when the line holds none."""
+    names = ("clock", "ticks")
+    kept = [record for record in _noted(run, seat, records, "closed") if all(name in record for name in names)]
+    return {name: kept[0][name] for name in names} if len(kept) == 1 else None
+
+
+def inspector_digest(alias_id: str) -> str:
+    """What a record saves as `inspector` for the alias a seat is bound to. The alias ID itself is never saved."""
+    return hashlib.sha256(b"baton-swarm-inspector-v1\x00" + alias_id.encode()).hexdigest()
 
 
 class SendLog(_Log):
@@ -982,6 +1094,26 @@ class SendLog(_Log):
     def rejected(self, problem: str) -> bool:
         """Save that a submitted result was turned away, by a word from `PROBLEMS`."""
         return self._save("rejected", {"seat": self.seat, "problem": problem}, self._open)
+
+    def blocked(self) -> bool:
+        """Save that a call to a tool that writes was refused, or is not known to have been made.
+
+        The bridge refused it before anything reached the host, or the host refused it, or its answer was lost
+        or proves nothing. Nothing of the call is kept. The line only says that this seat tried to write and
+        is not known to have, so its turn is never read as one that chose to say nothing.
+        """
+        return self._save("blocked", {"seat": self.seat}, self._open)
+
+    def inspected(self, receipt: dict[str, str]) -> bool:
+        """Save the host's receipt for one inspection: the observation's ID, the post and the opening.
+
+        The receipt is `inspection` of the host's whole answer, so each value has its checked shape. This
+        line is what ties the host's observation to this run and seat. Beside it goes a digest of the alias ID
+        the launcher gave this seat's bridge, which a report holds against the host's own inspector. Nothing
+        the model sent is read for either.
+        """
+        own = {"seat": self.seat, "inspector": inspector_digest(self.alias_id)}
+        return self._save("inspected", {**receipt, **own}, self._open)
 
     def intent(self, arguments: dict[str, Any], payload: str | None = None) -> tuple[dict[str, Any], str | None]:
         """The arguments to forward, with a request ID, and this send's key. No key means it was not saved.
@@ -1175,7 +1307,8 @@ def _sends(run: str, seat: int, log: Read | None) -> tuple[list[dict], str | Non
             send.setdefault("stage", "result_unsaved" if coverage == "failed" else "unestablished")
         else:
             send.setdefault("stage", "unestablished")
-    return sends, coverage, coverage == "damaged" or bool(sends or _rejected(run, seat, records))
+    noted = any(_noted(run, seat, records, event) for event in NOTES)
+    return sends, coverage, coverage == "damaged" or bool(sends) or noted
 
 
 def _ran(known: dict[str, dict]) -> bool:
@@ -1191,6 +1324,9 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
     run, seats, broken = _replay(plan, records)
     damaged += unbound
     turned = {number: _rejected(plan["run"], number, log[0]) for number, log in logs.items()}
+    looked = {number: _inspected(plan["run"], number, log[0]) for number, log in logs.items()}
+    stopped = {number: len(_noted(plan["run"], number, log[0], "blocked")) for number, log in logs.items()}
+    settled = {number: _settled(plan["run"], number, log[0]) for number, log in logs.items()}
     read = {number: _sends(plan["run"], number, logs.pop(number, None)) for number in seats}
     # Sends where the launcher's lines say no client ran, and files for seats the plan lacks, are damage too.
     written = [known for number, known in seats.items() if read[number][2]]
@@ -1212,7 +1348,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
                 "seat": number,
                 "run": plan["run"],
                 "assignment": marker["assignment"] if marker else None,
-                **{name: bound[number][name] for name in (*WORK, *POLICY) if name in bound.get(number, ())},
+                **{name: bound[number][name] for name in (*WORK, *POLICY, SELECTION) if name in bound.get(number, ())},
                 "state": state,
                 "alias": identity.get("alias"),
                 "code": identity.get("code"),
@@ -1221,6 +1357,10 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
                 "send_log": coverage or ("missing" if marker else None),
                 "sends": sends,
                 **({"rejected": turned.get(number, [])} if "result_type" in bound.get(number, ()) else {}),
+                # Only a seat that has either holds these, so a record from before them reads as it did.
+                **({"inspections": looked[number]} if looked.get(number) else {}),
+                **({"blocked_writes": stopped[number]} if stopped.get(number) else {}),
+                **({"settled": settled[number]} if settled.get(number) else {}),
             }
         )
     ended = "finished" if "finished" in run else "aborted" if "aborted" in run else "unfinished"
@@ -1255,7 +1395,7 @@ def summary(value: str | Path) -> dict[str, Any]:
     whether a client is alive, whether work is done or accepted, or whether anything is safe to run again.
     """
     saved = inspect(value)
-    shown = ("seat", *WORK[:2], *POLICY, "state", "alias", "code", "outcome", "reason", "send_log")
+    shown = ("seat", *WORK[:2], *POLICY, SELECTION, "state", "alias", "code", "outcome", "reason", "send_log")
     seats = []
     for seat in saved["seats"]:
         counted: dict[str, Any] = {"sends": _counts(seat["sends"])}

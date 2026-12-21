@@ -277,6 +277,12 @@ def test_every_older_schema_there_is_a_fixture_for_reaches_the_current_one_whole
         )
         [found] = messages.list_references(db, config, "assistant", "msg_group")["references"]
         assert (found["kind"], found["message_id"]) == ("review", review["message_id"])
+    # Schema 31 observes nothing by upgrade: no carried-over read becomes an inspection, and the database
+    # says when it began to keep them.
+    assert db.execute("SELECT COUNT(*) FROM post_inspections").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM post_closes").fetchone()[0] == 0  # and no close gains a clock reading
+    assert db.execute("SELECT value FROM log_meta WHERE key = 'inspections_since'").fetchone()[0]
+    assert "posts_by_parent" in {row["name"] for row in db.execute("PRAGMA index_list(posts)")}
     db.close()
     connect(config.db_path).close()  # a second open changes nothing
 
@@ -485,4 +491,5 @@ WHOLE_TABLES = {
     27: {"memberships"},  # each participant's stretch of readable board positions
     28: {"post_resolutions"},  # each step of a tracked board post
     29: {"post_references"},  # each explicit link from a post to one it reviews or corrects
+    31: {"post_inspections", "post_closes"},  # each inspector of one opening, and an inspected round's close
 }

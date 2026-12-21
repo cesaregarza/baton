@@ -473,6 +473,41 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS post_resolutions_opened ON post_resolutions (opened_at, post_id) WHERE step = 1",
     "CREATE INDEX IF NOT EXISTS post_resolutions_opened_in ON post_resolutions"
     " (conversation_id, opened_at, post_id) WHERE step = 1",
+    # Each deliberate inspection of an open tracked post that the host served (`baton.messages.inspections`). One
+    # row for each inspector, tracked post and opening step in a workspace, written once and never edited. A
+    # repeat keeps the first row, so `at` and `through_seq` are the first inspection's time and the board head
+    # it saw. `opening` is the post behind the step that opened the round: the tracked post itself, or the reply
+    # that reopened it. `kind` says whether `inspector` is a guest alias's ID or a named role. `id` is opaque
+    # and grants nothing. `seq` orders the rows, so a report can fix the rows it counts. No text, token or
+    # argument is kept. No foreign keys, as with `post_resolutions`.
+    """CREATE TABLE IF NOT EXISTS post_inspections (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        workspace TEXT NOT NULL,
+        post_id TEXT NOT NULL,
+        opening TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('alias', 'role')),
+        inspector TEXT NOT NULL,
+        through_seq INTEGER NOT NULL CHECK (through_seq >= 1),
+        at TEXT NOT NULL,
+        UNIQUE (post_id, opening, workspace, kind, inspector)
+    )""",
+    # Where the host's comparable clock stood when a reply resolved a round that someone had inspected
+    # (`baton.messages.inspections.mark_closed`, `baton.monotonic`). One row for the round, written in the
+    # transaction that stores the reply and never edited. A round nobody inspected, and a host with no such
+    # clock, have none. `clock` is a digest that names the clock and `ticks` its reading. `post_resolutions`
+    # is not touched. No foreign keys, as there.
+    """CREATE TABLE IF NOT EXISTS post_closes (
+        post_id TEXT NOT NULL,
+        opening TEXT NOT NULL,
+        by_post_id TEXT NOT NULL UNIQUE,
+        clock TEXT NOT NULL,
+        ticks INTEGER NOT NULL CHECK (ticks >= 0),
+        PRIMARY KEY (post_id, opening)
+    ) WITHOUT ROWID""",
+    # A post's replies in board order, so a report finds the follow-ups of one question without reading the
+    # rest of its thread. Only replies are indexed.
+    "CREATE INDEX IF NOT EXISTS posts_by_parent ON posts (reply_to, conversation_seq) WHERE reply_to IS NOT NULL",
     # Each explicit link from a board post to a post it reviews or corrects, stored with the send and never
     # edited (`baton.messages.references`). Both posts are in one conversation, and `source_seq` copies the
     # source's board position, which never changes. A source names a target once, so the primary key lists a
