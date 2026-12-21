@@ -929,6 +929,113 @@ def test_a_quiet_turn_needs_whole_evidence_of_the_seats_own_alias_and_a_cursor_i
         assert row["completed_without_follow_up"]["total"] == 0, name
 
 
+def test_an_inspection_saves_whether_the_seat_had_a_linked_answer_only_from_what_its_bridge_holds(tmp_path):
+    question, other = swarm.ASKED, swarm.SEEN
+    names = ("conversation_id", "text", "reply_to", "references", "to", "token")
+    schema = {"type": "object", "properties": {name: {} for name in names}, "required": ["text"]}
+    sender = types.Tool(name="send_message", input_schema=schema)
+
+    def without(*left_out: str) -> types.Tool:
+        """The host's `send_message` from a host that does not take those arguments."""
+        kept = {name: {} for name in names if name not in left_out}
+        return types.Tool(name="send_message", input_schema=schema | {"properties": kept})
+
+    def path(limits=None, form=None, log=None, conversation="conv_1", hosted=(sender,), busy=False) -> str | None:
+        tools = {tool.name: tool for tool in hosted}
+        shown = bridge.restricted(tools, limits)
+        host_send = tools.get("send_message")
+        return bridge.reply_path(shown, limits, form, log, question, conversation, host_send, busy)
+
+    def limited(**limits) -> policy.Policy:
+        return policy.Policy("r1", **limits)
+
+    # A seat without a form answers by a reply to the question or a review of it, as its policy and tools let it.
+    held = {
+        "no policy": (None, "allowed"),
+        "every send": (limited(tools={"send_message", "inspect_open_post"}), "allowed"),
+        "no send_message": (limited(tools={"list_open_posts", "inspect_open_post"}), "unavailable"),
+        "this parent": (limited(parents=[question]), "allowed"),
+        "this parent among others": (limited(parents=[other, question], reviews=[other]), "allowed"),
+        "another parent and no references": (limited(parents=[other], send_fields={"reply_to"}), "unavailable"),
+        # A review of the question that must also reply to some other post. Only the host knows if it may.
+        "another parent and any references": (limited(parents=[other]), None),
+        "another parent and a review of it": (limited(parents=[other], reviews=[question]), None),
+        "another parent and another review": (limited(parents=[other], reviews=[other]), "unavailable"),
+        "any parent and a review of it": (
+            limited(send_fields={"reply_to", "references"}, reviews=[question]),
+            "allowed",
+        ),
+        "no reply and no references": (limited(send_fields=set()), "unavailable"),
+        "a review of it and no reply": (limited(send_fields={"references"}, reviews=[question]), "allowed"),
+        "a review of another and no reply": (limited(send_fields={"references"}, reviews=[other]), "unavailable"),
+        "another conversation": (limited(conversation="conv_2"), "unavailable"),
+        "its conversation": (limited(conversation="conv_1"), "allowed"),
+    }
+    for name, (limits, expected) in held.items():
+        assert path(limits) == expected, name
+    # The host's own tool is held to as well. One that takes no binding or no text proves no path either way.
+    assert path(hosted=()) == "unavailable"
+    assert path(hosted=(without("token"),)) is None and path(hosted=(without("text", "reply_to"),)) is None
+    assert path(hosted=(without("reply_to"),)) == "allowed"  # by a review
+    assert path(hosted=(without("reply_to", "references"),)) == "unavailable"
+
+    # A seat with a form answers only through it: this target, this conversation and a submission still left.
+    recorder, log = swarm.started_run(tmp_path / "formed", seats=1)
+    pinned = limited(tools={"inspect_open_post"}, conversation="conv_1")
+    work = {"assignment_id": "a-1", "assignment_version": 1, "targets": [question]}
+    kind = results.ResultForm("review", 1, {"sound": {"type": "boolean"}}, 0)
+    form = results.bind(kind, pinned, "north", work)
+    elsewhere = results.bind(kind, pinned, "north", work | {"targets": [other]})
+    assert (path(pinned, form, log), path(pinned, form, log, "conv_2")) == ("allowed", "unavailable")
+    assert (path(pinned, elsewhere, log), path(pinned, form)) == ("unavailable", None)
+    # A result being submitted has not reached the log yet, and an older host takes no reply or no binding.
+    assert path(pinned, form, log, busy=True) is None
+    for name in ("reply_to", "token"):
+        assert path(pinned, form, log, hosted=(without(name),)) is None, name
+        assert path(pinned, elsewhere, log, hosted=(without(name),)) == "unavailable", name
+    host = swarm.RecordedHost(swarm.stored)
+    none = {"result": json.dumps({"version": 1, "kind": "none", "reason": "synthetic reason"})}
+    assert not anyio.run(bridge.submit, host, log, form, none, sender, "the-binding", SECRETS).is_error
+    assert path(pinned, form, log) == "unavailable"  # its one result is posted
+    log.close()
+    recorder.settle(1, False)
+    assert path(pinned, form, receipts.SendLog(recorder.seat_file(1, "synthetic-alias-id")["record"])) is None
+    recorder.close()
+    recorder, log = swarm.started_run(tmp_path / "spent", seats=1)
+    assert anyio.run(bridge.submit, host, log, form, {"result": "{"}, sender, "the-binding", SECRETS).is_error
+    assert path(pinned, form, log) == "unavailable" and len(host.calls) == 1  # no correction is left
+    recorder.close()
+
+    # The bridge's word goes into the receipt's own line, for the question and conversation the host answered with.
+    recorder, log = swarm.started_run(tmp_path / "seat", seats=1)
+    asked_about = []
+
+    def inspected(message_id: str, replies=None) -> types.CallToolResult:
+        post = {"message_id": message_id, "conversation_id": "conv_1", "seq": 4, "text": "private words"}
+        asked = {"message_id": message_id, "resolution_seen": message_id}
+        post |= {"resolution": {"state": "open"}}
+        answer = {"observation_id": "obs_" + message_id[4:] * 2, **asked, "post": post}
+        return anyio.run(bridge.inspect, Replies(lambda sent: replied(answer)), log, asked, SECRETS, replies)
+
+    def says(word):
+        return lambda *about: asked_about.append(about) or word
+
+    for message_id, each in (
+        (question, [says("allowed"), says("allowed")]),  # a retry that agrees is one receipt
+        (other, [says("allowed"), says("unavailable")]),  # one that disagrees leaves the path unknown
+        (swarm.NEW, [None, says("allowed")]),  # so does a line with no word, as a call or a log from before has
+        ("msg_" + "12" * 8, [says("words of a model"), lambda *about: 1 / 0]),  # and any word but the two
+    ):
+        for replies in each:
+            assert not inspected(message_id, replies).is_error
+    [seat] = receipts.inspect(tmp_path / "seat")["seats"]
+    kept_paths = {one["message_id"]: one.get("reply_path", "unknown") for one in seat["inspections"]}
+    assert kept_paths == dict.fromkeys((other, swarm.NEW, "msg_" + "12" * 8), "unknown") | {question: "allowed"}
+    assert set(asked_about) == {(one, "conv_1") for one in (question, other, swarm.NEW, "msg_" + "12" * 8)}
+    assert b"words of a model" not in swarm.saved_bytes(tmp_path / "seat")
+    recorder.close()
+
+
 def test_a_reconcile_answer_in_an_equivocal_envelope_is_no_proof():
     asked = {"workspace": "north", "seat_alias": "swarm-0a1b2c3d-1", "seat_code": "a41c"}
     asked |= {"request_id": "20261220T000000Z-0123456789ab", "digest": "0" * 64}

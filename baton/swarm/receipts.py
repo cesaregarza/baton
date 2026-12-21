@@ -131,6 +131,8 @@ PROBLEMS = (
     "failed_check",
     "check_unavailable",
 )
+# Whether a seat's own tools, policy and result form left it a linked answer to a question it inspected.
+REPLY_PATHS = ("allowed", "unavailable")
 ASSIGNMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 MAX_VERSION = 10**9
 MAX_TARGETS = 20
@@ -183,6 +185,7 @@ FIELDS: dict[str, Any] = {
     "observation": _matches(OBSERVATION),
     "opening": _matches(MESSAGE_ID),
     "inspector": _matches(_DIGEST),
+    "reply_path": _one_of(REPLY_PATHS),
     "notes": _whole(1, 10**9),
     "clock": _matches(_DIGEST),
     "ticks": _whole(0, 2**63 - 1),
@@ -233,8 +236,9 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "closed": (frozenset({"seat", "sends"}), frozenset({"notes", "clock", "ticks"})),
     # An inspection of an open post that the host answered with its receipt: the observation's ID, the post, the
     # opening and a digest of the seat's own alias ID. And a call to a tool that writes which was refused, or
-    # which is not known to have been made. A record from before either has none.
-    "inspected": (frozenset({"seat", "observation", "message_id", "opening", "inspector"}), frozenset()),
+    # which is not known to have been made. A record from before either has none. `reply_path` is whether the
+    # seat's bridge left it a way to answer that question when it inspected, and is absent when that is unknown.
+    "inspected": (frozenset({"seat", "observation", "message_id", "opening", "inspector"}), frozenset({"reply_path"})),
     "blocked": (frozenset({"seat"}), frozenset()),
 }
 SEND_EVENTS = ("opened", "rejected", "intent", "result", "saved", "closed", "inspected", "blocked")
@@ -1007,10 +1011,19 @@ def _inspected(run: str, seat: int, records: list[dict]) -> list[dict[str, str]]
 
     Two receipts that share an observation and differ in anything else are both kept, so a reader sees that
     they disagree and trusts neither.
+
+    A receipt holds `reply_path` only when every line of it gives the same one. A repeat that gives another, or
+    none, as a line from before the field does, leaves it unknown.
     """
     names = ("observation", "message_id", "opening", "inspector")
-    kept = dict.fromkeys(tuple(record[name] for name in names) for record in _noted(run, seat, records, "inspected"))
-    return [dict(zip(names, values, strict=True)) for values in kept]
+    kept: dict[tuple, set[str | None]] = {}
+    for record in _noted(run, seat, records, "inspected"):
+        kept.setdefault(tuple(record[name] for name in names), set()).add(record.get("reply_path"))
+    listed = []
+    for values, paths in kept.items():
+        [path] = paths if len(paths) == 1 else [None]
+        listed.append(dict(zip(names, values, strict=True)) | ({} if path is None else {"reply_path": path}))
+    return listed
 
 
 def _settled(run: str, seat: int, records: list[dict]) -> dict[str, Any] | None:
@@ -1104,16 +1117,18 @@ class SendLog(_Log):
         """
         return self._save("blocked", {"seat": self.seat}, self._open)
 
-    def inspected(self, receipt: dict[str, str]) -> bool:
+    def inspected(self, receipt: dict[str, str], reply_path: str | None = None) -> bool:
         """Save the host's receipt for one inspection: the observation's ID, the post and the opening.
 
         The receipt is `inspection` of the host's whole answer, so each value has its checked shape. This
         line is what ties the host's observation to this run and seat. Beside it goes a digest of the alias ID
         the launcher gave this seat's bridge, which a report holds against the host's own inspector. Nothing
-        the model sent is read for either.
+        the model sent is read for either. `reply_path` is the bridge's own word from `REPLY_PATHS` for this
+        question, in the same line, and None leaves it unknown.
         """
         own = {"seat": self.seat, "inspector": inspector_digest(self.alias_id)}
-        return self._save("inspected", {**receipt, **own}, self._open)
+        known = {} if reply_path is None else {"reply_path": reply_path}
+        return self._save("inspected", {**receipt, **own, **known}, self._open)
 
     def intent(self, arguments: dict[str, Any], payload: str | None = None) -> tuple[dict[str, Any], str | None]:
         """The arguments to forward, with a request ID, and this send's key. No key means it was not saved.

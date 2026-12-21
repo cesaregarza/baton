@@ -26,11 +26,12 @@ whole result, writes the supervisor's identity into the post and forwards it as 
 
 `inspect_open_post` is offered only when the host offers it, and nothing here stands in for it. Its answer is
 passed on only when it is the host's whole receipt for that inspection. On a recorded run the receipt is then
-saved in the seat's log, which ties the host's observation to this run and seat. For a seat that is offered the
-inspection, a call to a tool that writes which comes to nothing is saved too, as one line with nothing of the
-call in it. That is a call refused here, by the seat's policy, for references with no one reading or because the
-seat is not offered the tool. It is also a `create_conversation` or `edit_wiki` the host refused or whose answer
-does not show it was made.
+saved in the seat's log, which ties the host's observation to this run and seat. The same line says whether the
+seat's own tools, policy and result form left it a linked answer to that question (`reply_path`). For a seat that
+is offered the inspection, a call to a tool that writes which comes to nothing is saved too, as one line with
+nothing of the call in it. That is a call refused here, by the seat's policy, for references with no one reading
+or because the seat is not offered the tool. It is also a `create_conversation` or `edit_wiki` the host refused or
+whose answer does not show it was made.
 """
 
 from __future__ import annotations
@@ -173,7 +174,68 @@ async def relay(host: Any, name: str, arguments: dict[str, Any], secrets: tuple[
     return result
 
 
-async def inspect(host: Any, log: Any, arguments: dict[str, Any], secrets: tuple[str, ...]) -> types.CallToolResult:
+def reply_path(
+    shown: dict[str, types.Tool],
+    limits: policy.Policy | None,
+    form: results.AssignedForm | None,
+    log: Any,
+    question: str,
+    conversation: str,
+    sender: types.Tool | None = None,
+    busy: bool = False,
+) -> str | None:
+    """Whether this seat has a way to post a linked answer to `question` in `conversation`, or None if unknown.
+
+    Only what the bridge itself holds is read: the host's own `send_message` as `sender`, the tools as the
+    seat is shown them, its policy, its result form and its log. Nothing the model sent, no alias and no policy
+    revision is. No host is asked.
+
+    A seat with a result form answers only through it. That needs the question among the form's targets, the
+    form's conversation, a check that can run, no result posted and a correction left. A log that cannot say
+    what is left gives None. So does `busy`, which says a result of this seat is being submitted right now, and
+    a host whose `send_message` does not take the reply the form makes under the seat's binding.
+
+    Any other seat answers with `send_message`. With none hosted or shown it has no path. A host whose tool
+    takes no text, conversation or binding proves nothing either way, and gives None. A reply to the question
+    and a review that names it are each tried against what the host takes, the shown schema and the seat's
+    policy, exactly as a real call is. Either one passing is a path. Where the policy holds every send to
+    some other parent, a review of the question must also reply to that parent. Whether the host would take
+    that parent cannot be told from here, so that route alone gives None. Nothing of a trial is kept or sent.
+    """
+    taken = set(sender.input_schema.get("properties", {})) if sender is not None else set()
+    needed = {"conversation_id", "text", "token"}
+    if form is not None:
+        standing = None if busy or log is None else log.standing()
+        if standing is None:
+            return None
+        left = not standing[1] and standing[0] <= form.form.corrections
+        if not (left and question in form.targets and form.conversation == conversation and form.form.runnable()):
+            return "unavailable"
+        return "allowed" if needed | {"reply_to"} <= taken else None
+    send = shown.get(policy.SEND)
+    if send is None or sender is None:
+        return "unavailable"
+    if not needed <= taken:
+        return None
+    listed = taken & send.input_schema.get("properties", {}).keys()
+
+    def passes(linked: dict[str, Any]) -> bool:
+        trial = {"conversation_id": conversation, "text": "-", **linked}
+        try:
+            return trial.keys() <= listed and permitted(limits, send, trial) is not None
+        except policy.Refused:
+            return False
+
+    review = {"references": [{"kind": "review", "message_id": question}]}
+    parents = limits.parents if limits is not None else None
+    if passes({"reply_to": question}) or (not parents and passes(review)):
+        return "allowed"
+    return None if parents and passes(review | {"reply_to": parents[0]}) else "unavailable"
+
+
+async def inspect(
+    host: Any, log: Any, arguments: dict[str, Any], secrets: tuple[str, ...], replies: Any = None
+) -> types.CallToolResult:
     """Forward one `inspect_open_post`, and pass the answer on only when it is the host's receipt or its refusal.
 
     The host records the inspection before it answers, so a lost reply may have left one. A repeat finds the
@@ -181,6 +243,10 @@ async def inspect(host: Any, log: Any, arguments: dict[str, Any], secrets: tuple
     shape is passed on as given. Any other answer, such as a post served without a receipt, is replaced by
     fixed words and is never shown as an inspection. On a recorded run, `log` saves the receipt. A receipt that
     cannot be saved is still passed on, and the record then holds no proof that this seat inspected.
+
+    `replies` is the bridge's own `reply_path` for this seat. It is asked about the question and the
+    conversation of the host's checked receipt, and its answer is saved in the receipt's line. Without it, or
+    when it fails, the line says nothing of a reply path and that stays unknown.
     """
     try:
         result = scrubbed(await host.call_tool(policy.INSPECT, arguments), secrets)
@@ -192,7 +258,11 @@ async def inspect(host: Any, log: Any, arguments: dict[str, Any], secrets: tuple
         refused = isinstance(answer, dict) and isinstance(answer.get("error"), str) and "post" not in answer
         return result if refused else _refusal(NOT_RECORDED)
     if log is not None:
-        log.inspected(receipt)
+        try:
+            path = replies and replies(receipt["message_id"], answer["post"]["conversation_id"])
+        except Exception:  # an inspection the host served is saved whatever went wrong here
+            path = None
+        log.inspected(receipt, path if path in receipts.REPLY_PATHS else None)
     return result
 
 
@@ -327,6 +397,10 @@ async def serve(seat: dict[str, Any]) -> None:
         noting = log if policy.INSPECT in hosted else None
         one_result = anyio.Lock()  # a client may call twice at once, and the second must see what the first did
 
+        def replies(question: str, conversation: str) -> str | None:
+            # A result being submitted holds the lock until its intent is saved, so the log is not yet current.
+            return reply_path(shown, limits, form, log, question, conversation, sender, one_result.locked())
+
         async def list_tools(ctx: Any, params: Any) -> types.ListToolsResult:
             return types.ListToolsResult(tools=tools)
 
@@ -346,7 +420,7 @@ async def serve(seat: dict[str, Any]) -> None:
                 return _refusal(str(outside))
             arguments = forwarded(hosted[params.name], given, seat["binding"])
             if params.name == policy.INSPECT:
-                return await inspect(host, log, arguments, secrets)
+                return await inspect(host, log, arguments, secrets, replies)
             if log is not None and params.name == "send_message":
                 return await recorded_send(host, log, arguments, secrets, noting=noting)
             if params.name in WRITES:

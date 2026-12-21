@@ -418,7 +418,26 @@ receipt. `swarm inspect` lists them as `inspections`, each with the host's obser
 opening and a digest of the seat's alias ID. Such a seat's closing line also keeps the launcher's reading of
 the machine's boot-time clock where there is one, shown as `settled`.
 [The inspection report](swarm.md#which-open-questions-were-looked-at) uses it to tell a turn that ended
-while its question was open from one that ended after it was resolved. A record with a `selection`, an
+while its question was open from one that ended after it was resolved.
+
+Each inspection may also hold `reply_path`. The bridge sets it from what the seat really holds when it
+inspects: its effective tools, the posts its policy lets it reply to or name in `references`, and its result
+form. `allowed` means the seat could post something linked to that question. `unavailable` means it could
+not. The report counts a silent `choice` seat as a possible pass only with `allowed`. So
+`Seat(selection="choice")` with a policy of reads alone is a seat that can look and can never pass, and the
+report says so as `reply_route_unavailable`. An inspection with no `reply_path`, as in any earlier record,
+proves no route. Nothing you declare and nothing a model writes sets it.
+
+`allowed` proves that the bridge would have passed on a linked post when the seat inspected. It does not
+cover the host's rate limits or what the seat could read later. A policy that requires another parent and
+leaves a review as the only path stays unproven, since the bridge cannot know the seat may read that
+parent. Receipts of one inspection that disagree about the path stay unproven too.
+
+A program that pins the launcher package, or that checks the bridge's exact list of tools, updates both
+together for `inspect_open_post` and these record fields. A seat with a policy still gets the tool only
+when its `tools` names it.
+
+A record with a `selection`, an
 `inspected` line or a `blocked` line reads as damaged in a Baton from before them.
 
 A seat with no policy has no `policy_revision` key, and a launch with no adapter reads exactly as before.

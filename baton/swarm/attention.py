@@ -16,15 +16,31 @@ exactly one of three groups, by these rules in order.
    left uncertain and every post it stored is on the board at or before the report's head. Such a turn is
    `silent`. It is `abstained` or `contested` only when the seat's one checked result says so, the post is the
    one its bridge saved, it was posted in this round after the inspection, and this question is the seat's
-   only inspection and one of its targets.
+   only inspection and its assignment's only target.
 3. Everyone else is other or unknown, with the reason. An uncertain or refused send, a timeout, a turn that was
    interrupted or is still running, a missing or damaged record, a receipt two seats hold and a checked result
    that cannot be proven or tied to one question are all here. None of them is evidence that anyone passed,
    and a proof that fails never reads as silence.
 
 `possible_passes` counts only silent turns of seats whose supervisor declared `choice`, and only those that
-ended while the round was still open. It is a candidate for a reader to weigh. Baton records no decline, no
-failed investigation and no difficulty.
+could have answered this question and ended while the round was still open. It is a candidate for a reader to
+weigh. Baton records no decline, no failed investigation and no difficulty.
+
+Every silent turn of a `choice` seat is counted under exactly one of `PASSES`, by `_chance`, so the five add up
+to those turns and none of them changes a group. The first test is the route. The seat's bridge saved
+`reply_path` on the inspection's receipt from the tools, targets and result form it really held: `allowed` when
+a post linked to this question was open to the seat, `unavailable` when none was. `unavailable` is
+`reply_route_unavailable`. A receipt without the key, as every earlier record has, is `reply_route_unproven`.
+Such a turn stays a completed, silent turn, and its silence is no pass. Nothing is inferred from a policy's
+name, a model's words or the tools a seat is supposed to have. Only a turn with a proven route goes on to the
+order below.
+
+`eligible_choice_turns` is what `possible_passes` is out of. It counts the inspectors tied to a `choice` seat
+whose turn completed with whole evidence (`quiet`), whose receipt says `allowed` and whose turn ended while
+the round was open, whatever they then did: a linked response, an explicit result or silence. So it is never
+less than `possible_passes`. A linked responder with no such record is still a linked responder, and is only
+not in this count. `by_model` gives both numbers for each model a record proves, and they add up to the
+round's.
 
 A round that is open at the snapshot was open when every such turn ended. For a closed round the order is
 proven or it is unknown (`_order`). The host kept a reading of one clock in the transaction that resolved the
@@ -32,8 +48,7 @@ round, and the launcher kept one in the seat's closing line after its client ret
 (`baton.monotonic`). With the same clock, a turn read before the close is a possible pass and a turn read after
 it is `closed_before_completion`: the question was settled before the launcher saw the turn end, so its
 silence says nothing. With no reading on either side, two clocks or equal readings it is `pass_order_unknown`.
-No wall clock, post time or file time ever orders them. The three counts add up to the silent turns of
-`choice` seats, and none of them changes a group.
+No wall clock, post time or file time ever orders them.
 
 A seat's selection, model and outcome come only from the run's record, tied to an inspection by the
 observation ID the seat's bridge saved from the host's answer. Beside it the bridge saved a digest of the alias
@@ -47,6 +62,10 @@ The report is read at a stated snapshot: a board position and a last inspection.
 place of the last round shown, sealed with a digest of the question, the workspace and every record as read. A
 later page counts as the first did. A cursor that is not exactly one this report gave for the same question,
 workspace, records, snapshot and place is refused in fixed words, and the caller starts again.
+
+Any number of records may be given. Each is read by itself before the snapshot and only its digest, its run's
+line and its counts are kept. After the snapshot every one is read once more, for the observations of the page.
+One that no longer reads as it did, readable or not, refuses the report (`CHANGED`).
 """
 
 from __future__ import annotations
@@ -70,11 +89,19 @@ GROUPS = ("linked_responders", "completed_without_follow_up", "other_or_unknown"
 SELECTIONS = (*receipts.SELECTIONS, "unknown")
 EXPLICIT = {"none": "abstained", "contested": "contested"}  # a checked result's kind, as the report names it
 QUIET = ("silent", *EXPLICIT.values())  # how a completed turn without a linked follow-up is named
-# Where a silent turn of a `choice` seat is counted, by whether it ended while its round was open (`_order`).
-PASSES = ("possible_passes", "closed_before_completion", "pass_order_unknown")
+# Where a silent turn of a `choice` seat is counted (`_chance`): the first three by whether it ended while its
+# round was open (`_order`), the last two when its bridge did not prove it a way to answer, or proved it none.
+PASSES = (
+    "possible_passes",
+    "closed_before_completion",
+    "pass_order_unknown",
+    "reply_route_unproven",
+    "reply_route_unavailable",
+)
+ELIGIBLE = "eligible_choice_turns"  # what `possible_passes` is out of
 # Two whole numbers of a size a database holds, the last round shown as a post or a step, and the seal.
 CURSOR = re.compile(r"([0-9]{1,19})\.([0-9]{1,19})\.(msg_[a-f0-9]{16}|[1-9][0-9]{0,9})\.[a-f0-9]{64}")
-MAX_RECORDS = 50
+CHANGED = "a record changed while this report was being read, so nothing is reported. Start again without --cursor"
 RESTART = (
     "the question, the workspace or a record has changed since this cursor was made, or the cursor is not one "
     "this report gave. Start again without --cursor"
@@ -94,8 +121,11 @@ def report(
 ) -> dict[str, Any]:
     """One page of the report for a conversation, or for every round of one question in it.
 
-    `records` are saved swarm runs by their absolute directories, each named once. A record that cannot be read
-    is listed as a gap and proves nothing. `cursor` is the `next_cursor` of the page before.
+    `records` are saved swarm runs by their absolute directories, each named once, as many as there are. A record
+    that cannot be read is listed as a gap and proves nothing. `cursor` is the `next_cursor` of the page before.
+
+    Every call is given the whole set. Counts from calls given parts of it do not add up: each would count the
+    same inspectors again, and none would see a receipt that seats of two parts both hold.
     """
     if not isinstance(conversation_id, str) or not CONVERSATION_ID.fullmatch(conversation_id):
         raise InvalidRequest("the conversation is named by its conv_ ID")
@@ -103,12 +133,14 @@ def report(
         raise InvalidRequest("--message-id names one tracked post by its msg_ ID")
     if type(limit) is not int or not 1 <= limit <= inspections.MAX_ROUNDS:
         raise InvalidRequest(f"a page holds 1 to {inspections.MAX_ROUNDS} rounds")
-    if len(records) > MAX_RECORDS or len(set(records)) != len(records):
-        raise InvalidRequest(f"give at most {MAX_RECORDS} records, each once")
+    if len(set(records)) != len(records):
+        raise InvalidRequest("give each record once")
     workspace = config.workspace.name if config.workspace else None
-    runs, held, read = _records(records, workspace)
-    scope = json.dumps([conversation_id, message_id, workspace, read], sort_keys=True)
-    inputs = hashlib.sha256(scope.encode()).hexdigest()
+    # Every record is read before the snapshot and again after it, one at a time. Only a digest and a short
+    # account of each stay, and the two readings must agree.
+    seal = hashlib.sha256(json.dumps([conversation_id, message_id, workspace]).encode())
+    runs, read = _records(records, workspace, seal)
+    inputs = seal.hexdigest()
     with conn.snapshot():
         through_seq, observations_through = inspections.head(conn, conversation_id)
         after: str | int | None = None
@@ -127,6 +159,10 @@ def report(
             after=after,
             limit=limit,
         )
+    # No read of the database is held open over the records. The page is fixed by its snapshot, and what the
+    # judge reads next is posts and aliases by their IDs.
+    held = _held(records, runs, read, {one["id"] for each in found for one in each["observations"]})
+    with conn.snapshot():
         since = inspections.since(conn)
         judge = _Judge(conn, conversation_id, workspace, through_seq, runs, held)
         listed = [_round(one, judge, since) for one in found]
@@ -187,44 +223,81 @@ def _resume(
     return through_seq, observations_through, place
 
 
-def _records(paths: Any, workspace: str | None) -> tuple[list[dict[str, Any]], dict[str, list[tuple]], list[Any]]:
-    """Each record as read, the seats that hold each observation's receipt, and what the cursor's digest covers.
+def _saved(path: Any) -> tuple[dict[str, Any] | None, bytes]:
+    """One record as it reads now, or None when it cannot be read, and the digest of that reading."""
+    try:
+        saved = receipts.inspect(Path(path))
+    except receipts.Unavailable:
+        saved = None
+    return saved, hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).digest()
+
+
+def _records(paths: Any, workspace: str | None, seal: Any) -> tuple[list[dict[str, Any]], list[bytes]]:
+    """A short account of each record, and the digest of each as read, readable or not.
+
+    The records are read one at a time and none is kept. `seal` takes the digest of each as read, in the order
+    given, so a cursor made from it covers every record however many there are. What stays of a record is its
+    run's own line, its counts, its gap and its digest.
 
     A record is told apart by its place in the list given, and its path is never printed. One that cannot be
     read, is damaged or is another workspace's is a gap. It is still listed, and no seat of it proves anything.
-
-    The host keeps one observation for one alias in one round. So two receipts of one seat that share an
-    observation or a round and are not the same receipt disagree, and each is marked so.
     """
     runs: list[dict[str, Any]] = []
-    held: dict[str, list[tuple]] = {}
-    read: list[Any] = []
+    read: list[bytes] = []
     for number, path in enumerate(paths, 1):
-        try:
-            saved = receipts.inspect(Path(path))
-        except receipts.Unavailable:
+        saved, digest = _saved(path)
+        seal.update(digest)
+        read.append(digest)
+        if saved is None:
             runs.append({"shown": {"record": number, "state": "unreadable", "gap": "unreadable_record"}})
-            read.append(None)
             continue
-        read.append(saved)
         run = saved["run"]
         ours = workspace is not None and run["workspace"] == workspace
         gap = "damaged_record" if run["state"] == "damaged" else None if ours else "another_workspace"
-        inspecting = [seat for seat in saved["seats"] if seat.get("inspections")]
+        inspecting = sum(bool(seat.get("inspections")) for seat in saved["seats"])
         shown = {"record": number, "run": run["id"], "state": run["state"], "seats": len(saved["seats"])}
-        runs.append({"shown": shown | {"inspecting_seats": len(inspecting), "gap": gap}, "run": run, "gap": gap})
-        for seat in inspecting:
-            ids = Counter(receipt["observation"] for receipt in seat["inspections"])
-            rounds = Counter((receipt["message_id"], receipt["opening"]) for receipt in seat["inspections"])
-            for receipt in seat["inspections"]:
-                clash = ids[receipt["observation"]] > 1 or rounds[receipt["message_id"], receipt["opening"]] > 1
-                held.setdefault(receipt["observation"], []).append((runs[-1], seat, receipt, clash))
+        runs.append({"shown": shown | {"inspecting_seats": inspecting, "gap": gap}, "run": run, "gap": gap})
     # Two records of one run cannot both be the launcher's own, so neither proves anything.
     named = Counter((one["run"]["workspace"], one["run"]["id"]) for one in runs if "run" in one)
     for one in runs:
         if one.get("gap", "") is None and named[one["run"]["workspace"], one["run"]["id"]] > 1:
             one["gap"] = one["shown"]["gap"] = "duplicate_run"
-    return runs, held, read
+    return runs, read
+
+
+def _held(paths: Any, runs: list[dict[str, Any]], read: list[bytes], wanted: set[str]) -> dict[str, list[tuple]]:
+    """The seats that hold a receipt for each observation of one page, from a second read of every record.
+
+    Every record is read again after the snapshot, one at a time, whatever it held and whatever the page
+    holds. Each must read exactly as it did before the snapshot, or the report is refused whole. So a record
+    that gained its first receipt, one that became readable and one that stopped being so are all refused,
+    and the account of each record is of the one reading the page is judged by. A record that could not be
+    read either time keeps its gap. Of a record only the seats whose receipts name an observation of this page
+    are kept, and at most two for one observation: two already tie it to neither. A claim that disagrees with
+    its own seat's other receipts takes the second place, so it is never dropped.
+
+    The host keeps one observation for one alias in one round. So two receipts of one seat that share an
+    observation or a round and are not the same receipt disagree, and each is marked so.
+    """
+    held: dict[str, list[tuple]] = {}
+    for path, run, digest in zip(paths, runs, read, strict=True):
+        saved, now = _saved(path)
+        if now != digest:
+            raise InvalidRequest(CHANGED)
+        for seat in saved["seats"] if saved else ():
+            looked = seat.get("inspections", ())
+            ids = Counter(receipt["observation"] for receipt in looked)
+            rounds = Counter((receipt["message_id"], receipt["opening"]) for receipt in looked)
+            for receipt in looked:
+                if receipt["observation"] not in wanted:
+                    continue
+                clash = ids[receipt["observation"]] > 1 or rounds[receipt["message_id"], receipt["opening"]] > 1
+                claims = held.setdefault(receipt["observation"], [])
+                if len(claims) < 2:
+                    claims.append((run, seat, receipt, clash))
+                elif clash and not any(one[3] for one in claims):
+                    claims[1] = (run, seat, receipt, clash)
+    return held
 
 
 class _Judge:
@@ -340,23 +413,50 @@ class _Judge:
         return EXPLICIT[kind] if seat.get("targets") == [found["message_id"]] else "result_ambiguous"
 
     def place(self, found: dict[str, Any], one: dict[str, Any]) -> dict[str, Any]:
-        """One inspector's group, with its reason or kind, and its selection and model where a record proves them."""
+        """One inspector's group, with its reason or kind, and its selection and model where a record proves them.
+
+        `pass` is the one of `PASSES` a silent turn of a `choice` seat is counted under, and None for every
+        other inspector. `eligible` says the inspector is one of `ELIGIBLE`. A link on the board is credited
+        whatever a record holds or lacks.
+        """
         run, seat, missing = self.seat(found, one)
         placed: dict[str, Any] = {
             "selection": seat.get(receipts.SELECTION, "unknown") if seat else "unknown",
             "model": run["model"] if run else None,
             "verified": seat is not None,
+            "pass": None,
+            "eligible": False,
         }
+        if seat is None:
+            return placed | ({"group": GROUPS[0]} if one["linked"] else {"group": GROUPS[2], "reason": missing})
+        lacking = self.quiet(seat, one)
+        chance = None
+        if lacking is None and placed["selection"] == "choice":
+            chance = _chance(found, seat, one["id"])
         if one["linked"]:
-            return placed | {"group": GROUPS[0]}
-        said = missing if seat is None else self.quiet(seat, one) or self.said(seat, found, one)
-        if said in QUIET:
-            return placed | {"group": GROUPS[1], "kind": said, "pass": _order(found, seat or {})}
-        return placed | {"group": GROUPS[2], "reason": said}
+            return placed | {"group": GROUPS[0], "eligible": chance == PASSES[0]}
+        said = lacking or self.said(seat, found, one)
+        if said not in QUIET:
+            return placed | {"group": GROUPS[2], "reason": said}
+        counted = {"pass": chance if said == "silent" else None, "eligible": chance == PASSES[0]}
+        return placed | {"group": GROUPS[1], "kind": said} | counted
+
+
+def _chance(found: dict[str, Any], seat: dict[str, Any], observation: str) -> str:
+    """Which of `PASSES` a completed turn of a `choice` seat is counted under, were it silent.
+
+    The route comes first, and only from `reply_path` on the seat's one receipt for this observation, which its
+    bridge saved from what the seat really held. A receipt without it, as every earlier record has, proves no
+    route. Only a turn with a proven route is then ordered against the round's close.
+    """
+    routes = [receipt.get("reply_path") for receipt in seat["inspections"] if receipt["observation"] == observation]
+    if routes == ["unavailable"]:
+        return PASSES[4]
+    return _order(found, seat) if routes == ["allowed"] else PASSES[3]
 
 
 def _order(found: dict[str, Any], seat: dict[str, Any]) -> str:
-    """Which of `PASSES` a completed turn is counted under, were it a silent turn of a `choice` seat.
+    """Which of the first three `PASSES` a completed turn with a proven route is counted under.
 
     A round open at the snapshot was open when the turn ended, because `report` reads every record before it
     takes the snapshot and a cursor is sealed over the records as they were read. For a closed one, only two
@@ -377,7 +477,6 @@ def _round(found: dict[str, Any], judge: _Judge, since: str | None) -> dict[str,
     placed = [judge.place(found, one) for one in found["observations"]]
     times = [one["at"] for one in found["observations"]]
     quiet = [one for one in placed if one["group"] == GROUPS[1]]
-    chose = [one for one in quiet if one["kind"] == "silent" and one["selection"] == "choice"]
     reasons: dict[str, int] = {}
     for one in placed:
         if one["group"] == GROUPS[2]:
@@ -385,6 +484,11 @@ def _round(found: dict[str, Any], judge: _Judge, since: str | None) -> dict[str,
 
     def counted(some: list[dict[str, Any]]) -> dict[str, int]:
         return {"inspectors": len(some), **{group: sum(one["group"] == group for one in some) for group in GROUPS}}
+
+    def weighed(some: list[dict[str, Any]]) -> dict[str, int]:
+        """The groups, then how many of these inspectors are possible passes, and out of how many."""
+        passed = sum(one["pass"] == PASSES[0] for one in some)
+        return counted(some) | {PASSES[0]: passed, ELIGIBLE: sum(one["eligible"] for one in some)}
 
     def split(name: str, values: tuple[str, ...] | list[str]) -> dict[str, dict[str, int]]:
         return {value: counted([one for one in placed if one[name] == value]) for value in values}
@@ -403,13 +507,18 @@ def _round(found: dict[str, Any], judge: _Judge, since: str | None) -> dict[str,
             **{kind: sum(one["kind"] == kind for one in quiet) for kind in QUIET},
         },
         GROUPS[2]: {"total": sum(reasons.values()), "reasons": dict(sorted(reasons.items()))},
-        **{name: sum(one["pass"] == name for one in chose) for name in PASSES},
+        **{name: sum(one["pass"] == name for one in placed) for name in PASSES},
+        ELIGIBLE: sum(one["eligible"] for one in placed),
         "run_coverage": {
             "verified": sum(one["verified"] for one in placed),
             "unverified": sum(not one["verified"] for one in placed),
         },
         "by_selection": split("selection", SELECTIONS),
         # Only models a record proves are named. A model called anything at all is never mistaken for no proof.
-        "by_model": split("model", sorted({one["model"] for one in placed if one["verified"]})),
-        "model_unverified": counted([one for one in placed if not one["verified"]]),
+        # Each model also has its possible passes and what they are out of. With no proof both are zero.
+        "by_model": {
+            model: weighed([one for one in placed if one["model"] == model])
+            for model in sorted({one["model"] for one in placed if one["verified"]})
+        },
+        "model_unverified": weighed([one for one in placed if not one["verified"]]),
     }

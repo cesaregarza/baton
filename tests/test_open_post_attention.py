@@ -56,7 +56,12 @@ def fake_clock(monkeypatch: Any, ticks: int = 100) -> dict[str, Any]:
 
 def passes(found: dict[str, Any]) -> tuple[int, ...]:
     """A round's possible passes, its turns that ended after it closed, and those whose order is unknown."""
-    return tuple(found[name] for name in attention.PASSES)
+    return tuple(found[name] for name in attention.PASSES[:3])
+
+
+def routes(found: dict[str, Any]) -> tuple[int, ...]:
+    """A round's silent choice turns with no proven way to answer, those proven to have none, and the eligible."""
+    return (*(found[name] for name in attention.PASSES[3:]), found[attention.ELIGIBLE])
 
 
 def board_rows(db: Any) -> dict[str, list]:
@@ -83,6 +88,11 @@ def split(inspectors: int, linked: int = 0, quiet: int = 0, other: int = 0) -> d
         "completed_without_follow_up": quiet,
         "other_or_unknown": other,
     }
+
+
+def weighed(*counts: int, passes: int = 0, eligible: int = 0, **named: int) -> dict[str, int]:
+    """One model's line: the groups as `split` gives them, its possible passes and what they are out of."""
+    return split(*counts, **named) | {"possible_passes": passes, "eligible_choice_turns": eligible}
 
 
 # The host's own record ------------------------------------------------------------------------------------
@@ -780,18 +790,23 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
     # The round is open, so no order is in question, and B's record holds the launcher's reading for later.
     assert passes(one) == (1, 0, 0) and passes(two) == (0, 0, 0)
     assert receipts.inspect(record_b)["seats"][0]["settled"] == {"clock": CLOCK, "ticks": 100}
+    # B's bridge saved that a reply to this question was open to it, from the tools and targets it really held.
+    assert receipts.inspect(record_b)["seats"][0]["inspections"][0]["reply_path"] == "allowed"
+    assert routes(one) == (0, 0, 1)  # so B is the one eligible turn, and the one possible pass is out of it
     assert one["by_selection"] == {
         "choice": split(2, quiet=1, other=1),
         "assigned": split(1, quiet=1),
         "unknown": split(1, 1),
     }
+    # B chose and D was assigned, on two models. Both completed in silence. Only B's model has a possible pass.
     assert one["by_model"] == {
-        "model-b": split(1, quiet=1),
-        "model-c": split(1, other=1),
-        "model-rest": split(1, quiet=1),
+        "model-b": weighed(1, quiet=1, passes=1, eligible=1),
+        "model-c": weighed(1, other=1),
+        "model-rest": weighed(1, quiet=1),
     }
-    # A is tied to no record, so no model is named for it, whatever a model may be called.
-    assert one["model_unverified"] == split(1, 1) and two["model_unverified"] == split(0)
+    # A is tied to no record, so no model is named for it, whatever a model may be called. Its reply is
+    # credited all the same, and is in no count of eligible turns.
+    assert one["model_unverified"] == weighed(1, 1) and two["model_unverified"] == weighed(0)
     assert one["first_inspected_at"] < one["latest_inspected_at"] and not one["opened_before_window"]
     # On the second question an abstention and a contest are told from silence, and a seat whose own bridge
     # refused it a write is no evidence that it chose to say nothing.
@@ -799,7 +814,12 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
     assert two["completed_without_follow_up"] == {"total": 3, "silent": 1, "abstained": 1, "contested": 1}
     assert two["other_or_unknown"] == {"total": 1, "reasons": {"write_refused": 1}}
     # Its one silent turn had no declared selection, so nothing there is a possible pass.
-    assert two["possible_passes"] == 0
+    assert two["possible_passes"] == 0 and sum(two[name] for name in attention.PASSES) == 0
+    # G chose, and when it inspected its form could still post a result about this question, its one target.
+    # Its bridge saved that. So its explicit result is the one eligible turn here, and it is no possible pass.
+    assert saved[3]["inspections"][0]["reply_path"] == "allowed"
+    assert routes(two) == (0, 0, 1)
+    assert two["by_model"] == {"model-rest": weighed(4, quiet=3, other=1, eligible=1)}
     assert two["by_selection"] == {
         "choice": split(2, quiet=1, other=1),
         "assigned": split(1, quiet=1),
@@ -807,7 +827,7 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
     }
     # The sibling was seen only in previews.
     assert groups(three) == (0, 0, 0, 0) and three["possible_passes"] == 0
-    assert (three["by_model"], three["model_unverified"]) == ({}, split(0))
+    assert (three["by_model"], three["model_unverified"]) == ({}, weighed(0))
     assert whole["workspace"] == "north" and whole["page"]["next_cursor"] is None
     covered = whole["run_coverage"]["records"]
     assert [(run["state"], run["inspecting_seats"], run["gap"]) for run in covered] == [
@@ -822,7 +842,18 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
     assert without["other_or_unknown"]["reasons"] == {"no_inspection_receipt": 1, "timed_out": 1}
     bare = rounds()[asked]
     assert groups(bare) == (4, 1, 0, 3) and bare["other_or_unknown"]["reasons"] == {"no_run_record": 3}
-    assert (bare["by_model"], bare["model_unverified"]) == ({}, split(4, 1, other=3))
+    assert (bare["by_model"], bare["model_unverified"]) == ({}, weighed(4, 1, other=3))
+    # A record from before the bridge saved a route still proves B's completed, silent turn. It proves no way
+    # to answer, so the turn is counted apart and is no possible pass.
+    legacy = Path(shutil.copytree(record_b, tmp_path / "legacy"))
+    lines = [json.loads(line) for line in (legacy / "sends-1.jsonl").read_text().splitlines()]
+    assert [line.pop("reply_path", None) for line in lines if line["event"] == "inspected"] == ["allowed"]
+    (legacy / "sends-1.jsonl").write_text("".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines))
+    assert "reply_path" not in receipts.inspect(legacy)["seats"][0]["inspections"][0]
+    unproven = rounds(legacy, record_rest, record_c)[asked]
+    assert groups(unproven) == (4, 1, 2, 1) and unproven["completed_without_follow_up"]["silent"] == 2
+    assert (passes(unproven), routes(unproven)) == ((0, 0, 0), (1, 0, 0))
+    assert unproven["by_model"]["model-b"] == weighed(1, quiet=1)
     # Two records that both claim one observation tie it to neither.
     copied = Path(shutil.copytree(record_b, tmp_path / "copied"))
     twice = rounds(record_b, copied, record_rest, record_c)[asked]
@@ -937,3 +968,34 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
     unread = report(older, record_rest, record_c, message_id=asked)["rounds"][0]
     assert (groups(unread), passes(unread)) == ((4, 1, 2, 1), (0, 0, 1))
     assert passes(closed_round(None)) == (0, 0, 1)
+
+    # Four seats choose the open sibling. One holds only reads, one may reply only to another post and name no
+    # post in `references`, one may reply to it, looks twice and says nothing, and one replies to it. Each is
+    # one inspection and one completed turn. Two had a way to answer, and the one that kept silent is the one
+    # possible pass out of those two.
+    reading = Policy("look-1", tools=["whoami", "list_open_posts", "inspect_open_post"], conversation=thread)
+    aside = Policy("pick-3", tools=choosing, conversation=thread, parents=[second], send_fields=["reply_to"])
+    ways = {
+        "readonly": Seat(policy=reading, selection="choice"),
+        "aside": Seat(policy=aside, selection="choice"),
+        "able": Seat(policy=picks, selection="choice"),
+        "replies": Seat(policy=picks, selection="choice"),
+    }
+    calls = {str(number): {"look": looks(sibling)} for number in range(1, 5)}
+    calls["3"]["again"] = looks(sibling)
+    calls["4"]["reply"] = ("send_message", {"conversation_id": thread, "text": "synthetic reply", "reply_to": sibling})
+    tasks = [{"id": name, "version": 1, "task": f"Synthetic task {name}"} for name in ways]
+    went, answered, record_ways = launch("ways", ways, calls, tasks)
+    assert went["completed"] == 4 and went["record"]["saved"]
+    assert answered.note(went["seats"][3]["alias"])["answers"]["reply"]["created"]
+    held = [seat["inspections"] for seat in receipts.inspect(record_ways)["seats"]]
+    assert [len(one) for one in held] == [1, 1, 1, 1]  # the retry found the same observation
+    assert [one[0].get("reply_path") for one in held] == ["unavailable", "unavailable", "allowed", "allowed"]
+    looked = rounds(*records, record_ways)[sibling]
+    assert groups(looked) == (4, 1, 3, 0)
+    assert looked["completed_without_follow_up"] == {**NOTHING, "total": 3, "silent": 3}
+    assert (passes(looked), routes(looked)) == ((1, 0, 0), (0, 2, 2))
+    assert sum(looked[name] for name in attention.PASSES) == 3  # every silent turn of a choice seat, once
+    assert looked["by_selection"]["choice"] == split(4, 1, quiet=3)
+    assert looked["by_model"] == {"model-ways": weighed(4, 1, quiet=3, passes=1, eligible=2)}
+    assert looked["model_unverified"] == weighed(0)

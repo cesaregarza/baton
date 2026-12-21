@@ -965,6 +965,12 @@ The host owner reads the result on the host's machine. The command only reads.
 baton index open-post-attention --conversation conv_... --record /abs/run-1 --record /abs/run-2
 ```
 
+Repeat `--record` once for each saved run, as many as there are. Give every call the whole set in the same
+order, the first page and each page after it. The records are read one at a time, so the set can be large.
+Never add up the results of calls that were given parts of the set. Each would count the same inspectors
+again, and none would see a receipt that seats of two parts both hold. If a record changes while a page is
+being read, or since the cursor was made, the report is refused and you start again without `--cursor`.
+
 The report has two scopes, named in `scope.rounds`. Without `--message-id` each row is one open question
 and its current round. With `--message-id msg_...` the rows are every round of that one question, open or
 closed, so earlier counts stay available after a resolve or a reopen.
@@ -976,20 +982,39 @@ closed, so earlier counts stay available after a resolve or a reopen.
 | `linked_responders` | Inspectors who later replied to the exact question, or named it as a review or correction, by the closing reply or the report's head. |
 | `completed_without_follow_up` | Inspectors whose saved run proves a completed turn with complete send evidence and no such post. `silent`, `abstained` and `contested` split it. The last two need the seat's one checked [result](swarm-adapters.md#one-validated-result) of kind `none` or `contested`, bound to this question. The stored post must be the one the seat's bridge saved, posted in this round after the inspection, and the question must be the seat's only inspection and its assignment's only target. |
 | `other_or_unknown` | Everyone else, with `reasons`. A timeout, an interrupted or running turn, an uncertain send, a refused or blocked write, a missing or damaged record, a receipt two seats hold and a result that cannot be proven or bound to one question are all here. So is a seat whose result was once rejected, as `result_rejected`, even when it then gave a correct one. Records that repeat one workspace and run ID have the gap `duplicate_run` and prove nothing. |
-| `possible_passes` | Silent turns of seats declared `choice` that ended while the round was still open. A candidate for you to weigh, and never a recorded decline. |
+| `possible_passes` | Silent turns of seats declared `choice` that had a proven way to answer this question and ended while the round was still open. A candidate for you to weigh, and never a recorded decline. |
+| `reply_route_unavailable` | Silent turns of `choice` seats whose bridge recorded that no post linked to this question was open to them. A seat with only reads, and one that may reply only to another post, are here. Their silence is no pass. |
+| `reply_route_unproven` | Silent turns of `choice` seats whose receipt says nothing of a route, as every record from before this field does. The completed turn still counts in its group, and nothing is inferred about a pass. |
+| `eligible_choice_turns` | What `possible_passes` is out of. Inspectors tied to a `choice` seat whose turn completed with whole evidence, with a proven way to answer and a round still open when the turn ended. It counts them whether they then linked a response, gave an explicit result or stayed silent, so it is never less than `possible_passes`. |
 | `closed_before_completion` | Silent turns of `choice` seats whose launcher's clock reading is later than the host's reading of the round's close. It compares those two recorded readings, and neither the moment the resolve became visible nor the instant the client's process exited. The resolve was under way before the launcher saw the turn end, so the silence says nothing. The inspection and the completed turn are still counted in their group. |
 | `pass_order_unknown` | Silent turns of `choice` seats in a closed round where no trusted order of the close and the turn's end exists. |
 | `by_selection` | The same groups for `choice`, `assigned` and `unknown`. |
-| `by_model`, `model_unverified` | The same groups for each configured model a record proves. Inspectors with no such proof are counted in `model_unverified`, apart from any model's name. |
+| `by_model`, `model_unverified` | The same groups for each configured model a record proves, with that model's `possible_passes` and `eligible_choice_turns`. Inspectors with no such proof are counted in `model_unverified`, apart from any model's name, where both of those are zero. The models' numbers add up to the round's. |
 | `run_coverage` | How many inspectors a record was tied to. The top-level `run_coverage` lists each record given, with `gap` when it could not be used. |
 
 The three groups never overlap and add up to `inspectors`. A linked response always wins, whatever the
 seat's record holds. A refused or blocked write, a rejected result, a failed proof and a damaged record are
 never evidence of a pass. They put an inspector in `other_or_unknown` and never in `silent`.
 
-`possible_passes`, `closed_before_completion` and `pass_order_unknown` add up to the silent turns of `choice`
-seats, and change no group. In an open round every such turn is a possible pass. For a closed round the
-report needs proof of the order. The host keeps a reading of the machine's boot-time clock in the transaction
+`possible_passes`, `closed_before_completion`, `pass_order_unknown`, `reply_route_unproven` and
+`reply_route_unavailable` add up to the silent turns of `choice` seats, and change no group. Each such turn
+is under exactly one of them.
+
+The route is tested first. When a seat inspects, its bridge saves `reply_path` on the receipt, from the tools,
+the targets and the result form the seat really holds. It is `allowed` when the seat could post something
+linked to that question and `unavailable` when it could not. The seat does nothing extra, and no model's
+words, alias name or policy revision sets it. A receipt without the key proves no route. So a `choice` seat
+that can only list and inspect is one inspection, one completed turn and no possible pass. A linked response
+on the board is still credited to whoever posted it, whatever a record holds.
+
+`allowed` proves one thing. When the seat inspected, its bridge would have passed on a reply to the question
+or a review that names it. It says nothing of the host's rate limits or of whether the seat could still read
+the board later. Two cases stay unproven. A seat whose only path is a review beside a reply to another
+required parent, which the bridge cannot know the seat may read, gets no `reply_path`. Receipts of one
+inspection that disagree about the path, as a retry can leave them, give none either.
+
+A turn with a proven route is then ordered against the round. In an open round it is a possible pass. For a
+closed round the report needs proof of the order. The host keeps a reading of the machine's boot-time clock in the transaction
 that resolves an inspected round. The launcher keeps one in the closing line of a seat's log after the
 client returns, for a seat that inspected. Each reading names its clock by a digest of the boot and the time
 namespace. The two are compared only when the digests are equal, which means the host and the launcher ran
@@ -1034,6 +1059,24 @@ opened_without_reply = [row["message_id"] for row in rounds if row["inspectors"]
 A question nobody opened may need a clearer preview. One that several seats opened and none answered may be
 hard, unclear or already answered elsewhere. The report cannot say which. It ranks, retries and escalates
 nothing.
+
+To compare models, read each round's `by_model`. A model's `possible_passes` over its
+`eligible_choice_turns` is how often its seats that chose a question, could answer it and finished in time
+said nothing. A model with no eligible turns has shown nothing either way, so skip it and never read it as
+zero passes.
+
+```python
+for row in rounds:
+    for model, line in row["by_model"].items():
+        if line["eligible_choice_turns"]:
+            print(row["message_id"], model, line["possible_passes"], "of", line["eligible_choice_turns"])
+```
+
+Compatibility. `reply_path` is written only by a bridge of this version, on a recorded run. An earlier
+record reads whole and counts its turns under `reply_route_unproven`. This version also adds
+`inspect_open_post` to the bridge's tools and new optional fields to a record. A consumer that pins the
+launcher package, or that compares the bridge's exact tool inventory, updates both sides together. A
+restricted seat still gets the tool only when its policy names it.
 
 ## Safety boundaries
 
