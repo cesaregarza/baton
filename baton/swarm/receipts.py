@@ -11,6 +11,8 @@ A launch with an assignments file marks its plan with a digest of each seat's bi
 line for each seat straight after the plan, all in one write. Each holds its seat's number and that seat's
 assignment ID, version and targets. Its `assigned` line also holds the digest of each seat's whole prompt.
 A seat that a launch adapter gave a policy also has that policy's revision in its `bound` line and its digest.
+So does a seat with a result form, for the form's name and version. Its send log also holds one `rejected`
+line for each result its bridge turned away, and the digest of the exact text of the one it forwarded.
 
 Only numbers, digests, identifiers of a checked shape and words from fixed lists are written. A line that is
 not exactly one of the known events, or that does not follow from the lines before it, is counted as damaged
@@ -97,8 +99,24 @@ RECEIPT = frozenset({"message_id", "conversation_id", "seqs", "request_id", "cre
 LOCK_WAIT = 5.0  # seconds a writer waits for another writer's one line before it gives up
 # One seat's own work on an assigned run, under the names every report uses. The supervisor chooses the ID.
 WORK = ("assignment_id", "assignment_version", "targets")
-# The name a launch adapter's supervisor gave the rules one seat ran under. Saved only for a seat that has one.
-POLICY = ("policy_revision",)
+# The names a launch adapter's supervisor gave the rules and the result form one seat ran under. Each is saved
+# only for a seat that has one.
+POLICY = ("policy_revision", "result_type", "result_version")
+# Why a bridge turned a submitted result away. `baton.swarm.results` holds a value to its form in these words.
+PROBLEMS = (
+    "unreadable",
+    "repeated_key",
+    "wrong_type",
+    "missing",
+    "unexpected_field",
+    "not_allowed",
+    "out_of_range",
+    "blank",
+    "too_long",
+    "invalid_text",
+    "failed_check",
+    "check_unavailable",
+)
 ASSIGNMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 MAX_VERSION = 10**9
 MAX_TARGETS = 20
@@ -145,6 +163,10 @@ FIELDS: dict[str, Any] = {
     "assignment_version": _whole(1, MAX_VERSION),
     "targets": _targets,
     "policy_revision": _matches(REVISION),
+    "result_type": _matches(REVISION),
+    "result_version": _whole(1, MAX_VERSION),
+    "problem": _one_of(PROBLEMS),
+    "payload": _matches(_DIGEST),
     "bindings": _digests,
     "assignments": _digests,
     "alias": _matches(re.compile(r"swarm-[a-f0-9]{8}-[1-9][0-9]{0,2}")),
@@ -178,12 +200,14 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # `saves` on the opening line says each settling result in this log counts only with a `saved` line after it.
     "opened": (frozenset({"seat"}), frozenset({"saves"})),
     "saved": (frozenset({"seat", "send"}), frozenset()),
-    "intent": (frozenset({"seat", "send", "request", "request_id", "digest"}), frozenset()),
+    # Only a seat with a result form has these two: a result that was turned away, and the digest of an accepted one.
+    "rejected": (frozenset({"seat", "problem"}), frozenset()),
+    "intent": (frozenset({"seat", "send", "request", "request_id", "digest"}), frozenset({"payload"})),
     # A record from before `stage` has none, and its unknown sends read as `unestablished`.
     "result": (frozenset({"seat", "send", "status"}), frozenset({"message_id", "refusal", "stage"})),
     "closed": (frozenset({"seat", "sends"}), frozenset()),
 }
-SEND_EVENTS = ("opened", "intent", "result", "saved", "closed")
+SEND_EVENTS = ("opened", "rejected", "intent", "result", "saved", "closed")
 RUN_EVENTS = tuple(name for name in EVENTS if name not in SEND_EVENTS)
 # How far a seat has come, by the last of these the launcher saved for it.
 STAGES = {"admitted": 1, "identity": 2, "starting": 3}
@@ -219,6 +243,9 @@ def _coherent(record: dict[str, Any]) -> bool:
         return ("message_id" in record) == stored and ("refusal" in record) == (record["status"] == "refused")
     if record["event"] == "plan":
         return len(record.get("bindings", ())) in (0, record["agents"])
+    if record["event"] == "bound":  # a form has a name and a version, and comes only with a policy
+        named = record.keys() & set(POLICY)
+        return named in (set(), {"policy_revision"}, set(POLICY))
     if record["event"] == "intent":  # a request ID the bridge made is saved beside its own digest
         made = record["request_id"]
         return made is None or request_hash(made) == record["request"]
@@ -475,11 +502,11 @@ class Recorder(_Log):
             known["seconds"] = receipt["seconds"]
         return self.note("outcome", seat=seat, outcome=result, **known)
 
-    def evidence(self, seat: int) -> dict[str, Any]:
+    def evidence(self, seat: int, formed: bool = False) -> dict[str, Any]:
         """What the seat's send log shows now, as `summary` gives it: how far to trust it and its sends by status.
 
-        Read from the files, so it is also given after this recorder has stopped saving. A seat with no
-        readable log has none.
+        A seat with a result form, `formed`, also has how many of its results were turned away. Read from the
+        files, so it is also given after this recorder has stopped saving. A seat with no readable log has none.
         """
         try:
             with datadir.opened(self.path, create=False) as directory:
@@ -487,7 +514,8 @@ class Recorder(_Log):
         except (OSError, datadir.UnsafeDataDir, Unavailable):
             return {}
         sends, coverage, _ = _sends(self.run, seat, log)
-        return {"send_log": coverage, "sends": _counts(sends)}
+        turned = {"rejected": len(_rejected(self.run, seat, log[0]))} if formed else {}
+        return {"send_log": coverage, "sends": _counts(sends), **turned}
 
     def seat_file(self, seat: int, alias_id: str) -> dict[str, Any]:
         """What the seat's bridge is told, in the private seat file. The model never sees or sets any of it."""
@@ -512,7 +540,7 @@ class Unrecorded(Recorder):
     def settle(self, seat: int, killed: bool) -> None:
         pass
 
-    def evidence(self, seat: int) -> dict[str, Any]:
+    def evidence(self, seat: int, formed: bool = False) -> dict[str, Any]:
         return {}
 
     def seat_file(self, seat: int, alias_id: str) -> dict[str, Any]:
@@ -538,10 +566,9 @@ def create(
 ) -> Recorder:
     """Make the new private directory for this one run and save its plan.
 
-    `work` is an assigned run's `WORK` values for each seat, in seat order, with a `policy_revision` for a
-    seat that has one. The plan then holds a digest of each seat's binding, which marks the run as assigned.
-    The values follow as one `bound` line for each seat, in one write, before the host or the client is asked
-    anything.
+    `work` is an assigned run's `WORK` values for each seat, in seat order, with the `POLICY` values a seat has.
+    The plan then holds a digest of each seat's binding, which marks the run as assigned. The values follow
+    as one `bound` line for each seat, in one write, before the host or the client is asked anything.
 
     Only the last directory of the path is made, and only if nothing is there. A path at or under
     `apart_from`, the shared queue's directory, is refused before anything is made. That is judged by the
@@ -581,7 +608,7 @@ def create(
 def binding_digest(bound: dict[str, Any]) -> str:
     """What an assigned run's plan saves for one seat: a digest of its number, assignment ID, version and targets.
 
-    A seat with a policy revision has it in the digest too. A seat without one keeps the digest it always had.
+    A seat with a policy revision or a result form has them in the digest too. Any other keeps the digest it had.
     """
     sealed = [bound.get(name) for name in ("seat", *WORK)] + [bound[name] for name in POLICY if name in bound]
     return prompt_digest(json.dumps(sealed, separators=(",", ":")))
@@ -781,7 +808,8 @@ def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]
         placed = ours and not closed and (event == "opened") == (position == 0)
         entry = listed.get(key) if placed else None
         if placed and event == "intent" and key not in listed:
-            kept = {name: record[name] for name in ("at", "request_id", "request", "digest")}
+            saved = ("at", "request_id", "request", "digest", "payload")
+            kept = {name: record[name] for name in saved if name in record}
             listed[key] = {"send": key, "status": "unknown", **kept, "answered": False}
         elif entry and event == "result" and not (entry["answered"] or "held" in entry):
             shown = ("status", "message_id", "refusal", "stage")
@@ -794,12 +822,18 @@ def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]
             entry |= {**entry.pop("held", {}), "answered": sealed or entry["answered"]}
         elif placed and event == "closed" and record["sends"] == len(listed):
             closed = True
-        elif not (placed and event == "opened"):
+        elif not (placed and event in ("opened", "rejected")):  # `_rejected` reads the second
             damaged += 1
     for entry in listed.values():
         if entry.pop("held", None):
             entry["stage"] = "result_unsaved"
     return list(listed.values()), damaged, closed
+
+
+def _rejected(run: str, seat: int, records: list[dict]) -> list[str]:
+    """Why each result this seat's bridge turned away was, in order."""
+    ours = [record for record in records if record["run"] == run and record.get("seat") == seat]
+    return [record["problem"] for record in ours if record["event"] == "rejected"]
 
 
 class SendLog(_Log):
@@ -843,8 +877,40 @@ class SendLog(_Log):
             raise OSError("the send log is not the one the launcher opened for this seat")
         return None if closed else {}
 
-    def intent(self, arguments: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    def _standing(self, fd: int) -> tuple[int, bool]:
+        """How many results of this seat came to nothing, and whether one was posted or may have been.
+
+        A result the bridge turned away and a send the host refused both came to nothing.
+        """
+        records, _ = _parsed(fd)
+        sends, _, _ = _scan(self.run, self.seat, records)
+        refused = sum(send["status"] == "refused" for send in sends)
+        return refused + len(_rejected(self.run, self.seat, records)), refused < len(sends)
+
+    def _only(self, fd: int) -> dict[str, Any] | None:
+        """`_open` for a seat's one result: with a post that is or may be on the board, no other is taken."""
+        return None if self._standing(fd)[1] else self._open(fd)
+
+    def standing(self) -> tuple[int, bool] | None:
+        """`_standing` as the log has it now, so a restarted bridge counts on. None when the log takes no more."""
+        found: list[tuple[int, bool]] = []
+
+        def read(fd: int) -> None:  # None, so nothing is written
+            if self._open(fd) is not None:
+                found.append(self._standing(fd))
+
+        self._save("rejected", {}, read)
+        return found[0] if found else None
+
+    def rejected(self, problem: str) -> bool:
+        """Save that a submitted result was turned away, by a word from `PROBLEMS`."""
+        return self._save("rejected", {"seat": self.seat, "problem": problem}, self._open)
+
+    def intent(self, arguments: dict[str, Any], payload: str | None = None) -> tuple[dict[str, Any], str | None]:
         """The arguments to forward, with a request ID, and this send's key. No key means it was not saved.
+
+        `payload` is the digest of the text of a seat's one accepted result. It is saved with the intent, and
+        under the same lock no second such send is taken once one was posted or may have been.
 
         A request ID the model chose is forwarded unchanged, so its retry still replays on the host. It is
         saved only as a digest. Otherwise the bridge makes one in the host's own format and saves it whole.
@@ -862,8 +928,10 @@ class SendLog(_Log):
             "request": request_hash(request_id),
             "request_id": None if explicit else request_id,
             "digest": send_digest(self.alias_id, forwarded),
+            **({} if payload is None else {"payload": payload}),
         }
-        return forwarded, send if self._save("intent", fields, self._open) else None
+        taken = self._save("intent", fields, self._open if payload is None else self._only)
+        return forwarded, send if taken else None
 
     def result(self, send: str, reply: Any, sent: dict[str, Any]) -> str | None:
         """Save what the host's reply to one send proves, and give that status. None means it was not saved.
@@ -1030,7 +1098,7 @@ def _sends(run: str, seat: int, log: Read | None) -> tuple[list[dict], str | Non
             send.setdefault("stage", "result_unsaved" if coverage == "failed" else "unestablished")
         else:
             send.setdefault("stage", "unestablished")
-    return sends, coverage, coverage == "damaged" or bool(sends)
+    return sends, coverage, coverage == "damaged" or bool(sends or _rejected(run, seat, records))
 
 
 def _ran(known: dict[str, dict]) -> bool:
@@ -1045,6 +1113,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
     bound, unbound = _bound(plan, records)
     run, seats, broken = _replay(plan, records)
     damaged += unbound
+    turned = {number: _rejected(plan["run"], number, log[0]) for number, log in logs.items()}
     read = {number: _sends(plan["run"], number, logs.pop(number, None)) for number in seats}
     # Sends where the launcher's lines say no client ran, and files for seats the plan lacks, are damage too.
     written = [known for number, known in seats.items() if read[number][2]]
@@ -1074,6 +1143,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
                 **({name: outcome[name] for name in ("reason", "seconds") if name in outcome} if outcome else {}),
                 "send_log": coverage or ("missing" if marker else None),
                 "sends": sends,
+                **({"rejected": turned.get(number, [])} if "result_type" in bound.get(number, ()) else {}),
             }
         )
     ended = "finished" if "finished" in run else "aborted" if "aborted" in run else "unfinished"
@@ -1111,6 +1181,9 @@ def summary(value: str | Path) -> dict[str, Any]:
     shown = ("seat", *WORK[:2], *POLICY, "state", "alias", "code", "outcome", "reason", "send_log")
     seats = []
     for seat in saved["seats"]:
-        seats.append({**{name: seat[name] for name in shown if name in seat}, "sends": _counts(seat["sends"])})
+        counted: dict[str, Any] = {"sends": _counts(seat["sends"])}
+        if "rejected" in seat:
+            counted["rejected"] = len(seat["rejected"])
+        seats.append({name: seat[name] for name in shown if name in seat} | counted)
     run = {name: saved["run"][name] for name in ("id", "state", "damaged_records", "workspace", "agents")}
     return {"run": run, "states": saved["states"], "seats": seats}

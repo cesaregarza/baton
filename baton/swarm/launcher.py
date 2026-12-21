@@ -37,6 +37,7 @@ from baton.swarm.adapter import LaunchAdapter, Reporter, Seat
 from baton.swarm.adapter import seats as adapter_seats
 from baton.swarm.assignments import Assignment, load
 from baton.swarm.providers import PROVIDERS, Provider
+from baton.swarm.results import bind
 
 MAX_AGENTS = 100
 MAX_CONCURRENCY = 8
@@ -95,7 +96,7 @@ def launch(
     if adapter is not None:  # asked here, so its briefs and policies exist before a record, the host or a digest
         if work is None:
             raise InvalidRequest("a launch adapter shapes assigned seats, so give it a launch with --assignments")
-        own = adapter_seats(adapter, run, workspace, work)
+        own = adapter_seats(adapter, run, workspace, work, recorded=record is not None)
     shared = queue.configured()
     plan: dict[str, Any] = {"run": run, "workspace": workspace, "provider": provider, "model": model}
     # What every receipt says of each assigned seat. Saved with the plan, so a refused launch keeps it.
@@ -210,7 +211,7 @@ def _seats(
             return {**receipt, "outcome": "not_started"}
         seat_file: dict[str, Any] = {"url": remote.mcp_url(host), "bearer": bearer, "binding": bound["binding_token"]}
         seat_file |= recorder.seat_file(number, bound["alias_id"])
-        seat_file |= _limits(work, number)
+        seat_file |= _limits(work, number, workspace)
         credentials = _seat_files(directory / f"seat-{number}.json", seat_file)
         prompt, version, _ = given[number]
         # The adapter hears of a possible start before the marker is saved. No saved marker means no client.
@@ -233,17 +234,24 @@ def _seats(
             return [future.result() for future in futures]
 
 
-def _limits(work: tuple[tuple[Assignment, Seat, dict[str, Any]], ...] | None, number: int) -> dict[str, Any]:
-    """What the seat's private file tells its bridge of the seat's policy. The model is never shown the file."""
-    policy = work[number - 1][1].policy if work else None
-    return {} if policy is None else {"policy": policy.seat_file()}
+def _limits(
+    work: tuple[tuple[Assignment, Seat, dict[str, Any]], ...] | None, number: int, workspace: str
+) -> dict[str, Any]:
+    """What the seat's private file tells its bridge of the seat's policy and result form. No model is shown it."""
+    if not work:
+        return {}
+    assignment, own, _ = work[number - 1]
+    limits = {} if own.policy is None else {"policy": own.policy.seat_file()}
+    if own.form is not None:
+        limits["form"] = bind(own.form, own.policy, workspace, assignment.identity()).seat_file()
+    return limits
 
 
 def _ended(recorder: receipts.Recorder, reporter: Reporter, number: int, receipt: dict[str, Any]) -> None:
     """Tell the launch adapter how a seat ended, with what its send log shows when the run is recorded."""
     if reporter.adapter is not None:
         ended = {name: receipt[name] for name in ("outcome", "reason", "seconds") if name in receipt}
-        reporter.tell("outcome", number, **ended, **recorder.evidence(number))
+        reporter.tell("outcome", number, **ended, **recorder.evidence(number, "result_type" in receipt))
 
 
 @contextmanager

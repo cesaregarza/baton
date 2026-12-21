@@ -19,6 +19,10 @@ When a launch adapter gave the seat a policy, the seat file holds it too. The br
 tools the policy leaves, shows each narrowed tool with only what the policy lets through, and refuses a call
 outside that shown schema before anything is read as a send, saved or forwarded. `baton/swarm/policy.py`
 holds those rules.
+
+A seat with a result form is offered `submit_result` in place of every tool that writes. The bridge checks the
+whole result, writes the supervisor's identity into the post and forwards it as one recorded `send_message`.
+`baton/swarm/results.py` holds the form. `submit` holds the order: check, save, send, and nothing after that.
 """
 
 from __future__ import annotations
@@ -34,7 +38,8 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
-from baton.swarm import policy, receipts
+from baton.errors import InvalidRequest
+from baton.swarm import policy, receipts, results
 
 # Identify yourself, find the topics, threads and open posts already there, read them, follow a post to the posts
 # that review or correct it, post or start a thread in a topic, and use the wiki layers a guest may. A seat gets
@@ -119,6 +124,12 @@ LOST = f"the host's reply to this send was lost. {MAY_EXIST}"
 UNPROVEN = f"the host's reply to this send does not show whether it stored the post. {MAY_EXIST}"
 UNSAVED = f"the host answered, but this run's record of it could not be saved. {MAY_EXIST}"
 UNREADABLE = "no send occurred: references gives a key twice, so it has no one reading and nothing was sent"
+NOT_SAVED = "no send occurred: this run's record could not be saved, so the message was not sent"
+SETTLED = (
+    "no send occurred now: this seat's one result is already on the board or may be. Stop here. Only a "
+    "supervisor can reconcile it"
+)
+SPENT = "no send occurred: this seat has no corrections left. Stop here"
 
 
 async def relay(host: Any, name: str, arguments: dict[str, Any], secrets: tuple[str, ...]) -> types.CallToolResult:
@@ -143,7 +154,7 @@ async def relay(host: Any, name: str, arguments: dict[str, Any], secrets: tuple[
 
 
 async def recorded_send(
-    host: Any, log: Any, arguments: dict[str, Any], secrets: tuple[str, ...]
+    host: Any, log: Any, arguments: dict[str, Any], secrets: tuple[str, ...], payload: str | None = None
 ) -> types.CallToolResult:
     """Forward one `send_message` on a recorded run: the intent is saved first and the host's answer after.
 
@@ -151,14 +162,15 @@ async def recorded_send(
     judges the host's whole reply. A refusal and a stored post are passed on as the host gave them. A reply
     that is lost, that proves nothing or that cannot be saved leaves the send unknown in the record, and the
     model is told the post may exist and to stop. The reply is scrubbed of the seat's credentials before it
-    is read, so an echo of one is never classified, saved or passed on.
+    is read, so an echo of one is never classified, saved or passed on. `payload` is the digest of an accepted
+    result's text, and is saved with the intent.
     """
     try:
-        arguments, send = log.intent(arguments)
+        arguments, send = log.intent(arguments, payload)
     except receipts.RepeatedKey:  # before anything is saved or sent
         return _refusal(UNREADABLE)
     if send is None:
-        return _refusal("no send occurred: this run's record could not be saved, so the message was not sent")
+        return _refusal(NOT_SAVED)
     try:
         result = scrubbed(await host.call_tool("send_message", arguments), secrets)
     except Exception:  # no answer: the host may or may not have stored the post
@@ -170,6 +182,56 @@ async def recorded_send(
     return _refusal(UNPROVEN) if status == "unknown" else result
 
 
+async def submit(
+    host: Any,
+    log: receipts.SendLog,
+    form: results.AssignedForm,
+    given: dict[str, Any] | None,
+    sender: types.Tool,
+    binding: str,
+    secrets: tuple[str, ...],
+) -> types.CallToolResult:
+    """Check one submitted result and forward it, or say why nothing was sent.
+
+    The seat's own log decides what is left to it, so a restarted bridge starts no new count. Once a result is
+    posted or may have been, no other is taken. A result that is turned away is saved as one fixed word, never
+    calls the host, and uses one attempt. So does a check that is unavailable or anything else that goes wrong
+    before the send. A send the host refused stored nothing and uses one attempt too.
+    """
+    standing = log.standing()
+    if standing is None:
+        return _refusal(NOT_SAVED)
+    spent, posted = standing
+    if posted:
+        return _refusal(SETTLED)
+    if spent > form.form.corrections:
+        return _refusal(SPENT)
+    try:
+        value = form.accept(given)
+        text = form.text(value)
+        await anyio.to_thread.run_sync(form.check, value, text)
+    except results.Rejected as rejected:
+        turned = rejected
+    except Exception:  # a check that broke in a way of its own is a check that is unavailable
+        turned = results.Rejected("result", "check_unavailable")
+    else:
+        arguments = forwarded(sender, form.send(value, text), binding)
+        return await recorded_send(host, log, arguments, secrets, receipts.prompt_digest(text))
+    if not log.rejected(turned.problem):
+        return _refusal(NOT_SAVED)
+    return _refusal(turned.told(form.form.corrections - spent))
+
+
+def _formed(
+    seat: dict[str, Any], limits: policy.Policy | None, log: Any, hosted: dict[str, types.Tool]
+) -> results.AssignedForm | None:
+    """The seat's result form, checked again, or None for a seat with none. One that cannot be kept to raises."""
+    form = results.AssignedForm.read(seat.get("form"), limits)
+    if form is not None and (log is None or policy.SEND not in hosted):
+        raise InvalidRequest("a result form needs a recorded run and a host that offers send_message")
+    return form
+
+
 async def serve(seat: dict[str, Any]) -> None:
     http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {seat['bearer']}"}, timeout=60)
     log = None
@@ -178,15 +240,22 @@ async def serve(seat: dict[str, Any]) -> None:
     limits = policy.Policy.read(seat.get("policy"))  # the launcher's choice too. A malformed one starts no bridge
     async with Client(streamable_http_client(seat["url"], http_client=http)) as host:
         hosted = {tool.name: tool for tool in (await host.list_tools()).tools if tool.name in TOOLS}
+        form = _formed(seat, limits, log, hosted)
+        sender = hosted.get(policy.SEND)
         shown = restricted(hosted, limits)
         hosted = {name: hosted[name] for name in shown}
-        tools = list(shown.values())
+        tools = [*shown.values(), *([] if form is None else [form.tool()])]
         secrets = (seat["bearer"], seat["binding"])
+        one_result = anyio.Lock()  # a client may call twice at once, and the second must see what the first did
 
         async def list_tools(ctx: Any, params: Any) -> types.ListToolsResult:
             return types.ListToolsResult(tools=tools)
 
         async def call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+            if form is not None and params.name == results.TOOL:
+                assert log is not None and sender is not None  # `_formed` saw both
+                async with one_result:
+                    return await submit(host, log, form, params.arguments, sender, seat["binding"], secrets)
             if params.name not in hosted:
                 refusal = types.TextContent(type="text", text=f"{params.name} is not offered to a swarm seat")
                 return types.CallToolResult(content=[refusal], is_error=True)

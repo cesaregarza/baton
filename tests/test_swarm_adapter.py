@@ -25,6 +25,7 @@ from test_swarm import (
     NEW,
     SEEN,
     LosesReply,
+    RecordedHost,
     Scripted,
     alias_count,
     as_role,
@@ -33,16 +34,19 @@ from test_swarm import (
     board_thread,
     identities,
     saved_bytes,
+    started_run,
+    stored,
 )
 
 from baton import remote
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import InvalidRequest
-from baton.swarm import adapter, assignments, bridge, launcher, policy, queue, receipts
+from baton.swarm import adapter, assignments, bridge, launcher, policy, queue, receipts, results
 from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan
 from baton.swarm.policy import Policy
 from baton.swarm.providers import ENVIRONMENT, Turn
+from baton.swarm.results import AssignedForm, ResultForm
 
 # The same real host, shared queue and queue isolation as the launcher's own scenarios.
 workspace = test_swarm.workspace
@@ -52,7 +56,7 @@ isolate_queue = test_swarm.isolate_queue
 BRIEF = "synthetic brief for "
 OUTSIDE = "synthetic outside post"
 THREAD = "conv_" + "a" * 16
-EXAMPLE = Path(__file__).parent.parent / "integrations" / "swarm-adapter" / "supervisor.py"
+EXAMPLES = Path(__file__).parent.parent / "integrations" / "swarm-adapter"
 
 # A model client that is not Codex and is registered nowhere. It lists the tools its seat's bridge offers,
 # makes the calls planned for its seat number in order, and notes what it was given and what came back.
@@ -599,9 +603,7 @@ def test_an_incompatible_adapter_client_or_policy_is_refused_before_anything_is_
             Policy(**bad)
 
     # The documented example stays an adapter this interface accepts, and gives each seat what its guide says.
-    spec = importlib.util.spec_from_file_location("swarm_adapter_example", EXAMPLE)
-    example = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(example)
+    example = load_example("supervisor.py")
     both = [{"id": "a", "version": 1, "task": "t", "targets": [SEEN, ASKED]}, {"id": "b", "version": 1, "task": "t"}]
     work = assignments.load(assignments_file(tmp_path / "both.json", "north", *both), "north")
     replies, reads = adapter.seats(example.ReplyOnly(THREAD), "0a1b2c3d", "north", work)
@@ -614,6 +616,339 @@ def test_an_incompatible_adapter_client_or_policy_is_refused_before_anything_is_
     # The interface revision the example was written for is its own pinned number, apart from its policy's name.
     assert example.ReplyOnly.interface == example.INTERFACE == adapter.INTERFACE
     assert replies.policy.revision == reads.policy.revision == example.RULES
+
+
+def load_example(name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(f"swarm_adapter_{name.removesuffix('.py')}", EXAMPLES / name)
+    example = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(example)
+    return example
+
+
+SENDER = types.Tool(name="send_message", input_schema={"type": "object", "properties": {}})
+
+
+def submitted(host: Any, log: receipts.SendLog, form: AssignedForm, result: Any, *secrets: str) -> str | None:
+    """One `submit_result` call at the bridge: None when the host confirmed the post, else what the model is told."""
+    given = {"result": result if isinstance(result, str) else json.dumps(result)}
+    answer = anyio.run(bridge.submit, host, log, form, given, SENDER, "the-binding", ("the-binding", *secrets))
+    return answer.content[0].text if answer.is_error else None
+
+
+def test_two_forms_hold_two_seats_to_one_validated_result_and_a_free_form_seat_posts_as_before(
+    workspace, tmp_path, monkeypatch, capsys
+):
+    north = workspace("north")
+    thread = board_thread(north)
+    asked, stray = (
+        as_role(north, "planner", "send_message", conversation_id=thread, text=text)["message_id"]
+        for text in ("When is the bakery open?", "An unrelated note")
+    )
+    work = [
+        {"id": "hours", "version": 4, "task": "Recheck the bakery hours", "targets": [asked]},
+        {"id": "menu", "version": 1, "task": "Recheck the cafe menu", "targets": [asked]},
+        {"id": "visit", "version": 1, "task": "Say how the visit went"},
+    ]
+    found = {"version": 2, "kind": "finding", "subject": asked}
+    found["fields"] = {"day": "weekday", "opens": 7, "closes": 15}
+    lead = {"version": 1, "kind": "lead", "subject": asked, "uncertainty": "synthetic doubt"}
+    lead["fields"] = {"item": "synthetic soup", "still_served": True}
+
+    def submit(value: dict) -> tuple[str, dict]:
+        return "submit_result", {"result": json.dumps(value)}
+
+    direct = ("send_message", {"conversation_id": thread, "text": OUTSIDE, "reply_to": asked})
+    calls = {
+        "1": {
+            "direct": direct,
+            "stale": submit({**found, "version": 1}),
+            "wrong target": submit({**found, "subject": stray}),
+            "failed check": submit({**found, "fields": {**found["fields"], "closes": 6}}),
+            "accepted": submit(found),
+            "again": submit(found),
+            "direct again": direct,
+        },
+        "2": {"after a lost reply": submit(lead)},
+        "3": {"plain": ("send_message", {"conversation_id": thread, "text": "synthetic free words"})},
+    }
+    lost: list[LosesReply] = []
+
+    def lose_a_reply(seat_file: Path) -> None:
+        """Before seat 2's client runs, its bridge submits one result whose reply never comes back."""
+        seat = json.loads(seat_file.read_text())
+        if seat["record"]["seat"] == 2:
+            log = receipts.SendLog(seat["record"])
+            form = AssignedForm.read(seat["form"], Policy.read(seat["policy"]))
+            lost.append(LosesReply(north, seat["binding"]))
+            assert submitted(lost[0], log, form, lead, seat["bearer"], seat["binding"]) == bridge.LOST
+            log.close()
+
+    supervisor = load_example("checked_results.py").CheckedResults(thread)
+    heard: list[dict[str, Any]] = []
+    supervisor.observe = heard.append
+    probe, record = Probe(tmp_path / "notes", calls, lose_a_reply), tmp_path / "record"
+
+    report = launcher.launch(
+        north.base,
+        north.tokens["guest"],
+        workspace="north",
+        provider="probe",
+        client=probe,
+        model="m",
+        assignments=assignments_file(tmp_path / "tasks.json", "north", *work),
+        goal="synthetic goal",
+        record=str(record),
+        adapter=supervisor,
+    )
+
+    assert (report["completed"], report["record"]["saved"]) == (3, True)
+    first, second, third = (probe.note(seat["alias"]) for seat in report["seats"])
+    # Each formed seat is shown its own form and nothing that writes. The free-form seat is as it was.
+    assert set(first["tools"]) == set(second["tools"]) == {"whoami", "get_message", "submit_result"}
+    assert "send_message" in third["tools"] and "submit_result" not in third["tools"]
+    assert "submit_result" in first["prompt"] and "submit_result" not in third["prompt"]
+    # A hidden tool is refused, and each rejected result names one field and what the form takes there.
+    answers = first["answers"]
+    assert "not offered" in answers["direct"]["is_error"] and "not offered" in answers["direct again"]["is_error"]
+    told = [json.loads(answers[name]["is_error"]) for name in ("stale", "wrong target", "failed check")]
+    problems = [("version", "not_allowed", 3), ("subject", "not_allowed", 2), ("fields.closes", "failed_check", 1)]
+    assert [(one["field"], one["problem"], one["attempts_left"]) for one in told] == problems
+    assert [one["expected"].get("enum") for one in told] == [[2], [asked], None]
+    assert stray not in json.dumps(told) and {"none", "contested"} <= set(told[1]["kinds"])
+    assert answers["accepted"]["created"] is True
+    for closed in (answers["again"], second["answers"]["after a lost reply"]):
+        assert closed["is_error"] == bridge.SETTLED
+
+    # The board has one post for each seat, and each formed one is exactly the checked value under its identity.
+    aliases = [seat["alias"] for seat in report["seats"]]
+    history = as_role(north, "planner", "read_history", conversation_id=thread)["messages"]
+    posts = [post for post in history if post.get("alias") in aliases]
+    assert sorted(post["alias"] for post in posts) == sorted(aliases) and len(lost[0].answers) == 1
+    texts = {post["alias"]: post["text"] for post in posts}
+    with connection(north.config.db_path) as db:
+        parents = {row["alias"]: row["reply_to"] for row in db.execute("SELECT alias, reply_to FROM posts")}
+    named = {"baton_result": 1, "assignment_id": "hours", "assignment_version": 4}
+    named |= {"result_type": "opening-hours", "result_version": 2}
+    assert json.loads(texts[aliases[0]]) == named | {name: found[name] for name in ("kind", "subject", "fields")}
+    assert json.loads(texts[aliases[1]])["uncertainty"] == "synthetic doubt"
+    assert (parents[aliases[0]], texts[aliases[2]]) == (asked, "synthetic free words")
+
+    # The record tells rejected input, an accepted form, a committed message and an unknown send apart.
+    one, two, three = receipts.inspect(record)["seats"]
+    about = {name: one[name] for name in named if name != "baton_result"}
+    assert about == {name: named[name] for name in about}
+    assert (one["rejected"], two["rejected"]) == (["not_allowed", "not_allowed", "failed_check"], [])
+    [committed], [unknown], [plain] = one["sends"], two["sends"], three["sends"]
+    assert (committed["status"], committed["message_id"]) == ("confirmed", answers["accepted"]["message_id"])
+    assert committed["payload"] == receipts.prompt_digest(texts[aliases[0]])
+    assert (unknown["status"], unknown["stage"]) == ("unknown", "no_reply")
+    assert unknown["payload"] == receipts.prompt_digest(texts[aliases[1]])
+    assert plain["status"] == "confirmed" and "payload" not in plain
+    assert "rejected" not in three and "result_type" not in three
+    ended = {event["seat"]: event.get("rejected") for event in heard if event["event"] == "outcome"}
+    assert ended == {1: 3, 2: 0, 3: None}
+    assert [seat.get("rejected") for seat in receipts.summary(record)["seats"]] == [3, 0, None]
+    # The unknown send is found by the ordinary reconcile, and nothing was sent again.
+    monkeypatch.setenv(remote.TOKEN_ENV, north.tokens["planner"])
+    assert main(["--host", north.base, "swarm", "reconcile", str(record)]) == 0
+    [uncertain] = json.loads(capsys.readouterr().out)["seats"]
+    assert uncertain["sends"][0]["host"]["message_id"] == lost[0].answers[0]["message_id"]
+    assert len(as_role(north, "planner", "read_history", conversation_id=thread)["messages"]) == len(history)
+    kept = saved_bytes(record) + (json.dumps(report) + json.dumps(heard)).encode()
+    for private in ("weekday", "synthetic soup", "synthetic doubt", "check_hours", thread, stray, "closes"):
+        assert private.encode() not in kept, private
+
+
+def note_form(**changes: Any) -> AssignedForm:
+    fields = {
+        "mood": {"type": "string", "enum": ["calm", "busy"]},
+        "guests": {"type": "integer", "minimum": 0, "maximum": 9},
+        "open": {"type": "boolean"},
+        "note": {"type": "string", "maxLength": 12},
+    }
+    work = {"assignment_id": "visit-1", "assignment_version": 4, "targets": [SEEN]}
+    form = ResultForm(**{"name": "visit-note", "version": 3, "fields": fields} | changes)
+    return results.bind(form, Policy("r", tools=["whoami"], conversation=THREAD), "north", work)
+
+
+FOUND = {"version": 3, "kind": "finding", "subject": SEEN}
+FOUND["fields"] = {"mood": "calm", "guests": 1, "open": True, "note": "quiet"}
+
+
+def test_a_result_is_sent_only_whole_in_its_form_and_within_its_corrections(tmp_path, monkeypatch):
+    form, drafted = note_form(), "a private draft"
+
+    def fields(**changes: Any) -> dict:
+        return {**FOUND, "fields": {**FOUND["fields"], **changes}}
+
+    whole = json.dumps(FOUND)
+    refused = [
+        (whole[:-1], "result", "unreadable"),
+        (whole[:-1] + ', "kind": "finding"}', "result", "repeated_key"),
+        (json.dumps([FOUND]), "result", "wrong_type"),
+        ({**FOUND, "version": 2}, "version", "not_allowed"),
+        ({**FOUND, "version": True}, "version", "wrong_type"),
+        ({**FOUND, "kind": drafted}, "kind", "not_allowed"),
+        ({**FOUND, "subject": ASKED}, "subject", "not_allowed"),
+        ({**FOUND, drafted: 1}, "result", "unexpected_field"),
+        ({**FOUND, "assignment_id": "visit-2"}, "result", "unexpected_field"),
+        ({**FOUND, "kind": "lead"}, "uncertainty", "missing"),
+        ({"version": 3, "kind": "none"}, "reason", "missing"),
+        ({"version": 3, "kind": "none", "reason": " "}, "reason", "blank"),
+        ({"version": 3, "kind": "contested", "reason": "r", "subject": SEEN}, "result", "unexpected_field"),
+        (fields(guests="1"), "fields.guests", "wrong_type"),
+        (fields(guests=1.0), "fields.guests", "wrong_type"),
+        (fields(guests=10), "fields.guests", "out_of_range"),
+        (fields(open=1), "fields.open", "wrong_type"),
+        (fields(note=drafted), "fields.note", "too_long"),
+        (fields(note="\ud800"), "fields.note", "invalid_text"),
+        (fields(**{drafted: 1}), "fields", "unexpected_field"),
+    ]
+    for number, (result, field, problem) in enumerate(refused):
+        recorder, log = started_run(tmp_path / f"refused-{number}", seats=1)
+        host = RecordedHost(stored)
+        told = submitted(host, log, form, result)
+        assert told is not None and drafted not in told, (field, problem)
+        shown = json.loads(told)
+        assert (shown["field"], shown["problem"], shown["attempts_left"]) == (field, problem, 3)
+        assert host.calls == [] and drafted.encode() not in saved_bytes(tmp_path / f"refused-{number}")
+        # The corrected result is then taken, once.
+        assert submitted(host, log, form, FOUND) is None
+        assert submitted(host, log, form, FOUND) == bridge.SETTLED and len(host.calls) == 1
+        log.close()
+        recorder.close()
+
+    # Abstaining and contesting post under the assignment and reply to nothing, so no subject is put on them.
+    for kind in ("none", "contested"):
+        recorder, log = started_run(tmp_path / kind, seats=1)
+        host = RecordedHost(stored)
+        assert submitted(host, log, form, {"version": 3, "kind": kind, "reason": "another shop"}) is None
+        [sent] = host.calls
+        assert sent.keys() == {"conversation_id", "text", "request_id"} and sent["conversation_id"] == THREAD
+        said = json.loads(sent["text"])
+        assert (said["kind"], said["reason"], said["assignment_id"]) == (kind, "another shop", "visit-1")
+        assert SEEN not in sent["text"]
+        log.close()
+        recorder.close()
+
+    # A rejection and a host refusal each use one attempt, and a restarted bridge counts on from the log.
+    once = note_form(corrections=1)
+    recorder, log = started_run(tmp_path / "spent", seats=1)
+    host = RecordedHost(lambda sent: {"error": "rate_limited"})
+    assert json.loads(submitted(host, log, once, {}))["attempts_left"] == 1
+    log.close()
+    log = receipts.SendLog(recorder.seat_file(1, "synthetic-alias-id")["record"])
+    assert json.loads(submitted(host, log, once, {**FOUND, "version": 2}))["attempts_left"] == 0
+    assert submitted(host, log, once, FOUND) == bridge.SPENT and host.calls == []
+    log.close()
+    recorder.close()
+    recorder, log = started_run(tmp_path / "host-refused", seats=1)
+    for _ in "12":
+        anyio.run(bridge.submit, host, log, once, {"result": whole}, SENDER, "the-binding", ())
+    assert submitted(host, log, once, FOUND) == bridge.SPENT and len(host.calls) == 2
+    # A rejection or an accepted form that cannot be saved ends the submitting, and the host is not called.
+    append = receipts._append
+
+    def full_disk(fd: int, *lines: dict) -> None:
+        if lines[0]["event"] in ("rejected", "intent"):
+            raise OSError("no room")
+        append(fd, *lines)
+
+    for number, result in enumerate(({}, FOUND)):
+        unsaved, unsaved_log = started_run(tmp_path / f"unsaved-{number}", seats=1)
+        quiet = RecordedHost(stored)
+        with monkeypatch.context() as patch:
+            patch.setattr(receipts, "_append", full_disk)
+            assert submitted(quiet, unsaved_log, form, result) == bridge.NOT_SAVED
+        again = receipts.SendLog(unsaved.seat_file(1, "synthetic-alias-id")["record"])
+        assert submitted(quiet, again, form, FOUND) == bridge.NOT_SAVED and quiet.calls == []
+        again.close()
+        unsaved.close()
+    # Nothing is submitted once the turn is over.
+    recorder.settle(1, False)
+    assert submitted(host, log, form, FOUND) == bridge.NOT_SAVED and len(host.calls) == 2
+    log.close()
+    recorder.close()
+
+
+def test_a_check_that_gives_no_exact_verdict_on_the_exact_text_sends_nothing(tmp_path, monkeypatch):
+    read = "import json, sys, time; asked = json.load(sys.stdin); payload = asked['payload']; "
+    answers = {
+        "crashes": "sys.exit(3)",
+        "accepts and then fails": "print(json.dumps({'payload': payload, 'valid': True})); sys.exit(1)",
+        "says nothing": "pass",
+        "accepts another text": "print(json.dumps({'payload': '0' * 64, 'valid': True}))",
+        "answers in another shape": "print(json.dumps({'payload': payload, 'valid': 1}))",
+        "names a field the form lacks": "print(json.dumps({'payload': payload, 'valid': False, 'field': 'x'}))",
+        "says too much": "print('x' * 100_000)",
+        "never ends": "time.sleep(600)",
+    }
+    commands = {name: (sys.executable, "-c", read + code) for name, code in answers.items()}
+    commands["is gone"] = (str(tmp_path / "no-such-program"),)
+    for number, (name, command) in enumerate(commands.items()):
+        monkeypatch.setattr(results, "CHECK_TIMEOUT", 0.5 if name == "never ends" else 30.0)
+        recorder, log = started_run(tmp_path / str(number), seats=1)
+        host = RecordedHost(stored)
+        told = json.loads(submitted(host, log, note_form(check=command), FOUND))
+        assert (told["field"], told["problem"], host.calls) == ("result", "check_unavailable", []), name
+        log.close()
+        recorder.close()
+
+
+def test_a_form_that_does_not_fit_its_seat_is_refused_before_anything_starts(tmp_path):
+    good, reads = note_form().form, Policy("r", tools=["whoami"], conversation=THREAD)
+
+    class Gives(LaunchAdapter):
+        def __init__(self, seat: Seat) -> None:
+            self.given = seat
+
+        def seat(self, plan: SeatPlan) -> Seat:
+            return self.given
+
+    def asked(seat: Seat, targets: tuple[str, ...] = (SEEN,), recorded: bool = True) -> tuple[Seat, ...]:
+        work = (assignments.Assignment("visit-1", 4, "synthetic task", targets),)
+        return adapter.seats(Gives(seat), "0a1b2c3d", "north", work, recorded=recorded)
+
+    fits = Seat(policy=reads, form=good)
+    assert asked(fits) == (fits,)
+    gone = note_form(check=[str(tmp_path / "no-such-program")]).form
+    for bad in (
+        Seat(form=good),
+        Seat(policy=reads, form={"name": "visit-note"}),
+        Seat(policy=Policy("r", tools=["whoami"]), form=good),
+        Seat(policy=Policy("r", conversation=THREAD), form=good),
+        Seat(policy=Policy("r", tools=["send_message"], conversation=THREAD), form=good),
+        Seat(policy=Policy("r", tools=["edit_wiki"], conversation=THREAD), form=good),
+        Seat(policy=Policy("r", tools=["whoami"], conversation=THREAD, parents=[SEEN]), form=good),
+        Seat(policy=reads, form=gone),
+    ):
+        with pytest.raises(InvalidRequest):
+            asked(bad)
+    for changes in ({"targets": ()}, {"recorded": False}):
+        with pytest.raises(InvalidRequest):
+            asked(fits, **changes)
+    for changes in (
+        {"format": 2},
+        {"version": 0},
+        {"corrections": 11},
+        {"fields": {}},
+        {"fields": {"Note": {"type": "boolean"}}},
+        {"fields": {"note": {"type": "string"}}},
+        {"fields": {"note": {"type": "string", "pattern": "x"}}},
+        {"fields": {"note": {"type": "string", "enum": ["calm", "\ud800"]}}},
+        {"fields": {"note": {"type": "boolean", "description": "two\nlines"}}},
+        {"fields": {"note": {"type": "integer", "minimum": 0, "maximum": 2**53}}},
+        {"check": "check.py"},
+        {"check": ["check.py"]},
+    ):
+        with pytest.raises(InvalidRequest):
+            note_form(**changes)
+    # The bridge checks the seat file's copy again, and refuses one from another format.
+    saved = json.loads(json.dumps(note_form().seat_file()))
+    assert AssignedForm.read(saved, reads) == note_form() and AssignedForm.read(None, None) is None
+    for bad in ({}, {**saved, "form": {**saved["form"], "format": 2}}, {**saved, "extra": 1}, {**saved, "targets": []}):
+        with pytest.raises(InvalidRequest):
+            AssignedForm.read(bad, reads)
 
 
 def test_a_policy_only_narrows_what_the_bridge_offers_and_lets_through():

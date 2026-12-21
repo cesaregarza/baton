@@ -16,6 +16,9 @@ is the guide.
 
 The brief is words after the seat's assignment in its prompt. It is never saved or printed. A policy's
 `revision` is saved beside the seat's assignment ID, version and targets, and nothing else of the policy is.
+
+A seat may also have a `ResultForm` from `baton.swarm.results`. It then posts one validated result and has no
+free-form send. The form's name and version are saved beside the policy's revision.
 """
 
 from __future__ import annotations
@@ -28,11 +31,13 @@ from baton.errors import InvalidRequest
 from baton.swarm.assignments import Assignment
 from baton.swarm.bridge import TOOLS
 from baton.swarm.policy import Policy
+from baton.swarm.results import TOOL, ResultForm, bind
 
 # Raised when `seat`, `observe`, an event or a `Policy` field changes meaning. An adapter names the one it knows.
 INTERFACE = 1
 MAX_BRIEF = 20_000  # characters of one seat's brief
 BRIEF = "\nYour brief:\n{brief}\n"
+RESULT = f"\nPost only through {TOOL}, which takes your assignment's one result.\n"
 # Every step `observe` is told, in the order a seat can reach them. docs/swarm-adapters.md gives their fields.
 EVENTS = ("planned", "queued", "admitted", "cancelled", "bound", "starting", "outcome")
 
@@ -50,18 +55,20 @@ class SeatPlan:
 
 @dataclass(frozen=True)
 class Seat:
-    """What an adapter gives one seat. Both are optional."""
+    """What an adapter gives one seat. All are optional, and a form needs a policy beside it."""
 
     brief: str | None = None
     policy: Policy | None = None
+    form: ResultForm | None = None
 
     def prompt(self) -> str:
         """What follows the seat's assignment in its prompt."""
-        return BRIEF.format(brief=self.brief.strip()) if self.brief else ""
+        return (RESULT if self.form else "") + (BRIEF.format(brief=self.brief.strip()) if self.brief else "")
 
     def identity(self) -> dict[str, Any]:
-        """What a receipt says of this seat's policy: the revision alone."""
-        return {"policy_revision": self.policy.revision} if self.policy else {}
+        """What a receipt says of this seat's policy and form: the revision, and the form's name and version."""
+        revision = {"policy_revision": self.policy.revision} if self.policy else {}
+        return revision | (self.form.identity() if self.form else {})
 
 
 class LaunchAdapter:
@@ -82,8 +89,13 @@ class LaunchAdapter:
         """
 
 
-def seats(adapter: Any, run: str, workspace: str, work: tuple[Assignment, ...]) -> tuple[Seat, ...]:
-    """Ask a compatible adapter about every seat, and refuse an answer the launcher cannot apply."""
+def seats(
+    adapter: Any, run: str, workspace: str, work: tuple[Assignment, ...], recorded: bool = False
+) -> tuple[Seat, ...]:
+    """Ask a compatible adapter about every seat, and refuse an answer the launcher cannot apply.
+
+    A result form needs a `recorded` run, since the seat's send log is what counts its results.
+    """
     known = getattr(adapter, "interface", None) == INTERFACE
     if not (known and all(callable(getattr(adapter, name, None)) for name in ("seat", "observe"))):
         raise InvalidRequest(
@@ -100,6 +112,12 @@ def seats(adapter: Any, run: str, workspace: str, work: tuple[Assignment, ...]) 
             raise InvalidRequest(f"the brief of seat {number} must be 1 to {MAX_BRIEF} characters that are not blank")
         if policy is not None and policy.tools is not None and not policy.tools <= set(TOOLS):
             raise InvalidRequest(f"the policy of seat {number} names a tool that no swarm seat is offered")
+        if own.form is not None:
+            bind(own.form, policy, workspace, assignment.identity())
+            if not recorded or not own.form.runnable():
+                raise InvalidRequest(
+                    f"the result form of seat {number} needs a recorded launch and a check that can run"
+                )
         made.append(own)
     return tuple(made)
 
