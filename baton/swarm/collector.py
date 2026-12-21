@@ -142,6 +142,12 @@ def _digest(run: dict[str, Any], seats: list[dict[str, Any]]) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
+def record_digest(saved: dict[str, Any]) -> str:
+    """The `run.record_digest` a page holds for a record that `receipts.inspect` reads as `saved`."""
+    run = {name: saved["run"][name] for name in ("id", "state", "damaged_records", "workspace")}
+    return _digest(run, _seats(saved))
+
+
 def _seats(saved: dict[str, Any]) -> list[dict[str, Any]]:
     """Each seat of the record as a page lists it, with its sends counted and its committed IDs kept aside."""
     shown = ("seat", *receipts.WORK, "alias", "code", "state", "outcome", "reason", "send_log")
