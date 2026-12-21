@@ -1205,6 +1205,69 @@ for row in rounds:
             print(row["message_id"], model, line["possible_passes"], "of", line["eligible_choice_turns"])
 ```
 
+### A stricter count for studying silence
+
+`possible_passes` cannot see what a client did before a call reached the bridge: a tool it withheld, an
+approval that failed, a check that could not run, a limit the host had reached. A program that studies
+silence asks for `pass-eligibility/v1` through the Python API. The command line and the report above are
+unchanged, and a linked response keeps its credit there whatever this count decides.
+
+```python
+from baton.database import connection
+from baton.swarm import attention
+
+with connection(config.db_path, read_only=True) as db:
+    page = attention.report(db, config, thread, records=[record], submission={"evidence": entries})
+```
+
+`submission={}` is a caller with no evidence. It gets the versioned count with nothing eligible. Evidence
+comes only from the trusted program that ran the seats, one entry for each seat's turn, written from what it
+saw at the time. Every key is required.
+
+| Key | Value |
+|---|---|
+| `workspace`, `run`, `seat` | The turn. An entry for another workspace's run of the same ID and seat is never used. |
+| `observation`, `message_id`, `opening` | The one inspection the entry is about, as the seat's receipt in the record has it. |
+| `route` | The tool the seat would answer by: `send_message` or `submit_result`. |
+| `until` | Where the entry's window ends, from the inspection on. `{"send": key}` is the record's key of the turn's first linked post or its explicit result. For a silent turn it is the record's `settled` reading, `{"clock": ..., "ticks": ...}`. |
+| `writes` | Calls to any tool that writes that the client made in the whole turn, including tools no log covers. |
+| `client` | `permitted` when the client's configuration let that route's tool be called. |
+| `approvals` | `none_failed` when the client's whole account of the window holds no failed or refused approval. |
+| `checker` | `viable` when the route would have accepted a valid linked answer about this exact question throughout the window, or has no check. That a check ran, or may be executed, does not show it. |
+| `allowance` | `held` when the host would have stored a linked post of this seat throughout the window: its binding lived and a slot was left. For a turn that posted, that is up to just before the send, which may spend the last slot. For a silent turn it is up to its settlement. |
+| `path` | `working` when the client, the seat's bridge and the host were seen to work together through that same window, with no failure of any of them. A bridge that died after the inspection is not `working`. |
+
+The source is the supervisor that launched the seats: the client's own configuration and trace, the bridge
+process it watched, the limits it ran the host under and the record it kept. Whatever it did not observe it
+gives as `unknown`, and that turn is then not eligible. A model's statement, a tool annotation, the order of a
+client's output, a trial post and the absence of an error are not observations.
+
+The report compares each entry with what it finds itself. The inspection, the route and `until` must be the
+same, `writes` must equal the posts the record stored, and each of the five words must be the one above.
+Values are compared with their kinds, so `true` is not `1` and `50.0` is not `50`.
+
+Baton cannot check the five words or `writes`. It cannot rebuild a past limit from today's rows or see a
+client's approvals. A count is therefore only as good as the caller that supplied it, and the page's
+`eligibility.evidence` says how many entries it was given. Give every page of a walk the same `submission`.
+The cursor seals it, and anything of another shape is refused.
+
+Each round gains `eligibility`, and every inspector is in `eligible` or under one reason in `excluded`.
+
+| Field | Meaning |
+|---|---|
+| `eligible` | `clean_silent`, `responded` and `explicit` together. All need a matching entry, a `choice` seat tied to the inspector, a turn that completed with whole evidence, a record of schema 2 ([ordered attempts](#ordered-attempts-and-exact-reads)) and `reply_path` `allowed`. The question must be the seat's only inspection in its record and the alias's only one on the host at the snapshot, so one whose receipt was lost still counts. |
+| `clean_silent` | The only count to read as a pass. The seat sent nothing and submitted nothing, and the round was open when the launcher read the turn's end. A record with no such reading, as a machine with no comparable clock leaves, is excluded either way: `settlement_unread` while the round is still open, and `pass_order_unknown` once it is closed. |
+| `responded` | The turn settles at the first post its own log stored that links to the question in this round, even one that closed it. Every post it stored must be such a link. The post proves that send and nothing before it, so it needs its entry too. |
+| `explicit` | The seat's one checked `none` or `contested` result, as `abstained` and `contested` above. |
+| `rate` | `clean_silent` over `eligible`, and null when nothing is eligible. Never read null as zero. |
+| `excluded` | Everyone else by reason. The reasons of `other_or_unknown` are kept, with the route and order names above and `not_choice`, `attempts_unrecorded`, `multiple_inspections`, `link_unrecorded`, `other_write`, `settlement_unread`, `evidence_missing` and `evidence_unmatched`. An inspector has the first reason that applies. |
+| `by_model` | `eligible`, `clean_silent` and `rate` for each model a record proves. |
+
+No seat of a schema 1 record is eligible. Its reason is `attempts_unrecorded` unless an earlier one applies,
+such as an unfinished turn, a refused write or `not_choice`. Earlier runs stay readable. `other_write` is a
+seat that stored any other post, such as a reply elsewhere or one that arrived after the close. The count
+adds no line to a record, sets no threshold, scores no difficulty and asks no seat for any extra step.
+
 Compatibility. `reply_path` is written only by a bridge of this version, on a recorded run. An earlier
 record reads whole and counts its turns under `reply_route_unproven`. This version also adds
 `inspect_open_post` to the bridge's tools and new optional fields to a record. A consumer that pins the

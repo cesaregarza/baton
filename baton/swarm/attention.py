@@ -66,6 +66,32 @@ workspace, records, snapshot and place is refused in fixed words, and the caller
 Any number of records may be given. Each is read by itself before the snapshot and only its digest, its run's
 line and its counts are kept. After the snapshot every one is read once more, for the observations of the page.
 One that no longer reads as it did, readable or not, refuses the report (`CHANGED`).
+
+`report(submission=...)` adds the stricter count `ELIGIBILITY` beside all of the above and changes none of it
+(`_Judge.strict`). It places every inspector once more: under one of `CLEAN`, or under `excluded` with the reason.
+`eligible` is the three of `CLEAN` together and `clean_silent` is the only one a consumer may read as a pass.
+`rate` is one over the other and null with nothing eligible. Each needs a `choice` seat tied to this inspector,
+whose turn completed with whole evidence (`quiet`), in a record that orders attempts (`receipts.ATTEMPTS`), with
+`reply_path` `allowed` on its receipt. This question must be the seat's one inspection in its record and the
+alias's one inspection on the host at the report's snapshot, so an inspection whose receipt was lost counts.
+The host's counts are one grouped read a page (`_Judge.inspected`), made only for a turn that has an entry.
+Each then ends at one place (`_Judge.ended`):
+
+- `responded` at the first post the seat's own log stored that links to the question in this round after the
+  inspection. The board proves the round was open at that send, so the reply that closes a round keeps its
+  place. Every post the seat stored must be such a link. A link no such send explains is `link_unrecorded`.
+- `explicit` at the seat's one checked `none` or `contested` result, as `said` proves it.
+- `clean_silent` at the launcher's reading of the turn's end, with no send and no attempt at all and a round
+  proven open at that reading (`_order`). With no reading it is `settlement_unread`, in an open round too.
+
+None of that shows what the client did before a call reached the bridge. So each also needs the caller's one
+`EVIDENCE` entry for that workspace, run and seat, and it must repeat exactly what this report found: the
+observation, question and opening, the `route` the seat would answer by, `until` as the place above, and
+`writes` as the number of posts the record stored. With it go the words of `POSITIVE`. A stored reply
+proves that send and nothing about an approval that failed before it, so a response needs the entry too.
+Without one it is `evidence_missing`, and with one that differs in anything `evidence_unmatched`. Either way it
+keeps its group in the report above. Nothing else stands in for an entry: no record, model statement, tool
+annotation, order of a client's output, trial post or absence of an error. Baton cannot check an entry's words.
 """
 
 from __future__ import annotations
@@ -81,7 +107,7 @@ from baton import aliases
 from baton.database import Connection
 from baton.errors import InvalidRequest
 from baton.messages import inspections
-from baton.swarm import receipts, results
+from baton.swarm import policy, receipts, results
 from baton.swarm.recovery import CONVERSATION_ID
 
 SCHEMA = 1
@@ -99,6 +125,22 @@ PASSES = (
     "reply_route_unavailable",
 )
 ELIGIBLE = "eligible_choice_turns"  # what `possible_passes` is out of
+# The stricter count a caller asks for with `submission`. Raise the version when a key or a rule changes meaning.
+ELIGIBILITY = "pass-eligibility/v1"
+CLEAN = ("clean_silent", "responded", "explicit")  # what `ELIGIBILITY` counts as eligible. Only the first is a pass
+# One entry of a caller's evidence: whose turn it is about, what this report must find the same, and the facts
+# of that turn no host or record can rebuild, each in the one word that counts. Any other word counts against.
+WHO = ("workspace", "run", "seat")
+BOUND = ("observation", "message_id", "opening", "route", "until", "writes")
+POSITIVE = {
+    "client": "permitted",
+    "approvals": "none_failed",
+    "checker": "viable",
+    "allowance": "held",
+    "path": "working",
+}
+EVIDENCE = frozenset({*WHO, *BOUND, *POSITIVE})
+GIVEN = "submission is {} or {'evidence': [entries]}, each entry with exactly the keys of EVIDENCE and one a seat"
 # Two whole numbers of a size a database holds, the last round shown as a post or a step, and the seal.
 CURSOR = re.compile(r"([0-9]{1,19})\.([0-9]{1,19})\.(msg_[a-f0-9]{16}|[1-9][0-9]{0,9})\.[a-f0-9]{64}")
 CHANGED = "a record changed while this report was being read, so nothing is reported. Start again without --cursor"
@@ -118,6 +160,7 @@ def report(
     records: list[str] | tuple[str, ...] = (),
     limit: int = 20,
     cursor: str | None = None,
+    submission: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """One page of the report for a conversation, or for every round of one question in it.
 
@@ -126,6 +169,34 @@ def report(
 
     Every call is given the whole set. Counts from calls given parts of it do not add up: each would count the
     same inspectors again, and none would see a receipt that seats of two parts both hold.
+
+    `submission` asks for `ELIGIBILITY` as well. Left out, the report is exactly what it was. Given, the page
+    gains `eligibility` and so does each round, and nothing else changes. It is `{}` from a caller with no
+    evidence, for whom nothing is eligible, or `{"evidence": [entry, ...]}` from the trusted program that ran
+    the seats. An entry is one seat's turn and has exactly the keys of `EVIDENCE`:
+
+    - `workspace`, `run` and `seat` name the turn. Two entries for one turn are refused.
+    - `observation`, `message_id` and `opening` are the one inspection it is about, as the seat's receipt has it.
+    - `route` is the tool the seat would answer by, `send_message` or `submit_result`.
+    - `until` is where the entry's window ends, from the inspection on. For a turn that posted it is
+      `{"send": key}`, the record's key of its first linked post or its explicit result. For a silent turn it
+      is the record's `settled` reading, `{"clock": ..., "ticks": ...}`.
+    - `writes` is how many calls to any tool that writes the client made in the whole turn, recorded or not.
+    - `client` is `permitted` when the client's configuration let that route's tool be called.
+    - `approvals` is `none_failed` when the client's whole account of the window holds no approval that failed
+      or was refused.
+    - `checker` is `viable` when the route would have accepted a valid linked answer about this exact question
+      throughout the window, or has no check. That a check ran, or may be executed, does not show it.
+    - `allowance` is `held` when the host would have stored a linked post of this seat throughout the window:
+      its binding lived and a slot was left, up to just before an actual send, which may spend the last one,
+      or up to a silence's settlement. No later read of the host can show that.
+    - `path` is `working` when the client, the seat's bridge and the host were seen to work together through
+      that same window, with no failure of any of them. A bridge that died after the inspection is not one.
+
+    Each word is given only from what the caller saw at the time, and anything it did not see is `unknown`.
+    Any other word, and an entry that differs from what this report finds in a value or in its kind, counts
+    against the turn. Baton cannot check the words. Anything of another shape is refused (`GIVEN`). Every
+    page of a walk is given the same `submission`, which the cursor seals.
     """
     if not isinstance(conversation_id, str) or not CONVERSATION_ID.fullmatch(conversation_id):
         raise InvalidRequest("the conversation is named by its conv_ ID")
@@ -140,6 +211,10 @@ def report(
     # account of each stay, and the two readings must agree.
     seal = hashlib.sha256(json.dumps([conversation_id, message_id, workspace]).encode())
     runs, read = _records(records, workspace, seal)
+    told: dict | None = None
+    strict: dict[str, Any] = {}
+    if submission is not None:
+        told, strict = _submitted(submission, seal)
     inputs = seal.hexdigest()
     with conn.snapshot():
         through_seq, observations_through = inspections.head(conn, conversation_id)
@@ -164,7 +239,7 @@ def report(
     held = _held(records, runs, read, {one["id"] for each in found for one in each["observations"]})
     with conn.snapshot():
         since = inspections.since(conn)
-        judge = _Judge(conn, conversation_id, workspace, through_seq, runs, held)
+        judge = _Judge(conn, conversation_id, workspace, through_seq, runs, held, told, observations_through)
         listed = [_round(one, judge, since) for one in found]
     following = None
     if place is not None:
@@ -184,7 +259,36 @@ def report(
         "run_coverage": {"records": [run["shown"] for run in runs]},
         "page": {"limit": limit, "next_cursor": following},
         "rounds": listed,
+        **strict,
     }
+
+
+def _submitted(submission: Any, seal: Any) -> tuple[dict, dict[str, Any]]:
+    """The caller's evidence by workspace, run and seat, as a judge meets them, and what the page says of it.
+
+    Anything but the stated shape is the refusal `GIVEN`, and so are two entries for one turn. Only the keys are
+    checked here. Each entry is kept as `_spelled` writes it: who it is about, and the rest. A judge spells what
+    it finds the same way, so a value of another kind, a truth value or a fraction for a whole number included,
+    is never what it finds and only counts against its turn. `seal` takes the version and every entry, so a
+    cursor of this count is none of the plain report's and none of a walk that was given other evidence. The
+    page says how many entries were given.
+    """
+    plain = isinstance(submission, dict) and submission.keys() <= {"evidence"}
+    entries = submission.get("evidence", []) if plain else None
+    spelled = receipts.written(entries)
+    listed = entries if isinstance(entries, list) and spelled is not None else ()
+    told: dict[str | None, str | None] = {}
+    if all(isinstance(entry, dict) and entry.keys() == EVIDENCE for entry in listed):
+        told = {_spelled(entry, WHO): _spelled(entry, (*BOUND, *POSITIVE)) for entry in listed}
+    if not isinstance(entries, list) or len(told) != len(entries):
+        raise InvalidRequest(GIVEN)
+    seal.update(json.dumps([ELIGIBILITY, spelled]).encode())
+    return told, {"eligibility": {"version": ELIGIBILITY, "evidence": len(entries)}}
+
+
+def _spelled(entry: dict[str, Any], names: tuple[str, ...]) -> str | None:
+    """The one spelling of these keys of an evidence entry, in which each value keeps its own kind."""
+    return receipts.written({name: entry[name] for name in names})
 
 
 def _cursor(inputs: str, through_seq: int, observations_through: int, place: str | int) -> str:
@@ -304,10 +408,19 @@ class _Judge:
     """Places one inspector of one round in its group, from the board and the records given."""
 
     def __init__(
-        self, conn: Connection, conversation_id: str, workspace: str | None, head: int, runs: list, held: dict
+        self,
+        conn: Connection,
+        conversation_id: str,
+        workspace: str | None,
+        head: int,
+        runs: list,
+        held: dict,
+        told: dict | None = None,
+        kept: int = 0,
     ) -> None:
         self.conn, self.conversation_id, self.workspace, self.head = conn, conversation_id, workspace, head
-        self.runs, self.held = runs, held
+        self.runs, self.held, self.told, self.kept = runs, held, told, kept  # `kept` is the last inspection read
+        self.looked: dict[tuple, int] | None = None  # each inspector's inspections on the host, once `inspected` asks
 
     def seat(self, found: dict[str, Any], one: dict[str, Any]) -> tuple[dict | None, dict | None, str | None]:
         """The one run and seat whose record is tied to this observation, or why none is.
@@ -427,6 +540,8 @@ class _Judge:
             "pass": None,
             "eligible": False,
         }
+        if self.told is not None:  # asked for beside the groups, and read apart from them
+            placed["strict"] = self.strict(found, one, self.told)
         if seat is None:
             return placed | ({"group": GROUPS[0]} if one["linked"] else {"group": GROUPS[2], "reason": missing})
         lacking = self.quiet(seat, one)
@@ -440,6 +555,89 @@ class _Judge:
             return placed | {"group": GROUPS[2], "reason": said}
         counted = {"pass": chance if said == "silent" else None, "eligible": chance == PASSES[0]}
         return placed | {"group": GROUPS[1], "kind": said} | counted
+
+    def strict(self, found: dict[str, Any], one: dict[str, Any], told: dict) -> str:
+        """Where `ELIGIBILITY` counts one inspector: one of `CLEAN`, or the reason it is left out.
+
+        The reasons of the groups are kept, with `not_choice`, `attempts_unrecorded`, `multiple_inspections`,
+        `link_unrecorded`, `other_write`, `settlement_unread`, `evidence_missing` and `evidence_unmatched`
+        beside them and the last four of `PASSES` for a route or an order.
+
+        The caller's entry is found by the workspace of the record that was tied, its run and its seat, so one
+        for another workspace's run of the same ID and seat is never found. It must spell exactly what is found
+        here, with every word positive. A turn with an entry is also held to the host's own count of this
+        inspector's inspections at the report's snapshot, in any conversation (`inspected`). More than this one
+        is `multiple_inspections`, whatever receipts the seat's log holds.
+        """
+        run, seat, missing = self.seat(found, one)
+        if run is None or seat is None:
+            return missing or "no_run_record"
+        chance = _chance(found, seat, one["id"])
+        given = told.get(_spelled({"workspace": run["workspace"], "run": run["id"], "seat": seat["seat"]}, WHO))
+        looked = 1 if given is None else self.inspected(one)
+        needed = (
+            (seat.get(receipts.SELECTION) != "choice", "not_choice"),
+            ("attempts" not in seat, "attempts_unrecorded"),
+            (len(seat["inspections"]) != 1 or looked != 1, "multiple_inspections"),
+            (chance in PASSES[3:], chance),
+        )
+        lacking = self.quiet(seat, one) or next((reason for failed, reason in needed if failed), None)
+        kind, until = (lacking, None) if lacking else self.ended(found, one, seat, chance)
+        if kind not in CLEAN or given is None:
+            return kind if kind not in CLEAN else "evidence_missing"
+        route = results.TOOL if "result_type" in seat else policy.SEND
+        bound = {"observation": one["id"], "message_id": found["message_id"], "opening": found["round"]}
+        bound |= {"route": route, "until": until, "writes": len(seat["sends"]), **POSITIVE}
+        return kind if given == _spelled(bound, (*BOUND, *POSITIVE)) else "evidence_unmatched"
+
+    def inspected(self, one: dict[str, Any]) -> int:
+        """How many inspections the host kept for this inspector by the report's snapshot.
+
+        Every inspector's count comes from one grouped read, made once for a page and only when a turn of that
+        page has an entry. So a caller with no evidence asks the host nothing more.
+        """
+        if self.looked is None:
+            rows = self.conn.execute(
+                "SELECT kind, inspector, COUNT(*) FROM post_inspections WHERE workspace = ? AND seq <= ?"
+                " GROUP BY kind, inspector",
+                (self.workspace or "", self.kept),
+            ).fetchall()
+            self.looked = {(row[0], row[1]): row[2] for row in rows}
+        return self.looked.get((one["kind"], one["inspector"]), 0)
+
+    def ended(self, found: dict[str, Any], one: dict[str, Any], seat: dict[str, Any], chance: str) -> tuple[str, Any]:
+        """One of `CLEAN` for a turn with whole evidence and where its window ends, or the reason it is none.
+
+        A response ends at its first linked post, and every post the seat stored must be such a link. An
+        explicit result ends at its one post. A silence wrote nothing at all, so a post elsewhere, one that
+        came after the round and a result of another kind are each `other_write`. It ends at the launcher's
+        reading, in a round proven open then. With no such reading it is `settlement_unread`, open round or not.
+        """
+        if one["linked"]:
+            links = self.answered(found, one, seat)
+            if links and len(links) == len(seat["sends"]):
+                return CLEAN[1], {"send": links[0]}
+            return "other_write" if links else "link_unrecorded", None
+        said = self.said(seat, found, one)
+        if said in EXPLICIT.values():
+            return CLEAN[2], {"send": seat["sends"][0]["send"]}
+        if said != "silent" or seat["sends"] or seat["attempts"]:
+            return said if said != "silent" else "other_write", None
+        if chance != PASSES[0] or seat.get("settled") is None:
+            return chance if chance != PASSES[0] else "settlement_unread", None
+        return CLEAN[0], seat["settled"]
+
+    def answered(self, found: dict[str, Any], one: dict[str, Any], seat: dict[str, Any]) -> list[str]:
+        """The keys of the posts this seat's own log stored that link to the question in this round, in order."""
+        asked, end = found["message_id"], found["closed_seq"] or self.head
+        link = (
+            "SELECT COUNT(*) FROM posts m WHERE m.id = ? AND m.conversation_id = ? AND m.conversation_seq > ?"
+            " AND m.conversation_seq <= ? AND (m.reply_to = ? OR EXISTS (SELECT 1 FROM post_references r"
+            " WHERE r.target_post_id = ? AND r.source_seq = m.conversation_seq AND r.source_post_id = m.id))"
+        )
+        within = (self.conversation_id, one["through_seq"], end, asked, asked)
+        stored = [send for send in seat["sends"] if self.conn.execute(link, (send["message_id"], *within)).one()[0]]
+        return [send["send"] for send in stored]
 
 
 def _chance(found: dict[str, Any], seat: dict[str, Any], observation: str) -> str:
@@ -493,6 +691,22 @@ def _round(found: dict[str, Any], judge: _Judge, since: str | None) -> dict[str,
     def split(name: str, values: tuple[str, ...] | list[str]) -> dict[str, dict[str, int]]:
         return {value: counted([one for one in placed if one[name] == value]) for value in values}
 
+    def strictly(some: list[dict[str, Any]]) -> dict[str, Any]:
+        """What `ELIGIBILITY` counts of these inspectors: the eligible, the clean silences among them, the rate."""
+        clean = sum(one["strict"] == CLEAN[0] for one in some)
+        eligible = sum(one["strict"] in CLEAN for one in some)
+        return {"eligible": eligible, CLEAN[0]: clean, "rate": clean / eligible if eligible else None}
+
+    strict: dict[str, Any] = {}
+    if judge.told is not None:  # `eligible` and everyone under `excluded` add up to `inspectors`
+        left = Counter(one["strict"] for one in placed if one["strict"] not in CLEAN)
+        models = sorted({one["model"] for one in placed if one["verified"]})
+        strict["eligibility"] = {
+            **strictly(placed),
+            **{name: sum(one["strict"] == name for one in placed) for name in CLEAN[1:]},
+            "excluded": dict(sorted(left.items())),
+            "by_model": {model: strictly([one for one in placed if one["model"] == model]) for model in models},
+        }
     shown = ("message_id", "seq", "round", "step", "state", "opened_seq", "opened_at", "closed_seq")
     return {
         **{name: found[name] for name in shown},
@@ -521,4 +735,5 @@ def _round(found: dict[str, Any], judge: _Judge, since: str | None) -> dict[str,
             for model in sorted({one["model"] for one in placed if one["verified"]})
         },
         "model_unverified": weighed([one for one in placed if not one["verified"]]),
+        **strict,
     }

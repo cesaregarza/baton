@@ -619,7 +619,7 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
     workspace, monkeypatch, tmp_path
 ) -> None:
     clock = fake_clock(monkeypatch)  # every seat's turn here is over at 100
-    north = workspace("north")
+    north = workspace("north", max_claims_per_credential_per_hour=40)  # room for every seat of this scenario
     thread = board_thread(north)
     other = as_role(north, "planner", "create_conversation", title="Elsewhere", participants=["planner", "worker"])
     other = other["conversation_id"]
@@ -999,3 +999,241 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
     assert looked["by_selection"]["choice"] == split(4, 1, quiet=3)
     assert looked["by_model"] == {"model-ways": weighed(4, 1, quiet=3, passes=1, eligible=2)}
     assert looked["model_unverified"] == weighed(0)
+
+    # The stricter count is asked for by name and stands beside the report, which stays exactly what it was.
+    # No record so far orders attempts, so nothing in them is eligible and every inspector has its reason.
+    every = (*records, record_ways)
+    nothing = {"eligible": 0, "clean_silent": 0, "rate": None}
+    plain, beside = report(*every), report(*every, submission={})
+    assert beside.pop("eligibility") == {"version": "pass-eligibility/v1", "evidence": 0}
+    earlier = {one["message_id"]: one.pop("eligibility") for one in beside["rounds"]}
+    assert beside == plain
+    assert earlier[sibling] == {
+        **nothing,
+        "responded": 0,
+        "explicit": 0,
+        "excluded": {"attempts_unrecorded": 4},
+        "by_model": {"model-ways": nothing},
+    }
+    assert earlier[second]["excluded"] == {"attempts_unrecorded": 1, "not_choice": 2, "write_refused": 1}
+
+    # Eight seats of a run that orders attempts choose a new question. Three are silent with a working way to
+    # answer and one replies. One posts elsewhere, one inspects two questions, one holds only reads and one
+    # has its only result turned away. A ninth closes another question with its reply, and a tenth closes a
+    # third and then posts once more. The client of one more run dies after its reply is stored.
+    texts = ("Is the pier lit?", "Is the gate locked?", "Is the bell rung?")
+    fourth, fifth, sixth = (planner(text, resolution="open") for text in texts)
+    chooses = Seat(policy=picks, selection="choice")
+    turned = Policy("form-2", tools=reads, conversation=thread, messages=[fourth])
+    strict = dict.fromkeys(("clean", "unsaid", "failed", "answers", "aside", "both", "closer"), chooses)
+    strict["looks"] = Seat(policy=reading, selection="choice")
+    strict["turned"] = Seat(policy=turned, form=form, selection="choice")
+    strict["tardy"] = chooses
+    post = {"conversation_id": thread, "text": "synthetic reply"}
+    calls = {
+        "1": {"look": looks(fourth)},
+        "2": {"look": looks(fourth)},
+        "3": {"look": looks(fourth)},
+        "4": {"look": looks(fourth), "reply": ("send_message", post | {"reply_to": fourth})},
+        "5": {"look": looks(fourth), "elsewhere": ("send_message", post | {"reply_to": second})},
+        "6": {"look": looks(fourth), "also": looks(sibling)},
+        "7": {"look": looks(fifth), "close": ("send_message", post | {"reply_to": fifth, "resolution": "resolve"})},
+        "8": {"look": looks(fourth)},
+        "9": {"look": looks(fourth), "result": ("submit_result", {"result": "not a result"})},
+        "10": {
+            "look": looks(sixth),
+            "close": ("send_message", post | {"reply_to": sixth, "resolution": "resolve"}),
+            "late": ("send_message", post | {"reply_to": sixth}),  # after the close, and no part of the round
+        },
+    }
+    tasks = [{"id": name, "version": 1, "task": f"Synthetic task {name}"} for name in strict]
+    tasks[8]["targets"] = [fourth]
+    went, answered, record_strict = launch("strict", strict, calls, tasks, record_schema=receipts.ATTEMPTS)
+    assert went["completed"] == 10 and went["record"]["saved"]
+    said = [answered.note(seat["alias"])["answers"] for seat in went["seats"]]
+    assert said[3]["reply"]["created"] and said[6]["close"]["created"] and "is_error" in said[8]["result"]
+    assert said[9]["close"]["created"] and said[9]["late"]["created"]
+    gone, _, record_gone = launch(
+        "gone",
+        {"gone": chooses},
+        {"1": {"look": looks(fourth), "reply": ("send_message", post | {"reply_to": fourth})}},
+        [{"id": "gone", "version": 1, "task": "Pick an open question"}],
+        client=Lingers,
+        timeout=3 * seat_b["seconds"] + 5,
+        record_schema=receipts.ATTEMPTS,
+    )
+    assert gone["seats"][0]["outcome"] == "timed_out"
+
+    def witnessed(record: Path, client: Any, plan: dict[str, dict]) -> dict[int, dict[str, Any]]:
+        """What the supervisor that ran these seats holds of each turn, as one evidence entry for each seat.
+
+        It reads the record it kept for what the entry is about, and its client's own notes for the rest: the
+        tools the client was really offered and its answer to every call it made. This client asks for no
+        approval, so one that failed would show as a call with no answer. It writes its notes only after its
+        session with the bridge closed without an error, having had an answer from the host through it for each
+        call, so notes that hold them all show the path worked to the end. The form here has no check, and the
+        host's limits at the time are this supervisor's own configuration. What it did not see it calls unknown.
+        """
+        saved, entries = receipts.inspect(record), {}
+        for seat in saved["seats"]:
+            note, made = client.note(seat["alias"]), [tool for tool, _ in plan[str(seat["seat"])].values()]
+            route = "submit_result" if "result_type" in seat else "send_message"
+            first, sends, whole = seat["inspections"][0], seat["sends"], len(note["answers"]) == len(made)
+            entries[seat["seat"]] = {
+                "workspace": saved["run"]["workspace"],
+                "run": saved["run"]["id"],
+                "seat": seat["seat"],
+                **{name: first[name] for name in ("observation", "message_id", "opening")},
+                "route": route,
+                "until": {"send": sends[0]["send"]} if sends else seat.get("settled"),
+                "writes": sum(tool in bridge.WRITES for tool in made),
+                "client": "permitted" if route in note["tools"] else "withheld",
+                "approvals": "none_failed" if whole else "unknown",
+                "path": "working" if whole else "unknown",
+                "checker": "viable",
+                "allowance": "held" if len(made) < north.config.aliases.max_posts_per_alias_per_hour else "unknown",
+            }
+        return entries
+
+    # The supervisor gives what it saw. It saw an approval fail for the third seat, and its only entry for the
+    # second names another workspace's run of the same ID and seat, which is no entry for this one.
+    every = (*every, record_strict, record_gone)
+    seen = witnessed(record_strict, answered, calls)
+    assert seen[1].keys() == attention.EVIDENCE and seen[1]["until"] == {"clock": CLOCK, "ticks": 50}
+    seen[3]["approvals"], seen[2]["workspace"] = "failed", "south"
+    told = {"evidence": list(seen.values())}
+    whole = report(*every, submission=told)
+    assert whole["eligibility"] == {"version": "pass-eligibility/v1", "evidence": 10}
+    four = {one["message_id"]: one for one in whole["rounds"]}[fourth]
+    # The report beside it counts as it always did: both replies are linked, the dead client's too, and every
+    # silent turn with a route is still a possible pass.
+    assert groups(four) == (9, 2, 6, 1) and (four["possible_passes"], four[attention.ELIGIBLE]) == (5, 6)
+    assert four["eligibility"] == {
+        "eligible": 2,
+        "clean_silent": 1,
+        "rate": 0.5,
+        "responded": 1,
+        "explicit": 0,
+        "excluded": {
+            "evidence_missing": 1,
+            "evidence_unmatched": 1,
+            "multiple_inspections": 1,
+            "other_write": 1,
+            "reply_route_unavailable": 1,
+            "result_rejected": 1,
+            "timed_out": 1,
+        },
+        "by_model": {"model-gone": nothing, "model-strict": {"eligible": 2, "clean_silent": 1, "rate": 0.5}},
+    }
+    assert str(tmp_path) not in json.dumps(whole)
+
+    def strictly(question: str, given: Any = None) -> dict[str, Any]:
+        """Every round of one question is its first here, judged with the evidence above unless another is given."""
+        return report(*every, message_id=question, submission=told if given is None else given)["rounds"][0]
+
+    # The reply that closed the other question settles at that send, though no clock orders its turn and its
+    # close. A seat that posted again after its close stored a post that is no part of the round.
+    five = strictly(fifth)
+    assert (five["state"], groups(five), five[attention.ELIGIBLE]) == ("closed", (1, 1, 0, 0), 0)
+    assert five["eligibility"] == {
+        "eligible": 1,
+        "clean_silent": 0,
+        "rate": 0.0,
+        "responded": 1,
+        "explicit": 0,
+        "excluded": {},
+        "by_model": {"model-strict": {"eligible": 1, "clean_silent": 0, "rate": 0.0}},
+    }
+    six = strictly(sixth)
+    assert (groups(six), six["eligibility"]["excluded"]) == ((1, 1, 0, 0), {"other_write": 1})
+    # A stored reply proves its send and nothing before it. With no evidence it keeps its linked credit in the
+    # report and is not eligible, and neither is any silence.
+    bare = strictly(fifth, {})
+    assert groups(bare) == (1, 1, 0, 0) and bare["eligibility"]["excluded"] == {"evidence_missing": 1}
+    assert bare["eligibility"]["rate"] is None
+    assert strictly(fourth, {})["eligibility"]["excluded"]["evidence_missing"] == 4
+    # An entry that differs from what the report finds counts against its turn: a write the record does not
+    # hold, as a tool with no log leaves, another window, route or opening, and any word that is not the one.
+    # A truth value is no count and a fraction is no reading, though Python calls each equal to the number.
+    amiss: tuple[dict[str, Any], ...] = (
+        {"writes": 1},
+        {"writes": False},
+        {"until": {"clock": CLOCK, "ticks": 51}},
+        {"until": {"clock": CLOCK, "ticks": 50.0}},
+        {"until": seen[4]["until"]},
+        {"route": "submit_result"},
+        {"opening": fifth},
+        {"checker": "executable"},
+        {"allowance": "unknown"},
+        {"client": "withheld"},
+        {"path": "unknown"},  # a bridge that died after the inspection, or one nobody watched
+    )
+    others = [entry for number, entry in seen.items() if number != 1]
+    for change in amiss:
+        found_now = strictly(fourth, {"evidence": [seen[1] | change, *others]})["eligibility"]
+        assert (found_now["clean_silent"], found_now["excluded"]["evidence_unmatched"]) == (0, 2), change
+    # An entry for seat `True` is an entry for no seat, so the first seat has none.
+    untyped = strictly(fourth, {"evidence": [seen[1] | {"seat": True}, *others]})["eligibility"]
+    assert (untyped["clean_silent"], untyped["excluded"]["evidence_missing"]) == (0, 2)
+    # A record whose launcher kept no reading of the turn's end settles no silence, in a round that is still
+    # open and with an entry that says the same nothing. The report beside it counts the turn as it did.
+    readless = Path(shutil.copytree(record_strict, tmp_path / "readless"))
+    stamp, closing = f',"clock":"{CLOCK}","ticks":50', (readless / "sends-1.jsonl").read_text()
+    assert closing.count(stamp) == 1
+    (readless / "sends-1.jsonl").write_text(closing.replace(stamp, ""))
+    assert "settled" not in receipts.inspect(readless)["seats"][0]
+    blank = {"evidence": [seen[1] | {"until": None}, *others]}
+    unsettled = report(*every[:-2], readless, record_gone, message_id=fourth, submission=blank)["rounds"][0]
+    assert (unsettled["state"], unsettled["possible_passes"]) == ("open", 5)
+    gap = unsettled["eligibility"]
+    assert (gap["clean_silent"], gap["excluded"]["settlement_unread"]) == (0, 1)
+
+    # A walk is given the same evidence on every page and counts as one page does. A cursor of this count is
+    # no cursor of the plain report or of other evidence, and anything of another shape is refused.
+    first = report(*every, limit=2, submission=told)
+    rest = report(*every, limit=2, submission=told, cursor=first["page"]["next_cursor"])
+    assert [one["message_id"] for one in first["rounds"] + rest["rounds"]] == [asked, second, sibling, fourth]
+    assert rest["rounds"][1] == four and rest["eligibility"] == whole["eligibility"]
+    assert rest["page"]["next_cursor"] is None and rest["snapshot"] == first["snapshot"]
+    for less in (None, {}, {"evidence": [seen[1]]}):
+        with pytest.raises(InvalidRequest, match="Start again"):
+            report(*every, limit=2, submission=less, cursor=first["page"]["next_cursor"])
+    short = {name: value for name, value in seen[1].items() if name != "allowance"}
+    shapes: tuple[Any, ...] = (
+        [],
+        {"proof": []},
+        {"evidence": {}},
+        {"evidence": [short]},
+        {"evidence": [seen[1], seen[1]]},
+        {"evidence": [seen[1] | {"model_said": "permitted"}]},
+    )
+    for bad in shapes:
+        with pytest.raises(InvalidRequest, match="submission is"):
+            report(*every, submission=bad)
+
+    # Once the question is closed, a silence is clean only where the turn is proven to have ended first.
+    clock["read"] = (CLOCK, 40)  # the turns above were over at 50
+    planner("It is lit", reply_to=fourth, resolution="resolve")
+
+    def closed_at(*read: Any) -> dict[str, Any]:
+        db = sqlite3.connect(north.config.db_path)
+        with db:
+            db.execute("UPDATE post_closes SET clock = ?, ticks = ? WHERE post_id = ?", (*read, fourth))
+        db.close()
+        return strictly(fourth)["eligibility"]
+
+    before = strictly(fourth)["eligibility"]
+    assert (before["eligible"], before["clean_silent"], before["rate"]) == (1, 0, 0.0)
+    assert before["excluded"]["closed_before_completion"] == 3 and before["responded"] == 1
+    unordered = closed_at("d" * 64, 60)
+    assert (unordered["eligible"], unordered["excluded"]["pass_order_unknown"]) == (1, 3)
+    assert closed_at(CLOCK, 60) == four["eligibility"]
+
+    # The host served the clean seat a second inspection whose receipt never reached its log. The host's own
+    # rows at the snapshot show two, so the seat chose no one question and its silence is no longer clean.
+    with connection(north.config.db_path) as db:
+        owner = db.execute("SELECT id FROM aliases WHERE name = ?", (went["seats"][0]["alias"],)).one()
+        inspections.inspect(db, north.config, "guest", sibling, sibling, identity={"alias_id": owner["id"]})
+    assert len(receipts.inspect(record_strict)["seats"][0]["inspections"]) == 1
+    lost = strictly(fourth)["eligibility"]
+    assert (lost["clean_silent"], lost["excluded"]["multiple_inspections"]) == (0, 2)
