@@ -7,8 +7,10 @@ and add it to `PROVIDERS`.
 
 from __future__ import annotations
 
+import io
 import json
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -62,6 +64,8 @@ class Codex:
     # Features the graph worker's list does not name.
     ALSO_DISABLED = ("unified_exec", "shell_snapshot")
     SERVER = "baton"
+    COUNTERS = ("input_tokens", "cached_input_tokens", "output_tokens")
+    DIGITS = 19  # the longest whole number read from the client's output, sign included
 
     def prepare(self, model: str, scratch: Path) -> str:
         env = self._environment()
@@ -106,23 +110,80 @@ class Codex:
         return Turn(argv, self._environment(), prompt.encode("utf-8"))
 
     def failure(self, returncode: int | None, stdout: bytes) -> str | None:
-        kinds = set()
-        for line in stdout.decode("utf-8", "replace").split("\n"):
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(event, dict) and isinstance(event.get("type"), str):
-                kinds.add(event["type"])
-        if kinds & {"error", "turn.failed"}:
-            return "turn_failed"
+        """Complete only on a zero exit with one `turn.completed`, no later or second `turn.started`, no failure.
+
+        An `error` or `turn.failed` outranks the exit status. Only the top-level `type` of these four kinds is
+        read, so commentary, tool listings, unknown kinds and usage decide nothing. A line that gives its
+        top-level `type` twice and names one of the four either way fails, or leaves the turn incomplete.
+        """
+        started = completed = unclear = False
+        for kinds, _ in self._events(stdout):
+            if "error" in kinds or "turn.failed" in kinds:
+                return "turn_failed"
+            if len(kinds) > 1:
+                unclear = unclear or "turn.started" in kinds or "turn.completed" in kinds
+            elif kinds == ("turn.started",):
+                unclear, started = unclear or started or completed, True
+            elif kinds == ("turn.completed",):
+                unclear, completed = unclear or completed, True
         if returncode != 0:
             return "client_exit_status"
-        return None if "turn.completed" in kinds else "no_completed_turn"
+        return None if completed and not unclear else "no_completed_turn"
+
+    def usage(self, stdout: bytes) -> dict[str, int | None]:
+        """Best effort: the `COUNTERS` of the run's one `turn.completed`, each None unless it was measured.
+
+        Measured means a whole number of zero or more, written in at most `DIGITS` characters. This never
+        raises, keeps nothing else of the event and decides no outcome.
+        """
+        blank: dict[str, int | None] = dict.fromkeys(self.COUNTERS)
+        counters = None
+        for kinds, event in self._events(stdout):
+            if "turn.completed" in kinds:
+                if counters is not None or len(kinds) > 1:
+                    return blank
+                reported = event.get("usage")
+                given = reported if isinstance(reported, dict) else {}
+                # A measured zero stays zero, and a boolean is no count.
+                counters = {
+                    name: value if type(value := given.get(name)) is int and value >= 0 else None
+                    for name in self.COUNTERS
+                }
+        return counters or blank
+
+    @classmethod
+    def _events(cls, stdout: bytes) -> Iterator[tuple[tuple[Any, ...], dict[str, Any]]]:
+        """Each JSON object line in turn, after every value its top level gives for `type`.
+
+        One line is parsed at a time and nothing is kept between lines. Any other line is skipped, whatever
+        is wrong with it. A whole number longer than `DIGITS` reads as None, since Python refuses to parse a
+        very long one and that would cost the line its `type`.
+        """
+        for line in io.BytesIO(stdout):
+            try:
+                event = json.loads(
+                    line.decode("utf-8", "replace"),
+                    object_pairs_hook=_fields,
+                    parse_int=lambda digits: int(digits) if len(digits) <= cls.DIGITS else None,
+                )
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(event, dict):
+                kinds = event.get("type")
+                yield kinds if isinstance(kinds, tuple) else (kinds,), event
 
     @staticmethod
     def _environment() -> dict[str, str]:
         return {name: os.environ[name] for name in (*ENVIRONMENT, "CODEX_HOME") if name in os.environ}
+
+
+def _fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object as a dict. A `type` it names more than once becomes the tuple of every value given."""
+    fields = dict(pairs)
+    kinds = tuple(value for key, value in pairs if key == "type")
+    if len(kinds) > 1:
+        fields["type"] = kinds
+    return fields
 
 
 PROVIDERS: dict[str, Provider] = {"codex": Codex()}
