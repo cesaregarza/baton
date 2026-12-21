@@ -38,8 +38,9 @@ from baton.swarm.results import TOOL, ResultForm, bind
 INTERFACE = 1
 MAX_BRIEF = 20_000  # characters of one seat's brief
 BRIEF = "\nYour brief:\n{brief}\n"
-# What a seat with a form is told, then `ResultForm.terms`: the kinds its form takes and its corrections.
-RESULT = f"\nPost only through {TOOL}, which takes your assignment's one result.\n{{terms}}\n"
+# What a seat with a form is told. These are the exact words every form has had, and a prompt's digest seals
+# them. Only a form that names its kinds adds `ResultForm.terms` after them: its kinds and its corrections.
+RESULT = f"\nPost only through {TOOL}, which takes your assignment's one result.\n"
 # Every step `observe` is told, in the order a seat can reach them. docs/swarm-adapters.md gives their fields.
 EVENTS = ("planned", "queued", "admitted", "cancelled", "bound", "starting", "outcome")
 
@@ -71,7 +72,9 @@ class Seat:
 
     def prompt(self) -> str:
         """What follows the seat's assignment in its prompt."""
-        told = RESULT.format(terms=self.form.terms()) if self.form else ""
+        told = RESULT if self.form else ""
+        if self.form and self.form.kinds is not None:  # opted in, so no other seat's prompt or digest changes
+            told += self.form.terms() + "\n"
         return told + (BRIEF.format(brief=self.brief.strip()) if self.brief else "")
 
     def identity(self) -> dict[str, Any]:

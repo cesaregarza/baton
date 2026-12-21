@@ -727,6 +727,18 @@ def test_two_forms_hold_two_seats_to_one_validated_result_and_a_free_form_seat_p
     assert "send_message" in third["tools"] and "submit_result" not in third["tools"]
     assert third["hints"]["send_message"] == write
     assert "submit_result" in first["prompt"] and "submit_result" not in third["prompt"]
+    # A form that names no kinds leaves its seat's prompt the historical one, byte for byte: the shared goal,
+    # these exact words, then the adapter's brief if it gave one. The record seals the digest of that prompt.
+    legacy = (
+        f"\nYour assignment hours, version 4:\nRecheck the bakery hours\nTargets, possibly unavailable: {asked}\n"
+        "get_message, where offered, reads one by ID. "
+        "List one in send_message references only to review or correct it.\n"
+        "\nPost only through submit_result, which takes your assignment's one result.\n"
+    )
+    shared, found_once, brief = first["prompt"].partition(legacy)
+    assert found_once and shared and third["prompt"].startswith(shared + "\nYour assignment visit, version 1:\n")
+    assert brief == "" or brief.startswith("\nYour brief:\n")
+    assert receipts.inspect(record)["seats"][0]["assignment"] == receipts.prompt_digest(first["prompt"])
     # A hidden tool is refused, and each rejected result names one field and what the form takes there.
     answers = first["answers"]
     assert "not offered" in answers["direct"]["is_error"] and "not offered" in answers["direct again"]["is_error"]
@@ -801,7 +813,7 @@ def test_a_form_that_names_its_kinds_offers_and_takes_only_those_beside_an_open_
     hour = {"type": "integer", "minimum": 0, "maximum": 24}
     checked = {"check": (sys.executable, "-I", "-c", ORDER), "reasons": ("inconsistent",)}
     narrow = ResultForm("desk-hours", 1, {"opens": hour, "closes": hour}, 0, kinds=("lead", "finding"), **checked)
-    wide = ResultForm("desk-hours", 1, {"opens": hour, "closes": hour}, 1, **checked)
+    wide = ResultForm("desk-hours", 1, {"opens": hour, "closes": hour}, 1, kinds=tuple(results.KINDS), **checked)
     forms = {"narrow": narrow, "wide": wide, "lost": narrow, "swapped": narrow}
 
     class Narrowed(LaunchAdapter):
@@ -886,19 +898,19 @@ def test_a_form_that_names_its_kinds_offers_and_takes_only_those_beside_an_open_
         assert "`none`" in told and "`contested`" in told and "at most 1 time." in told
     assert "submit_result" not in plain["tools"] and "send_message" in plain["tools"]
     assert "submit_result" not in plain["prompt"] and plain["answers"]["plain"]["created"] is True
-    # The whole prompt served to a seat whose form names no kinds is the historical one, word for word, and so
-    # is the digest the record sealed for it. Only a form that names its kinds drops the advice on send_message.
+    # The whole prompt served to a seat whose form names its kinds, all four included: no advice on
+    # send_message, and the form's terms after the words every form has had. The record seals its digest.
     shared = plain["prompt"].removesuffix("\nYour assignment plain, version 1:\nSay how the visit went\n")
-    targets = f"Targets, possibly unavailable: {asked}\nget_message, where offered, reads one by ID."
-    refer = " List one in send_message references only to review or correct it."
+    targets = f"Targets, possibly unavailable: {asked}\nget_message, where offered, reads one by ID.\n"
+    only = "\nPost only through submit_result, which takes your assignment's one result.\n"
 
-    def whole(name: str, form: ResultForm, advice: str) -> str:
+    def whole(name: str, form: ResultForm) -> str:
         task = f"\nYour assignment {name}, version 1:\nRecheck the desk hours\n"
-        return shared + task + targets + advice + "\n" + adapter.RESULT.format(terms=form.terms())
+        return shared + task + targets + only + form.terms() + "\n"
 
-    assert shared != plain["prompt"] and second["prompt"] == whole("wide", wide, refer)
-    assert (first["prompt"], third["prompt"]) == (whole("narrow", narrow, ""), whole("lost", narrow, ""))
-    assert "send_message" not in first["prompt"] + third["prompt"]
+    assert shared != plain["prompt"] and second["prompt"] == whole("wide", wide)
+    assert (first["prompt"], third["prompt"]) == (whole("narrow", narrow), whole("lost", narrow))
+    assert "send_message" not in first["prompt"] + second["prompt"] + third["prompt"]
     sealed = [seat["assignment"] for seat in receipts.inspect(record)["seats"]]
     assert sealed[:3] == [receipts.prompt_digest(note["prompt"]) for note in (first, second, third)]
 
@@ -1128,7 +1140,8 @@ def test_a_form_that_does_not_fit_its_seat_is_refused_before_anything_starts(tmp
         with pytest.raises(InvalidRequest):
             asked(seat, schema=least - 1)
     assert "`none`" not in narrow.prompt() and "cannot be corrected" in narrow.prompt()
-    assert "`contested`" in fits.prompt() and "at most 3 times" in fits.prompt()
+    assert fits.prompt() == "\nPost only through submit_result, which takes your assignment's one result.\n"
+    assert narrow.prompt().startswith(fits.prompt()) and narrow.prompt().endswith(narrow.form.terms() + "\n")
     # The bridge holds the same line as it starts, whatever launched it: on a plain record a seat file whose
     # form names kinds starts none, and a plain form starts as it always did.
     recorder, log = started_run(tmp_path / "plain-record", seats=1)

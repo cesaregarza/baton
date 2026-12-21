@@ -333,9 +333,13 @@ Everything the seat sees is made from those two values.
 
 | Where | What it shows |
 |---|---|
-| The prompt, after "Post only through `submit_result`" | What each allowed kind is for, "No other kind is taken" when some are left out, and the corrections: a result refused before sending can be corrected at most N times and "Once a send was tried, stop", or "You have one submission" when there are none. |
+| The prompt, after "Post only through `submit_result`", for a form with `kinds` only | What each allowed kind is for, "No other kind is taken" when some are left out, and the corrections: a result refused before sending can be corrected at most N times and "Once a send was tried, stop", or "You have one submission" when there are none. |
 | The tool's description and its schema | The same words, and a shape for each allowed kind only. |
 | A refusal | `kinds` lists the allowed kinds only. `detail` advises a correction only while `attempts_left` is above 0, and suggests `none` or `contested` only if the form takes them. Otherwise it says "Stop here". |
+
+The prompt of a seat whose form has no `kinds` is byte for byte what it was before `kinds` existed, so its
+sealed digest does not change. It ends at "takes your assignment's one result." and learns its corrections
+from the tool's description. To put the terms in the prompt with all four kinds, name all four.
 
 A result of a kind the form leaves out is refused at `kind` as `not_allowed`, like any other value that does
 not fit, and uses one attempt. This holds for a call the client makes by hand. With `corrections=0` the first
@@ -354,8 +358,9 @@ refused and saved before any send leaves a correction.
 | The post is or may be stored | Ends the submitting | Ends the submitting |
 
 So a seat with `kinds` calls the host at most once, whatever `corrections` says. The next call after any of
-the ending rows is refused with no corrections left, and a schema-3 record gives its `cause` as `spent`. To
-get this rule with all four kinds, name all four. A form without `kinds` keeps the counting it always had.
+the ending rows is refused. After a post that is or may be stored, it is refused because the result is
+settled, and a schema-3 record gives its `cause` as `settled`. After each other ending row it is refused with
+no corrections left, and the `cause` is `spent`. To get this rule with all four kinds, name all four. A form without `kinds` keeps the counting it always had.
 
 The restriction is bound before any seat starts. The launcher writes the form into the seat's private file
 with the revision of the restriction, `results.RESTRICTIONS`, and a schema-2 or schema-3 plan seals a digest
