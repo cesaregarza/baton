@@ -37,6 +37,13 @@ opaque hashes of entire tool descriptions turn harmless edits into test maintena
   does not prove that an assessment, receipt, or delivery has finished. Poll state directly; exercise the
   CLI explicitly at the points where its behavior matters.
 
+## Reuse the board reader cases
+
+A tool that lists, counts or derives anything from conversation posts joins `tests/test_board_reads.py`. Add how it
+is asked to `READS` and how it continues to `WALKS`. It then runs the shared cases for hidden posts, retained
+copies, continuation and encoded guest pages. Keep only what is particular to the feature in its own file.
+[What a board read guarantees](../docs/board-reads.md) has the coverage matrix and the steps.
+
 ## Exercise interactions and failures
 
 Secretary bugs often depend on ordering: receive, hold, retry, acknowledge, revoke access, restart, or
