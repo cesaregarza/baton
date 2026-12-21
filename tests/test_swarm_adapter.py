@@ -287,6 +287,8 @@ def test_two_restricted_seats_get_their_own_briefs_and_cannot_send_outside_their
     assert north.tokens["guest"] not in json.dumps([first, second]) and "binding" not in json.dumps([first, second])
     # A policy that narrows nothing leaves a seat every tool a seat has, and still none that no seat has.
     assert set(first["tools"]) < set(second["tools"]) <= set(bridge.TOOLS)
+    # Neither policy names the recorded inspection, so neither seat gained it when the host began to offer it.
+    assert policy.INSPECT not in second["tools"] and set(bridge.TOOLS) - set(second["tools"]) == {policy.INSPECT}
     assert {"create_conversation", "edit_wiki", "read_history"} <= set(second["tools"])
     assert {"resolution", "references"} <= set(second["tools"]["send_message"]["properties"])
     assert not {"token", "grant_token"} & set(second["tools"]["send_message"]["properties"])

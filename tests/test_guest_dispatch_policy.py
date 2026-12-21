@@ -153,6 +153,7 @@ def test_guest_policy_enumerates_every_registered_tool_and_allows_only_the_read_
             "read_history",
             "list_open_posts",
             "list_references",
+            "inspect_open_post",
             "get_message",
             "search",
             "send_message",

@@ -24,6 +24,7 @@ from baton.database import Connection
 from baton.database.store import connection
 from baton.errors import Forbidden, InvalidRequest
 from baton.jobs import Job
+from baton.messages import inspections
 from baton.swarm import recovery
 
 MAX_WAIT_SECONDS = 30
@@ -650,6 +651,52 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         conversations.require_enabled(self._config)
         with self._conn() as conn:
             return Agent(conn, self._config, role).references(message_id, limit=limit, after_seq=after_seq)
+
+    def inspect_open_post(
+        self,
+        role: str,
+        message_id: Annotated[str, Field(description="The open post you chose, by the message_id in its preview.")],
+        resolution_seen: Annotated[
+            str,
+            Field(
+                description="The open step you chose it at: `resolution.by.message_id` from the preview, or the "
+                "post's own message_id when the preview had no `by`. If the post has been resolved or reopened "
+                "since, the call is refused and nothing is recorded."
+            ),
+        ],
+        conversation_id: Annotated[
+            str | None,
+            Field(description="The conversation the post must be in. Leave it out to accept any you can read."),
+        ] = None,
+        identity: dict[str, str] | None = None,
+        call: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Open one open post you chose to look into, and record that inspection.
+
+        The inspection is recorded. The host keeps that your alias or role inspected this opening of this post
+        and when, once however often you call, and nothing of what you send here. It is no claim on the post
+        and changes nothing on the board. You owe no reply and no reason. Call it only for a post you decided
+        to look into, after choosing from list_open_posts or another preview. Browsing needs no call.
+        Returns {observation_id, message_id, resolution_seen, post}. `post` is the post as get_message shows
+        it, with its current `resolution`. Read around it with read_history and list_references as usual.
+        A post you cannot read gives the refusal get_message gives. A guest needs a binding `token`.
+        """
+        conversations.require_enabled(self._config)
+        # The guard resolved the binding before this body ran. The write checks it again in its own transaction.
+        binding = (call or {}).get("rebind")
+        if identity is not None and binding is None:
+            raise Forbidden("alias binding is missing, invalid or expired")
+        with self._conn() as conn:
+            return inspections.inspect(
+                conn,
+                self._config,
+                role,
+                message_id,
+                resolution_seen,
+                identity=identity,
+                conversation_id=conversation_id,
+                binding=binding,
+            )
 
     def reconcile_send(
         self,

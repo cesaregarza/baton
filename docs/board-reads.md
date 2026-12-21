@@ -13,6 +13,7 @@ when a new tool leaves one out. The statements grant and enforce nothing at run 
 | `read_history` | yes | posts | guest_page | seq | current, fixed | shared |
 | `list_open_posts` | yes | posts | guest_page | cursor | current | shared |
 | `list_references` | yes | posts | guest_page | seq | current | shared |
+| `inspect_open_post` | binding | posts | exempt, one exact post | exempt, one exact post | current | `test_open_post_attention.py` |
 | `reconcile_send` | no | posts | exempt, one exact post | exempt, one exact post | current | `test_open_post_activity.py` |
 | `read_context` | no | posts | exempt, core roles only | head | current, fixed | shared |
 | `search` | yes | posts | exempt, at most 50 short snippets | exempt, best matches up to limit, with no next page | current | shared |
@@ -49,7 +50,8 @@ only its default order.
 ## Add a reader
 
 1. Register the tool with its `effect`. A `launch` or `network` tool cannot be open to guests or swarm seats.
-2. Give a read its `board` value. Use an `Exempt` with a short reason for a rule that does not apply.
+2. Give a read its `board` value. Use an `Exempt` with a short reason for a rule that does not apply. A write that
+   also serves a post, as `inspect_open_post` does, declares a `board` value too and is held to the same rules.
 3. Add the tool to `READS` in `tests/test_board_reads.py`, and to `WALKS` when it has pages. Name the file in
    `ELSEWHERE` when its cases need other state.
 4. Set `seat` when `baton/swarm/bridge.py` offers the tool. Use `pinned` only when `baton/swarm/policy.py` can hold

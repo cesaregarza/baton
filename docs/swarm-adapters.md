@@ -131,7 +131,7 @@ have different digests, and `swarm inspect` shows which digest each seat started
 never saved or printed. Neither is the task.
 
 A `Policy` has one required field and six optional limits. A limit left as `None` limits nothing, and a
-policy with only a `revision` leaves a seat exactly as it is without one.
+policy with only a `revision` leaves a seat as it is without one, apart from `inspect_open_post`.
 
 | Field | Rule | Effect on the seat |
 |---|---|---|
@@ -142,6 +142,10 @@ policy with only a `revision` leaves a seat exactly as it is without one.
 | `parents` | 1 to 20 distinct message IDs. Needs `reply_to` in `send_fields` when that is set. | Every `send_message` must be a reply to one of these posts. |
 | `messages` | 1 to 20 distinct message IDs. | `get_message` and `list_references` take one of these posts as `message_id` and no other. `get_message` loses its other way to name a post, by conversation and place. `list_references` still answers with the ID, kind, author and time of every post that reviews or corrects the target. |
 | `reviews` | 1 to 20 distinct message IDs. Needs `references` in `send_fields` when that is set. | A send's `references`, when given, is a list of distinct `{"kind": "review", "message_id": ...}` entries for these posts. A correction is refused. |
+
+`inspect_open_post` is the one tool a policy must name before a seat is offered it. A policy with no `tools`
+leaves it out, so a policy written before the tool existed offers what it always did. When offered, it is
+held to `conversation` and to `messages` like the other reads by ID, and keeps `resolution_seen`.
 
 `parents`, `messages` and `reviews` are three separate lists. A post the seat may read is not thereby one it
 may reply to or review. Give the same IDs to each limit you mean.
@@ -368,7 +372,21 @@ Nothing is sent again.
 | An unknown send | That entry is `unknown`. |
 
 `payload` is the SHA-256 of the exact text that was checked and forwarded. Hash the stored post's text and
-compare. A call to a hidden tool is refused and leaves no line. No field name, value, draft or check is saved.
+compare. A call to a hidden tool is refused. For a seat that is offered `inspect_open_post`, the log keeps
+one `blocked` line for each call to a tool that writes which the bridge refused, and for each write that no
+send covers which was refused or cannot be proven made. A `send_message` the host refuses is a `refused`
+send as before and adds no such line. The line holds nothing of the call, and `swarm inspect` counts them
+as `blocked_writes`.
+Any other seat's log reads as it always did. No field name, value, draft or check is saved.
+
+An explicit `none` or `contested` result is how a seat with a form says it has nothing, or that the
+assignment does not fit. [The inspection report](swarm.md#which-open-questions-were-looked-at) counts such
+a seat as `abstained` or `contested` only when the result is bound to one question. The stored post must
+have the saved `payload` and send digest, the question must be the seat's only inspection and its only
+target, and the post must follow the inspection in the same round. A result that cannot be proven or
+bound is unknown, never `silent`. A seat with a rejected result is unknown too, as `result_rejected`, even
+when it then gave a correct one. A linked response always wins. Records that repeat one workspace and run
+ID have the gap `duplicate_run` and prove nothing.
 
 An accepted form, a post and its receipt say that the result had the right shape. None of them approves or
 publishes it.
@@ -387,6 +405,40 @@ and the plan's digest for the seat covers them. So an interrupted launch still s
 
 A seat with a [result form](#one-validated-result) also has `result_type` and `result_version` in each of these
 places and in its `planned` event. A Baton from before result forms reads such a record as damaged.
+
+`Seat(selection="choice")` or `Seat(selection="assigned")` declares how the seat comes to its question.
+`choice` means it could pick among several and `assigned` means it was given the one. It is your statement
+about the opportunity, and nothing a model writes or an alias is named can set it. It is saved as
+`selection` in the same places, under its own name and sealed apart from `policy_revision`, so a revision
+you happen to call `choice` is never read as a selection. A seat without it has no `selection` key and
+reads as `unknown`. Any other word is refused before the launch starts.
+
+A seat's log also keeps one `inspected` line for each `inspect_open_post` the host answered with its
+receipt. `swarm inspect` lists them as `inspections`, each with the host's observation ID, the post, the
+opening and a digest of the seat's alias ID. Such a seat's closing line also keeps the launcher's reading of
+the machine's boot-time clock where there is one, shown as `settled`.
+[The inspection report](swarm.md#which-open-questions-were-looked-at) uses it to tell a turn that ended
+while its question was open from one that ended after it was resolved.
+
+Each inspection may also hold `reply_path`. The bridge sets it from what the seat really holds when it
+inspects: its effective tools, the posts its policy lets it reply to or name in `references`, and its result
+form. `allowed` means the seat could post something linked to that question. `unavailable` means it could
+not. The report counts a silent `choice` seat as a possible pass only with `allowed`. So
+`Seat(selection="choice")` with a policy of reads alone is a seat that can look and can never pass, and the
+report says so as `reply_route_unavailable`. An inspection with no `reply_path`, as in any earlier record,
+proves no route. Nothing you declare and nothing a model writes sets it.
+
+`allowed` proves that the bridge would have passed on a linked post when the seat inspected. It does not
+cover the host's rate limits or what the seat could read later. A policy that requires another parent and
+leaves a review as the only path stays unproven, since the bridge cannot know the seat may read that
+parent. Receipts of one inspection that disagree about the path stay unproven too.
+
+A program that pins the launcher package, or that checks the bridge's exact list of tools, updates both
+together for `inspect_open_post` and these record fields. A seat with a policy still gets the tool only
+when its `tools` names it.
+
+A record with a `selection`, an
+`inspected` line or a `blocked` line reads as damaged in a Baton from before them.
 
 A seat with no policy has no `policy_revision` key, and a launch with no adapter reads exactly as before.
 Receipts, records and events hold no brief, task, policy contents, login or binding. A record written with a

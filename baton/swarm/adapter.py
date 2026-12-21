@@ -31,6 +31,7 @@ from baton.errors import InvalidRequest
 from baton.swarm.assignments import Assignment
 from baton.swarm.bridge import TOOLS
 from baton.swarm.policy import Policy
+from baton.swarm.receipts import SELECTION, SELECTIONS
 from baton.swarm.results import TOOL, ResultForm, bind
 
 # Raised when `seat`, `observe`, an event or a `Policy` field changes meaning. An adapter names the one it knows.
@@ -55,20 +56,27 @@ class SeatPlan:
 
 @dataclass(frozen=True)
 class Seat:
-    """What an adapter gives one seat. All are optional, and a form needs a policy beside it."""
+    """What an adapter gives one seat. All are optional, and a form needs a policy beside it.
+
+    `selection` is the supervisor's own word on how the seat comes to its question. `choice` means the seat
+    could pick among several, and `assigned` means it was given the one. It describes the opportunity to
+    choose and nothing the seat then did. Left out, a record says nothing and every report reads `unknown`.
+    """
 
     brief: str | None = None
     policy: Policy | None = None
     form: ResultForm | None = None
+    selection: str | None = None
 
     def prompt(self) -> str:
         """What follows the seat's assignment in its prompt."""
         return (RESULT if self.form else "") + (BRIEF.format(brief=self.brief.strip()) if self.brief else "")
 
     def identity(self) -> dict[str, Any]:
-        """What a receipt says of this seat's policy and form: the revision, and the form's name and version."""
+        """What a receipt says of this seat: its policy's revision, its form's name and version, its selection."""
         revision = {"policy_revision": self.policy.revision} if self.policy else {}
-        return revision | (self.form.identity() if self.form else {})
+        declared = {SELECTION: self.selection} if self.selection is not None else {}
+        return revision | (self.form.identity() if self.form else {}) | declared
 
 
 class LaunchAdapter:
@@ -112,6 +120,8 @@ def seats(
             raise InvalidRequest(f"the brief of seat {number} must be 1 to {MAX_BRIEF} characters that are not blank")
         if policy is not None and policy.tools is not None and not policy.tools <= set(TOOLS):
             raise InvalidRequest(f"the policy of seat {number} names a tool that no swarm seat is offered")
+        if own.selection is not None and not (isinstance(own.selection, str) and own.selection in SELECTIONS):
+            raise InvalidRequest(f"the selection of seat {number} must be one of {', '.join(SELECTIONS)}, or None")
         if own.form is not None:
             bind(own.form, policy, workspace, assignment.identity())
             if not recorded or not own.form.runnable():

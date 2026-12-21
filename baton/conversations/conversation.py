@@ -21,6 +21,7 @@ from baton.errors import (
     InvalidRequest,
     NotAParticipant,
 )
+from baton.messages import inspections as post_inspections
 from baton.messages import limits as message_limits
 from baton.messages import references as post_references
 from baton.messages import resolution as post_resolution
@@ -30,6 +31,27 @@ from baton.topics.paths import check_topic
 def _carried(step: dict[str, str] | None, links: list[dict[str, str]] | None) -> dict[str, Any]:
     """What a send's receipt names beyond the post: its resolution step and its references, each only if stored."""
     return {**({"resolution": step} if step else {}), **({"references": links} if links else {})}
+
+
+def _record_carried(
+    conn: Connection,
+    place: tuple[str | None, int] | None,
+    action: str | None,
+    seen: str | None,
+    links: list[dict[str, str]] | None,
+    message_id: str,
+) -> dict[str, Any]:
+    """Store the step and the references the stored post `message_id` carries, in the send's transaction.
+
+    Returns what the receipt names of them. A resolve also notes when it closed an inspected round.
+    """
+    carried = _carried(
+        post_resolution.conditional(post_resolution.record(conn, place, action, message_id), seen),
+        post_references.record(conn, links, message_id),
+    )
+    if action == post_resolution.RESOLVE:  # the step is stored, and this only notes when
+        post_inspections.mark_closed(conn, message_id)
+    return carried
 
 
 class Conversation:
@@ -319,8 +341,7 @@ class Conversation:
         A failed authorization or an hourly conversation limit refuses the whole send.
         Hitting the limit wakes the escalation role at most once an hour.
         """
-        conn = self.connection
-        conversation_id = self.id
+        conn, conversation_id = self.connection, self.id
         settings = access.require_enabled(config)
         guest = sender == "guest"
         if guest and (identity is None or job_id is not None or needs_decision):
@@ -409,10 +430,7 @@ class Conversation:
                 )
                 seqs = delivery._fan_out(conn, config, conversation_id, recipients, post)
                 message_id = post.message_id
-                carried = _carried(
-                    post_resolution.conditional(post_resolution.record(conn, place, action, message_id), seen),
-                    post_references.record(conn, links, message_id),
-                )
+                carried = _record_carried(conn, place, action, seen, links, message_id)
                 conn.execute(
                     "INSERT INTO message_requests (request_id, request_digest, message_id, seqs, created_at)"
                     " VALUES (?, ?, ?, ?, ?)",

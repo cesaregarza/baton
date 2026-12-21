@@ -259,6 +259,255 @@ def test_a_condition_goes_only_with_a_resolve_or_reopen_and_never_reveals_a_hidd
     assert stored(db) == before
 
 
+def test_the_attention_report_pages_past_closed_questions_in_bounded_work_and_lists_each_open_one_once(
+    tmp_path, monkeypatch
+) -> None:
+    """Two open questions with closed ones between them, read a page at a time and counted in SQLite's own steps.
+
+    A page looks at a fixed number of tracked posts, set to 4 here. So a page can come back empty with a cursor,
+    and no page costs more when the closed questions grow. One question's rounds are read by the post and its
+    opening, so other posts' inspections and its own later rounds add nothing to a page of its first round.
+    """
+    from test_board_reads import work
+
+    from baton.messages import inspections
+    from baton.swarm import attention
+
+    monkeypatch.setattr(inspections, "SCAN", 4)
+    config = group_config(tmp_path, max_messages_per_hour=1000)
+    db = connect(config.db_path)
+
+    def ask(order: int, words: str) -> str:
+        sent = say(db, config, "orchestrator", thread, words, resolution="open")
+        return stamp(db, sent, f"2026-03-01T09:{order // 60:02d}:{order % 60:02d}+00:00")
+
+    def settled(order: int) -> None:
+        """A closed question the reviewer inspected while it was open."""
+        lead = ask(order, f"fictional closed question {order}")
+        inspections.inspect(db, config, "reviewer", lead, lead)
+        say(db, config, "assistant", thread, "settled", reply_to=lead, resolution="resolve")
+
+    def another_round(of: str) -> str:
+        """Close and reopen a question, and have the assistant inspect the new round. Returns the reopening."""
+        say(db, config, "assistant", thread, "settled", reply_to=of, resolution="resolve")
+        again = say(db, config, "assistant", thread, "not yet", reply_to=of, resolution="reopen")["message_id"]
+        inspections.inspect(db, config, "assistant", of, again)
+        return again
+
+    def pages(**scope: Any) -> list[tuple[dict[str, Any], int]]:
+        """Every page of the report, one round a page, following each cursor as it came, with the page's work."""
+        read, cursor = [], None
+        while True:
+            page = attention.report(db, config, thread, limit=1, cursor=cursor, **scope)
+            cost = work(db, lambda at=cursor: attention.report(db, config, thread, limit=1, cursor=at, **scope))
+            read.append((page, cost))
+            cursor = page["page"]["next_cursor"]
+            if cursor is None:
+                return read
+
+    def named(read: list[tuple[dict[str, Any], int]], field: str) -> list[list[Any]]:
+        return [[found[field] for found in page["rounds"]] for page, _ in read]
+
+    try:
+        thread = start(db, config)
+        first = ask(0, "the first fictional question")
+        inspections.inspect(db, config, "reviewer", first, first)
+        reopened = another_round(first)
+        for order in range(1, 11):
+            settled(order)
+        last = ask(3599, "the last fictional question")
+
+        # The first scan ends on closed questions and the second finds only closed ones. Both leave a cursor.
+        read = pages()
+        assert named(read, "message_id") == [[first], [], [last], []]
+        assert [page["page"]["next_cursor"] is None for page, _ in read] == [False, False, False, True]
+        current = read[0][0]["rounds"][0]
+        assert (current["round"], current["state"], current["inspectors"]) == (reopened, "open", 1)
+        ceiling = max(cost for _, cost in read)
+        # The first round of the first question, closed, with its one inspector and a cursor to the round after.
+        [(opening, opening_cost), *_] = pages(message_id=first)
+        [round_one] = opening["rounds"]
+        assert (round_one["round"], round_one["state"], round_one["inspectors"]) == (first, "closed", 1)
+        assert opening["page"]["next_cursor"] is not None
+
+        # Twenty more inspected closed questions between the two open ones, and three more rounds of the first.
+        for order in range(11, 31):
+            settled(order)
+        later = [another_round(first) for _ in range(3)]
+        read = pages()
+        assert len(read) > 4 and sum(named(read, "message_id"), []) == [first, last]
+        assert read[0][0]["rounds"][0]["round"] == later[-1]
+        # The old read walked every closed question for a page, at about 20 steps each.
+        assert max(cost for _, cost in read) <= ceiling + 20, ([cost for _, cost in read], ceiling)
+
+        rounds_of_first = pages(message_id=first)
+        assert sum(named(rounds_of_first, "round"), []) == [first, reopened, *later]
+        assert sum(named(rounds_of_first, "inspectors"), []) == [1] * 5
+        # The first round reads as it did, for the work it took then.
+        assert rounds_of_first[0][0]["rounds"] == [round_one]
+        assert rounds_of_first[0][1] <= opening_cost + 10, (rounds_of_first[0][1], opening_cost)
+        assert count(db, "post_inspections") == 35  # reading the report recorded nothing
+    finally:
+        db.close()
+
+
+def test_the_attention_report_reads_more_than_fifty_records_as_one_set_and_refuses_one_that_changed(
+    tmp_path, monkeypatch
+) -> None:
+    """Fifty-one synthetic records of one question, built with the launcher's own recorder and no client.
+
+    The last record holds the only receipt of one guest's inspection, and a second seat of it claims the
+    observation a seat of the fiftieth record also holds. So the whole set says what no part of it can.
+    """
+    from baton import aliases
+    from baton import config as config_module
+    from baton.messages import inspections
+    from baton.swarm import attention, receipts
+
+    config = config_module.parse(
+        {
+            "host": {"public_url": "http://127.0.0.1:8765"},
+            "workspace": {"root": "lab", "name": "north"},
+            "roles": {
+                "orchestrator": {"can_create_conversations": True},
+                "reviewer": {},
+                "guest": {"can_view_all_conversations": True},
+            },
+            "conversations": {"enabled": True},
+        },
+        base=tmp_path,
+    )
+    db = connect(config.db_path)
+
+    def record(number: int, *seats: tuple[str, list[str]]) -> str:
+        """A finished run of completed seats, each an alias ID and the observations it holds a receipt for."""
+        run, path = f"{number:08x}", tmp_path / f"record-{number}"
+        recorder = receipts.create(path, run=run, workspace="north", provider="codex", model="m", agents=len(seats))
+        version = recorder.assign("the prompt")
+        for seat, (alias_id, looked) in enumerate(seats, 1):
+            recorder.admit(seat)
+            assert recorder.identity(seat, f"swarm-{run}-{seat}", aliases.alias_code(alias_id))
+            assert recorder.start(seat, version)
+            log = receipts.SendLog(recorder.seat_file(seat, alias_id)["record"])
+            for observation in looked:
+                assert log.inspected({"observation": observation, "message_id": asked, "opening": asked})
+            log.close()
+            recorder.settle(seat, False)
+            assert recorder.outcome(seat, {"outcome": "completed", "seconds": 1.0})
+        assert recorder.note("finished")
+        recorder.close()
+        return str(path)
+
+    def guest(alias_id: str, name: str) -> str:
+        """A guest alias as the host holds it, and the observation of its one inspection of the question."""
+        db.execute(
+            "INSERT INTO aliases (id,name,skeleton,verifier,created_at) VALUES (?,?,?,?,?)",
+            (alias_id, name, name, "synthetic-verifier", 0.0),
+        )
+        identity = {"alias_id": alias_id, "alias": name, "code": aliases.alias_code(alias_id)}
+        return inspections.inspect(db, config, "guest", asked, asked, identity=identity)["observation_id"]
+
+    def report(records: list[str], **options: Any) -> dict[str, Any]:
+        return attention.report(db, config, thread, records=records, **options)
+
+    def counted(found: dict[str, Any]) -> tuple[int, int, int, dict[str, int]]:
+        """A round's inspectors, its responders, its completed turns and why the rest are unknown."""
+        quiet, other = found["completed_without_follow_up"]["total"], found["other_or_unknown"]["reasons"]
+        return found["inspectors"], found["linked_responders"], quiet, other
+
+    try:
+        thread = start(db, config, ["orchestrator", "reviewer"])
+        asked, other = (
+            say(db, config, "orchestrator", thread, text, resolution="open")["message_id"]
+            for text in ("a fictional question", "another fictional question")
+        )
+        twin, late = "al_0000000000000050", "al_0000000000000051"
+        claimed = guest(twin, f"swarm-{50:08x}-1")
+        only = guest(late, f"swarm-{51:08x}-1")
+        inspections.inspect(db, config, "reviewer", asked, asked)  # an inspector no record speaks of
+        records = [record(number, ("al_00000000000000ff", [])) for number in range(1, 50)]
+        records.append(record(50, (twin, [claimed])))
+        records.append(record(51, (late, [only]), ("al_00000000000000fe", [claimed])))
+
+        # The first fifty alone tie one observation to the fiftieth record's seat and know nothing of the other.
+        part = report(records[:50])
+        assert counted(part["rounds"][0]) == (3, 0, 1, {"no_inspection_receipt": 2})
+        # All of them: the last record's own seat completed, and the claim two records share ties it to neither.
+        whole = report(records)
+        covered = whole["run_coverage"]["records"]
+        assert [one["record"] for one in covered] == list(range(1, 52)) and not any(one["gap"] for one in covered)
+        assert [one["inspecting_seats"] for one in covered[-3:]] == [0, 1, 2]
+        first, second = whole["rounds"]
+        assert (first["message_id"], second["message_id"]) == (asked, other)
+        assert counted(first) == (3, 0, 1, {"ambiguous_record": 1, "no_inspection_receipt": 1})
+        assert first["run_coverage"] == {"verified": 1, "unverified": 2} and counted(second) == (0, 0, 0, {})
+        # The order the records are given in is part of what was asked, and each is named once.
+        refused("invalid_request", report, [*records, records[0]])
+
+        # A page at a time over the same set counts as the whole did.
+        page = report(records, limit=1)
+        following = report(records, limit=1, cursor=page["page"]["next_cursor"])
+        assert page["rounds"] == [first] and following["rounds"] == [second]
+        assert following["snapshot"] == page["snapshot"] and following["page"]["next_cursor"] is None
+
+        read = receipts.inspect
+
+        def changed(path: str, second: Any, given: list[str], **options: Any) -> str:
+            """The refusal of a report whose record at `path` reads as `second()` gives the second time it is read."""
+            reads: list[str] = []
+
+            def reading(asked_for: Any) -> dict[str, Any]:
+                reads.append(str(asked_for))
+                return second() if str(asked_for) == path and reads.count(path) == 2 else read(asked_for)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(receipts, "inspect", reading)
+                return refused("invalid_request", report, given, **options)
+
+        # A record that held no receipt gains its first one after the snapshot: a second claim on the last
+        # record's observation. It is refused, never missed, and so is a page that holds no observation at all.
+        def claims() -> dict[str, Any]:
+            gained = read(records[48])
+            gained["seats"][0]["inspections"] = [
+                {"observation": only, "message_id": asked, "opening": asked, "inspector": "0" * 64}
+            ]
+            return gained
+
+        assert changed(records[48], claims, records) == attention.CHANGED
+        resumed = {"limit": 1, "cursor": page["page"]["next_cursor"]}
+        assert changed(records[48], claims, records, **resumed) == attention.CHANGED
+        # A record that cannot be read either time keeps its gap and proves nothing. One that reads the second
+        # time is a change like any other.
+        gone = [*records, str(tmp_path / "gone")]
+        missing = report(gone)
+        assert missing["run_coverage"]["records"][-1] == {
+            "record": 52,
+            "state": "unreadable",
+            "gap": "unreadable_record",
+        }
+        assert counted(missing["rounds"][0]) == counted(first)
+        assert changed(gone[-1], lambda: read(records[0]), gone) == attention.CHANGED
+        assert report(records)["rounds"] == whole["rounds"]  # nothing above changed a record
+
+        # The last record gains a line after its first reading. Nothing of either reading is reported.
+        def torn() -> dict[str, Any]:
+            with (Path(records[-1]) / receipts.RUN_LOG).open("a") as log:
+                log.write("not a line of this record\n")
+            return read(records[-1])
+
+        assert changed(records[-1], torn, records) == attention.CHANGED
+        # The cursor made before the change is refused too, and a fresh read states the gap and counts on.
+        stale = refused("invalid_request", report, records, limit=1, cursor=page["page"]["next_cursor"])
+        assert stale == attention.RESTART
+        fresh = report(records)
+        assert fresh["run_coverage"]["records"][-1]["gap"] == "damaged_record"
+        reasons = {"ambiguous_record": 1, "damaged_record": 1, "no_inspection_receipt": 1}
+        assert counted(fresh["rounds"][0]) == (3, 0, 0, reasons)
+        assert str(tmp_path) not in str(fresh) and count(db, "post_inspections") == 3
+    finally:
+        db.close()
+
+
 def test_two_decisions_on_the_same_step_leave_exactly_one(db, config) -> None:
     """Both racers read the same opening and each sends a close that is conditional on it."""
     conversation_id = start(db, config)

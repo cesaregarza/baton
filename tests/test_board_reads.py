@@ -86,6 +86,7 @@ FIXED = ("read_history", "read_context")
 ELSEWHERE = {
     "wait": "test_open_posts.py",
     "list_conversations": "test_conversations_mcp.py",
+    "inspect_open_post": "test_open_post_attention.py",
     "reconcile_send": "test_open_post_activity.py",
     "read_artifacts": "test_artifact_reads.py",
     "read_graph": "test_graph_reader.py",

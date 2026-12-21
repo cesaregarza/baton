@@ -113,6 +113,23 @@ def admit(
     return reply_to, latest["step"] + 1
 
 
+def open_step(conn: Connection, config: Any, reader: str, post_id: str) -> str | None:
+    """The post behind the step that leaves the tracked post `post_id` open now, as `reader` may be told it.
+
+    That is the tracked post itself, or the reply that last reopened it. None when the post is not tracked, when
+    its latest step resolved it, and when the reader cannot read the post that took the latest step. The three
+    read the same, so the answer says nothing of a step its reader cannot see. It reads and changes nothing.
+    """
+    condition, values = board_read.message_condition(config, reader)
+    latest = conn.execute(
+        "SELECT r.action, r.by_post_id FROM post_resolutions r WHERE r.post_id = :target"
+        f" AND {_visible('r.by_post_id', condition)}"
+        " AND NOT EXISTS (SELECT 1 FROM post_resolutions n WHERE n.post_id = r.post_id AND n.step > r.step)",
+        {**values, "target": post_id},
+    ).fetchone()
+    return latest["by_post_id"] if latest is not None and STATE[latest["action"]] == "open" else None
+
+
 def record(
     conn: Connection, place: tuple[str | None, int] | None, action: str | None, message_id: str
 ) -> dict[str, str] | None:

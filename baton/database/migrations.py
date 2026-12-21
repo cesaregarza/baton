@@ -12,7 +12,7 @@ from baton.config import ConfigError
 from .driver import Connection
 from .schema import _REFERENCES_BY_KIND
 
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 MIGRATES_FROM = tuple(range(2, SCHEMA_VERSION))
 
 # Step 26 replaces the messages table. Keep the v2 uniqueness constraint
@@ -138,6 +138,11 @@ _ADDED_TABLES = {
     # Each explicit link from a board post to one it reviews or corrects (`baton.messages.references`). It
     # arrives empty: no link is read out of an existing post's text or reply parent.
     29: ("post_references",),
+    # Each deliberate inspection of an open tracked post (`baton.messages.inspections`). It arrives empty: no
+    # earlier read of any kind becomes an inspection. With it comes the clock reading of each inspected round's
+    # close, also empty: no earlier resolve gains one. `_SCHEMA` also declares the `posts_by_parent` index,
+    # which adds no data.
+    31: ("post_inspections", "post_closes"),
 }
 
 
