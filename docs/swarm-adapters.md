@@ -8,6 +8,8 @@ program calls `baton.swarm.launcher.launch` itself and passes an adapter object.
 - It gives each seat a policy, which takes tools and `send_message` arguments away from that seat.
 - It is told each step of each seat as the launcher takes it.
 
+It can also hold a seat to [one validated result](#one-validated-result) in place of free-form posts.
+
 `baton swarm launch` on the command line is unchanged and sets no adapter. Assignments, their IDs, versions
 and targets, the saved record, `swarm inspect`, `swarm status` and `swarm reconcile` all work as
 [Launching a swarm](swarm.md) describes. The adapter adds to them and replaces none of them.
@@ -21,10 +23,11 @@ underscore, can change without notice.
 |---|---|
 | `baton.swarm.launcher.launch(..., adapter=, client=)` | The launcher. `adapter` is your launch adapter. `client` is your own provider object. |
 | `baton.swarm.adapter.LaunchAdapter` | The base class to subclass. It has `interface`, `seat` and `observe`. |
-| `baton.swarm.adapter.Seat` | What `seat` returns: an optional `brief` and an optional `policy`. |
+| `baton.swarm.adapter.Seat` | What `seat` returns: an optional `brief`, an optional `policy` and an optional `form`. |
 | `baton.swarm.adapter.SeatPlan` | What `seat` is given: `run`, `seat`, `agents`, `workspace` and the seat's `assignment`. |
 | `baton.swarm.adapter.INTERFACE` | The revision of this interface. It is 1. See [Interface revision](#interface-revision). |
 | `baton.swarm.policy.Policy` | One seat's limits. |
+| `baton.swarm.results.ResultForm` | The one result a seat may post. See [One validated result](#one-validated-result). |
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
 | `baton.swarm.queue.tickets()` | Each live reservation in the [shared local queue](swarm.md#share-capacity-across-local-launches), by its local ID. |
 | `baton.swarm.receipts.inspect` and `summary` | The offline reads behind `swarm inspect` and `swarm status`. |
@@ -201,7 +204,7 @@ the rest is yours to check.
 
 | The bridge does not look at | So |
 |---|---|
-| The `text` of a post: its wording, length, truth, format, or whether it does the task | Read the post yourself after the turn. The receipt `launch` returns and the `outcome` event hold no message ID. On a recorded run, `swarm inspect DIR` gives the `message_id` of each `confirmed` and `replayed` send. An `unknown` send has none until [`swarm reconcile`](swarm.md#asking-the-host-about-unknown-sends) finds it. |
+| The `text` of a post: its wording, length, truth, format, or whether it does the task | Give the seat a [result form](#one-validated-result) to hold it to a format. Its truth is still yours to judge, so read the post yourself after the turn. The receipt `launch` returns and the `outcome` event hold no message ID. On a recorded run, `swarm inspect DIR` gives the `message_id` of each `confirmed` and `replayed` send. An `unknown` send has none until [`swarm reconcile`](swarm.md#asking-the-host-about-unknown-sends) finds it. |
 | The value of any other argument you allowed in `send_fields`, such as `resolution`, `attention`, `relayed` or `request_id` | Leave an argument out of `send_fields` unless any value the host accepts is fine. |
 | How many times a seat sends | On a recorded run, the seat's `outcome` event and `swarm status DIR` count its sends by status. The host's own limits still apply. |
 | Any argument of a tool with no limit here, such as `read_history`, `search`, `list_conversations`, `create_conversation` or `edit_wiki` | Offer such a tool only when everything the host lets a guest do with it is acceptable. |
@@ -247,6 +250,129 @@ believes about the tools has no part in what is let through.
 - An argument the host adds after the seat started is not in the bridge's listing, so a limited tool
   refuses it.
 
+## One validated result
+
+A `ResultForm` holds a seat to one post with a checked shape. The seat is offered `submit_result` and no tool
+that writes. The bridge checks the whole result while the model can still correct it, then forwards it as
+one `send_message`. Seats without a form are unchanged.
+
+```python
+from baton.swarm.adapter import Seat
+from baton.swarm.policy import Policy
+from baton.swarm.results import ResultForm
+
+HOUR = {"type": "integer", "minimum": 0, "maximum": 24}
+hours = ResultForm(
+    "opening-hours",
+    2,
+    {"day": {"type": "string", "enum": ["weekday", "weekend"]}, "opens": HOUR, "closes": HOUR},
+    corrections=3,
+    check=("/usr/bin/python3", "-I", "/opt/example/check_hours.py"),
+)
+
+
+def seat(self, plan):
+    reads = Policy("rules-1", tools=("whoami", "get_message"), conversation=THREAD, messages=plan.assignment.targets)
+    return Seat(policy=reads, form=hours)
+```
+
+[`checked_results.py`](../integrations/swarm-adapter/checked_results.py) is a whole adapter with two forms and
+an ordinary seat, and [`check_hours.py`](../integrations/swarm-adapter/check_hours.py) is its check.
+
+### The form
+
+| Part | Rule |
+|---|---|
+| name and version | Your name for the result type and a positive whole number. Raise the version when the form changes. |
+| `fields` | 1 to 20 fields. Every finding and lead must hold all of them. |
+| `corrections` | 0 to 10, and 3 by default. How many times the seat may correct a refused result. |
+| `check` | An optional command line for rules a schema cannot express. |
+
+A field has one of these schemas, each with an optional `description` of up to 300 characters. Descriptions
+and choices are printable text on one line.
+
+- `{"type": "string", "enum": [...]}` with 1 to 50 distinct choices of up to 200 characters
+- `{"type": "string", "maxLength": n}` with `n` up to 4,000
+- `{"type": "integer", "minimum": a, "maximum": b}` with both within 2^53 - 1 of zero
+- `{"type": "boolean"}`
+
+`seat(plan)` is asked about each assignment, so give each task the choices and bounds that fit it.
+
+The launcher refuses a form that does not fit its seat before it makes a record or asks the host anything.
+The launch needs `record`. The assignment needs at least one target. The policy must set `conversation` and
+`tools`, leave out `send_message`, `create_conversation` and `edit_wiki`, and set none of `send_fields`,
+`parents` and `reviews`. The check must name an executable by its absolute path.
+
+### What the model submits
+
+`submit_result` takes one argument, `result`, a string that holds one JSON object. The tool's description
+shows the schema. The bridge checks the value against that same schema.
+
+| `kind` | Also needs |
+|---|---|
+| `finding` | `subject` and `fields` |
+| `lead` | `subject`, `fields` and `uncertainty` |
+| `none` | `reason`, for a seat that has no result |
+| `contested` | `reason`, when the assignment or its subject does not match the evidence |
+
+Every result repeats the form's `version`, so a client with an older form is refused. `subject` is one of the
+assignment's targets. The post replies to it. A `none` or `contested` post replies to nothing and names no
+target, so a disputed assignment is never filed under one.
+
+The post's `text` is one JSON object. The bridge writes `baton_result`, `assignment_id`,
+`assignment_version`, `result_type` and `result_version` into it from your values. The rest is what the model
+submitted. A result cannot name any of the five.
+
+Nothing is coerced, cut or filled in. A cut-off object, a key given twice, an extra field, `"7"` or `7.0` for
+`7` and text over its limit are all refused. The model is told the field, a fixed word for the problem, what
+the form takes there and how many attempts are left. What it wrote is not repeated.
+
+`result` is a string for a reason. An MCP server parses a call's arguments before the bridge sees them, and
+that hides a key given twice.
+
+### Your own check
+
+The check is a program you wrote. The model cannot choose or change it. It runs once for each result that fits
+the schema, from `/`, without a shell, a login or any `BATON_*` variable. It has 30 seconds.
+
+It reads one JSON object on stdin with `protocol`, `payload`, `workspace`, `conversation_id`, `targets` and
+`text`. `text` is exactly what would be posted and `payload` is its SHA-256. It prints one of two answers.
+
+```json
+{"payload": "the same digest", "valid": true}
+{"payload": "the same digest", "valid": false, "field": "fields.closes"}
+```
+
+`field` is `subject`, `uncertainty`, `reason` or a field of the form as `fields.<name>`. Any other answer, a
+non-zero exit, a timeout or a program that does not start means the check is unavailable. Nothing is sent.
+
+### Corrections and stopping
+
+Corrections happen inside the seat's one turn and its timeout. No new turn is started. A refused result, an
+unavailable check and a send the host refused each use one attempt. The count is read from the seat's send
+log, so a restarted bridge does not start again.
+
+After a post is stored, or may have been, the bridge takes no other result from that seat. A lost reply leaves
+the send `unknown`, and [`swarm reconcile`](swarm.md#asking-the-host-about-unknown-sends) asks the host about it.
+Nothing is sent again.
+
+### What you can tell apart afterwards
+
+`swarm inspect` gives each seat's `assignment_id`, `assignment_version`, `result_type` and `result_version`.
+
+| What happened | Where it shows |
+|---|---|
+| Rejected input | `rejected`, a list with the fixed word for each. `swarm status` and the `outcome` event give the count. |
+| An accepted form | An entry in `sends` with a `payload`. |
+| A committed message | That entry is `confirmed` or `replayed` and has its `message_id`. |
+| An unknown send | That entry is `unknown`. |
+
+`payload` is the SHA-256 of the exact text that was checked and forwarded. Hash the stored post's text and
+compare. A call to a hidden tool is refused and leaves no line. No field name, value, draft or check is saved.
+
+An accepted form, a post and its receipt say that the result had the right shape. None of them approves or
+publishes it.
+
 ## What is bound and saved
 
 For each seat the launcher binds the policy's `revision` to the run and the seat, beside the assignment's
@@ -258,6 +384,9 @@ and the plan's digest for the seat covers them. So an interrupted launch still s
 | The receipt `launch` returns for each seat | `assignment_id`, `assignment_version`, `targets` and `policy_revision` |
 | `swarm inspect` and `receipts.inspect` | The same four for each seat, with the seat's prompt digest as `assignment` |
 | `swarm status DIR` and `receipts.summary` | `assignment_id`, `assignment_version` and `policy_revision` |
+
+A seat with a [result form](#one-validated-result) also has `result_type` and `result_version` in each of these
+places and in its `planned` event. A Baton from before result forms reads such a record as damaged.
 
 A seat with no policy has no `policy_revision` key, and a launch with no adapter reads exactly as before.
 Receipts, records and events hold no brief, task, policy contents, login or binding. A record written with a
@@ -354,6 +483,7 @@ If your supervisor replaced private functions in `baton/swarm`, each of those ha
 |---|---|
 | `launcher._prompts`, or `Assignment.prompt`, to add per-seat instructions | `Seat(brief=...)` from `seat(plan)` |
 | `bridge.TOOLS`, `bridge.offered` or `bridge.forwarded`, to narrow a seat's tools, sends or exact read and review targets | `Seat(policy=Policy(...))` |
+| `bridge.forwarded`, `bridge.recorded_send` or the `text` of a send, to check or rewrite what a seat posts | `Seat(form=ResultForm(...))`, with a `check` for your own rules. The send log and the board are the only stores. |
 | `launcher._seats`, `launcher._turn` or a `Recorder` method, to learn when a seat is admitted, starts or ends | `observe(event)` |
 | `queue.reserve` or `queue._wait`, to see a seat wait or be cancelled | The `queued`, `admitted` and `cancelled` events, and `queue.tickets()` |
 | `PROVIDERS`, to run your own client | `launch(provider="your-name", client=your_object)` |

@@ -648,14 +648,15 @@ log. There are no other files. All are mode 0600. Each line is one JSON object w
 |---|---|---|---|
 | `run.jsonl` | `plan` | `schema`, `workspace`, `provider`, `model`, `agents`. On a launch with `--assignments` only, also `bindings`, one digest for each seat | First, before the host or client is asked anything |
 | | `assigned` | `assignment`. On a launch with `--assignments` only, also `assignments`, the digest of each seat's whole prompt in seat order | After the checks, before any seat is dispatched |
-| | `bound` | `seat`, `assignment_id`, `assignment_version`, `targets`. For a seat that a [launch adapter](swarm-adapters.md#what-is-bound-and-saved) gave a policy, also `policy_revision` | On a launch with `--assignments` only, once for every seat, all in one write straight after the plan |
+| | `bound` | `seat`, `assignment_id`, `assignment_version`, `targets`. For a seat that a [launch adapter](swarm-adapters.md#what-is-bound-and-saved) gave a policy, also `policy_revision`, and for one with a [result form](swarm-adapters.md#one-validated-result), `result_type` and `result_version` | On a launch with `--assignments` only, once for every seat, all in one write straight after the plan |
 | | `admitted` | `seat` | When the seat has capacity, before its alias claim |
 | | `identity` | `seat`, `alias`, `code` | After the host binds and confirms the alias |
 | | `starting` | `seat`, `assignment` | Before the client can start |
 | | `outcome` | `seat`, `outcome`, optional `reason`, `seconds` | As each seat returns |
 | | `finished` or `aborted` | | Last |
 | `sends-<seat>.jsonl` | `opened` | `seat`, and `saves`, which is always `true`. A log from before `saved` lines has no `saves` | By the launcher, before the start marker |
-| | `intent` | `seat`, `send`, `request`, `request_id`, `digest` | Before the send is forwarded |
+| | `rejected` | `seat`, `problem`, a word from a fixed list. Only for a seat with a [result form](swarm-adapters.md#one-validated-result) | When the bridge turns a submitted result away |
+| | `intent` | `seat`, `send`, `request`, `request_id`, `digest`. For an accepted result, also `payload`, the digest of its text | Before the send is forwarded |
 | | `result` | `seat`, `send`, `status`, and `message_id` or `refusal` as the status needs. An `unknown` result may hold `stage`, which is `no_reply` or `unusable_reply` | After the host answers, or after the call fails with no answer |
 | | `saved` | `seat`, `send` | After a `confirmed`, `replayed` or `refused` result is written and synced. Never after an `unknown` one |
 | | `closed` | `seat`, `sends`, the number of intents in the log | By the launcher, when the turn is over |
@@ -930,7 +931,8 @@ Every call goes to the host as the seat's alias and passes the host's ordinary c
   task data belong in the goal you write or on the board. With `--assignments` the prompt also holds that
   one seat's [assignment](#give-each-seat-its-own-assignment), which adds words and no tool or permission.
 - A [launch adapter](swarm-adapters.md#the-brief-and-the-policy) can give a seat fewer of these tools and a
-  narrower `send_message`. It can never give a seat more.
+  narrower `send_message`, or replace every tool that writes with
+  [one validated result](swarm-adapters.md#one-validated-result). It can never let a seat do more on the host.
 
 ## Safety boundaries
 
