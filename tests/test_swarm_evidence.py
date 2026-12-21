@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -560,10 +561,12 @@ def bridge_of(recorder: receipts.Recorder, form: AssignedForm | None, seat: int 
     return receipts.SendLog(recorder.seat_file(seat, "synthetic-alias-id")["record"], limits_of(form))
 
 
-def ordered_run(path: Path, form: AssignedForm, seats: int = 1) -> tuple[receipts.Recorder, receipts.SendLog]:
+def ordered_run(
+    path: Path, form: AssignedForm, seats: int = 1, schema: int = receipts.ATTEMPTS
+) -> tuple[receipts.Recorder, receipts.SendLog]:
     """A record that orders attempts and seals `form` for every seat, all bound and started, and seat 1's bridge."""
     work = [BOUND | {"limits": receipts.limits_digest(limits_of(form))}] * seats
-    recorder = receipts.create(path, agents=seats, work=work, schema=receipts.ATTEMPTS, **PLAN)
+    recorder = receipts.create(path, agents=seats, work=work, schema=schema, **PLAN)
     own = [receipts.prompt_digest(f"the prompt of seat {number}") for number in range(1, seats + 1)]
     recorder.assign("the prompt", own)
     for number, digest in enumerate(own, 1):
@@ -747,6 +750,280 @@ def test_an_ordered_record_saves_each_attempt_before_it_is_validated_and_no_gap_
     assert "reads" not in seen["seats"][0] and "pre_validation_attempts" in seen["unavailable"]
 
 
+# A supervisor's check of a visit note. It refuses two fields, one with a reason its form declares. It also
+# gives reasons that are no verdict: words of its own, a fixed word its form never declared, one that is no
+# word, and one beside an acceptance.
+VERDICTS = """
+import json, sys
+
+STRAY = {"forged": "a private remark", "spare": "duplicate", "listed": ["stale"]}
+asked = json.load(sys.stdin)
+fields = json.loads(asked["text"]).get("fields") or {}
+answer, note = {"payload": asked["payload"], "valid": True}, fields.get("note")
+if fields.get("guests", 0) > 5:
+    answer |= {"valid": False, "field": "fields.guests", "reason": "unsupported"}
+elif note == "plain":
+    answer |= {"valid": False, "field": "fields.note"}
+elif note in STRAY:
+    answer |= {"valid": False, "field": "fields.note", "reason": STRAY[note]}
+elif note == "praised":
+    answer |= {"reason": "stale"}
+print(json.dumps(answer))
+"""
+ENDED = ("outcome", "problem", "field", "check_reason", "cause", "ending")
+
+
+def test_a_diagnostic_record_keeps_where_and_why_each_attempt_ended_and_no_earlier_reader_takes_it(
+    tmp_path, monkeypatch
+):
+    checked = {"check": (sys.executable, "-I", "-c", VERDICTS), "reasons": ["unsupported", "stale"]}
+    form, once, drafted = note_form(corrections=9, **checked), note_form(corrections=1, **checked), "a private draft"
+    strays = ("forged", "spare", "listed", "praised")
+
+    def fields(**changes) -> dict:
+        return {**FOUND, "fields": {**FOUND["fields"], **changes}}
+
+    def turned(result) -> tuple[str, str]:
+        """Where and why the bridge of the run under way tells the model its result was turned away."""
+        said = json.loads(submitted(host, log, form, result))
+        return said["field"], said["problem"]
+
+    def entries(record: Path) -> list[tuple]:
+        [seat] = evidence.view(record)["seats"]
+        return [tuple(one[name] for name in ENDED) for one in seat["attempts"]["entries"]]
+
+    # A bridge starts a form whose check gives reasons only on a record that keeps them, whatever launched it.
+    for schema in (receipts.ATTEMPTS, receipts.DIAGNOSTICS):
+        recorder, log = ordered_run(tmp_path / f"starts-{schema}", form, schema=schema)
+        held = json.loads(json.dumps(limits_of(form)))
+        if schema == receipts.DIAGNOSTICS:
+            assert bridge._formed(held, Policy.read(held["policy"]), log, {"send_message": SENDER}) == form
+        else:
+            with pytest.raises(InvalidRequest, match="kinds or reasons"):
+                bridge._formed(held, Policy.read(held["policy"]), log, {"send_message": SENDER})
+        log.close()
+        recorder.close()
+
+    # One seat's turn: a result the record does not assign, two fields refused by the check, each reason that
+    # is no verdict, a key the form lacks, a bridge that dies before any verdict, and a reply that is lost.
+    record = tmp_path / "diagnosed"
+    recorder, log = ordered_run(record, form, schema=receipts.DIAGNOSTICS)
+    host = RecordedHost()
+    work = {name: BOUND[name] for name in receipts.WORK}
+    stray = results.bind(form.form, Policy("other", tools=["whoami"], conversation=form.conversation), "north", work)
+    assert submitted(host, log, stray, FOUND) == bridge.MISBOUND
+    assert turned(fields(guests=7)) == ("fields.guests", "failed_check")
+    assert turned(fields(note="plain")) == ("fields.note", "failed_check")
+    for note in strays:
+        assert turned(fields(note=note)) == ("result", "check_unavailable"), note
+    assert turned({**FOUND, drafted: 1}) == ("result", "unexpected_field")
+    assert (log.attempt(), host.calls) == (5 + len(strays), [])
+    log.close()
+    log = bridge_of(recorder, form)
+    assert submitted(host, log, form, FOUND) == bridge.LOST
+    assert submitted(host, log, form, FOUND) == bridge.SETTLED and len(host.calls) == 1
+    log.close()
+    recorder.settle(1, True)
+    assert recorder.outcome(1, {"outcome": "interrupted"})
+    recorder.close()
+    # The model was told each field by name. The record has its place among the form's sorted names instead.
+    assert entries(record) == [
+        ("blocked", None, None, None, "misbound", "policy_block"),
+        ("rejected", "failed_check", "fields.1", "unsupported", None, "check_failed"),
+        ("rejected", "failed_check", "fields.3", None, None, "check_failed"),
+        *[("rejected", "check_unavailable", "result", None, None, "check_unavailable")] * len(strays),
+        ("rejected", "unexpected_field", "result", None, None, "bridge_validation"),
+        ("interrupted", None, None, None, None, "unknown"),
+        ("intent_saved", None, None, None, None, "unknown"),
+        ("blocked", None, None, None, "settled", "policy_block"),
+    ]
+    seen = evidence.view(record)
+    [seat] = seen["seats"]
+    [intent] = seat["intents"]
+    assert (intent["local"], intent["stage"], seat["posts"]) == ("unknown", "no_reply", [])
+    # The words every earlier reader holds are still there, so a turn with a rejection is never a clean one.
+    unavailable = ["check_unavailable"] * len(strays)
+    assert seat["rejected"] == ["failed_check", "failed_check", *unavailable, "unexpected_field"]
+    assert (seat["blocked_writes"], set(seat["gaps"])) == (2, {"send_log_incomplete", "attempts_unfinished"})
+    assert receipts.inspect(record)["run"]["record_schema"] == receipts.DIAGNOSTICS
+    # Reading again changes nothing, and neither does the host's later proof: the write stays unknown here.
+    proof = reconciled(record, message_id=NEW, conversation_id=THREAD, seq=7)
+    [after] = evidence.view(record, reconciled=[proof])["seats"]
+    assert evidence.view(record) == seen and after["attempts"] == seat["attempts"]
+    assert after["intents"][0]["host"]["status"] == "committed" and len(host.calls) == 1
+    # Only fixed words are kept: no name of a field, no key or value of a result, no word of the check, no
+    # reason the form did not declare and no command.
+    kept = saved_bytes(record) + json.dumps(seen).encode()
+    for private in (drafted, "private remark", "forged", "quiet", "calm", "guests", sys.executable):
+        assert private.encode() not in kept, private
+    assert b'"field":"fields.1"' in kept and b'"check_reason":"unsupported"' in kept
+    # A reader from before the schema refuses the record whole, so it never takes these turns for quiet ones.
+    with monkeypatch.context() as patch:
+        patch.setattr(receipts, "SCHEMAS", (receipts.SCHEMA, receipts.ATTEMPTS))
+        with pytest.raises(receipts.Unavailable):
+            evidence.view(record)
+    # A hand on a detail of this closed log leaves no whole account, and no word of its own is read back: a
+    # field by a name, the form's own or a well-shaped one it lacks, a reason outside the fixed list, however
+    # well shaped, and a reason with no field. Another place and another fixed word are no longer sealed.
+    whole = lines(record)
+    place = next(number for number, line in enumerate(whole) if line["event"] == "rejected")
+    forgeries = (
+        whole[place] | {"field": "fields.guests"},
+        whole[place] | {"field": "fields.undeclared"},
+        whole[place] | {"field": "fields.21"},
+        whole[place] | {"field": drafted},
+        whole[place] | {"check_reason": "private_token"},
+        whole[place] | {"check_reason": "a private remark"},
+        {name: value for name, value in whole[place].items() if name != "field"},
+        whole[place] | {"field": "fields.2"},
+        whole[place] | {"check_reason": "duplicate"},
+    )
+    for forged in forgeries:
+        rewrite(record, [*whole[:place], forged, *whole[place + 1 :]])
+        [seat] = evidence.view(record)["seats"]
+        assert (seat["coverage"], "send_log_damaged" in seat["gaps"]) == ("damaged", True), forged
+        shown = json.dumps([seat, receipts.inspect(record)])
+        for private in (drafted, "private_token", "private remark", "undeclared", "guests", "fields.21"):
+            assert private not in shown, (private, forged)
+    rewrite(record, whole)
+    assert seat_of(record)["send_log"] == "incomplete"
+
+    # A bridge saves only what its seat's sealed form has. A field the form lacks, a word outside the fixed
+    # list, a fixed word the form never declared and a reason for anything but a failed check are left out,
+    # and the line is saved without them.
+    record = tmp_path / "held-to-form"
+    recorder, log = ordered_run(record, form, schema=receipts.DIAGNOSTICS)
+    offered = (
+        ("failed_check", "fields.undeclared", "private_token", (None, None)),
+        ("failed_check", "fields.5", "stale", (None, None)),
+        ("failed_check", "fields.4", "duplicate", ("fields.4", None)),
+        ("wrong_type", "fields.4", "stale", ("fields.4", None)),
+        ("failed_check", "fields.4", "stale", ("fields.4", "stale")),
+    )
+    for problem, where, why, _ in offered:
+        assert log.rejected(problem, log.attempt(), where, why)
+    saved = [line for line in lines(record) if line["event"] == "rejected"]
+    assert [(line.get("field"), line.get("check_reason")) for line in saved] == [kept for *_, kept in offered]
+    # The same hand on this log, which no launcher has closed and no digest seals yet: the forged line is
+    # damage and nothing of it is read back.
+    whole = lines(record)
+    for forged in ({"check_reason": "private_token"}, {"field": "fields.undeclared"}, {"field": "fields.guests"}):
+        rewrite(record, [*whole[:-1], whole[-1] | forged])
+        [seat] = evidence.view(record)["seats"]
+        shown = json.dumps([seat, receipts.inspect(record)])
+        assert seat["coverage"] == "damaged" and len(seat["attempts"]["entries"]) == len(offered), forged
+        for private in ("private_token", "undeclared", "guests"):
+            assert private not in shown, (private, forged)
+    rewrite(record, whole)
+    # Closed by the launcher, it seals what the bridge saved, and that holds nothing the form did not declare.
+    log.close()
+    recorder.settle(1, False)
+    recorder.close()
+    assert [one[2:4] for one in entries(record)] == [kept for *_, kept in offered]
+    for private in (b"private_token", b"undeclared", b"duplicate", b"fields.5"):
+        assert private not in saved_bytes(record), private
+
+    # A correction and then a stored result: the rejection keeps its field and reason beside the commit.
+    record = tmp_path / "corrected"
+    recorder, log = ordered_run(record, form, schema=receipts.DIAGNOSTICS)
+    host = RecordedHost(stored)
+    assert turned(fields(guests=7)) == ("fields.guests", "failed_check")
+    assert submitted(host, log, form, FOUND) is None and len(host.calls) == 1
+    log.close()
+    recorder.settle(1, False)
+    assert recorder.outcome(1, {"outcome": "completed"}) and recorder.note("finished")
+    recorder.close()
+    assert entries(record) == [
+        ("rejected", "failed_check", "fields.1", "unsupported", None, "check_failed"),
+        ("intent_saved", None, None, None, None, "committed"),
+    ]
+    [seat] = evidence.view(record)["seats"]
+    assert (seat["coverage"], seat["gaps"], seat["rejected"]) == ("complete", [], ["failed_check"])
+
+    # A send the host refused and a result cut short use the one correction, and the next is blocked as spent.
+    record = tmp_path / "spent"
+    recorder, log = ordered_run(record, once, schema=receipts.DIAGNOSTICS)
+    host = RecordedHost(lambda sent: {"error": "rate_limited"})
+    assert submitted(host, log, once, FOUND) is None  # the host's own refusal, passed on as it gave it
+    assert json.loads(submitted(host, log, once, CUT_OFF))["attempts_left"] == 0
+    assert submitted(host, log, once, FOUND) == bridge.SPENT and len(host.calls) == 1
+    log.close()
+    recorder.close()
+    assert entries(record) == [
+        ("intent_saved", None, None, None, None, "host_refused"),
+        ("rejected", "unreadable", "result", None, None, "bridge_validation"),
+        ("blocked", None, None, None, "spent", "policy_block"),
+    ]
+
+    # Under a form that names its kinds, only a refusal saved before any send leaves its one correction. After
+    # a send the host refused there is no second call, in a later submission or under the intent's own lock.
+    narrow = note_form(corrections=1, kinds=["finding", "lead"], **checked)
+    payload = receipts.prompt_digest("synthetic result")
+    record = tmp_path / "narrow-refused"
+    recorder, log = ordered_run(record, narrow, schema=receipts.DIAGNOSTICS)
+    host = RecordedHost(lambda sent: {"error": "rate_limited"})
+    assert submitted(host, log, narrow, FOUND) is None and log.standing() == (receipts.NO_MORE, False)
+    assert submitted(host, log, narrow, FOUND) == bridge.SPENT and len(host.calls) == 1
+    assert log.intent(POST, payload, log.attempt(), 1)[1] is None and len(host.calls) == 1
+    recorder.close()
+    assert entries(record)[:2] == [
+        ("intent_saved", None, None, None, None, "host_refused"),
+        ("blocked", None, None, None, "spent", "policy_block"),
+    ]
+    # A restarted bridge grants nothing after a submission that was cut short before any verdict.
+    record = tmp_path / "narrow-restarted"
+    recorder, log = ordered_run(record, narrow, schema=receipts.DIAGNOSTICS)
+    host = RecordedHost(stored)
+    assert log.attempt() == 1
+    log.close()
+    log = bridge_of(recorder, narrow)
+    assert submitted(host, log, narrow, FOUND) == bridge.SPENT and host.calls == []
+    log.close()
+    recorder.close()
+    assert entries(record) == [
+        ("interrupted", None, None, None, None, "unknown"),
+        ("blocked", None, None, None, "spent", "policy_block"),
+    ]
+    # A submitted result the bridge blocked, as one the record did not assign, is the last too: the same
+    # result under the right binding reaches no host.
+    record = tmp_path / "narrow-blocked"
+    recorder, log = ordered_run(record, narrow, schema=receipts.DIAGNOSTICS)
+    other = Policy("other", tools=["whoami"], conversation=narrow.conversation)
+    assert submitted(host, log, results.bind(narrow.form, other, "north", work), FOUND) == bridge.MISBOUND
+    assert submitted(host, log, narrow, FOUND) == bridge.SPENT and host.calls == []
+    log.close()
+    recorder.close()
+    assert [one[4] for one in entries(record)] == ["misbound", "spent"]
+    # The refusal that is proven to precede any send still leaves the correction, which is sent once. A kind
+    # the form does not take is such a refusal, for a hand-made call too, and its advice names no other kind.
+    # A blocked call that was no submitted result names no attempt and takes nothing.
+    record = tmp_path / "narrow-corrected"
+    recorder, log = ordered_run(record, narrow, schema=receipts.DIAGNOSTICS)
+    assert log.blocked()
+    told = json.loads(submitted(host, log, narrow, {"version": 3, "kind": "none", "reason": "another shop"}))
+    assert (told["field"], told["problem"], told["kinds"]) == ("kind", "not_allowed", ["finding", "lead"])
+    assert (told["expected"]["enum"], told["attempts_left"]) == (["finding", "lead"], 1)
+    assert told["detail"] == "No send occurred. Correct the field and submit again." and host.calls == []
+    assert submitted(host, log, narrow, FOUND) is None and len(host.calls) == 1
+    log.close()
+    recorder.close()
+    assert entries(record)[0] == ("rejected", "not_allowed", "kind", None, None, "bridge_validation")
+
+    # A record of the schema before says only what it held: a refused result saves no detail, its entries name
+    # no ending, and a detail put into its log is damage.
+    record, plain_form = tmp_path / "earlier", note_form()
+    recorder, log = ordered_run(record, plain_form)
+    assert json.loads(submitted(host, log, plain_form, CUT_OFF))["problem"] == "unreadable"
+    plain = lines(record)
+    [seat] = evidence.view(record)["seats"]
+    assert not set(receipts.DETAIL) & plain[2].keys()
+    assert seat["attempts"]["entries"][0].keys() == set(evidence.ATTEMPT)
+    rewrite(record, [*plain[:2], plain[2] | {"field": "result"}])
+    assert seat_of(record)["send_log"] == "damaged"
+    log.close()
+    recorder.close()
+
+
 def test_an_ordered_result_leaves_only_as_the_record_assigns_it_and_only_through_its_live_attempt(
     tmp_path, monkeypatch
 ):
@@ -767,7 +1044,7 @@ def test_an_ordered_result_leaves_only_as_the_record_assigns_it_and_only_through
 
     # A schema this Baton does not read makes no record, and the schema needs a record to be written in.
     with pytest.raises(receipts.Unavailable):
-        receipts.create(tmp_path / "unknown", agents=1, schema=3, **PLAN)
+        receipts.create(tmp_path / "unknown", agents=1, schema=max(receipts.SCHEMAS) + 1, **PLAN)
     assert not (tmp_path / "unknown").exists()
     unrecorded = {"workspace": "north", "provider": "codex", "model": "m", "agents": 1}
     with pytest.raises(InvalidRequest):

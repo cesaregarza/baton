@@ -32,6 +32,8 @@ underscore, can change without notice.
 | `baton.swarm.queue.tickets()` | Each live reservation in the [shared local queue](swarm.md#share-capacity-across-local-launches), by its local ID. |
 | `baton.swarm.receipts.inspect` and `summary` | The offline reads behind `swarm inspect` and `swarm status`. |
 | `launch(..., record_schema=receipts.ATTEMPTS)` | Opt-in schema 2 of the record. It saves each `submit_result` when it arrives, each read by ID of an assigned target, and a digest of each seat's policy and form that its bridge must match. Upgrade every reader first. See [Ordered attempts and exact reads](swarm.md#ordered-attempts-and-exact-reads). |
+| `launch(..., record_schema=receipts.DIAGNOSTICS)` | Opt-in schema 3. Schema 2, with the field and reason of each rejected result and the cause of each blocked one. Upgrade every reader first. See [Field and reason codes](swarm.md#field-and-reason-codes-for-rejected-results). |
+| `ResultForm(..., kinds=, reasons=)`, `ResultForm.record_schema()` and `results.RESTRICTIONS` | The kinds one seat may submit, the reason codes its check may give, the least record schema such a form needs, and the revision of the `kinds` restriction. It is 1. See [Naming the kinds a seat may submit](#naming-the-kinds-a-seat-may-submit). |
 
 ## A small supervisor
 
@@ -126,6 +128,10 @@ get_message, where offered, reads one by ID. List one in send_message references
 Your brief:
 Read your targets by ID. Post your finding once, as a reply to one of them.
 ```
+
+A seat whose [result form](#one-validated-result) names its `kinds` is never offered `send_message`, and its
+prompt leaves out the sentence about `send_message` references. Its targets line then ends after "reads one
+by ID." Every other seat's prompt, and so its digest, is what it always was, a form without `kinds` included.
 
 The seat's saved prompt digest covers the whole prompt, brief included. So two seats with different briefs
 have different digests, and `swarm inspect` shows which digest each seat started on. The brief itself is
@@ -294,6 +300,8 @@ an ordinary seat, and [`check_hours.py`](../integrations/swarm-adapter/check_hou
 | `corrections` | 0 to 10, and 3 by default. How many times the seat may correct a refused result. |
 | `check` | An optional command line for rules a schema cannot express. |
 | `check_local_read_only` | Optional keyword for a [check you have verified](#your-own-check). Defaults to `False`. |
+| `kinds` | Optional keyword. One or more of `finding`, `lead`, `none` and `contested`, the only kinds this seat may submit. Left out, the seat may submit all four. See [Naming the kinds a seat may submit](#naming-the-kinds-a-seat-may-submit). |
+| `reasons` | Optional keyword. One or more words from `receipts.REASONS` that your check may give as the reason for a field it refuses. Needs a `check`. See [Your own check](#your-own-check). |
 
 A field has one of these schemas, each with an optional `description` of up to 300 characters. Descriptions
 and choices are printable text on one line.
@@ -308,7 +316,78 @@ and choices are printable text on one line.
 The launcher refuses a form that does not fit its seat before it makes a record or asks the host anything.
 The launch needs `record`. The assignment needs at least one target. The policy must set `conversation` and
 `tools`, leave out `send_message`, `create_conversation` and `edit_wiki`, and set none of `send_fields`,
-`parents` and `reviews`. The check must name an executable by its absolute path.
+`parents` and `reviews`. The check must name an executable by its absolute path. A form with `kinds` needs
+`record_schema=receipts.ATTEMPTS` or later, and one with `reasons` needs `receipts.DIAGNOSTICS`.
+
+### Naming the kinds a seat may submit
+
+By default a seat may submit any of the four kinds and correct a refused result three times. `kinds` and
+`corrections` change that for one assignment. This seat may submit a finding or a lead, once.
+
+```python
+hours = ResultForm("opening-hours", 2, FIELDS, corrections=0, kinds=("finding", "lead"))
+launcher.launch(..., record=path, record_schema=receipts.ATTEMPTS, adapter=mine)
+```
+
+Everything the seat sees is made from those two values.
+
+| Where | What it shows |
+|---|---|
+| The prompt, after "Post only through `submit_result`", for a form with `kinds` only | What each allowed kind is for, "No other kind is taken" when some are left out, and the corrections: a result refused before sending can be corrected at most N times and "Once a send was tried, stop", or "You have one submission" when there are none. |
+| The tool's description and its schema | The same words, and a shape for each allowed kind only. |
+| A refusal | `kinds` lists the allowed kinds only. `detail` advises a correction only while `attempts_left` is above 0, and suggests `none` or `contested` only if the form takes them. Otherwise it says "Stop here". |
+
+The prompt of a seat whose form has no `kinds` is byte for byte what it was before `kinds` existed, so its
+sealed digest does not change. It ends at "takes your assignment's one result." and learns its corrections
+from the tool's description. To put the terms in the prompt with all four kinds, name all four.
+
+A result of a kind the form leaves out is refused at `kind` as `not_allowed`, like any other value that does
+not fit, and uses one attempt. This holds for a call the client makes by hand. With `corrections=0` the first
+result that comes to nothing is the last: the next call is refused with no corrections left. A stored post, or
+one that may be stored, always ends the submitting, whatever is left.
+
+A form with `kinds` also counts corrections more strictly than a plain form. Only a result that the bridge
+refused and saved before any send leaves a correction.
+
+| What happened to an earlier submission | Form with `kinds` | Form without |
+|---|---|---|
+| The bridge or your check refused it, and the refusal was saved | Uses one correction | Uses one correction |
+| The host refused the send | Ends the submitting. The host is never called a second time | Uses one correction |
+| It was cut short with no saved verdict, as when a bridge died | Ends the submitting, for a restarted bridge too | Uses one correction |
+| The bridge blocked it before reading it, as when the record did not assign it | Ends the submitting | Uses none |
+| The post is or may be stored | Ends the submitting | Ends the submitting |
+
+So a seat with `kinds` calls the host at most once, whatever `corrections` says. The next call after any of
+the ending rows is refused. After a post that is or may be stored, it is refused because the result is
+settled, and a schema-3 record gives its `cause` as `settled`. After each other ending row it is refused with
+no corrections left, and the `cause` is `spent`. To get this rule with all four kinds, name all four. A form without `kinds` keeps the counting it always had.
+
+The restriction is bound before any seat starts. The launcher writes the form into the seat's private file
+with the revision of the restriction, `results.RESTRICTIONS`, and a schema-2 or schema-3 plan seals a digest
+of that file. A bridge starts only when its file still has that digest, so a file edited to add a kind or a
+correction starts no bridge. It also refuses a restricted form under a schema-1 record, a restriction of
+another revision, and a kind it does not know. A form without `kinds` is written, sealed and read exactly as
+before, under any schema.
+
+Check that the installed Baton has all of this before you opt in. An older one raises `TypeError` for the
+keyword, so ask first.
+
+```python
+from baton.swarm import receipts, results
+
+restricts = getattr(results, "RESTRICTIONS", 0) >= 1
+diagnoses = getattr(receipts, "DIAGNOSTICS", None) in receipts.SCHEMAS
+if not (restricts and diagnoses):
+    raise SystemExit("this Baton cannot restrict a form's kinds or keep reason codes yet")
+form = ResultForm("opening-hours", 2, FIELDS, corrections=0, check=CHECK, kinds=("finding", "lead"), reasons=("stale",))
+launcher.launch(..., record=path, record_schema=form.record_schema(), adapter=mine)  # 3
+```
+
+`form.record_schema()` is the least schema the form can be launched under: 1 for a plain form, 2 with `kinds`
+and 3 with `reasons`. A launch under a lower one is refused before a record is made. Every program that reads
+the record must list the schema in `receipts.SCHEMAS` first. Your own validators and any translation of a
+result stay in your adapter and your check. `kinds` adds no post, no host tool and no change to the posted
+text.
 
 ### What the model submits
 
@@ -322,6 +401,8 @@ shows the schema. The bridge checks the value against that same schema.
 | `none` | `reason`, for a seat that has no result |
 | `contested` | `reason`, when the assignment or its subject does not match the evidence |
 
+A form that names its `kinds` shows and takes only those rows.
+
 Every result repeats the form's `version`, so a client with an older form is refused. `subject` is one of the
 assignment's targets. The post replies to it. A `none` or `contested` post replies to nothing and names no
 target, so a disputed assignment is never filed under one.
@@ -332,7 +413,7 @@ submitted. A result cannot name any of the five.
 
 Nothing is coerced, cut or filled in. A cut-off object, a key given twice, an extra field, `"7"` or `7.0` for
 `7` and text over its limit are all refused. The model is told the field, a fixed word for the problem, what
-the form takes there and how many attempts are left. What it wrote is not repeated.
+the form takes there, the kinds the form takes and how many attempts are left. What it wrote is not repeated.
 
 `result` is a string for a reason. An MCP server parses a call's arguments before the bridge sees them, and
 that hides a key given twice.
@@ -362,11 +443,35 @@ The check reads one JSON object on stdin with `protocol`, `payload`, `workspace`
 `field` is `subject`, `uncertainty`, `reason` or a field of the form as `fields.<name>`. Any other answer, a
 non-zero exit, a timeout or a program that does not start means the check is unavailable. Nothing is sent.
 
+A form that declares `reasons` lets the check say why, with one of those words beside the field.
+
+```json
+{"payload": "the same digest", "valid": false, "field": "fields.closes", "reason": "stale"}
+```
+
+The words are Baton's, not yours. `receipts.REASONS` is the whole list: `ambiguous`, `duplicate`,
+`incomplete`, `inconsistent`, `out_of_scope`, `stale`, `unsupported`, `unverified` and `other`. A form
+declares the ones its check uses, and a form that names any other word is refused. Keep the meaning each word
+has for your work in your own adapter.
+
+The reason is for the run's record. The model is told the field as before and never the reason. A reason the
+form does not declare, one that is not a string, and one beside `"valid": true` each make the whole answer
+no verdict: the check is unavailable and nothing is sent. Under
+[`record_schema=receipts.DIAGNOSTICS`](swarm.md#field-and-reason-codes-for-rejected-results) the record keeps
+the reason and where the field is. It does not keep the field's name. A field of the form is saved by its
+place among the form's field names in sorted order, so `fields.2` is `sorted(FIELDS)[1]`, and
+`form.code("fields.closes")` gives the saved code for a name. Nothing else of the check's answer, its command
+or its output is kept, so no word you or a model chose can reach a receipt.
+
 ### Corrections and stopping
 
 Corrections happen inside the seat's one turn and its timeout. No new turn is started. A refused result, an
 unavailable check and a send the host refused each use one attempt. The count is read from the seat's send
-log, so a restarted bridge does not start again.
+log, so a restarted bridge does not start again. With `corrections=0` the seat has one submission, and its
+prompt and tool say so. The bridge advises a correction only after a refusal that it saved before anything
+was sent, and only while one is left. A send the host refused is passed on as the host gave it. Under a form
+that [names its kinds](#naming-the-kinds-a-seat-may-submit), a host refusal or a submission cut short ends
+the submitting and does not use just one attempt.
 
 After a post is stored, or may have been, the bridge takes no other result from that seat. A lost reply leaves
 the send `unknown`, and [`swarm reconcile`](swarm.md#asking-the-host-about-unknown-sends) asks the host about it.
@@ -383,6 +488,7 @@ Nothing is sent again.
 | A committed message | That entry is `confirmed` or `replayed` and has its `message_id`. |
 | An unknown send | That entry is `unknown`. |
 | A submission cut short, with `record_schema=receipts.ATTEMPTS` | An entry in `attempts` with the outcome `interrupted`. Each other attempt is `rejected`, `blocked` or `intent_saved`, and what the host did with a saved intent is its send's own status. |
+| Which field was refused and why, with `record_schema=receipts.DIAGNOSTICS` | A rejected attempt also has `field` and, when your check gave one, `check_reason`. A blocked one has `cause`: `settled`, `spent` or `misbound`. [The seat view](swarm.md#one-account-of-every-seat) adds one `ending` word for each attempt. |
 
 `payload` is the SHA-256 of the exact text that was checked and forwarded. Hash the stored post's text and
 compare. A call to a hidden tool is refused. For a seat that is offered `inspect_open_post`, the log keeps

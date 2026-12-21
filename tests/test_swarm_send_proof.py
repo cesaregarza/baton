@@ -988,6 +988,9 @@ def test_an_inspection_saves_whether_the_seat_had_a_linked_answer_only_from_what
     elsewhere = results.bind(kind, pinned, "north", work | {"targets": [other]})
     assert (path(pinned, form, log), path(pinned, form, log, "conv_2")) == ("allowed", "unavailable")
     assert (path(pinned, elsewhere, log), path(pinned, form)) == ("unavailable", None)
+    # A form that takes only the kinds which name no subject leaves no linked answer, whatever else is left.
+    apart = results.ResultForm("review", 1, {"sound": {"type": "boolean"}}, 0, kinds=["none", "contested"])
+    assert path(pinned, results.bind(apart, pinned, "north", work), log) == "unavailable"
     # A result being submitted has not reached the log yet, and an older host takes no reply or no binding.
     assert path(pinned, form, log, busy=True) is None
     for name in ("reply_to", "token"):

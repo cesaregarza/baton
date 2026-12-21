@@ -13,6 +13,10 @@ and a cut-off object are found here and refused.
 
 A form can also name a check, which is a local program of the supervisor's. A check that cannot be run, or
 that does not give its exact answer, accepts nothing.
+
+A form may name the `kinds` of result its seat can submit, and `corrections` says how many refused results the
+seat may correct. The prompt's line, the tool's description and shapes, what `accept` takes and what a refusal
+advises are all made from those two values, so the seat is never told of a kind or a correction it lacks.
 """
 
 from __future__ import annotations
@@ -43,7 +47,18 @@ KINDS = {
     "none": ("reason",),
     "contested": ("reason",),
 }
-MAX_FIELDS = 20
+# The revision of a form's `kinds` restriction. A seat file names the one its form was restricted under, and a
+# bridge applies no other. An adapter checks `getattr(results, "RESTRICTIONS", 0)` before it passes `kinds`.
+RESTRICTIONS = 1
+# What the model is told each kind is for. Only the kinds its form takes are named to it.
+MEANS = {
+    "finding": "`finding` is a supported result.",
+    "lead": "`lead` is a supported result with its uncertainty.",
+    "none": "Use `none` with a reason when you have no result.",
+    "contested": "Use `contested` with a reason when the assignment or its subject does not match the evidence.",
+}
+OPTIONAL = ("check_local_read_only", "kinds", "reasons")  # the parts of a form a seat file holds only when set
+MAX_FIELDS = 20  # `receipts.FIELD` numbers a form's fields no higher
 MAX_CHOICES = 50
 MAX_TEXT = 4000  # characters of one text field, and the most a field may be allowed
 MAX_REASON = 1000  # characters of `reason` and `uncertainty`
@@ -54,32 +69,40 @@ MAX_CORRECTIONS = 10
 CHECK_TIMEOUT = 30.0
 MAX_VERDICT = 4096  # bytes of a check's answer
 PYTHON = {"object": dict, "string": str, "integer": int, "boolean": bool}
+# The tool's description is these words around `ResultForm.terms`, then the schema of the kinds the form takes.
 DESCRIPTION = (
     "Submit your assignment's one result. `result` is a string holding one JSON object in one of the shapes below. "
-    "`finding` is a supported result and `lead` is one with its uncertainty. Use `none` with a reason when you have "
-    "no result. Use `contested` with a reason when the assignment or its subject does not match the evidence. "
-    "A refused result was not sent and can be corrected. The shapes, as a JSON schema:\n"
+    "{terms} The shapes, as a JSON schema:\n"
 )
 
 
 class Rejected(Exception):
-    """A submitted result is not sent. It holds a name and a schema from the form, and nothing the model wrote."""
+    """A submitted result is not sent. It holds a name and a schema from the form, and nothing the model wrote.
 
-    def __init__(self, where: str, problem: str, expected: Any = None) -> None:
+    `reason` is a word the form declares, which its check gave for the field it refused. It is for the run's
+    record alone and the model is not told it.
+    """
+
+    def __init__(self, where: str, problem: str, expected: Any = None, reason: str | None = None) -> None:
         super().__init__(problem)
-        self.where, self.problem, self.expected = where, problem, expected
+        self.where, self.problem, self.expected, self.reason = where, problem, expected, reason
 
-    def told(self, attempts_left: int) -> str:
-        """What the model is told: the field, a word from `receipts.PROBLEMS` and what the form takes there."""
-        advice = "Correct the field and submit again, or submit none or contested" if attempts_left else "Stop here"
+    def told(self, attempts_left: int, kinds: Any = tuple(KINDS)) -> str:
+        """What the model is told: the field, a word from `receipts.PROBLEMS` and what the form takes there.
+
+        `kinds` are the kinds the seat's form takes. No other is named, and a correction is advised only while
+        one is left.
+        """
+        others = [kind for kind in ("none", "contested") if kind in kinds]
+        advice = "Correct the field and submit again" + (f", or submit {' or '.join(others)}" if others else "")
         told = {
             "error": "result_rejected",
             "field": self.where,
             "problem": self.problem,
             **({} if self.expected is None else {"expected": self.expected}),
-            "kinds": list(KINDS),
+            "kinds": list(kinds),
             "attempts_left": attempts_left,
-            "detail": f"No send occurred. {advice}.",
+            "detail": f"No send occurred. {advice if attempts_left else 'Stop here'}.",
         }
         return json.dumps(told)
 
@@ -123,6 +146,14 @@ class ResultForm:
     `check` is the command line of the supervisor's own check, by the absolute path of its program.
     `check_local_read_only` declares that the check only reads local inputs and returns a verdict. The
     bridge trusts this declaration when describing the tool to clients.
+
+    `kinds` names the only kinds of result the seat may submit, from `KINDS`. Left out, it may submit all four
+    and the form is what it always was. `reasons` are the words the check may give for a field it refuses,
+    each from `receipts.REASONS`. Both need a record that keeps them (`record_schema`).
+
+    A form that names its `kinds` also leaves a correction only after a result its bridge refused and saved
+    before any send. A send the host refused and a submission cut short each end the submitting
+    (`receipts.SendLog._standing`). A form without `kinds` counts both as one attempt, as it always did.
     """
 
     name: str
@@ -132,8 +163,11 @@ class ResultForm:
     check: tuple[str, ...] | None = None
     format: int = field(default=FORMAT, kw_only=True)
     check_local_read_only: bool = field(default=False, kw_only=True)
+    kinds: tuple[str, ...] | None = field(default=None, kw_only=True)
+    reasons: tuple[str, ...] | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
+        self._narrowed()
         if type(self.format) is not int or self.format != FORMAT:
             raise InvalidRequest(f"this Baton reads result forms of format {FORMAT} only")
         if not isinstance(self.name, str) or not REVISION.fullmatch(self.name):
@@ -160,6 +194,21 @@ class ResultForm:
                 raise InvalidRequest("a result form's check names its program by an absolute path")
             object.__setattr__(self, "check", command)
 
+    def _narrowed(self) -> None:
+        """Hold `kinds` and `reasons` to their rules, and keep each as a tuple."""
+        if self.kinds is not None:
+            chosen = _words(self.kinds)
+            if not chosen or not all(kind in KINDS for kind in chosen):
+                raise InvalidRequest(f"a result form's kinds are one or more distinct kinds from {', '.join(KINDS)}")
+            object.__setattr__(self, "kinds", tuple(kind for kind in KINDS if kind in chosen))  # in one order
+        if self.reasons is not None:
+            codes = _words(self.reasons)
+            if not codes or not all(code in receipts.REASONS for code in codes):
+                raise InvalidRequest(f"a result form's reasons are distinct words from {', '.join(receipts.REASONS)}")
+            if self.check is None:
+                raise InvalidRequest("a result form's reasons are its check's, so they need a check")
+            object.__setattr__(self, "reasons", codes)
+
     def identity(self) -> dict[str, Any]:
         """What a receipt says of this form."""
         return {"result_type": self.name, "result_version": self.version}
@@ -167,6 +216,50 @@ class ResultForm:
     def runnable(self) -> bool:
         """Whether the form's check names a program this machine can start. One that goes away later accepts nothing."""
         return self.check is None or (os.path.isfile(self.check[0]) and os.access(self.check[0], os.X_OK))
+
+    @property
+    def allowed(self) -> tuple[str, ...]:
+        """The kinds of result this form takes, in the order of `KINDS`."""
+        return tuple(KINDS) if self.kinds is None else self.kinds
+
+    def code(self, where: str) -> str:
+        """`where` as a run's record saves it (`receipts.FIELD`).
+
+        A field of the form is given by its place among the form's field names in sorted order, from 1, and
+        never by its name. So `fields.2` is `sorted(form.fields)[1]`.
+        """
+        name = where.removeprefix("fields.")
+        return f"fields.{sorted(self.fields).index(name) + 1}" if name != where and name in self.fields else where
+
+    def record_schema(self) -> int:
+        """The least schema of a run's record this form can be launched under.
+
+        A form that names its `kinds` needs a record that seals the seat's private form (`receipts.ATTEMPTS`),
+        and one with `reasons` needs a record that keeps them (`receipts.DIAGNOSTICS`).
+        """
+        restricted = receipts.SCHEMA if self.kinds is None else receipts.ATTEMPTS
+        return restricted if self.reasons is None else receipts.DIAGNOSTICS
+
+    def terms(self) -> str:
+        """What a seat is told of its form, in its prompt and its tool alike: its kinds and its corrections."""
+        only = "" if len(self.allowed) == len(KINDS) else " No other kind is taken."
+        times = f"{self.corrections} time{'' if self.corrections == 1 else 's'}"
+        if not self.corrections:
+            after = "You have one submission. A refused result was not sent and cannot be corrected."
+        elif self.kinds is None:
+            after = f"A refused result was not sent, and you may correct and submit again at most {times}."
+        else:  # a form that names its kinds leaves a correction only after a refusal before any send
+            after = (
+                f"A result refused before sending can be corrected and submitted again, at most {times}. "
+                "Once a send was tried, stop, whatever the host answered."
+            )
+        return f"{' '.join(MEANS[kind] for kind in self.allowed)}{only} {after}"
+
+
+def _words(given: Any) -> tuple[str, ...]:
+    """A supervisor's list of distinct words as a tuple, or the empty tuple for anything else."""
+    listed = tuple(given) if isinstance(given, list | tuple) else ()
+    return listed if all(isinstance(one, str) for one in listed) and len(set(listed)) == len(listed) else ()
 
 
 def _object(properties: dict[str, Any]) -> dict[str, Any]:
@@ -243,24 +336,30 @@ class AssignedForm:
     def seat_file(self) -> dict[str, Any]:
         """The binding as the seat's private file holds it. The conversation is in the policy beside it."""
         work = {name: getattr(self, name) for name in receipts.WORK}
-        definition = asdict(self.form)
-        if not self.form.check_local_read_only:
-            del definition["check_local_read_only"]
-        return {"form": definition, "workspace": self.workspace, **work}
+        definition = {name: value for name, value in asdict(self.form).items() if name not in OPTIONAL or value}
+        # A form that names its kinds also names the revision of that restriction, for the bridge to hold it to.
+        restricted = {} if self.form.kinds is None else {"restriction": RESTRICTIONS}
+        return {"form": definition, "workspace": self.workspace, **work, **restricted}
 
     @classmethod
     def read(cls, saved: Any, policy: Policy | None) -> AssignedForm | None:
         """The binding a seat file holds, checked again, or None for a seat with none. A malformed one raises."""
         if saved is None:
             return None
-        whole = isinstance(saved, dict) and saved.keys() == {"form", "workspace", *receipts.WORK}
+        whole = isinstance(saved, dict) and saved.keys() - {"restriction"} == {"form", "workspace", *receipts.WORK}
         if not whole or not isinstance(saved["form"], dict):
             raise InvalidRequest("the seat file's result form is not one this bridge can apply")
         expected = {one.name for one in fields(ResultForm)}
-        if saved["form"].keys() not in (expected, expected - {"check_local_read_only"}):
+        if not expected - set(OPTIONAL) <= saved["form"].keys() <= expected:
             raise InvalidRequest("the seat file's result form is not one this bridge can apply")
+        form = ResultForm(**saved["form"])
+        # Kinds are applied only under the revision this bridge knows, and an unrestricted form names none.
+        revision = saved.get("restriction")
+        known = type(revision) is int and revision == RESTRICTIONS
+        if ("restriction" in saved) != (form.kinds is not None) or ("restriction" in saved and not known):
+            raise InvalidRequest("the seat file's result form is not restricted as this bridge can apply")
         work = {name: saved[name] for name in receipts.WORK}
-        return bind(ResultForm(**saved["form"]), policy, saved["workspace"], work)
+        return bind(form, policy, saved["workspace"], work)
 
     def shape(self, kind: str) -> dict[str, Any]:
         """The whole schema of one kind of result."""
@@ -276,14 +375,17 @@ class AssignedForm:
         return _object({name: parts[name] for name in ("version", "kind", *KINDS[kind])})
 
     def tool(self) -> types.Tool:
-        """`submit_result` as the model is shown it. The last line of the description is the whole schema."""
-        shapes = json.dumps({"oneOf": [self.shape(kind) for kind in KINDS]})
+        """`submit_result` as the model is shown it. The last line of the description is the whole schema.
+
+        Only the kinds the form takes are described and shown, with the corrections the form leaves.
+        """
+        shapes = json.dumps({"oneOf": [self.shape(kind) for kind in self.form.allowed]})
         annotations = None
         if self.form.check is None or self.form.check_local_read_only:
             annotations = types.ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
         return types.Tool(
             name=TOOL,
-            description=DESCRIPTION + shapes,
+            description=DESCRIPTION.format(terms=self.form.terms()) + shapes,
             input_schema=_object({"result": {"type": "string"}}),
             annotations=annotations,
         )
@@ -301,7 +403,9 @@ class AssignedForm:
         if not isinstance(value, dict):
             raise Rejected("result", "wrong_type", {"type": "object"})
         # The version first, so a client that holds an older form is told that and not of some field it lacks.
-        first = {"version": self.shape("none")["properties"]["version"], "kind": {"type": "string", "enum": [*KINDS]}}
+        # Then the kind, which must be one the form takes, whatever shapes this Baton knows.
+        kinds = {"type": "string", "enum": list(self.form.allowed)}
+        first = {"version": self.shape("none")["properties"]["version"], "kind": kinds}
         for name, schema in first.items():
             if name not in value:
                 raise Rejected(name, "missing", schema)
@@ -332,8 +436,11 @@ class AssignedForm:
 
         The check reads one JSON object on stdin and prints one. Its answer must repeat `payload`, the digest
         of the text. `{"payload": ..., "valid": true}` accepts. `{"payload": ..., "valid": false, "field": ...}`
-        refuses a field the value holds. Anything else, a non-zero exit, a timeout and a program that does not
+        refuses a field the value holds, and may add `"reason"`, one of the codes the form declares. Anything
+        else, a field or reason the form does not name, a non-zero exit, a timeout and a program that does not
         start are all a check that is unavailable. It runs outside the seat's directory and is given no login.
+
+        Only a field and a reason that are the form's own leave here. Nothing else of the answer is kept or told.
         """
         if self.form.check is None:
             return
@@ -364,9 +471,12 @@ class AssignedForm:
         if answer.keys() == {"payload", "valid"} and verdict[0] == payload and verdict[1] is True:
             return
         named = self._named(value["kind"])
-        known = isinstance(answer.get("field"), str) and answer["field"] in named
-        if answer.keys() == {"payload", "valid", "field"} and verdict[0] == payload and verdict[1] is False and known:
-            raise Rejected(answer["field"], "failed_check", named[answer["field"]])
+        where, why = answer.get("field"), answer.get("reason")
+        known = isinstance(where, str) and where in named
+        declared = "reason" not in answer or (isinstance(why, str) and why in (self.form.reasons or ()))
+        whole = answer.keys() - {"reason"} == {"payload", "valid", "field"}
+        if whole and verdict[0] == payload and verdict[1] is False and known and declared:
+            raise Rejected(where, "failed_check", named[where], why)
         raise Rejected("result", "check_unavailable")
 
     def _named(self, kind: str) -> dict[str, Any]:

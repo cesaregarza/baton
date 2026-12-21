@@ -219,7 +219,9 @@ Targets, possibly unavailable: msg_0123456789abcdef
 get_message, where offered, reads one by ID. List one in send_message references only to review or correct it.
 ```
 
-The last two lines appear only for an entry with targets. They require no tool call.
+The last two lines appear only for an entry with targets. They require no tool call. Only for a seat
+whose result form [names its kinds](swarm-adapters.md#naming-the-kinds-a-seat-may-submit) does the last line
+end after "reads one by ID."
 
 The file is read once, before a record is made, the host is asked anything or a client is started. Give
 `--assignments` once. The file must be UTF-8 JSON of exactly this shape, with no key given twice, no unknown
@@ -748,6 +750,52 @@ launcher wrote into that seat's private file, sealed by the plan like the rest o
   assignment, a read by conversation and place, and a seat on a run without assignments save none.
 - Nothing is replayed. `swarm reconcile` asks about an `intent_saved` attempt's `unknown` send as about any other.
 
+#### Field and reason codes for rejected results
+
+Schema 2 keeps one broad word for a rejected result, such as `failed_check`. Schema 3 is schema 2 with where
+and why. It is asked for by name like schema 2, and the command line still writes schema 1.
+
+```python
+launcher.launch(..., record=path, record_schema=receipts.DIAGNOSTICS)  # 3
+```
+
+A schema-3 send log adds only these fields, each on the one line that ends an attempt.
+
+| `event` | Added field | Value |
+|---|---|---|
+| `rejected` | `field` | Where the form refused the result: `result`, `version`, `kind`, `subject`, `uncertainty`, `reason`, `fields`, or `fields.<n>` for a field of the supervisor's form. `n` is the field's place among the form's field names in sorted order, from 1 to 20. The name is never saved |
+| `rejected` | `check_reason` | Only beside `failed_check` and a `field`. A word from `receipts.REASONS` that the seat's [form declares](swarm-adapters.md#your-own-check), as its check gave it |
+| `blocked` | `cause` | Only on a line that ends an attempt. `settled`, a result is posted or may be. `spent`, no correction is left, which under a form that [names its kinds](swarm-adapters.md#naming-the-kinds-a-seat-may-submit) is also the case after a send the host refused or a submission cut short. `misbound`, the record does not assign the seat that result |
+
+- Every value is a word from a fixed list. The bridge takes `field` from the fixed parts of a result and the
+  places of the form's own fields. A key the model added is reported at the object that held it, as `result`
+  or `fields`, and is never written. An undeclared or malformed reason makes the check unavailable, so the
+  attempt is `check_unavailable` at `result` and nothing is sent.
+- The bridge holds both to the form in the seat's sealed private file as it saves. A field past the number
+  the form defines, a reason the form does not declare and a reason beside anything but `failed_check` are
+  left out. The line is saved without them, and that attempt's detail reads as unknown.
+- No submitted key or value, field name, schema, example, check output, command, address or draft is saved.
+  A reader takes a `field` or `check_reason` only from those lists. A line with any other value, however
+  well shaped, is counted as damage and nothing of it is shown, in a closed log and in one that was cut short.
+  Once the launcher has closed the log, its `log` digest seals every line, so a detail edited afterwards
+  leaves the log `damaged`. Before that, a reader cannot tell one listed word from another that a hand put
+  in its place. It can only refuse a word that is not listed.
+- The detail is on the line that already ends the attempt, so it has that attempt's run, seat, number and
+  order, and the seat's sealed assignment. It is synced before the model is told anything. An attempt cut
+  short before a verdict has no detail, and that reads as unknown. A detail that is absent is never a pass.
+- `swarm inspect` gives each attempt its `field`, `check_reason` and `cause` when the line has them, and
+  `run.record_schema` is 3. `rejected` still lists the broad word for each rejection, so
+  [the inspection report](#which-open-questions-were-looked-at) counts a seat with a rejection exactly as it
+  does for schema 2.
+
+Roll it out reader first. A Baton that lists 3 in `receipts.SCHEMAS` reads schemas 1, 2 and 3. One from
+before refuses a schema-3 plan with "no readable plan", so it never reads such a record as a quiet one.
+Upgrade every program that reads the record, then pass `record_schema=receipts.DIAGNOSTICS`. A launch refuses
+a schema it does not list, and a bridge and a launcher that disagree on the schema save and send nothing. To
+roll back, stop passing the argument. New records are then schema 1 or 2 again, and the schema-3 records
+already written stay readable by the same Baton. Do not downgrade Baton itself while such records still need
+reading. Schema 1 and 2 records are written and read exactly as before, and a detail found in one is damage.
+
 #### Asking the host about unknown sends
 
 A host can store a post and the reply can be lost before the bridge saves it. The record then holds the
@@ -927,14 +975,29 @@ from `swarm collect`. Both may be empty, repeated or from several runs. The view
 | `coverage` | The seat's `send_log` word, or `no_log` for a seat with no start marker and no log. |
 | `inspections` | Each recorded inspection of an open post: `observation`, `message_id`, `opening`, `inspector`, `reply_path`. |
 | `rejected`, `blocked_writes` | Why the seat's form turned each result away, in order, and the count of blocked writes. `rejected` is null for a seat with no form, and `blocked_writes` is null when the record holds no such line. |
-| `attempts` | `ordered` is the seat's send keys in the order they were saved. `pre_validation` is `unavailable` for a schema-1 record. For a seat with a [schema-2](#ordered-attempts-and-exact-reads) log it is `recorded`, with `entries`, each attempt's `attempt`, `at`, `outcome`, `problem` and `send`, and `coverage`, which is `complete` only with a `complete` send log and else `incomplete`. No host proof changes an entry. |
-| `reads` | Schema 2 only. Each exact assigned read: `message_id`, `seq`, `content`. Apart from `inspections`. |
+| `attempts` | `ordered` is the seat's send keys in the order they were saved. `pre_validation` is `unavailable` for a schema-1 record. For a seat with a [schema-2](#ordered-attempts-and-exact-reads) log it is `recorded`, with `entries`, each attempt's `attempt`, `at`, `outcome`, `problem` and `send`, and `coverage`, which is `complete` only with a `complete` send log and else `incomplete`. No host proof changes an entry. For a [schema-3](#field-and-reason-codes-for-rejected-results) log each entry also has `field`, `check_reason` and `cause`, null where the line saved none, and `ending`. |
+| `reads` | Schema 2 and 3 only. Each exact assigned read: `message_id`, `seq`, `content`. Apart from `inspections`. |
 | `intents` | Every saved send: `send`, `at`, `request`, `digest`, `local`, `stage`, `refusal`, `message_id` and `host`. `form` is `validated` for a result that passed its form, which is not a commit. |
 | `posts` | Each proven post once, by workspace and `message_id`, with the `sends` and `sources` that name it. `conversation_id` and `seq` are set once a host showed its place. |
 | `uncertain` | Each send that is still `unknown`, with its `stage` and the host's last reason. |
 | `alias_only` | Posts a page credits by alias and code alone, once for each message. They settle no send. |
 | `conflicts` | Messages that another seat also claims, or that a page shows under another author, with the `sends` and `sources` that name them. They are nobody's post. |
 | `gaps` | Fixed words for what the evidence lacks or contradicts. |
+
+An attempt's `ending` says in one word how it ended, from the record alone.
+
+| `ending` | The attempt |
+|---|---|
+| `bridge_validation` | Was `rejected` because the result did not fit the form. `field` says where. |
+| `check_failed` | Was `rejected` by the supervisor's check at `field`, with `check_reason` when the check gave a declared one. |
+| `check_unavailable` | Was `rejected` because the check gave no exact verdict. |
+| `policy_block` | Was `blocked` before the result was read. `cause` is `settled`, `spent` or `misbound`. |
+| `host_refused` | Passed its form and the host refused the send. Nothing was stored. |
+| `committed` | Passed its form and the run saved the host's receipt for the post. |
+| `unknown` | Was cut short before any verdict, or passed its form and its send is still `unknown` locally. A host's later proof is under that intent's `host` and does not change the entry. |
+
+An entry of a schema-2 record has none of these four keys, since its log never held them. A null `field`,
+`check_reason` or `cause` is a detail the line did not save. None of them is evidence that a result passed.
 
 `local` is what the run saved and never changes. `host` is what a reconcile report showed for that exact
 send, so a send can read `unknown` beside `committed`. A `committed` settles a send only where
@@ -1255,7 +1318,7 @@ Each round gains `eligibility`, and every inspector is in `eligible` or under on
 
 | Field | Meaning |
 |---|---|
-| `eligible` | `clean_silent`, `responded` and `explicit` together. All need a matching entry, a `choice` seat tied to the inspector, a turn that completed with whole evidence, a record of schema 2 ([ordered attempts](#ordered-attempts-and-exact-reads)) and `reply_path` `allowed`. The question must be the seat's only inspection in its record and the alias's only one on the host at the snapshot, so one whose receipt was lost still counts. |
+| `eligible` | `clean_silent`, `responded` and `explicit` together. All need a matching entry, a `choice` seat tied to the inspector, a turn that completed with whole evidence, a record of schema 2 or 3 ([ordered attempts](#ordered-attempts-and-exact-reads)) and `reply_path` `allowed`. The question must be the seat's only inspection in its record and the alias's only one on the host at the snapshot, so one whose receipt was lost still counts. |
 | `clean_silent` | The only count to read as a pass. The seat sent nothing and submitted nothing, and the round was open when the launcher read the turn's end. A record with no such reading, as a machine with no comparable clock leaves, is excluded either way: `settlement_unread` while the round is still open, and `pass_order_unknown` once it is closed. |
 | `responded` | The turn settles at the first post its own log stored that links to the question in this round, even one that closed it. Every post it stored must be such a link. The post proves that send and nothing before it, so it needs its entry too. |
 | `explicit` | The seat's one checked `none` or `contested` result, as `abstained` and `contested` above. |
