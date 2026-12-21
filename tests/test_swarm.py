@@ -5,6 +5,7 @@ Everything is synthetic: throwaway tokens, temporary workspaces, and model clien
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -31,7 +32,8 @@ from topic_backing import back_topics
 
 from baton import auth, config, datadir, remote
 from baton.app import create_app
-from baton.cli.main import main
+from baton.cli import swarm as swarm_cli
+from baton.cli.main import _parser, main
 from baton.database import connection
 from baton.errors import BatonError, Forbidden
 from baton.graph import native
@@ -449,13 +451,14 @@ def test_a_bad_request_is_refused_before_any_seat_is_bound_or_any_client_runs(
     other = folder / "tasks-file-2.json"
     other.write_bytes(document(one, workspace="south"))
     turned_away("two files", "--assignments", other, "--assignments", tasks)
-    # A workspace name the config would not take is refused here, even when the file agrees with it.
-    other.write_bytes(document(one, workspace="Bad Workspace sentinel"))
-    turned_away("a bad name", "--assignments", other, "--workspace", "Bad Workspace sentinel")
     # A launch names its seats one way: a count or a file.
     with pytest.raises(SystemExit):
         main([*command, "--assignments", str(tasks), "--agents", "1"])
     capsys.readouterr()
+    # A workspace name the config would not take is refused here, even when the file agrees with it.
+    other.write_bytes(document(one, workspace="Bad Workspace sentinel"))
+    command[command.index("north")] = "Bad Workspace sentinel"
+    turned_away("a bad name", "--assignments", other)
     for seats in ({}, {"agents": 1, "assignments": tasks}):
         with pytest.raises(BatonError):
             launcher.launch(north.base, north.tokens["guest"], **{**good, "agents": None, **seats})
@@ -480,6 +483,127 @@ def test_a_bad_request_is_refused_before_any_seat_is_bound_or_any_client_runs(
     with pytest.raises(config.ConfigError):
         launcher.launch(north.base, north.tokens["guest"], **good)
     assert alias_count(north) == 0
+
+
+def test_a_repeated_single_value_option_is_refused_before_any_side_effect(shared_queue, tmp_path, monkeypatch, capsys):
+    record, tasks = tmp_path / "never-made", str(tmp_path / "private-tasks.json")
+    shared = {"--workspace": "north", "--provider": "codex", "--model": "m", "--goal": "post"}
+    shared |= {"--concurrency": "1", "--timeout": "5", "--record": str(record)}
+    page = {"--workspace": "north", "--conversation": "conv_1", "--anchor-seq": "1", "--anchor-id": SEEN}
+    page |= {"--through-seq": "9", "--after-seq": "2", "--limit": "3"}
+    commands = {
+        ("launch",): shared | {"--agents": "2"},
+        ("reconcile", str(record)): {"--offset": "0"},  # equal to the default, and still given twice
+        ("collect", str(record)): page,
+    }
+    guidance = {"--agents": "expected int", "--concurrency": "expected int", "--timeout": "expected float"}
+    guidance |= dict.fromkeys(
+        ("--offset", "--anchor-seq", "--through-seq", "--after-seq", "--limit"), "a whole number, 0 or more"
+    )
+
+    def command(name: tuple[str, ...], options: dict[str, str]) -> list[str]:
+        given = [part for option in options.items() for part in option]
+        return ["--host", "https://unreachable.invalid", "swarm", *name, *given]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a refused command had a side effect")
+
+    effects = [(remote, "token"), (remote, "call"), (remote, "session"), (queue, "configured"), (queue, "reserve")]
+    effects += [(receipts, "create"), (receipts, "inspect"), (launcher, "run_process"), (subprocess, "Popen")]
+    with monkeypatch.context() as patch:
+        for owner, name in effects:
+            patch.setattr(owner, name, forbidden)
+        for name, options in commands.items():
+            for flag, value in options.items():
+                again = ([flag, value], [f"{flag}={value}"], [flag, "private-other"], [f"{flag}=private-other"])
+                for repeat in (*again, [flag[:-1], value]):  # argparse also takes an unambiguous short form
+                    with pytest.raises(SystemExit) as refused:
+                        main([*command(name, options), *repeat])
+                    printed = capsys.readouterr()
+                    assert refused.value.code == 2 and not printed.out, repeat
+                    assert f"argument {flag}: give it once" in printed.err and "private" not in printed.err, repeat
+                if flag not in guidance:
+                    continue
+                # A malformed first value fails before any repeat is seen. The error says what was expected.
+                others = {name: item for name, item in options.items() if name != flag}
+                for first in ([flag, "private-other"], [f"{flag}=private-other"]):
+                    for rest in ([], [flag, value]):
+                        with pytest.raises(SystemExit) as refused:
+                            main([*command(name, others), *first, *rest])
+                        printed = capsys.readouterr()
+                        assert refused.value.code == 2 and not printed.out, first
+                        assert f"argument {flag}: {guidance[flag]}" in printed.err, first
+                        assert "private" not in printed.err, first
+        for repeat in (["--assignments", tasks], [f"--assignments={tasks}"]):
+            assert main([*command(("launch",), shared), "--assignments", tasks, *repeat]) == 1
+            assert json.loads(capsys.readouterr().out) == {
+                "error": "invalid_request",
+                "detail": "give --assignments once",
+            }
+    assert not record.exists() and os.listdir(shared_queue) == ["limit"]
+
+    # The same options given once arrive converted, and the ones left out keep their defaults.
+    calls = []
+
+    def launched(*args, **options):
+        calls.append(options)
+        return {"requested": 1, "completed": 1}
+
+    def reconciled(path, connect, offset):
+        calls.append(offset)
+        return {"host": {"failure": None}}
+
+    monkeypatch.setattr(remote, "token", lambda: "synthetic")
+    monkeypatch.setattr(launcher, "launch", launched)
+    monkeypatch.setattr(recovery, "reconcile", reconciled)
+    needed = {flag: shared[flag] for flag in ("--workspace", "--provider", "--model")}
+    assert main(command(("launch",), shared | {"--agents": "2"})) == 0
+    assert main(command(("launch",), needed | {"--assignments": tasks})) == 0
+    assert main(command(("reconcile", str(record)), {"--offset": "7"})) == 0
+    assert main(command(("reconcile", str(record)), {})) == 0
+    full, least, *offsets = calls
+    names = ("agents", "assignments", "goal", "concurrency", "timeout", "record")
+    assert [full[name] for name in names] == [2, None, "post", 1, 5.0, str(record)]
+    assert [least[name] for name in names] == [None, tasks, None, None, launcher.DEFAULT_TIMEOUT, None]
+    assert (full["workspace"], full["provider"], full["model"], offsets) == ("north", "codex", "m", [7, 0])
+    capsys.readouterr()
+    assert main(["swarm", "status"]) == 0
+    assert json.loads(capsys.readouterr().out)["limit"] == 2
+    # A list option elsewhere still repeats.
+    named = ["review:msg_1", "correction:msg_2"]
+    sent = ["message", "--to", "worker", "--reference", named[0], f"--reference={named[1]}"]
+    assert _parser().parse_args(sent).reference == named
+
+
+def undeclared(parser: argparse.ArgumentParser) -> list[str]:
+    """The options under `parser` that do not say whether they may repeat."""
+    declared = (swarm_cli.Once, argparse._AppendAction, argparse._HelpAction)
+    found = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            found += [name for child in action.choices.values() for name in undeclared(child)]
+        elif action.option_strings and not isinstance(action, declared):
+            found.append(action.option_strings[0])
+    return found
+
+
+def test_every_swarm_option_declares_whether_it_may_repeat(capsys):
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers()
+    swarm_cli.add_commands(commands)
+    assert undeclared(parser) == [], "give each of these action=Once, or action='append' if it takes a list"
+
+    # The check sees an option that says nothing, and names of one destination count together.
+    extra = commands.add_parser("extra")
+    extra.add_argument("--goal", "--aim", action=swarm_cli.Once)
+    extra.add_argument("--purpose", dest="goal", action=swarm_cli.Once)
+    extra.add_argument("--unchecked")
+    assert undeclared(parser) == ["--unchecked"]
+    for first, second in (("--goal", "--aim"), ("--aim", "--purpose"), ("--purpose", "--goal")):
+        assert parser.parse_args(["extra", first, "one"]).goal == "one"
+        with pytest.raises(SystemExit):
+            parser.parse_args(["extra", first, "one", second, "one"])
+        assert "give it once" in capsys.readouterr().err
 
 
 def test_only_an_ephemeral_guest_on_the_named_workspace_is_a_seat():
