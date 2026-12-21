@@ -80,7 +80,8 @@ def test_a_reply_over_mcp_carries_its_attention_and_resolves_its_parent_per_read
             )
             unseen = payload(
                 await assistant.call_tool(
-                    "send_message", {"conversation_id": conversation_id, "text": "x", "reply_to": "msg_nonexistent"}
+                    "send_message",
+                    {"conversation_id": conversation_id, "text": "x", "reply_to": "msg_0000000000000000"},
                 )
             )
             assert refused["error"] == unseen["error"] == "invalid_request"
@@ -137,5 +138,6 @@ def test_a_reply_over_mcp_carries_its_attention_and_resolves_its_parent_per_read
     audit = [json.loads(line) for line in host.config.audit_path.read_text().splitlines()]
     replies = [line["reply_to"] for line in audit if line.get("reply_to")]
     question = seen["question"]["message_id"]
-    assert replies == [question, question, "msg_nonexistent"]  # the reply, the refused direct send, the unseen parent
+    # The reply, the refused direct send, the empty one marked instead of copied, and the well-formed unseen parent.
+    assert replies == [question, question, "<invalid>", "msg_0000000000000000"]
     assert all("text" not in line and "attention" not in line for line in audit)
