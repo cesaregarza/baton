@@ -14,8 +14,9 @@ from conftest import make_config
 from test_aliases import dispatch, payload, rpc
 from test_messages import rid
 
-from baton import auth, cli
-from baton.app import guard
+from baton import auth, cli, topics
+from baton.app import AUDITED_IDS, guard
+from baton.app.tool_policy import BY_NAME
 from baton.database import store
 
 SECRET = "synthetic enrol secret"
@@ -498,6 +499,150 @@ def test_a_refused_author_field_never_writes_the_token_to_audit(host):
         )
         assert payload(refused).get("error") == "forbidden_field"
         assert proof not in host.config.audit_path.read_text()
+
+    dispatch(host, scenario)
+
+
+def every_tool(host):
+    """Turn on every switch that registers a tool, so tools/list is the whole public surface."""
+    config = host.config
+    host.config = replace(
+        config,
+        conversations=replace(config.conversations, enabled=True),
+        search=replace(config.search, enabled=True),
+        wiki=replace(config.wiki, enabled=True),
+        for_you=replace(config.for_you, enabled=True),
+        assignments=replace(config.assignments, enabled=True, result_review=True, peer_questions=True),
+    )
+
+
+def test_a_token_in_an_audited_id_is_never_written_when_token_is_omitted(host):
+    """Nothing marks the secret when `token` is left out, so the line writes an id only in its own grammar.
+
+    An author field's refusal audits the arguments as sent, before any schema, so it reaches every audited argument
+    of every tool. The calls after those pass the schema and are audited by the guard, refused or not.
+    """
+    every_tool(host)
+    job, sent = "job_0123456789abcdef", rid("kept")
+
+    async def scenario(client):
+        proof = (await claim(client, host, "lane-a"))["binding_token"]
+        listed = (await rpc(client, host, "tools/list", {}))["result"]["tools"]
+        assert {tool["name"] for tool in listed} == set(BY_NAME), "a public tool this host does not register"
+        calls = [
+            (tool["name"], field, {"from_role": "synthetic"})
+            for tool in listed
+            for field in tool["inputSchema"]["properties"]
+            if field in AUDITED_IDS
+        ]
+        assert {field for _, field, _ in calls} == set(AUDITED_IDS), "an audited id no listed tool takes"
+        # Assignments, results, peer questions and the For You read included: every group has such a tool.
+        assert {BY_NAME[name].group for name, _, _ in calls} == {policy.group for policy in BY_NAME.values()}
+        calls += [
+            ("send_message", "to", {"text": "x", "request_id": sent}),
+            ("send_message", "request_id", {"to": "worker", "text": "x"}),
+            ("create_job", "request_id", {"title": "t"}),
+            ("get_job", "job_id", {}),
+            ("move_job", "to_state", {"job_id": job, "expected_revision": 1}),
+        ]
+        for role in ("guest", "planner"):
+            for name, field, rest in calls:
+                before = len(audit(host))
+                await call(client, host, name, {**rest, field: proof}, role=role)
+                assert proof not in host.config.audit_path.read_text(), (role, name, field)
+                written = audit(host)[before:]
+                assert [line["tool"] for line in written] == [name], (role, name, field, written)
+                # The guard names no id for a guest's send or a refused inspection, and a topic tool's own topic is
+                # written by the topic rule, which leaves a malformed path out. Every other id is marked.
+                unnamed = (
+                    (name == "send_message" and role == "guest")
+                    or name == "inspect_open_post"
+                    or (field == "topic" and name in topics.AUDIT_TOOLS)
+                )
+                named = written[0].get(field, "left out")
+                assert named == ("left out" if unnamed else "<invalid>"), (role, name, field, written)
+        # Well-formed ids beside the refused one are written as they always were.
+        kept = [line for line in audit(host) if line["role"] == "planner" and line["outcome"] != "forbidden_field"]
+        assert [line["request_id"] for line in kept if line.get("to") == "<invalid>"] == [sent]
+        moved = next(line for line in kept if line.get("to_state") == "<invalid>")
+        assert (moved["job_id"], moved["expected_revision"]) == (job, 1)
+
+    dispatch(host, scenario)
+
+
+def test_an_audit_line_names_an_id_only_in_the_grammar_of_its_field_and_tool(host):
+    """Each value is sent beside an author field, so the line is written from the arguments as sent.
+
+    A request id is written by its tool's grammar: the id a bridge makes for a reconciliation, the timestamped form
+    for a send or a move, and that form or a short printable label for the tools that take any text. A label, or a
+    timestamped id's suffix, holds no run longer than a UUID's, so a token is never written: alone, behind a prefix
+    or as a suffix. Any other id is written in its own form.
+    """
+    every_tool(host)
+    secret = "Zx9" * 14 + "Q"  # synthetic, never issued: 43 characters, as long as a binding token
+    grant = "tgk_" + secret  # synthetic: 47 characters, the shape of a grant key
+    uuid, longest = "123e4567-e89b-42d3-a456-426614174000", "ab." * 21 + "a"  # 36 characters, and 64
+    stamped, made = rid("kept-1"), rid("0123456789ab")
+    kept = [
+        ("ask_assignment_peer", "request_id", "alpha-ask"),
+        ("submit_assignment_result", "request_id", "audit-submit"),
+        ("edit_wiki", "request_id", "req-0a1b2c3d"),
+        ("edit_reference", "request_id", "null"),
+        ("edit_reference", "request_id", '{"a": 1}'),
+        *(("create_job", "request_id", good) for good in (uuid, "caf\u00e9", "x" * 36, longest)),
+        *(("create_topic", "request_id", good) for good in (stamped, rid(uuid))),
+        *(("send_message", "request_id", good) for good in (stamped, rid(uuid))),
+        ("move_job", "request_id", rid("s" * 36)),
+        ("reconcile_send", "request_id", made),
+        ("send_message", "to", "worker"),
+        ("send_message", "reply_to", "msg_0123456789abcdef"),
+        ("read_history", "conversation_id", "conv_0123456789abcdef"),
+        ("add_participant", "participant", "worker"),
+        ("get_job", "job_id", "job_0123456789abcdef"),
+        ("move_job", "to_state", "working"),
+        ("move_job", "expected_revision", 3),
+        ("edit_wiki", "expected_revision", 0),
+        ("search", "topic", "baton/dev"),
+        ("read_graph", "snapshot_id", "art_0123456789abcdef"),
+        ("read_graph_strand", "strand_id", "S1"),
+        ("read_graph_statement", "statement_id", "1-2"),
+    ]
+    marked = [
+        *(("create_job", "request_id", bad) for bad in (secret, grant, "label-" + secret, "label:" + grant)),
+        *(("create_job", "request_id", bad) for bad in (rid(secret), rid(grant), rid("x." + secret))),
+        *(("send_message", "request_id", bad) for bad in (rid(secret), rid(grant), rid("x." + secret))),
+        *(("create_job", "request_id", bad) for bad in ("x" * 37, longest + "b")),
+        ("move_job", "request_id", rid("s" * 37)),
+        *(("send_message", "request_id", bad) for bad in ("alpha-ask", uuid)),
+        ("move_job", "request_id", "alpha-ask"),
+        *(("reconcile_send", "request_id", bad) for bad in (stamped, uuid, rid(uuid))),
+        *(("create_job", "request_id", bad) for bad in ("", " padded", "padded ", "line\nbreak")),
+        *(("create_job", "request_id", bad) for bad in ("\ud800", "caf\u00e9\u202e")),
+        *(("create_job", "request_id", bad) for bad in (7, True, ["alpha-ask"], {"a": 1})),
+        ("send_message", "to", "Not A Role"),
+        ("send_message", "reply_to", "msg_0123456789ABCDEF"),
+        ("read_history", "conversation_id", "conv_1"),
+        ("add_participant", "participant", ["worker"]),
+        ("get_job", "job_id", "job_" + "g" * 16),
+        ("move_job", "to_state", "nope"),
+        *(("move_job", "expected_revision", bad) for bad in (-1, "1", True)),
+        ("search", "topic", "Not/A/Topic"),
+        ("read_graph", "snapshot_id", "art_1"),
+        ("read_graph_strand", "strand_id", "S0"),
+        ("read_graph_statement", "statement_id", "1-0"),
+    ]
+
+    async def scenario(client):
+        await call(client, host, "whoami", role="planner")  # the first call makes the audit log
+        cases = [(*case, case[2]) for case in kept] + [(*case, "<invalid>") for case in marked]
+        for name, field, value, written in cases:
+            before = len(audit(host))
+            await call(client, host, name, {"from_role": "synthetic", field: value}, role="planner")
+            lines = audit(host)[before:]
+            assert [(line["tool"], line["outcome"]) for line in lines] == [(name, "forbidden_field")], (name, lines)
+            assert field in lines[0] and lines[0][field] == written, (name, field, value, lines)
+            assert type(lines[0][field]) is type(written), (name, field, value, lines)
+        assert secret not in host.config.audit_path.read_text()
 
     dispatch(host, scenario)
 

@@ -11,6 +11,7 @@ from .catalog import exists as exists
 from .catalog import get as get
 from .catalog import history_actor as history_actor
 from .catalog import id_of as id_of
+from .catalog import is_path as is_path
 from .catalog import listing as listing
 from .catalog import may_open as may_open
 from .catalog import members_for_thread as members_for_thread

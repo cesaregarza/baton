@@ -272,6 +272,18 @@ The data directory contains the following. Protect backups as carefully as the l
   times, which hold no secret, are kept in `baton.db`. `baton events status` omits URLs and secrets.
 - `audit.jsonl`: call time, credential and effective roles, credential identifier, tool, relevant IDs,
   outcome, and any alias ID and code. It excludes message text, job bodies, passphrases, and credentials.
+  An ID argument is written only in its field's own form: a role name, a host-made conversation, job, message
+  or graph ID, a topic path, a configured job state, or a whole-number revision. A request ID follows its
+  tool's rule. `reconcile_send` writes only an ID in the form a bridge makes. `send_message` and `move_job`
+  write `YYYYMMDDTHHMMSSZ-<suffix>` when the suffix is a label. The tools that take any text as a request ID
+  write that form too, or a bare label. A label is 1 to 64 printable characters, Unicode included, with no
+  space at either end and no run of more than 36 ASCII letters, digits, `-` or `_`. A hyphenated UUID is such a run
+  of 36. Every token Baton issues ends in one of at least 43 (a binding token is 43, a grant key 47), so a
+  token is not logged alone, behind a prefix or as a timestamped ID's suffix. Anything else is written as
+  `"<invalid>"`, never as sent, including a longer request ID that its tool accepted. The rule cannot
+  recognize a shorter secret, such as a passphrase, sent as a request ID. The line names no argument ID for
+  `claim_alias`, a guest's `send_message` or a refused `inspect_open_post`, and it leaves out a malformed topic
+  path, new path, reference name or wiki page.
   Malformed secret-bearing calls are refused before validation can echo their input.
 - A secretary state file stores model assessments, including full reasons and briefs, source references, and
   bounded result metadata; it does not archive source message bodies. The secretary reads source messages and

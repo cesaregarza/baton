@@ -88,7 +88,8 @@ The member that is still active keeps reading both of its slots. A revoked
 bearer cannot read anything.
 
 The audit log records each peer call with its tool, role, outcome and any
-`request_id`. It never records question or answer text.
+`request_id` that is a [label safe to log](../SECURITY.md#what-the-host-stores).
+It never records question or answer text.
 
 ## Running a paired trial
 
