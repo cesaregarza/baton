@@ -20,8 +20,8 @@ tools the policy leaves, shows each narrowed tool with only what the policy lets
 outside that shown schema before anything is read as a send, saved or forwarded. `baton/swarm/policy.py`
 holds those rules.
 
-A seat with a result form is offered `submit_result` in place of every tool that writes. The bridge checks the
-whole result, writes the supervisor's identity into the post and forwards it as one recorded `send_message`.
+A seat with a result form can post only through `submit_result`. The bridge checks the whole result, writes
+the supervisor's identity into the post and forwards it as one recorded `send_message`.
 `baton/swarm/results.py` holds the form. `submit` holds the order: check, save, send, and nothing after that.
 
 `inspect_open_post` is offered only when the host offers it, and nothing here stands in for it. Its answer is

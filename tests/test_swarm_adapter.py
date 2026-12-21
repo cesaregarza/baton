@@ -81,12 +81,14 @@ def said(result):
 
 async def work():
     async with Client(stdio_client(StdioServerParameters(command=server[0], args=server[1:]))) as baton:
-        tools = {tool.name: tool.input_schema for tool in (await baton.list_tools()).tools}
+        listed = (await baton.list_tools()).tools
+        tools = {tool.name: tool.input_schema for tool in listed}
+        hints = {tool.name: tool.model_dump(by_alias=True, exclude_none=True).get("annotations") for tool in listed}
         alias = said(await baton.call_tool("whoami", {}))["alias"]
         answers = {}
         for name, (tool, arguments) in plan[alias.rsplit("-", 1)[1]].items():
             answers[name] = said(await baton.call_tool(tool, arguments))
-    note = {"alias": alias, "prompt": prompt, "tools": tools, "answers": answers}
+    note = {"alias": alias, "prompt": prompt, "tools": tools, "hints": hints, "answers": answers}
     (notes / (alias + ".json")).write_text(json.dumps(note))
 
 
@@ -705,9 +707,19 @@ def test_two_forms_hold_two_seats_to_one_validated_result_and_a_free_form_seat_p
 
     assert (report["completed"], report["record"]["saved"]) == (3, True)
     first, second, third = (probe.note(seat["alias"]) for seat in report["seats"])
-    # Each formed seat is shown its own form and nothing that writes. The free-form seat is as it was.
-    assert set(first["tools"]) == set(second["tools"]) == {"whoami", "get_message", "submit_result"}
+    # The declared local check and the form with no check both describe a board write, like the host's send.
+    write = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+    for seat in (first, second):
+        assert set(seat["tools"]) == {"whoami", "get_message", "submit_result"}
+        assert seat["hints"]["submit_result"] == write
+        assert seat["tools"]["submit_result"] == {
+            "type": "object",
+            "properties": {"result": {"type": "string"}},
+            "required": ["result"],
+            "additionalProperties": False,
+        }
     assert "send_message" in third["tools"] and "submit_result" not in third["tools"]
+    assert third["hints"]["send_message"] == write
     assert "submit_result" in first["prompt"] and "submit_result" not in third["prompt"]
     # A hidden tool is refused, and each rejected result names one field and what the form takes there.
     answers = first["answers"]
@@ -942,13 +954,29 @@ def test_a_form_that_does_not_fit_its_seat_is_refused_before_anything_starts(tmp
         {"fields": {"note": {"type": "integer", "minimum": 0, "maximum": 2**53}}},
         {"check": "check.py"},
         {"check": ["check.py"]},
+        {"check_local_read_only": True},
+        {"check": [sys.executable], "check_local_read_only": 1},
     ):
         with pytest.raises(InvalidRequest):
             note_form(**changes)
     # The bridge checks the seat file's copy again, and refuses one from another format.
     saved = json.loads(json.dumps(note_form().seat_file()))
     assert AssignedForm.read(saved, reads) == note_form() and AssignedForm.read(None, None) is None
-    for bad in ({}, {**saved, "form": {**saved["form"], "format": 2}}, {**saved, "extra": 1}, {**saved, "targets": []}):
+    checked = note_form(check=[sys.executable])
+    private = json.loads(json.dumps(checked.seat_file()))
+    assert "check_local_read_only" not in private["form"]
+    assert AssignedForm.read(private, reads) == checked and checked.tool().annotations is None
+    with pytest.raises(results.Rejected):
+        checked.accept({"result": json.dumps(FOUND), "check_local_read_only": True})
+    for bad in (
+        {},
+        {**saved, "form": {**saved["form"], "format": 2}},
+        {**saved, "extra": 1},
+        {**saved, "targets": []},
+        {**private, "form": {**private["form"], "check_local_read_only": "true"}},
+        {**private, "form": {**private["form"], "extra": 1}},
+        {**private, "form": {key: value for key, value in private["form"].items() if key != "check"}},
+    ):
         with pytest.raises(InvalidRequest):
             AssignedForm.read(bad, reads)
 
