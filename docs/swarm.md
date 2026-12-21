@@ -1148,7 +1148,17 @@ A provider is a class in `baton/swarm/providers.py` with three methods, register
 - `turn(prepared, model, prompt, mcp_server)` returns the command, environment and stdin for one seat.
   `mcp_server` is the stdio MCP command for the seat's bridge. Make it the client's only source of tools.
 - `failure(returncode, stdout)` returns a short fixed category such as `turn_failed` when the run did not
-  finish its turn, and `None` when it did.
+  finish its turn, and `None` when it did. It reads only its own client's vocabulary. Codex completes on a
+  zero exit with exactly one `turn.completed`, at most one `turn.started` and none after the completion,
+  and no `error` or `turn.failed`. A failure event gives `turn_failed` whatever the exit status. A repeated
+  completion or start, a start after the completion, or a line that gives its top-level `type` twice and
+  names a start or completion gives `no_completed_turn`. Commentary, tool listings, unknown event kinds,
+  other output lines, repeated names anywhere else and usage decide nothing.
+
+An adapter may also read optional counts for its own callers. `Codex.usage(stdout)` returns `input_tokens`,
+`cached_input_tokens` and `output_tokens` from the one completed turn. Each is `None` unless the client
+reported a whole number of zero or more in at most 19 digits, so a measured `0` stays `0`. It never raises,
+keeps nothing else from the output and has no part in the outcome. The launcher does not call it or save it.
 
 The launcher handles seats, credentials, concurrency, deadlines, interruption and receipts for every provider.
 `tests/test_swarm.py` runs a second provider written for the tests.

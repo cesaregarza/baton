@@ -224,8 +224,14 @@ record |= {
 }
 with open(here / "seats.jsonl", "a") as log:
     log.write(json.dumps(record) + "\n")
+# Around the one terminal: a tool listing given twice, a kind no adapter knows, commentary and a wrapper's line.
+for _ in "12":
+    emit(type="item.completed", item={"type": "mcp_tool_list", "server": "baton"})
+emit(type="synthetic.novel", event={"type": "turn.failed"})
 emit(type="item.completed", item={"type": "agent_message", "text": "done"})
-emit(type="turn.completed", usage={})
+emit(type="turn.completed", usage={"input_tokens": 11, "output_tokens": "unmeasured"})
+emit(type="item.completed", item={"type": "agent_message", "text": "said after the turn"})
+print("synthetic wrapper: client exited")
 """
 
 
@@ -1045,17 +1051,94 @@ def test_an_interrupt_stops_the_running_client_and_reports_the_seats_that_never_
 
 
 def test_codex_reports_a_turn_as_complete_only_when_the_client_says_so():
-    def events(*kinds: dict) -> bytes:
-        return "\n".join(json.dumps(kind) for kind in kinds).encode()
+    def events(*lines: dict | str) -> bytes:
+        return "\n".join(line if isinstance(line, str) else json.dumps(line) for line in lines).encode()
 
-    done = {"type": "turn.completed"}
+    started, done = {"type": "turn.started"}, {"type": "turn.completed"}
     codex = Codex()
-    assert codex.failure(0, events({"type": "turn.started"}, done)) is None
-    assert codex.failure(0, events({"type": "turn.started"})) == "no_completed_turn"
+    assert codex.failure(0, events(started, done)) is None
+    assert codex.failure(0, events(done)) is None  # an older client's stream, with the terminal alone
+    assert codex.failure(0, events(started)) == "no_completed_turn"
     assert codex.failure(2, events(done)) == "client_exit_status"
     # A category, never the client's own words.
-    assert codex.failure(0, events({"type": "turn.failed", "error": {"message": "usage limit"}}, done)) == "turn_failed"
+    failed = {"type": "turn.failed", "error": {"message": "usage limit"}}
+    assert codex.failure(0, events(failed, done)) == "turn_failed"
     assert codex.failure(1, b"not json\n" + events({"type": "error", "message": "stream closed"})) == "turn_failed"
+
+    # Commentary, tool listings, a kind no adapter knows and a wrapper's own lines decide nothing, in any order.
+    said = {"type": "item.completed", "item": {"type": "agent_message", "text": "turn.failed"}}
+    tools = {"type": "item.completed", "item": {"type": "mcp_tool_list", "server": "baton"}}
+    novel = {"type": "synthetic.novel", "event": failed}
+    for stream in (
+        (started, said, tools, tools, novel, done),
+        (tools, done, novel, said, tools),
+        ("wrapper: starting", "[1]", '"error"', "[" * 100_000, done, "\ufffd", "wrapper: exit 0"),
+    ):
+        assert codex.failure(0, events(*stream)) is None, stream
+        assert codex.failure(3, events(*stream)) == "client_exit_status", stream
+    assert codex.failure(0, b"\xff\xfe\n" + events(done)) is None
+    assert codex.failure(0, events(started, {"event": done})) == "no_completed_turn"  # a terminal is top-level
+
+    # Repeated starts or terminals and a turn begun after the terminal never complete. The last is not taken.
+    def twice(first: str, second: str, rest: str = "") -> str:  # one line that names its top-level type two times
+        return '{"type": "' + first + '", "type": "' + second + '"' + rest + "}"
+
+    for stream in (
+        (done, done),
+        (done, started),
+        (started, started, done),
+        (started, done, started),
+        (started, done, started, done),
+        (twice("turn.completed", "turn.completed"),),
+        (twice("item.completed", "turn.completed"),),
+        (twice("turn.completed", "synthetic.novel"), done),
+        (twice("turn.started", "item.completed"), done),
+    ):
+        assert codex.failure(0, events(*stream)) == "no_completed_turn", stream
+        assert codex.failure(3, events(*stream)) == "client_exit_status", stream
+    # A failure beside a completion fails in either order, on one line or two, and outranks the exit status.
+    for stream in (
+        (failed, done),
+        (done, failed),
+        (done, {"type": "error"}),
+        (failed, failed),
+        (done, done, failed),
+        (twice("turn.failed", "turn.completed"),),
+        (twice("turn.completed", "turn.failed"),),
+        (started, done, twice("item.completed", "error")),
+    ):
+        assert {codex.failure(code, events(*stream)) for code in (0, 1, None)} == {"turn_failed"}, stream
+    # A name given twice anywhere else is incidental: below the top level, or with no lifecycle kind in it.
+    nested = ', "item": {"type": "turn.failed", "type": "turn.completed"}, "note": 1, "note": 2'
+    tolerated = events(
+        twice("item.completed", "synthetic.novel", nested),
+        '{"type": "turn.completed", "usage": {"output_tokens": 1, "output_tokens": 2}, "note": 1, "note": 2}',
+    )
+    assert codex.failure(0, tolerated) is None
+
+    # Usage is optional and read a field at a time. Nothing about it changes the result or is kept as given.
+    def turn(usage: object) -> bytes:
+        return events(started, tools, {"type": "turn.completed", "usage": usage}, said)
+
+    unknown = dict.fromkeys(Codex.COUNTERS)
+    assert codex.usage(events(started, done)) == unknown and codex.usage(b"") == unknown
+    whole = {"input_tokens": 11, "cached_input_tokens": 0, "output_tokens": 5}
+    assert codex.usage(turn(whole)) == whole  # a measured zero is a count
+    assert codex.usage(turn({"output_tokens": 0, "label": "synthetic prose"})) == {**unknown, "output_tokens": 0}
+    assert codex.usage(turn({**whole, "input_tokens": "11"})) == {**whole, "input_tokens": None}
+    bad_counts = {"input_tokens": -1, "cached_input_tokens": True, "output_tokens": 1.5}
+    for malformed in ([], "7", 7, None, {"usage": whole}, bad_counts):
+        assert codex.usage(turn(malformed)) == unknown and codex.failure(0, turn(malformed)) is None, malformed
+    overlong = '{"type": "turn.completed", "usage": {"output_tokens": 2, "input_tokens": ' + "9" * 5000 + "}}"
+    assert codex.failure(0, events(overlong)) is None
+    assert codex.usage(events(overlong)) == {**unknown, "output_tokens": 2}
+    assert codex.usage(turn(whole) + b"\n" + turn(whole)) == unknown  # no one completed turn to read them from
+    unclear = twice("turn.completed", "item.completed", ', "usage": {"output_tokens": 2}')
+    assert codex.usage(events(unclear)) == unknown
+    assert codex.usage(tolerated) == {**unknown, "output_tokens": 2}
+    edge = "9" * Codex.DIGITS  # the longest number read, and one digit more
+    assert codex.usage(turn(whole | {"input_tokens": int(edge)})) == whole | {"input_tokens": int(edge)}
+    assert codex.usage(turn(whole | {"input_tokens": int(edge + "9")})) == whole | {"input_tokens": None}
 
 
 def test_the_bridge_hides_proofs_from_the_model_and_sends_the_binding_only_where_a_tool_takes_one():
