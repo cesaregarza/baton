@@ -241,7 +241,7 @@ def note_replay(conn: Connection, seen: dict[str, Any] | None, path: str | None,
         record_seen(seen, path, None if filed_in is None else _row(conn, filed_in))
 
 
-def _is_path(value: Any) -> bool:
+def is_path(value: Any) -> bool:
     """Whether `value` is a topic path as topic_paths.check_topic accepts it.
 
     No binding token passes: it is secrets.token_urlsafe(32), 43 characters with no slash, and a topic
@@ -257,7 +257,7 @@ def _well_formed(key: str, value: Any) -> bool:
     """Whether an audit field may be written as given. A topic, a rename's new path and a reference name come from
     the caller's own arguments when a call is refused, so each must be well formed; every other field is the host's."""
     if key in ("topic", "new_path"):
-        return _is_path(value)
+        return is_path(value)
     if key == "reference":
         return topic_paths.is_segment(value)
     return True

@@ -31,6 +31,7 @@ from .catalog import (
     AUDITED_IDS,
     CORE_PROOF_NOTE,
     GUEST_TOOLS,
+    INVALID_ID,
     TOKEN_ARGUMENT,
 )
 
@@ -371,13 +372,16 @@ class Guard:
     def _audit(
         self, name: str, call: dict[str, Any], kwargs: dict[str, Any], outcome: str, proof: object = None
     ) -> None:
-        """One line: the credential, the role the call ran as, any alias by id and code, and the ids it named."""
+        """One line: the credential, the role the call ran as, any alias by id and code, and the ids it named.
+
+        An id is written only when it matches its field's grammar for this tool, never as an unchecked caller
+        string."""
         role, identity = call["role"], call["identity"]
         proof = kwargs.get("token") if proof is None else proof  # a refusal before Guard sees the raw arguments
         ids = (
             {
-                key: kwargs[key]
-                for key in AUDITED_IDS
+                key: kwargs[key] if well_formed(self._config, name, kwargs[key]) else INVALID_ID
+                for key, well_formed in AUDITED_IDS.items()
                 if kwargs.get(key) is not None and not (key == "topic" and name in topics.AUDIT_TOOLS)
             }  # the topic tools' fields come below
             if name != "claim_alias"

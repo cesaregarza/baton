@@ -212,7 +212,8 @@ def test_a_request_id_with_no_utf8_form_is_refused_before_the_transaction_and_th
     """A request id that is a lone surrogate, sent as a JSON escape, is answered with the refusal any malformed request
     id gets, not the SDK's execution error, for a core role and for a grantee. The edit runs no statement and writes
     nothing. It leaves exactly one audit line, which is valid UTF-8, parses as JSON, names the tool and the outcome, and
-    holds the request id as sent. A grantee's attempt still spends its hourly post, as every refused edit does."""
+    marks the request id invalid instead of copying it. A grantee's attempt still spends its hourly post, as every
+    refused edit does."""
     scene = build_scene()
 
     async def scenario(client):
@@ -234,7 +235,7 @@ def test_a_request_id_with_no_utf8_form_is_refused_before_the_transaction_and_th
             assert (line["tool"], line["outcome"], line["request_id"]) == (
                 "edit_reference",
                 "invalid_request",
-                "\ud800",
+                "<invalid>",
             ), (caller, line)
             assert scene.posts_counted() == posts + spent, caller
 
