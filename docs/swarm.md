@@ -694,6 +694,60 @@ record's directory, private and with a single name, and that the directory is st
 record's path. A file that was removed, replaced, linked elsewhere or opened to others, or a directory that
 was replaced or opened to others, takes no more lines.
 
+#### Ordered attempts and exact reads
+
+Schema 1 saves a rejected result only after it was checked, so a bridge that dies while it validates leaves
+nothing. A program that calls the launcher can ask for schema 2, which closes that gap. The command line
+always writes schema 1.
+
+```python
+launcher.launch(..., record=path, record_schema=receipts.ATTEMPTS)  # 2
+```
+
+Version negotiation is by the plan. A schema-2 plan says `"schema": 2`, and each `opened` line repeats it. A
+Baton lists the schemas it reads in `receipts.SCHEMAS` and refuses any other plan with "no readable plan", so
+an older reader never takes a schema-2 record for a quiet one. Upgrade every reader of the record first, then
+turn the writer on. A launch refuses a schema it cannot read itself, and schema 2 without `record`. A bridge
+and a launcher that disagree on the schema save and send nothing. Schema 1 records are written and read
+exactly as before.
+
+A schema-2 send log adds these lines. The seat does nothing extra and posts no closing message.
+
+| `event` | Other fields | Saved |
+|---|---|---|
+| `attempt` | `seat`, `attempt`, the submission's number in the seat's order from 1 | When a `submit_result` arrives, before it waits for an earlier one and before it is read. If it cannot be saved, nothing is validated or sent |
+| `rejected`, `blocked`, `intent` | Also `attempt`, the one attempt the line ends | A result turned away, a submission refused because one is posted, none are left or the record does not assign it, and an accepted result before the host is called |
+| `read` | `seat`, `message_id`, `seq`, `content`, the SHA-256 of the returned text | When the host answers a `get_message` by ID of one of the seat's assigned `targets` with that post and no error |
+| `closed` | Always `notes`, even 0, `attempts`, and `log`, a digest of every line before it | By the launcher, so a lost line and one line put in another's place are both seen |
+
+In `run.jsonl`, each `bound` line of a schema-2 run also has `limits`, a digest of the policy and form the
+launcher wrote into that seat's private file, sealed by the plan like the rest of the line.
+
+- A bridge starts only when the record binds its seat to the policy and form its file holds, by that digest.
+  A file with another conversation, a looser form, or neither starts no bridge. The digest is checked again
+  before a result is read and under the lock that saves an intent. The binding a bridge first reads, with the
+  plan's workspace, is the one it keeps to: a record that later says anything else saves no intent.
+- A bridge also asks the host's `whoami` about the login and binding in its file before it serves. The answer
+  must be a guest under this run's alias for the seat, with the code the record saved, on the plan's
+  workspace. A file that holds another seat's binding starts no bridge. Nothing of the answer is saved.
+- An intent is saved only for an attempt that is still in the log with no end, with no post that is or may be
+  stored and with a correction left, counting earlier attempts only. A seat the record gives a form saves no
+  intent without one. Otherwise the log takes nothing more and the host is not called.
+- An accepted result leaves only for the form's conversation, as a reply to one of its targets or to none.
+  Any mismatch with the record ends the attempt as `blocked`.
+- Every refused write is saved as `blocked`, whatever tools the seat is offered. A form seat that calls
+  `send_message` directly is refused and leaves one.
+- An attempt's `outcome` is `rejected`, `blocked`, `intent_saved` or `interrupted`. `intent_saved` says the
+  result passed and was bound to a send. Whether the host was reached is that send's own `status` and `stage`.
+  `interrupted` is an attempt no line ends, as after a death or a cancelled wait. It uses one correction,
+  leaves `send_log` `incomplete`, and the launcher's close is not clean unless it killed the client.
+- A second ending, a repeat, a number out of turn, a result without an attempt, a close that does not seal
+  its lines and a log that disagrees with its plan are `damaged`. A genuine repeat of one inspection is not.
+- `swarm inspect` gives such a seat `attempts`, each with `attempt`, `at`, `outcome` and `problem` or `send`,
+  and `reads`. `run.record_schema` is 2. A `read` is never an inspection. A post a policy pins outside the
+  assignment, a read by conversation and place, and a seat on a run without assignments save none.
+- Nothing is replayed. `swarm reconcile` asks about an `intent_saved` attempt's `unknown` send as about any other.
+
 #### Asking the host about unknown sends
 
 A host can store a post and the reply can be lost before the bridge saves it. The record then holds the
@@ -873,7 +927,8 @@ from `swarm collect`. Both may be empty, repeated or from several runs. The view
 | `coverage` | The seat's `send_log` word, or `no_log` for a seat with no start marker and no log. |
 | `inspections` | Each recorded inspection of an open post: `observation`, `message_id`, `opening`, `inspector`, `reply_path`. |
 | `rejected`, `blocked_writes` | Why the seat's form turned each result away, in order, and the count of blocked writes. `rejected` is null for a seat with no form, and `blocked_writes` is null when the record holds no such line. |
-| `attempts` | `ordered` is the seat's send keys in the order they were saved. `pre_validation` is `unavailable`: a result turned away before a send has no place in that order yet. |
+| `attempts` | `ordered` is the seat's send keys in the order they were saved. `pre_validation` is `unavailable` for a schema-1 record. For a seat with a [schema-2](#ordered-attempts-and-exact-reads) log it is `recorded`, with `entries`, each attempt's `attempt`, `at`, `outcome`, `problem` and `send`, and `coverage`, which is `complete` only with a `complete` send log and else `incomplete`. No host proof changes an entry. |
+| `reads` | Schema 2 only. Each exact assigned read: `message_id`, `seq`, `content`. Apart from `inspections`. |
 | `intents` | Every saved send: `send`, `at`, `request`, `digest`, `local`, `stage`, `refusal`, `message_id` and `host`. `form` is `validated` for a result that passed its form, which is not a commit. |
 | `posts` | Each proven post once, by workspace and `message_id`, with the `sends` and `sources` that name it. `conversation_id` and `seq` are set once a host showed its place. |
 | `uncertain` | Each send that is still `unknown`, with its `stage` and the host's last reason. |
@@ -918,6 +973,9 @@ The gaps are `record_damaged`, `assignment_missing`, `execution_uncertain`, `sen
 `send_log_failed`, `send_log_damaged`, `send_log_missing`, `proof_unmatched`, `proof_malformed`,
 `proof_conflict` and `inspection_conflict`. `proof_conflict` marks a conflicting answer, place or claim.
 `inspection_conflict` marks an observation that two receipts give differently, as under two inspectors. A
+schema-2 record adds `attempts_unfinished`, for an interrupted attempt, and `read_conflict`, for a post that
+two read receipts of the run give another place or text. Its `unavailable` leaves out
+`pre_validation_attempts`. A
 record that cannot be read at all is refused, as by `swarm inspect`. The view holds identifiers, digests,
 counts and fixed words, and no message text, prompt, token, request ID or host address.
 

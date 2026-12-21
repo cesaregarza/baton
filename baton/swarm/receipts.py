@@ -20,6 +20,15 @@ answered with its receipt, and one `blocked` line for each call to a tool that w
 known to have been made. Its closing line then counts those two kinds of line, so a log that lost one is not whole.
 A Baton from before these lines counts them as damage, so a record that holds them is read with this version.
 
+A launch that asks for schema `ATTEMPTS` marks its plan and each `opened` line with it, and each `bound` line
+carries a digest of the policy and form in that seat's private file. A seat's bridge then saves an `attempt`
+line when a submitted result arrives, before it waits or validates, and the `rejected`, `blocked` or `intent`
+line that ends the submission names that attempt. An intent is saved only for an attempt still unfinished under
+the same lock. It saves a `read` line for each `get_message` by ID of a post the record assigns the seat, with
+the post, its place and a digest of the text that came back. The closing line of such a log always counts its
+notes and its attempts and seals a digest of the lines before it. A Baton from before this schema refuses such
+a plan, so it reads nothing of the record, and a record of schema 1 is written and read as it always was.
+
 Only numbers, digests, identifiers of a checked shape and words from fixed lists are written. A line that is
 not exactly one of the known events, or that does not follow from the lines before it, is counted as damaged
 on the way back in and is never echoed. A record holds no prompt, message text, login, binding, host address
@@ -31,6 +40,7 @@ or error text.
 from __future__ import annotations
 
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -49,6 +59,10 @@ from baton.messages.content import new_request_id
 from baton.swarm.policy import CONVERSATION_ID, REVISION
 
 SCHEMA = 1
+# The schema a launch must ask for by name. Its send logs order every submitted result as an attempt, saved
+# before it is validated, and hold a receipt for each exact assigned read. Only a reader that knows it reads it.
+ATTEMPTS = 2
+SCHEMAS = (SCHEMA, ATTEMPTS)  # what this Baton reads, and so the only schemas it will write
 RUN_LOG = "run.jsonl"
 SEND_LOG = re.compile(r"sends-([1-9][0-9]{0,2})\.jsonl")
 MARKER = re.compile(r"intact-([1-9][0-9]{0,2})")
@@ -168,7 +182,7 @@ FIELDS: dict[str, Any] = {
     "at": _matches(re.compile(r"[0-9]{8}T[0-9]{6}Z")),
     "run": _matches(re.compile(r"[a-f0-9]{8}")),
     "event": lambda value: isinstance(value, str) and value in EVENTS,
-    "schema": lambda value: type(value) is int and value == SCHEMA,
+    "schema": lambda value: type(value) is int and value in SCHEMAS,
     "workspace": _matches(ROLE_NAME, optional=True),
     "provider": _matches(ROLE_NAME, optional=True),
     "model": _matches(_MODEL),
@@ -186,7 +200,13 @@ FIELDS: dict[str, Any] = {
     "opening": _matches(MESSAGE_ID),
     "inspector": _matches(_DIGEST),
     "reply_path": _one_of(REPLY_PATHS),
-    "notes": _whole(1, 10**9),
+    "notes": _whole(0, 10**9),
+    "attempt": _whole(1, 10**9),
+    "attempts": _whole(0, 10**9),
+    "seq": _whole(1, 2**63 - 1),
+    "content": _matches(_DIGEST),
+    "limits": _matches(_DIGEST),
+    "log": _matches(_DIGEST),
     "clock": _matches(_DIGEST),
     "ticks": _whole(0, 2**63 - 1),
     "problem": _one_of(PROBLEMS),
@@ -214,7 +234,8 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # An assigned run's plan seals each seat's binding, and its `assigned` line holds each seat's prompt digest.
     "plan": (frozenset({"schema", "workspace", "provider", "model", "agents"}), frozenset({"bindings"})),
     "assigned": (frozenset({"assignment"}), frozenset({"assignments"})),
-    "bound": (frozenset({"seat", *WORK}), frozenset({*POLICY, SELECTION})),
+    # `limits` is `limits_digest` of the policy and form in the seat's private file, on an `ATTEMPTS` run only.
+    "bound": (frozenset({"seat", *WORK}), frozenset({*POLICY, SELECTION, "limits"})),
     "admitted": (frozenset({"seat"}), frozenset()),
     "identity": (frozenset({"seat", "alias", "code"}), frozenset()),
     "starting": (frozenset({"seat", "assignment"}), frozenset()),
@@ -222,28 +243,39 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "finished": (frozenset(), frozenset()),
     "aborted": (frozenset(), frozenset()),
     # `saves` on the opening line says each settling result in this log counts only with a `saved` line after it.
-    "opened": (frozenset({"seat"}), frozenset({"saves"})),
+    # `schema` is there only as `ATTEMPTS`, and marks a log whose submissions are ordered as attempts.
+    "opened": (frozenset({"seat"}), frozenset({"saves", "schema"})),
     "saved": (frozenset({"seat", "send"}), frozenset()),
     # Only a seat with a result form has these two: a result that was turned away, and the digest of an accepted one.
-    "rejected": (frozenset({"seat", "problem"}), frozenset()),
-    "intent": (frozenset({"seat", "send", "request", "request_id", "digest"}), frozenset({"payload"})),
+    # In an `ATTEMPTS` log each also names the `attempt` it ends, which was saved before the result was validated.
+    "attempt": (frozenset({"seat", "attempt"}), frozenset()),
+    "rejected": (frozenset({"seat", "problem"}), frozenset({"attempt"})),
+    "intent": (frozenset({"seat", "send", "request", "request_id", "digest"}), frozenset({"payload", "attempt"})),
     # A record from before `stage` has none, and its unknown sends read as `unestablished`.
     "result": (frozenset({"seat", "send", "status"}), frozenset({"message_id", "refusal", "stage"})),
     # `notes` is how many `NOTES` lines the log held when it was closed. Only a log that held a `COUNTED` line has
     # the count, so a log with nothing but `rejected` lines closes as it did before inspections. `clock` and
     # `ticks` are the launcher's reading of `baton.monotonic` once the seat's turn was over, kept only for a log
     # that holds an `inspected` line and only where the machine has such a clock.
-    "closed": (frozenset({"seat", "sends"}), frozenset({"notes", "clock", "ticks"})),
+    # An `ATTEMPTS` log always closes with `notes`, which may be 0, with `attempts`, the number of its attempts,
+    # and with `log`, `log_digest` of every line before the close, so one line put in another's place is seen.
+    "closed": (frozenset({"seat", "sends"}), frozenset({"notes", "attempts", "log", "clock", "ticks"})),
     # An inspection of an open post that the host answered with its receipt: the observation's ID, the post, the
     # opening and a digest of the seat's own alias ID. And a call to a tool that writes which was refused, or
     # which is not known to have been made. A record from before either has none. `reply_path` is whether the
     # seat's bridge left it a way to answer that question when it inspected, and is absent when that is unknown.
     "inspected": (frozenset({"seat", "observation", "message_id", "opening", "inspector"}), frozenset({"reply_path"})),
-    "blocked": (frozenset({"seat"}), frozenset()),
+    "blocked": (frozenset({"seat"}), frozenset({"attempt"})),
+    # One `get_message` that the seat's policy held to exact posts, as the host answered it: the post that was
+    # asked for, its place and a digest of its text. Only an `ATTEMPTS` log has it. No inspection is one.
+    "read": (frozenset({"seat", "message_id", "seq", "content"}), frozenset()),
 }
-SEND_EVENTS = ("opened", "rejected", "intent", "result", "saved", "closed", "inspected", "blocked")
+SEND_EVENTS = ("opened", "attempt", "rejected", "intent", "result", "saved", "closed", "inspected", "blocked", "read")
+# How an attempt ended, by the line that names it. One that no line names was `interrupted`. A saved intent
+# says only that the result passed and was bound to a send. What the host did is that send's own status.
+ATTEMPT_ENDS = {"rejected": "rejected", "blocked": "blocked", "intent": "intent_saved"}
 # The send log's lines that are no part of any one send. `_noted` reads them.
-NOTES = ("rejected", "inspected", "blocked")
+NOTES = ("rejected", "inspected", "blocked", "read")
 # The notes that make a closing line count every note, so a log that lost one of them is not read as whole.
 COUNTED = NOTES[1:]
 RUN_EVENTS = tuple(name for name in EVENTS if name not in SEND_EVENTS)
@@ -286,7 +318,14 @@ def _coherent(record: dict[str, Any]) -> bool:
         return named in (set(), {"policy_revision"}, set(POLICY))
     if record["event"] == "intent":  # a request ID the bridge made is saved beside its own digest
         made = record["request_id"]
-        return made is None or request_hash(made) == record["request"]
+        formed = "attempt" not in record or "payload" in record  # only a submitted result is an attempt
+        return formed and (made is None or request_hash(made) == record["request"])
+    if record["event"] == "opened":
+        return "schema" not in record or (record["schema"] == ATTEMPTS and "saves" in record)
+    if record["event"] == "closed":  # a count of no notes and a digest are written only beside a count of attempts
+        if "attempts" in record:
+            return {"notes", "log"} <= record.keys()
+        return record.get("notes", 1) > 0 and "log" not in record
     return True
 
 
@@ -456,6 +495,8 @@ class _Log:
 class Recorder(_Log):
     """The launcher's side of one run's record. Its lock orders every step, so none uses a closed record."""
 
+    schema = SCHEMA  # `create` sets the one the launch asked for
+
     def __init__(self, path: Path, run: str) -> None:
         self._markers: dict[int, tuple[int, int]] = {}
         super().__init__(path, RUN_LOG, run, os.O_CREAT | os.O_EXCL)
@@ -494,7 +535,8 @@ class Recorder(_Log):
                 self.close()
                 return False
             log = _Log(self.path, f"sends-{seat}.jsonl", self.run, os.O_CREAT | os.O_EXCL)
-            opened = log.note("opened", seat=seat, saves=True)
+            ordered = {"schema": ATTEMPTS} if self.schema == ATTEMPTS else {}
+            opened = log.note("opened", seat=seat, saves=True, **ordered)
             log.close()
             if not opened:
                 self.close()
@@ -505,9 +547,9 @@ class Recorder(_Log):
 
         The close is clean only for an undamaged log that is still safe to write, with the marker this
         launcher made still beside it. A bridge removes the marker when it cannot keep the log. Every send must
-        also have its answer saved, unless the launcher `killed` the client and so cut a send short itself. A
-        close that is not clean ends the record: the seat's outcome is not saved, no later seat starts, and
-        the launch reports an unsaved record.
+        also have its answer saved and every attempt its end, unless the launcher `killed` the client and so
+        cut one short itself. A close that is not clean ends the record: the seat's outcome is not saved, no
+        later seat starts, and the launch reports an unsaved record.
 
         The closing line of a log that holds an inspection also keeps a reading of `baton.monotonic`, taken
         here after the client returned. A report compares it with the host's reading of a round's close.
@@ -521,15 +563,18 @@ class Recorder(_Log):
 
             def counted(fd: int) -> dict[str, Any]:
                 records, torn = _parsed(fd)
-                sends, damaged, closed = _scan(self.run, seat, records)
-                answered = killed or all(send["answered"] for send in sends)
+                sends, damaged, closed, tries = _scan(self.run, seat, records)
+                ended = all(send["answered"] for send in sends) and not _cut(tries)
                 marked = _marked(log._directory, seat, self._markers.get(seat, (-1, -1)))
-                clean.append(answered and marked and not (torn or damaged or closed))
+                clean.append((killed or ended) and marked and not (torn or damaged or closed))
                 noted = sum(len(_noted(self.run, seat, records, event)) for event in COUNTED)
-                noted += len(_rejected(self.run, seat, records)) if noted else 0
+                noted += len(_rejected(self.run, seat, records)) if noted or tries is not None else 0
                 looked = _noted(self.run, seat, records, "inspected")
                 at = {"clock": read[0], "ticks": read[1]} if read is not None and looked else {}
-                return {"sends": len(sends), **({"notes": noted} if noted else {}), **at}
+                # An ordered log counts its notes and attempts whatever they are, so no lost line goes unseen.
+                counts: dict[str, Any] = {"notes": noted} if noted or tries is not None else {}
+                counts |= {} if tries is None else {"attempts": len(tries), "log": log_digest(records)}
+                return {"sends": len(sends), **counts, **at}
 
             closed = log._save("closed", {"seat": seat}, counted)
             log.close()
@@ -559,13 +604,14 @@ class Recorder(_Log):
                 log = (*_read(directory, f"sends-{seat}.jsonl", self.path), _marked(directory, seat))
         except (OSError, datadir.UnsafeDataDir, Unavailable):
             return {}
-        sends, coverage, _ = _sends(self.run, seat, log)
+        sends, coverage, _, _ = _sends(self.run, seat, log, self.schema == ATTEMPTS)
         turned = {"rejected": len(_rejected(self.run, seat, log[0]))} if formed else {}
         return {"send_log": coverage, "sends": _counts(sends), **turned}
 
     def seat_file(self, seat: int, alias_id: str) -> dict[str, Any]:
         """What the seat's bridge is told, in the private seat file. The model never sees or sets any of it."""
-        return {"record": {"path": str(self.path), "run": self.run, "seat": seat, "alias_id": alias_id}}
+        ordered = {"schema": ATTEMPTS} if self.schema == ATTEMPTS else {}
+        return {"record": {"path": str(self.path), "run": self.run, "seat": seat, "alias_id": alias_id, **ordered}}
 
     def report(self) -> dict[str, Any]:
         return {"record": {"path": str(self.path), "saved": self.saved}}
@@ -609,8 +655,13 @@ def create(
     agents: int,
     apart_from: Path | None = None,
     work: list[dict[str, Any]] | None = None,
+    schema: int = SCHEMA,
 ) -> Recorder:
     """Make the new private directory for this one run and save its plan.
+
+    `schema` is the record's own, one of `SCHEMAS`. A caller asks for `ATTEMPTS` only once every reader of the
+    record is a Baton that lists it there, since an earlier one refuses the plan. Anything else is refused
+    before a directory is made.
 
     `work` is an assigned run's `WORK` values for each seat, in seat order, with the `POLICY` values a seat has.
     The plan then holds a digest of each seat's binding, which marks the run as assigned. The values follow
@@ -621,6 +672,9 @@ def create(
     directories themselves, so another spelling of the same place is refused too.
     """
     path = Path(value)
+    if not FIELDS["schema"](schema):
+        known = ", ".join(map(str, SCHEMAS))
+        raise Unavailable(f"this Baton writes and reads a run's record in schema {known} only")
     if not path.is_absolute():
         raise Unavailable("--record must name an absolute directory")
     try:
@@ -634,8 +688,9 @@ def create(
     except (OSError, datadir.UnsafeDataDir):
         raise Unavailable("--record needs an existing parent directory and a path without symlinks or '..'") from None
     recorder = Recorder(path, run)
+    recorder.schema = schema
     plan = {
-        "schema": SCHEMA,
+        "schema": schema,
         "workspace": workspace if ROLE_NAME.fullmatch(workspace) else None,
         "provider": provider if ROLE_NAME.fullmatch(provider) else None,
         "model": model,
@@ -659,9 +714,23 @@ def binding_digest(bound: dict[str, Any]) -> str:
     numbers and lists, so no policy revision or form name can stand in for a selection or the reverse.
     """
     sealed = [bound.get(name) for name in ("seat", *WORK)] + [bound[name] for name in POLICY if name in bound]
-    if SELECTION in bound:
-        sealed.append({SELECTION: bound[SELECTION]})
+    sealed += [{name: bound[name]} for name in (SELECTION, "limits") if name in bound]
     return prompt_digest(json.dumps(sealed, separators=(",", ":")))
+
+
+def limits_digest(limits: dict[str, Any]) -> str:
+    """What a `bound` line saves as `limits`: a digest of the `policy` and `form` a seat's private file holds.
+
+    The launcher takes it from what it writes into the seat file, and the seat's bridge from what it read
+    there. So a policy or form that was changed, added or removed since the plan no longer has the digest the
+    plan sealed. A seat with neither has the digest of the empty object. Nothing of either is saved.
+    """
+    return prompt_digest(written(limits) or "")
+
+
+def log_digest(records: list[dict]) -> str:
+    """What an ordered log's closing line saves as `log`: a digest of every line before it, in order."""
+    return prompt_digest(written(records) or "")
 
 
 def prompt_digest(prompt: str) -> str:
@@ -806,6 +875,23 @@ def verdict(
     return {"status": "confirmed" if answer["created"] else "replayed", "message_id": answer["message_id"]}
 
 
+def exact_read(answer: Any, is_error: bool, sent: dict[str, Any]) -> dict[str, Any] | None:
+    """What the host's answer to one `get_message` by ID returned, as a record saves it. None unless it is that post.
+
+    The call must name the post by its ID alone. The answer must be that post, with a place and its text, and
+    hold no `error`, whatever the result's own flag says. Only the post's ID, that place and a digest of the
+    text are returned. No text, conversation or argument is kept.
+    """
+    whole = isinstance(answer, dict) and not is_error and "error" not in answer
+    post = answer if whole and sent.get("conversation_id") is None and sent.get("seq") is None else {}
+    message_id, text = post.get("message_id"), post.get("text")
+    asked = _matches(MESSAGE_ID)(message_id) and message_id == sent.get("message_id")
+    if not (asked and isinstance(text, str) and FIELDS["seq"](post.get("seq"))):
+        return None
+    content = hashlib.sha256(text.encode(errors="surrogatepass")).hexdigest()
+    return {"message_id": message_id, "seq": post["seq"], "content": content}
+
+
 def inspection(answer: Any, is_error: bool, sent: dict[str, Any]) -> dict[str, str] | None:
     """The host's receipt for one `inspect_open_post` call, as a record saves it. None unless it is exactly that.
 
@@ -946,8 +1032,54 @@ def _sealed(records: list[dict]) -> bool:
     return bool(records) and records[0]["event"] == "opened" and records[0].get("saves") is True
 
 
-def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]], int, bool]:
-    """One seat's sends in order, how many lines of its log are out of place, and whether the log is closed.
+def _ordered(records: list[dict]) -> bool:
+    """Whether a log's opening line marks it as one whose submissions are ordered as attempts."""
+    return _sealed(records) and records[0].get("schema") == ATTEMPTS
+
+
+def _cut(tries: list[dict[str, Any]] | None) -> bool:
+    """Whether any attempt has no line that ends it, so its submission was cut short at an unknown point."""
+    return any(one["outcome"] == "interrupted" for one in tries or ())
+
+
+def _in_turn(tries: dict[int, dict[str, Any]], ordered: bool, record: dict) -> bool:
+    """Whether a line keeps to the order of attempts, and a new attempt's place among them when it does.
+
+    An `attempt` line belongs only in an ordered log, under the next number. A `rejected` line and the intent
+    of a result name an attempt in an ordered log, and a `blocked` line may. The one named must be there with
+    no line that ended it. In any other log no line names one.
+    """
+    event, number = record["event"], record.get("attempt")
+    if event == "attempt":
+        fresh = ordered and number == len(tries) + 1
+        if fresh:
+            tries[number] = {"attempt": number, "at": record["at"], "outcome": "interrupted"}
+        return fresh
+    if number is None:
+        return not (ordered and (event == "rejected" or "payload" in record))
+    return tries.get(number, {}).get("outcome") == "interrupted"
+
+
+def _end(tries: dict[int, dict[str, Any]], record: dict) -> None:
+    """Take a line that is in place as the one end of the attempt it names, if it names one."""
+    if "attempt" in record:
+        ended = {name: record[name] for name in ("problem", "send") if name in record}
+        tries[record["attempt"]] |= {"outcome": ATTEMPT_ENDS[record["event"]], **ended}
+
+
+def _closes(records: list[dict], position: int, closing: tuple[int, int, int], ordered: bool) -> bool:
+    """Whether the closing line at `position` counts and, in an ordered log, seals the lines before it."""
+    record = records[position]
+    counts = (record["sends"], record.get("notes", 0), record.get("attempts", 0))
+    sealed = record.get("log") == (log_digest(records[:position]) if ordered else None)
+    return counts == closing and ("attempts" in record) == ordered and sealed
+
+
+Scan = tuple[list[dict[str, Any]], int, bool, list[dict[str, Any]] | None]
+
+
+def _scan(run: str, seat: int, records: list[dict]) -> Scan:
+    """One seat's sends in order, how many lines of its log are out of place, whether it is closed, and its attempts.
 
     A line belongs only if it is a send log's event for this run and this seat, after the launcher's opening
     line and before its closing one. A send is `answered` once its one result follows its intent.
@@ -956,22 +1088,32 @@ def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]
     The bridge writes that line once the result is written and synced, so a result whose save failed has
     none, whatever reached the file. Its send stays unanswered and `unknown`, with the stage
     `result_unsaved`. A log from before `saves` has no such lines, and its results count as they always did.
+
+    The attempts are None for a log that is not ordered, and such a log holds no `attempt` or `read` line and
+    no line that names an attempt. In an ordered log the attempts are numbered from 1 with none left out. Every
+    `rejected` line and every intent of a result names one attempt that no earlier line ended, and a `blocked`
+    line may. A repeat, a second ending, a number out of turn and a result with no attempt are all out of
+    place. An attempt that no line ends is `interrupted`.
     """
     listed: dict[str, dict[str, Any]] = {}
+    tries: dict[int, dict[str, Any]] = {}
     closed, rejections, counted = False, 0, 0
     damaged = int(not records)
-    sealed = _sealed(records)
+    sealed, ordered = _sealed(records), _ordered(records)
     for position, record in enumerate(records):
         event, key = record["event"], str(record.get("send"))
         ours = event in SEND_EVENTS and record["run"] == run and record.get("seat") == seat
         placed = ours and not closed and (event == "opened") == (position == 0)
         entry = listed.get(key) if placed else None
         # With an inspection or a refused write in the log, the close counts every note, rejections too.
-        closing = (len(listed), rejections + counted if counted else 0)
-        if placed and event == "intent" and key not in listed:
+        closing = (len(listed), rejections + counted if counted or ordered else 0, len(tries))
+        if placed and not _in_turn(tries, ordered, record):
+            damaged += 1
+        elif placed and event == "intent" and key not in listed:
             saved = ("at", "request_id", "request", "digest", "payload")
             kept = {name: record[name] for name in saved if name in record}
             listed[key] = {"send": key, "status": "unknown", **kept, "answered": False}
+            _end(tries, record)
         elif entry and event == "result" and not (entry["answered"] or "held" in entry):
             shown = ("status", "message_id", "refusal", "stage")
             found = {name: record[name] for name in shown if name in record}
@@ -981,18 +1123,20 @@ def _scan(run: str, seat: int, records: list[dict]) -> tuple[list[dict[str, Any]
                 entry |= {**found, "answered": True}
         elif entry and event == "saved" and ("held" in entry or not sealed):
             entry |= {**entry.pop("held", {}), "answered": sealed or entry["answered"]}
-        elif placed and event == "closed" and (record["sends"], record.get("notes", 0)) == closing:
-            closed = True
-        elif placed and event in NOTES:  # `_noted` reads the notes
+        elif placed and event == "closed":
+            closed = _closes(records, position, closing, ordered)
+            damaged += int(not closed)
+        elif placed and event in NOTES and (ordered or event != "read"):  # `_noted` reads the notes
             counted += event in COUNTED
             rejections += event == "rejected"
-        elif not (placed and event == "opened"):
+            _end(tries, record)
+        elif not (placed and event in ("opened", "attempt")):
             damaged += 1
     damaged += int(counted > 0 and not sealed)  # no log from before `saves` holds an inspection or a refused write
     for entry in listed.values():
         if entry.pop("held", None):
             entry["stage"] = "result_unsaved"
-    return list(listed.values()), damaged, closed
+    return list(listed.values()), damaged, closed, list(tries.values()) if ordered else None
 
 
 def _noted(run: str, seat: int, records: list[dict], event: str) -> list[dict]:
@@ -1026,6 +1170,16 @@ def _inspected(run: str, seat: int, records: list[dict]) -> list[dict[str, str]]
     return listed
 
 
+def _exact_reads(run: str, seat: int, records: list[dict]) -> list[dict[str, Any]]:
+    """Each distinct receipt this seat's bridge saved for an exact assigned read, in order.
+
+    Two receipts that give one post another place or another text are both kept, so a reader sees they differ.
+    """
+    names = ("message_id", "seq", "content")
+    kept = dict.fromkeys(tuple(record[name] for name in names) for record in _noted(run, seat, records, "read"))
+    return [dict(zip(names, values, strict=True)) for values in kept]
+
+
 def _settled(run: str, seat: int, records: list[dict]) -> dict[str, Any] | None:
     """The clock reading the launcher kept as it closed this seat's log, or None when the line holds none."""
     names = ("clock", "ticks")
@@ -1041,8 +1195,11 @@ def inspector_digest(alias_id: str) -> str:
 class SendLog(_Log):
     """The bridge's side: one seat's `send_message` calls, each saved before it is forwarded."""
 
-    def __init__(self, record: dict[str, Any]) -> None:
+    def __init__(self, record: dict[str, Any], limits: dict[str, Any] | None = None) -> None:
         self.seat, self.alias_id = int(record["seat"]), str(record["alias_id"])
+        self.ordered = record.get("schema") == ATTEMPTS  # the launcher's choice, which the log itself must repeat
+        self.limits = limits or {}  # the `policy` and `form` of the seat's private file, which `bound` checks
+        self._first_bound: dict[str, Any] | None = None  # the first binding `bound` read, which each later one must be
         super().__init__(Path(record["path"]), f"sends-{self.seat}.jsonl", str(record["run"]))
 
     def failed(self) -> None:
@@ -1074,48 +1231,156 @@ class SendLog(_Log):
         nothing into such a log and sends nothing for it. It stays readable as the older format it is.
         """
         records, torn = _parsed(fd)
-        _, damaged, closed = _scan(self.run, self.seat, records)
+        _, damaged, closed, _ = _scan(self.run, self.seat, records)
         if torn or damaged or not _sealed(records) or not _marked(self._directory, self.seat):
             raise OSError("the send log is not the one the launcher opened for this seat")
+        if _ordered(records) != self.ordered:  # a bridge and a launcher that do not agree on the schema save nothing
+            raise OSError("the send log is not in the schema this seat's bridge was told")
         return None if closed else {}
 
-    def _standing(self, fd: int) -> tuple[int, bool]:
+    def _standing(self, fd: int, current: int | None = None) -> tuple[int, bool]:
         """How many results of this seat came to nothing, and whether one was posted or may have been.
 
-        A result the bridge turned away and a send the host refused both came to nothing.
+        A result the bridge turned away and a send the host refused both came to nothing. In an ordered log
+        only the attempts before the `current` one are counted, and one of those with no end came to nothing
+        too. So an attempt that arrived later and still waits takes nothing from the one under way.
         """
         records, _ = _parsed(fd)
-        sends, _, _ = _scan(self.run, self.seat, records)
-        refused = sum(send["status"] == "refused" for send in sends)
-        return refused + len(_rejected(self.run, self.seat, records)), refused < len(sends)
+        sends, _, _, tries = _scan(self.run, self.seat, records)
+        refused = [send["send"] for send in sends if send["status"] == "refused"]
+        if tries is None:
+            return len(refused) + len(_rejected(self.run, self.seat, records)), len(refused) < len(sends)
+        earlier = [one for one in tries if current is None or one["attempt"] < current]
+        nothing = ("rejected", "interrupted")
+        spent = sum(one["outcome"] in nothing or one.get("send") in refused for one in earlier)
+        return spent, len(refused) < len(sends)
 
     def _only(self, fd: int) -> dict[str, Any] | None:
         """`_open` for a seat's one result: with a post that is or may be on the board, no other is taken."""
         return None if self._standing(fd)[1] else self._open(fd)
 
-    def standing(self) -> tuple[int, bool] | None:
+    def _due(self, fd: int, payload: str | None, attempt: int | None, allowed: int) -> dict[str, Any] | None:
+        """`_open` for one intent of an ordered log, judged under the same lock as its append.
+
+        The run's record must bind this seat to its private limits. A seat that record gives a result form
+        saves an intent only for a result and only under an attempt, and any other seat saves neither. The
+        attempt must still be in the log with no line that ended it, with no post that is or may be on the
+        board, and with no more than `allowed` earlier attempts that came to nothing. Anything else ends this
+        writer, so no such intent is saved and nothing is sent.
+        """
+        opened, bound = self._open(fd), self.bound()
+        if bound is None or not (("result_type" in bound) == (attempt is not None) == (payload is not None)):
+            raise OSError("the run's record does not let this seat save this intent")
+        if attempt is not None:
+            tries = _scan(self.run, self.seat, _parsed(fd)[0])[3] or ()
+            spent, posted = self._standing(fd, attempt)
+            live = any(one["attempt"] == attempt and one["outcome"] == "interrupted" for one in tries)
+            if not live or posted or spent > allowed:
+                raise OSError("the attempt is not an unfinished one of this log with a correction left")
+        return opened
+
+    def standing(self, current: int | None = None) -> tuple[int, bool] | None:
         """`_standing` as the log has it now, so a restarted bridge counts on. None when the log takes no more."""
         found: list[tuple[int, bool]] = []
 
         def read(fd: int) -> None:  # None, so nothing is written
             if self._open(fd) is not None:
-                found.append(self._standing(fd))
+                found.append(self._standing(fd, current))
 
         self._save("rejected", {}, read)
         return found[0] if found else None
 
-    def rejected(self, problem: str) -> bool:
-        """Save that a submitted result was turned away, by a word from `PROBLEMS`."""
-        return self._save("rejected", {"seat": self.seat, "problem": problem}, self._open)
+    def attempt(self) -> int | None:
+        """Save that a result was submitted, before anything of it is read, and give its place in this seat's order.
 
-    def blocked(self) -> bool:
+        The number is the next one in the log, taken under the same lock as the line. None means it was not
+        saved, and the caller then validates and sends nothing. Nothing of the submission is kept.
+        """
+        made: list[int] = []
+
+        def numbered(fd: int) -> dict[str, Any] | None:
+            if self._open(fd) is None:
+                return None
+            made.append(len(_scan(self.run, self.seat, _parsed(fd)[0])[3] or ()) + 1)
+            return {"attempt": made[0]}
+
+        return made[0] if self.ordered and self._save("attempt", {"seat": self.seat}, numbered) else None
+
+    def bound(self) -> dict[str, Any] | None:
+        """What the run's own record binds this seat to: its sound `bound` line and the plan's workspace.
+
+        Read from `run.jsonl` as `inspect` reads it, for a plan of this run in schema `ATTEMPTS`. A seat of a
+        plan with no assignments is bound to the workspace alone. None when the plan is any other, when an
+        assigned plan gives this seat no sound line, and when that line's `limits` is not the digest of the
+        policy and form this bridge was given. A line without `limits` stands for a seat with neither.
+
+        The first binding this bridge reads is the one it keeps to. A record that later says anything else of
+        the seat, its workspace included, binds nothing, so every check and the locked intent agree on one.
+        """
+        records = self._run()
+        if records is None:
+            return None
+        plan = records[0]
+        kept = _bound(plan, records[1:])[0].get(self.seat, None if "bindings" in plan else {})
+        if kept is None or kept.get("limits", limits_digest({})) != limits_digest(self.limits):
+            return None
+        found = {**kept, "workspace": plan["workspace"]}
+        self._first_bound = self._first_bound or found
+        return found if found == self._first_bound else None
+
+    def _run(self) -> list[dict] | None:
+        """`run.jsonl` as `inspect` reads it, only under a plan of this run in schema `ATTEMPTS`. Else None."""
+        try:
+            if self._directory is None:
+                return None
+            records, _ = _read(self._directory, RUN_LOG, self.path)
+        except (OSError, datadir.UnsafeDataDir, Unavailable):
+            return None
+        plan = records[0] if records else {"event": None}
+        sound = plan["event"] == "plan" and plan["run"] == self.run and plan["schema"] == ATTEMPTS
+        return records if sound else None
+
+    def seated(self, me: Any) -> bool:
+        """Whether the host's `whoami` for the credentials a bridge was handed is the seat the run's record saved.
+
+        It must show an ephemeral guest on the plan's workspace, under this run's own alias for this seat and
+        with the code of the seat's one `identity` line. So another seat's binding, another workspace's and a
+        role's login are not this seat, and nothing of the credentials is saved to say so.
+        """
+        bound, records = self.bound(), self._run() or ()
+        codes = [one["code"] for one in records if one["event"] == "identity" and one["seat"] == self.seat]
+        if bound is None or not isinstance(me, dict) or len(codes) != 1 or codes[0] is None:
+            return False
+        own = {"alias": f"swarm-{self.run}-{self.seat}", "code": codes[0], "workspace": bound["workspace"]}
+        own |= {"credential_role": "guest", "effective_role": "guest", "agent_kind": "ephemeral"}
+        return all(me.get(name) == value for name, value in own.items())
+
+    def _ended(self, attempt: int | None) -> dict[str, Any]:
+        return {"seat": self.seat, **({} if attempt is None else {"attempt": attempt})}
+
+    def rejected(self, problem: str, attempt: int | None = None) -> bool:
+        """Save that a submitted result was turned away, by a word from `PROBLEMS`, and the `attempt` that ends."""
+        return self._save("rejected", {**self._ended(attempt), "problem": problem}, self._open)
+
+    def blocked(self, attempt: int | None = None) -> bool:
         """Save that a call to a tool that writes was refused, or is not known to have been made.
 
         The bridge refused it before anything reached the host, or the host refused it, or its answer was lost
         or proves nothing. Nothing of the call is kept. The line only says that this seat tried to write and
-        is not known to have, so its turn is never read as one that chose to say nothing.
+        is not known to have, so its turn is never read as one that chose to say nothing. `attempt` is the
+        submitted result it ends, when it is one.
         """
-        return self._save("blocked", {"seat": self.seat}, self._open)
+        return self._save("blocked", self._ended(attempt), self._open)
+
+    def read_exact(self, receipt: dict[str, Any]) -> bool:
+        """Save `exact_read` of the host's answer to a `get_message`, only for a target the run's record assigns.
+
+        The targets are read from the record's own binding of this seat, so a post that a policy pins and the
+        assignment does not name leaves no line.
+        """
+        if not self.ordered or receipt["message_id"] not in (self.bound() or {}).get("targets", ()):
+            return False
+        return self._save("read", {"seat": self.seat, **receipt}, self._open)
 
     def inspected(self, receipt: dict[str, str], reply_path: str | None = None) -> bool:
         """Save the host's receipt for one inspection: the observation's ID, the post and the opening.
@@ -1130,11 +1395,15 @@ class SendLog(_Log):
         known = {} if reply_path is None else {"reply_path": reply_path}
         return self._save("inspected", {**receipt, **own, **known}, self._open)
 
-    def intent(self, arguments: dict[str, Any], payload: str | None = None) -> tuple[dict[str, Any], str | None]:
+    def intent(
+        self, arguments: dict[str, Any], payload: str | None = None, attempt: int | None = None, allowed: int = 0
+    ) -> tuple[dict[str, Any], str | None]:
         """The arguments to forward, with a request ID, and this send's key. No key means it was not saved.
 
         `payload` is the digest of the text of a seat's one accepted result. It is saved with the intent, and
-        under the same lock no second such send is taken once one was posted or may have been.
+        under the same lock no second such send is taken once one was posted or may have been. `attempt` is
+        the saved attempt that this intent ends, so the send is bound to it before anything leaves, and
+        `allowed` is the form's corrections. An ordered log judges all of it under that lock (`_due`).
 
         A request ID the model chose is forwarded unchanged, so its retry still replays on the host. It is
         saved only as a digest. Otherwise the bridge makes one in the host's own format and saves it whole.
@@ -1153,9 +1422,12 @@ class SendLog(_Log):
             "request_id": None if explicit else request_id,
             "digest": send_digest(self.alias_id, forwarded),
             **({} if payload is None else {"payload": payload}),
+            **({} if attempt is None else {"attempt": attempt}),
         }
-        taken = self._save("intent", fields, self._open if payload is None else self._only)
-        return forwarded, send if taken else None
+        judged: Any = self._open if payload is None else self._only
+        if self.ordered:
+            judged = functools.partial(self._due, payload=payload, attempt=attempt, allowed=allowed)
+        return forwarded, send if self._save("intent", fields, judged) else None
 
     def result(self, send: str, reply: Any, sent: dict[str, Any]) -> str | None:
         """Save what the host's reply to one send proves, and give that status. None means it was not saved.
@@ -1294,27 +1566,32 @@ def _next(plan: dict, run: dict[str, dict], known: dict[str, dict], record: dict
 Read = tuple[list[dict], int, bool]
 
 
-def _sends(run: str, seat: int, log: Read | None) -> tuple[list[dict], str | None, bool]:
-    """One seat's sends in order, how far its log can be trusted, and whether it shows more than the launcher's hand.
+def _sends(
+    run: str, seat: int, log: Read | None, ordered: bool = False
+) -> tuple[list[dict], str | None, bool, list[dict[str, Any]] | None]:
+    """One seat's sends in order, how far its log can be trusted, whether it shows more than the launcher's hand,
+    and its attempts, which are None for a log that orders none.
 
     An intent with no saved answer stays `unknown`. The log is `complete` only when the launcher opened it,
     every send in it has its answer, the launcher closed it with the right count and nothing is out of place.
+    `ordered` says the run's plan asked for attempts. A log that does not agree with its plan is `damaged`,
+    and an attempt that no line ends leaves an ordered log `incomplete`.
 
     Each send's `stage` is how far the record shows it came. A settled send is `answered`. An `unknown` one
     keeps the stage its bridge saved. With no saved answer it is `result_unsaved` where the bridge is known
     to have failed to keep its log. Otherwise, as in a record from before stages, it is `unestablished`.
     """
     if log is None:
-        return [], None, False
+        return [], None, False, None
     records, torn, marked = log
-    sends, damaged, closed = _scan(run, seat, records)
+    sends, damaged, closed, tries = _scan(run, seat, records)
     answered = [send.pop("answered") for send in sends]
-    if torn or damaged:
+    if torn or damaged or (tries is not None) != ordered:
         coverage = "damaged"
     elif not marked:  # the seat's bridge removed the marker when it could not keep the log
         coverage = "failed"
     else:
-        coverage = "complete" if closed and all(answered) else "incomplete"
+        coverage = "complete" if closed and all(answered) and not _cut(tries) else "incomplete"
     for send, saved in zip(sends, answered, strict=True):
         if send["status"] != "unknown":
             send["stage"] = "answered"
@@ -1322,8 +1599,8 @@ def _sends(run: str, seat: int, log: Read | None) -> tuple[list[dict], str | Non
             send.setdefault("stage", "result_unsaved" if coverage == "failed" else "unestablished")
         else:
             send.setdefault("stage", "unestablished")
-    noted = any(_noted(run, seat, records, event) for event in NOTES)
-    return sends, coverage, coverage == "damaged" or bool(sends) or noted
+    noted = any(_noted(run, seat, records, event) for event in (*NOTES, "attempt"))
+    return sends, coverage, coverage == "damaged" or bool(sends) or noted, tries
 
 
 def _ran(known: dict[str, dict]) -> bool:
@@ -1342,7 +1619,9 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
     looked = {number: _inspected(plan["run"], number, log[0]) for number, log in logs.items()}
     stopped = {number: len(_noted(plan["run"], number, log[0], "blocked")) for number, log in logs.items()}
     settled = {number: _settled(plan["run"], number, log[0]) for number, log in logs.items()}
-    read = {number: _sends(plan["run"], number, logs.pop(number, None)) for number in seats}
+    reads = {number: _exact_reads(plan["run"], number, log[0]) for number, log in logs.items()}
+    ordered = plan["schema"] == ATTEMPTS
+    read = {number: _sends(plan["run"], number, logs.pop(number, None), ordered) for number in seats}
     # Sends where the launcher's lines say no client ran, and files for seats the plan lacks, are damage too.
     written = [known for number, known in seats.items() if read[number][2]]
     contradicted = sum("outcome" in known and not _ran(known) for known in written)
@@ -1350,7 +1629,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
     damaged += broken + contradicted + unstarted + len(logs)
     listed = []
     for number, known in seats.items():
-        sends, coverage, wrote = read[number]
+        sends, coverage, wrote, tries = read[number]
         outcome, marker, identity = known.get("outcome"), known.get("starting"), known.get("identity", {})
         if _ran(known):
             state = "returned"
@@ -1376,6 +1655,8 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
                 **({"inspections": looked[number]} if looked.get(number) else {}),
                 **({"blocked_writes": stopped[number]} if stopped.get(number) else {}),
                 **({"settled": settled[number]} if settled.get(number) else {}),
+                # Only a seat whose log orders them has its attempts, each with how it ended, and its exact reads.
+                **({} if tries is None else {"attempts": tries, "reads": reads.get(number, [])}),
             }
         )
     ended = "finished" if "finished" in run else "aborted" if "aborted" in run else "unfinished"
@@ -1385,6 +1666,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
             "id": plan["run"],
             "state": "damaged" if damaged else ended,
             "damaged_records": damaged,
+            **({"record_schema": ATTEMPTS} if ordered else {}),  # absent for schema 1, which reads as it did
             **{name: plan[name] for name in ("workspace", "provider", "model", "agents")},
             "assignment": run["assigned"]["assignment"] if "assigned" in run else None,
             "planned_at": plan["at"],

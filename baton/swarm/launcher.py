@@ -71,6 +71,7 @@ def launch(
     record: str | None = None,
     adapter: LaunchAdapter | None = None,
     client: Provider | None = None,
+    record_schema: int = receipts.SCHEMA,
 ) -> dict[str, Any]:
     """Refuse a bad request before anything is bound, then run the seats and return one receipt for each.
 
@@ -81,7 +82,15 @@ def launch(
     `adapter` and `client` are for a program that calls this function, and the command line sets neither.
     `adapter` gives each assigned seat a brief and a policy and is told each step. `client` is a provider
     object that runs under the name `provider` without being registered. `docs/swarm-adapters.md` says more.
+
+    `record_schema` is the schema `record` is written in. `receipts.ATTEMPTS` also orders each seat's submitted
+    results and saves its exact assigned reads. Ask for it only when everything that reads the record is a
+    Baton whose `receipts.SCHEMAS` lists it. A schema this Baton does not read, and one without `record`, are
+    refused before anything is made or asked.
     """
+    if record_schema not in receipts.SCHEMAS or (record is None and record_schema != receipts.SCHEMA):
+        known = ", ".join(map(str, receipts.SCHEMAS))
+        raise InvalidRequest(f"record_schema is one of {known}, and any but {receipts.SCHEMA} needs a record")
     model_client = _client(provider, client)
     work = None
     if (agents is None) == (assignments is None):
@@ -101,11 +110,19 @@ def launch(
     plan: dict[str, Any] = {"run": run, "workspace": workspace, "provider": provider, "model": model}
     # What every receipt says of each assigned seat. Saved with the plan, so a refused launch keeps it.
     bound = [one.identity() | seat.identity() for one, seat in zip(work or (), own, strict=True)]
+    seated = None if work is None else tuple(zip(work, own, bound, strict=True))
     # A record's directory is claimed here, before the host or the client is asked anything.
     recorder = receipts.Unrecorded()
     if record is not None:
+        saved = bound
+        if record_schema == receipts.ATTEMPTS:  # each seat's private policy and form are sealed with the plan
+            held = [_limits(seated, number, workspace) for number in range(1, len(bound) + 1)]
+            sealed = map(receipts.limits_digest, held)
+            saved = [one | {"limits": digest} for one, digest in zip(bound, sealed, strict=True)]
         apart_from = shared.path if shared else None
-        recorder = receipts.create(record, agents=agents, apart_from=apart_from, work=bound, **plan)
+        recorder = receipts.create(
+            record, agents=agents, apart_from=apart_from, work=saved, schema=record_schema, **plan
+        )
     reporter = Reporter(adapter, run)
     try:
         if adapter is not None:
@@ -120,7 +137,7 @@ def launch(
             plan,
             model_client,
             agents,
-            None if work is None else tuple(zip(work, own, bound, strict=True)),
+            seated,
             goal,
             concurrency,
             timeout,
