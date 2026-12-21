@@ -82,7 +82,8 @@ Each then ends at one place (`_Judge.ended`):
   place. Every post the seat stored must be such a link. A link no such send explains is `link_unrecorded`.
 - `explicit` at the seat's one checked `none` or `contested` result, as `said` proves it.
 - `clean_silent` at the launcher's reading of the turn's end, with no send and no attempt at all and a round
-  proven open at that reading (`_order`). With no reading it is `settlement_unread`, in an open round too.
+  proven open at that reading (`_order`). With no reading it is `settlement_unread` in an open round and
+  `pass_order_unknown` in a closed one.
 
 None of that shows what the client did before a call reached the bridge. So each also needs the caller's one
 `EVIDENCE` entry for that workspace, run and seat, and it must repeat exactly what this report found: the
@@ -611,7 +612,8 @@ class _Judge:
         A response ends at its first linked post, and every post the seat stored must be such a link. An
         explicit result ends at its one post. A silence wrote nothing at all, so a post elsewhere, one that
         came after the round and a result of another kind are each `other_write`. It ends at the launcher's
-        reading, in a round proven open then. With no such reading it is `settlement_unread`, open round or not.
+        reading, in a round proven open then. With no such reading it is `settlement_unread` in an open round
+        and `pass_order_unknown` in a closed one.
         """
         if one["linked"]:
             links = self.answered(found, one, seat)
