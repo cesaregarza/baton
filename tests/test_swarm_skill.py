@@ -187,8 +187,16 @@ def test_the_documented_commands_parse_and_an_installed_copy_is_compared_with_th
             words = shlex.split(line, comments=True)
             if words[:1] == ["baton"]:
                 command = itertools.takewhile(lambda word: not re.match(r"\d?>|\|\|", word), words[1:])
-                seen.add(_parser().parse_args(list(command)).swarm_command)  # a bad option exits here
-    assert seen == {"launch", "status", "inspect", "reconcile"}
+                parsed = _parser().parse_args(list(command))  # a bad option exits here
+                # Each example is named by its command and the one under it, so none passes unseen.
+                seen.add((parsed.command, getattr(parsed, f"{parsed.command}_command", None)))
+    assert seen == {
+        ("swarm", "launch"),
+        ("swarm", "status"),
+        ("swarm", "inspect"),
+        ("swarm", "reconcile"),
+        ("index", "open-post-attention"),
+    }
 
     [compare] = [block for block in blocks(DOCS.read_text(), "sh") if block.startswith("diff ")]
     compare = compare.replace("/path/to/baton", str(ROOT))
