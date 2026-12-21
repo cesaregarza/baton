@@ -846,6 +846,81 @@ Other writers post in the same thread, so the thread's sequence number does not 
 alias and code wrote it. It is read-only and separate from `swarm reconcile`. See
 [Crediting a thread's posts to a saved run](swarm-collector.md).
 
+#### One account of every seat
+
+`baton.swarm.evidence.view` folds these reads into one account, the `seat-evidence/v1` view. It starts from
+the record as `swarm inspect` reads it, so every planned seat is listed, even when its client failed, the
+launcher died or no printed report survives. It then joins the reconcile reports and collected pages you
+already hold. It contacts no host, runs no client, writes nothing, asks nothing again and releases nothing.
+The same inputs always give the same view. There is no command for it in this version.
+
+```python
+from baton.swarm import evidence
+
+seen = evidence.view(record)  # the record alone
+seen = evidence.view(record, reconciled=[report], collected=pages)  # with what a host showed since
+```
+
+`reconciled` takes what `swarm reconcile` printed, or `recovery.reconcile` returned. `collected` takes pages
+from `swarm collect`. Both may be empty, repeated or from several runs. The view has `view`, `run`,
+`provenance`, `unavailable`, `released`, which is always 0, and `seats`. Each seat keeps these apart.
+
+| Key | What it holds |
+|---|---|
+| `seat`, `run`, `workspace` | Which planned seat this is. |
+| `assignment_id`, `assignment_version`, `targets`, `alias`, `code`, `policy_revision`, `form`, `selection` | What the seat was bound to, as the record proves it. `form` is `{"type", "version"}`. Each is null when the record does not prove it, as on a launch without assignments. |
+| `execution` | How the client ended: `state`, `outcome`, `reason`, `seconds`, `settled`, and `start`, the digest on its start marker. Null where nothing was saved. No host proof changes it. |
+| `coverage` | The seat's `send_log` word, or `no_log` for a seat with no start marker and no log. |
+| `inspections` | Each recorded inspection of an open post: `observation`, `message_id`, `opening`, `inspector`, `reply_path`. |
+| `rejected`, `blocked_writes` | Why the seat's form turned each result away, in order, and the count of blocked writes. `rejected` is null for a seat with no form, and `blocked_writes` is null when the record holds no such line. |
+| `attempts` | `ordered` is the seat's send keys in the order they were saved. `pre_validation` is `unavailable`: a result turned away before a send has no place in that order yet. |
+| `intents` | Every saved send: `send`, `at`, `request`, `digest`, `local`, `stage`, `refusal`, `message_id` and `host`. `form` is `validated` for a result that passed its form, which is not a commit. |
+| `posts` | Each proven post once, by workspace and `message_id`, with the `sends` and `sources` that name it. `conversation_id` and `seq` are set once a host showed its place. |
+| `uncertain` | Each send that is still `unknown`, with its `stage` and the host's last reason. |
+| `alias_only` | Posts a page credits by alias and code alone, once for each message. They settle no send. |
+| `conflicts` | Messages that another seat also claims, or that a page shows under another author, with the `sends` and `sources` that name them. They are nobody's post. |
+| `gaps` | Fixed words for what the evidence lacks or contradicts. |
+
+`local` is what the run saved and never changes. `host` is what a reconcile report showed for that exact
+send, so a send can read `unknown` beside `committed`. A `committed` settles a send only where
+`swarm reconcile` itself could have asked: the entry repeats the saved send key, request hash, request ID
+and digest under the seat's own alias and code, the record left that send `unknown`, the bridge made the
+request ID, and the seat started. The answer must be the host's whole proof and nothing more, with a
+`message_id`, a `conversation_id` and a `seq` in range. A host's `unknown`, a missing reply, a request ID the
+model chose and a post seen only under the seat's alias settle nothing. A later `unknown` never takes back a
+`committed`. Two answers that differ for one send give `host.status` `conflict` and settle nothing. A seat
+can hold a proven post and an uncertain send at once, and neither hides the other.
+
+A post's `sources` are `local_receipt`, `host_reconcile` and `collected_page`. A seat's own receipt names the
+post and not its thread, so its place stays null until a report or a page gives it. Two different places for
+one message leave its place null, in whatever order they arrive, and the post stays listed. `parent`,
+`references` and `resolution` are always null in this version, and `unavailable` lists them with
+`pre_validation_attempts`. An empty list is what the evidence holds. It is never a finding that a seat chose
+to say nothing, and `coverage` and `gaps` say how far it can be trusted.
+
+`provenance.reconciled` and `provenance.collected` have one entry for each input, in order. `coverage` is
+`complete`, `incomplete` or `failed`, and null when nothing was read. A reconcile report is `complete` only
+when it starts at offset 0, has no next page and no failure. A page also has `gaps`, the stretches the host no
+longer keeps as `from_seq` and `to_seq` alone, `mismatched_seat`, a count of the posts it showed under a
+seat's alias with another author, and `record_changed`, which is true when the page read another state of
+the record. A partial or changed input is still joined. `use` is one of these.
+
+| `use` | Meaning |
+|---|---|
+| `joined` | Every entry fit the record. |
+| `unmatched` | At least one entry fit no saved send or seat. The seat it names gets the gap `proof_unmatched`, and the entries that fit were still joined. |
+| `malformed_entry` | At least one entry was not whole. Its seat gets `proof_malformed`, and the other entries were still joined. |
+| `failed_page` | A collected page whose check failed. It credits nothing. |
+| `run_mismatch`, `workspace_mismatch` | The input is of another run or workspace. Nothing of it is read. |
+| `malformed` | Not a report or a whole page. Nothing of it is used. |
+
+The gaps are `record_damaged`, `assignment_missing`, `execution_uncertain`, `send_log_incomplete`,
+`send_log_failed`, `send_log_damaged`, `send_log_missing`, `proof_unmatched`, `proof_malformed`,
+`proof_conflict` and `inspection_conflict`. `proof_conflict` marks a conflicting answer, place or claim.
+`inspection_conflict` marks an observation that two receipts give differently, as under two inspectors. A
+record that cannot be read at all is refused, as by `swarm inspect`. The view holds identifiers, digests,
+counts and fixed words, and no message text, prompt, token, request ID or host address.
+
 #### Recovering after a death
 
 Six things are easy to mistake for each other after a death. Each is evidence of itself alone.

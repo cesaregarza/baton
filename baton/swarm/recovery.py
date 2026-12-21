@@ -160,7 +160,7 @@ def proven(answer: Any, asked: dict[str, str]) -> dict[str, Any]:
     return {"status": "committed", "message_id": message_id, "conversation_id": conversation_id, "seq": seq}
 
 
-def _usable(seat: dict[str, Any], send: dict[str, Any], asked: dict[str, Any]) -> bool:
+def usable(seat: dict[str, Any], send: dict[str, Any], asked: dict[str, Any]) -> bool:
     """Whether the record gives one consistent account of who made this send and under which key.
 
     The seat needs its saved workspace, alias and code, and the made request ID must be the one its saved hash
@@ -255,7 +255,7 @@ def reconcile(value: str | Path, connect: Connect, offset: int = 0) -> dict[str,
         }
         if send["request_id"] is None:
             page.append((seat, send, {"status": "unknown", "reason": "explicit_request_id"}))
-        elif not _usable(seat, send, asked):
+        elif not usable(seat, send, asked):
             page.append((seat, send, {"status": "unknown", "reason": "unusable_record"}))
         else:
             page.append((seat, send, None))  # to be asked about
