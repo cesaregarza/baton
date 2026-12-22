@@ -30,6 +30,8 @@ MAX_IDS = 20  # of the posts one limit may name
 SEND = "send_message"
 OPEN = "list_open_posts"
 INSPECT = "inspect_open_post"
+# The bridge's own tool for a seat's one private conclusion. No host has it, and it posts nothing.
+OUTCOME = "report_outcome"
 # The tools that read around one post named by `message_id`.
 BY_ID = ("get_message", "list_references", INSPECT)
 # What every send needs. A policy cannot take these two away.
@@ -75,7 +77,8 @@ class Policy:
     send must be a reply. `messages` are the only posts `get_message`, `list_references` and
     `inspect_open_post` may name. `reviews` are the only posts a send's `references` may name, each as a
     review and never a correction. `inspect_open_post` is offered only when `tools` names it, and then only in
-    `conversation` when that is set.
+    `conversation` when that is set. `report_outcome`, the bridge's own tool for one private conclusion, is
+    offered only when `tools` names it and the run's record is one that keeps it (`receipts.EVIDENCE`).
     """
 
     revision: str
@@ -123,9 +126,10 @@ class Policy:
         """Whether the seat is offered `tool`. An inspection is recorded, so only a policy that names it offers it.
 
         A policy with no `tools` therefore leaves every other tool in and `inspect_open_post` out, and a policy
-        written before that tool existed offers what it always did.
+        written before that tool existed offers what it always did. `report_outcome` leaves a line in the run's
+        record, so it is offered the same way: only to a seat whose policy names it.
         """
-        if tool == INSPECT:
+        if tool in (INSPECT, OUTCOME):
             return self.tools is not None and tool in self.tools
         return self.tools is None or tool in self.tools
 

@@ -37,6 +37,16 @@ line holds no name or word of a form's, a check's or a model's, and one with any
 never echoed. A bridge saves a field or reason only when the seat's sealed form has it. A log of any other
 schema that holds one is damaged, and a Baton from before the schema refuses the plan.
 
+A launch that asks for schema `EVIDENCE` gets all of that, and its send logs may also hold the lines of
+`OPTIONAL`. A `concluded` line is the one private conclusion a seat left through its bridge, a word from
+`CONCLUSIONS` bound to a post the same log shows the seat read or inspected. An `observed` line is a count a
+trusted adapter gave of what a client's tools did, a `mark` line one reading of `baton.monotonic` at a step of
+a seat's start, and a `span` line a duration the client's own adapter measured. None of them is part of the
+strict account: no count or digest of the closing line covers one, and one that is missing, damaged or out
+of place is left out and reads as unknown. So they can never make a whole log partial or a stored send
+uncertain. In a log of any other schema such a line is damage, and a Baton from before the schema refuses
+the plan.
+
 Only numbers, digests, identifiers of a checked shape and words from fixed lists are written. A line that is
 not exactly one of the known events, or that does not follow from the lines before it, is counted as damaged
 on the way back in and is never echoed. A record holds no prompt, message text, login, binding, host address
@@ -73,9 +83,15 @@ ATTEMPTS = 2
 # `ATTEMPTS`, with the field and reason of each rejected result and the cause of each blocked attempt (`DETAIL`).
 # It is asked for by name too, and a Baton that lists only the two before it refuses the record whole.
 DIAGNOSTICS = 3
-SCHEMAS = (SCHEMA, ATTEMPTS, DIAGNOSTICS)  # what this Baton reads, and so the only schemas it will write
+# `DIAGNOSTICS`, whose send logs may also hold the optional private lines of `OPTIONAL`: a seat's one conclusion,
+# an adapter's counts of what a client's tools did, and readings of the steps of a seat's start. Asked for by
+# name like the two before it, and a Baton that does not list it refuses the record whole.
+EVIDENCE = 4
+SCHEMAS = (SCHEMA, ATTEMPTS, DIAGNOSTICS, EVIDENCE)  # what this Baton reads, and so the only schemas it will write
 # The schemas whose send logs order attempts and whose plans seal each seat's private limits.
-ORDERED = (ATTEMPTS, DIAGNOSTICS)
+ORDERED = (ATTEMPTS, DIAGNOSTICS, EVIDENCE)
+# The schemas whose send logs keep `DETAIL` on the line that ends an attempt.
+DETAILED = (DIAGNOSTICS, EVIDENCE)
 RUN_LOG = "run.jsonl"
 SEND_LOG = re.compile(r"sends-([1-9][0-9]{0,2})\.jsonl")
 MARKER = re.compile(r"intact-([1-9][0-9]{0,2})")
@@ -187,6 +203,50 @@ NO_MORE = 10**6
 DETAIL = ("field", "check_reason", "cause")
 # Whether a seat's own tools, policy and result form left it a linked answer to a question it inspected.
 REPLY_PATHS = ("allowed", "unavailable")
+# What a seat may leave as its one private conclusion about a post it read or inspected. Each is the seat's own
+# word and proves nothing: not that a tool worked, a page was reached or a post was stored.
+CONCLUSIONS = ("unchanged", "insufficient_proof", "already_covered", "out_of_scope", "unable", "other")
+# What `SendLog.conclude` answers: the conclusion was saved, it repeats the one saved, it differs from the one
+# saved, it names no post this seat's log shows it read or inspected, or this log keeps none.
+CONCLUDED = ("recorded", "repeated", "conflict", "unbound", "unavailable")
+# Who vouches for an `observed` count: the client's own adapter reading the client's account, or that adapter
+# reading a tool's own completion. Neither is the seat's word, and a seat can write neither.
+SOURCES = ("provider", "tool")
+# What a client's tools can be counted doing. A search that was asked for proves no page was opened.
+ACTIONS = ("search", "open", "find")
+MAX_COUNT = 10**6  # the most one `observed` line counts of anything
+# The steps of a seat's start that are read on `baton.monotonic`. The launcher reads `LAUNCH_MARKS`: the run's
+# prompts were settled, the seat's thread began, it held capacity, the host confirmed its alias, its client was
+# about to be started, and the client had returned. Each start of the seat's bridge reads the rest: the process
+# began, the host answered, the host's tools were listed, the host confirmed the seat's credentials, the
+# bridge began to serve, the first call arrived, and the first exact assigned read came back.
+#
+# `preparing` and `prepared` are read once for the run, around the provider's own preparation, which comes before
+# `planned` and is no part of any seat's wait. `invoking` and `returned` are read straight before and after the
+# call that ran the client's process, and only for a process that ran.
+LAUNCH_MARKS = ("preparing", "prepared", "planned", "dispatched", "admitted", "bound", "invoking", "returned")
+BRIDGE_MARKS = (
+    "bridge_started",
+    "host_connected",
+    "catalog_listed",
+    "identity_confirmed",
+    "serving",
+    "first_call",
+    "first_read",
+)
+MARKS = (*LAUNCH_MARKS, *BRIDGE_MARKS)
+# The durations only a client's own adapter can give, each on the client's own clock: the outer relay or
+# wrapper before the client proper, the client's own setup, and its start to a usable session.
+SPANS = ("relay", "native_setup", "session")
+MAX_MARKS = 64  # the most `mark` lines the bridges of one seat write, however often a client starts one
+MAX_REFUSED = 8  # the most refused conclusions one seat's log notes
+# The send log's lines that no count or seal covers, which only an `EVIDENCE` log holds.
+OPTIONAL = ("concluded", "observed", "mark", "span")
+SPARE_WAIT = 1.0  # seconds an optional line waits for the log's lock before it is given up
+# What every `OPTIONAL` line is written after. No other line starts with it, so what is left of an optional line
+# that was cut short is told from a mandatory one by its first byte and is left out like any other optional
+# line that is not whole. JSON reads past it.
+SPARE_LEAD = b" "
 ASSIGNMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 MAX_VERSION = 10**9
 MAX_TARGETS = 20
@@ -253,6 +313,13 @@ FIELDS: dict[str, Any] = {
     "field": _matches(FIELD),
     "check_reason": _one_of(REASONS),
     "cause": _one_of(BLOCKS),
+    "conclusion": _one_of(CONCLUSIONS),
+    "source": _one_of(SOURCES),
+    "action": _one_of(ACTIONS),
+    "requested": _whole(0, MAX_COUNT),
+    "failed": _whole(0, MAX_COUNT),
+    "returned": _whole(0, MAX_COUNT),
+    "phase": _one_of((*MARKS, *SPANS)),
     "payload": _matches(_DIGEST),
     "bindings": _digests,
     "assignments": _digests,
@@ -314,8 +381,22 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # One `get_message` that the seat's policy held to exact posts, as the host answered it: the post that was
     # asked for, its place and a digest of its text. Only an `ORDERED` log has it. No inspection is one.
     "read": (frozenset({"seat", "message_id", "seq", "content"}), frozenset()),
+    # The lines of `OPTIONAL`, in an `EVIDENCE` log only. A `concluded` line with a `conclusion` is the seat's one
+    # kept conclusion about `message_id`, at the `opening` it inspected when it inspected one. A bare one notes
+    # a conclusion that was refused, and holds nothing of it. `observed` counts one `action` as one `source`
+    # saw it, with `failed` and `returned` only where that source can prove them. `mark` is one reading of
+    # `baton.monotonic` at one of `MARKS`, and `span` a duration of one of `SPANS` on the client's own clock.
+    # A kept conclusion's `assignment` is `binding_digest` of the seat's binding as its bridge read it then. A
+    # reader takes the conclusion only while the run's plan still seals that same binding for the seat.
+    "concluded": (frozenset({"seat"}), frozenset({"conclusion", "message_id", "opening", "assignment"})),
+    "observed": (frozenset({"seat", "source", "action", "requested"}), frozenset({"failed", "returned"})),
+    "mark": (frozenset({"seat", "phase", "clock", "ticks"}), frozenset()),
+    "span": (frozenset({"seat", "phase", "seconds"}), frozenset()),
 }
-SEND_EVENTS = ("opened", "attempt", "rejected", "intent", "result", "saved", "closed", "inspected", "blocked", "read")
+SEND_EVENTS = (
+    *("opened", "attempt", "rejected", "intent", "result", "saved", "closed", "inspected", "blocked", "read"),
+    *OPTIONAL,
+)
 # How an attempt ended, by the line that names it. One that no line names was `interrupted`. A saved intent
 # says only that the result passed and was bound to a send. What the host did is that send's own status.
 ATTEMPT_ENDS = {"rejected": "rejected", "blocked": "blocked", "intent": "intent_saved"}
@@ -343,7 +424,25 @@ def _valid(record: Any) -> bool:
     required = required | {"at", "run", "event"}
     if not required <= record.keys() <= required | optional:
         return False
-    return all(FIELDS[name](value) for name, value in record.items()) and _coherent(record)
+    return all(FIELDS[name](value) for name, value in record.items()) and _coherent(record) and _evident(record)
+
+
+def _evident(record: dict[str, Any]) -> bool:
+    """The fields of an `OPTIONAL` line that depend on each other. Every other line passes.
+
+    A kept conclusion names its word and its post, and a bare line names neither and no opening. A count of
+    what failed and what returned is never more than what was requested. A mark names a step of `MARKS` and a
+    span one of `SPANS`.
+    """
+    event = record["event"]
+    if event == "concluded":
+        kept = record.keys() & {"conclusion", "message_id", "opening", "assignment"}
+        return not kept or {"conclusion", "message_id"} <= kept
+    if event == "observed":
+        return record.get("failed", 0) + record.get("returned", 0) <= record["requested"]
+    if event in ("mark", "span"):
+        return record["phase"] in (MARKS if event == "mark" else SPANS)
+    return True
 
 
 def _coherent(record: dict[str, Any]) -> bool:
@@ -418,9 +517,12 @@ def _lock(fd: int, mode: int, wait: float = LOCK_WAIT) -> bool:
             time.sleep(0.01)
 
 
-def _append(fd: int, *records: dict[str, Any]) -> None:
-    """Write whole lines at once and sync once, under the file's lock. A line torn by an earlier death is closed off."""
-    line = b"".join(json.dumps(record, separators=(",", ":")).encode() + b"\n" for record in records)
+def _append(fd: int, *records: dict[str, Any], lead: bytes = b"") -> None:
+    """Write whole lines at once and sync once, under the file's lock. A line torn by an earlier death is closed off.
+
+    `lead` goes before each line. Only an `OPTIONAL` line has one, `SPARE_LEAD`.
+    """
+    line = b"".join(lead + json.dumps(record, separators=(",", ":")).encode() + b"\n" for record in records)
     size = os.fstat(fd).st_size
     if size and os.pread(fd, 1, size - 1) != b"\n":
         line = b"\n" + line
@@ -430,21 +532,40 @@ def _append(fd: int, *records: dict[str, Any]) -> None:
 
 
 def _parsed(fd: int) -> tuple[list[dict], int]:
-    """A log's well-formed records in order, and how many of its lines are damaged."""
+    """A log's well-formed records in order, and how many of its lines are damaged.
+
+    In an `EVIDENCE` log, what an optional write left unfinished is no damage: a line that starts with
+    `SPARE_LEAD` and is not JSON, in the log or at its end. What it held is unknown. A line that starts with
+    anything else and is not whole is damage in every log, so a mandatory line that was cut short still is.
+
+    The lead governs the whole of such a line. One that is JSON and is no whole `OPTIONAL` line is left out
+    too, whatever it holds: another event's name, an unknown one, none, or no object at all. And a line with
+    the lead is never read as any other event. One that is a whole line of a mandatory event is damage,
+    since no writer makes one, so nothing written as optional can act as a send, a result or a close.
+    """
     raw = os.pread(fd, MAX_LOG + 1, 0)
     lines = raw[:MAX_LOG].split(b"\n")
     damaged = int(len(raw) > MAX_LOG)
-    if lines.pop():  # what follows the last newline is a line that was never finished
-        damaged += 1
+    last = lines.pop()  # what follows the last newline is a line that was never finished
     records: list[dict] = []
+    spared = 0
     for line in lines:
+        evident = _schema(records) == EVIDENCE
+        framed = evident and line.startswith(SPARE_LEAD)
         try:
             record = json.loads(line, object_pairs_hook=unique_keys)
         except (ValueError, RecursionError):  # not JSON, or nested too deep to read: damaged like any other
+            spared += framed
             continue
+        named = isinstance(record, dict) and isinstance(record.get("event"), str) and record["event"] in OPTIONAL
         if _valid(record):
-            records.append(record)
-    return records, damaged + len(lines) - len(records)
+            if named or not framed:  # a whole mandatory line under the optional lead is damage, and is not read
+                records.append(record)
+        elif framed or (evident and named):
+            spared += 1  # an optional line that is not whole is left out, and what it held is unknown
+    if last and not (_schema(records) == EVIDENCE and last.startswith(SPARE_LEAD)):
+        damaged += 1
+    return records, damaged + len(lines) - len(records) - spared
 
 
 def _marked(directory: int | None, seat: int, made: tuple[int, int] | None = None) -> bool:
@@ -535,6 +656,34 @@ class _Log:
     def failed(self) -> None:
         """What a writer does, besides stopping, when a line cannot be saved."""
 
+    def spare(self, event: str, rows: list[dict[str, Any]], given: Any = None) -> bool:
+        """Append the lines of one `OPTIONAL` event, or leave the log and this writer exactly as they were.
+
+        `given` decides under the log's lock, as in `_save`, and None from it leaves the lines unwritten. A
+        lock that is not free in `SPARE_WAIT` seconds, a line that is not valid and a write that fails all
+        give False and nothing else: the writer is not stopped, the seat's marker is not touched and no
+        caller may act on the answer. So nothing optional can cost a seat a line it must save.
+        """
+        with self._lock:
+            fd = self._fd
+            if fd is None or event not in OPTIONAL or not rows or not _lock(fd, fcntl.LOCK_EX, SPARE_WAIT):
+                return False
+            try:
+                self._checked()
+                more = {} if given is None else given(fd)
+                if more is None:
+                    return False
+                stamp = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+                records = [{"at": stamp, "run": self.run, "event": event, **row, **more} for row in rows]
+                if not all(map(_valid, records)):
+                    return False
+                _append(fd, *records, lead=SPARE_LEAD)  # so a write cut short here is never read as damage
+            except (OSError, ValueError, TypeError):
+                return False
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+
     def close(self) -> None:
         with self._lock:
             for fd in (self._fd, self._directory):
@@ -550,7 +699,95 @@ class Recorder(_Log):
 
     def __init__(self, path: Path, run: str) -> None:
         self._markers: dict[int, tuple[int, int]] = {}
+        # Readings of `baton.monotonic` kept for each seat until its send log can take them, on an `EVIDENCE` run.
+        self._steps: dict[int, list[tuple[str, tuple[str, int]]]] = {}
+        self._planned: tuple[str, int] | None = None
+        self._lead: list[tuple[str, tuple[str, int]]] = []  # the run's own readings, which every seat's begin with
         super().__init__(path, RUN_LOG, run, os.O_CREAT | os.O_EXCL)
+
+    def reading(self) -> tuple[str, int] | None:
+        """One reading of `baton.monotonic` for a caller to hand back, or None on a run that keeps none."""
+        return monotonic.now() if self.schema == EVIDENCE else None
+
+    def prepare(self, began: tuple[str, int] | None, ended: tuple[str, int] | None) -> None:
+        """Keep the two readings around the provider's own preparation, which is the run's and no seat's.
+
+        It comes before the run is planned, so it is in no seat's wait and in no span that starts at `bound`.
+        """
+        if self.schema == EVIDENCE and began is not None and ended is not None:
+            with self._lock:
+                self._lead = [("preparing", began), ("prepared", ended)]
+
+    def ran(self, seat: int, began: tuple[str, int] | None, ended: tuple[str, int] | None) -> None:
+        """Keep the readings taken straight before and after the call that ran a seat's client, and save them.
+
+        Only the launcher's call for a process that ran is given here. So a client that was never started has
+        neither reading, and nothing a provider does before or after the process is between the two.
+        """
+        if self.schema == EVIDENCE and began is not None and ended is not None:
+            self.mark(seat, "invoking", began)
+            self.mark(seat, "returned", ended)
+            self._flush(seat)
+
+    def mark(self, seat: int, phase: str, read: tuple[str, int] | None = None) -> None:
+        """Keep one reading of `baton.monotonic` for a step of a seat's start. Only an `EVIDENCE` run keeps any.
+
+        `read` is a reading the caller already took. The readings are saved as `mark` lines once the seat's
+        send log exists (`_flush`). A machine with no such clock keeps none, and nothing ever waits on one.
+        """
+        if self.schema != EVIDENCE:
+            return
+        read = read or monotonic.now()
+        if read is None:
+            return
+        with self._lock:
+            planned = self._planned
+            if seat not in self._steps and planned is not None:
+                self._steps[seat] = [*self._lead, ("planned", planned)]
+            self._steps.setdefault(seat, []).append((phase, read))
+
+    def _flush(self, seat: int) -> None:
+        """Save the readings kept for a seat as `mark` lines of its send log. No step depends on the answer."""
+        if self.schema != EVIDENCE:
+            return
+        with self._lock:
+            kept, self._steps[seat] = self._steps.get(seat, []), []
+            marks = [{"phase": phase, "clock": clock, "ticks": ticks} for phase, (clock, ticks) in kept]
+            self._spare(seat, "mark", marks)
+
+    def _spare(self, seat: int, event: str, rows: list[dict[str, Any]]) -> bool:
+        """Append `OPTIONAL` lines to a seat's send log while it is open. False means none was written.
+
+        Only an `EVIDENCE` log that is not yet closed takes one. A failure changes nothing: this recorder
+        goes on, and the seat's log is closed and judged exactly as it would have been.
+        """
+        if self.schema != EVIDENCE or not rows:
+            return False
+        with self._lock:
+            if not self.saved:
+                return False
+
+            def open_(fd: int) -> dict[str, Any] | None:
+                records, _ = _parsed(fd)
+                closed = any(record["event"] == "closed" for record in records)
+                return {} if _schema(records) == EVIDENCE and not closed else None
+
+            log = _Log(self.path, f"sends-{seat}.jsonl", self.run)
+            kept = log.spare(event, [{"seat": seat, **row} for row in rows], open_)
+            log.close()
+            return kept
+
+    def observed(self, seat: int, counts: Any) -> bool:
+        """Save a trusted adapter's counts of what a seat's client did, as `observed` lines (`_observations`).
+
+        Called by the launcher with what the launch's client object gave for the turn, before the seat's log
+        is closed. Nothing a model sent reaches it. Whatever is not a whole entry in fixed words is left out.
+        """
+        return self._spare(seat, "observed", _observations(counts))
+
+    def timed(self, seat: int, spans: Any) -> bool:
+        """Save the durations a client's own adapter measured for a seat's turn, as `span` lines (`_durations`)."""
+        return self._spare(seat, "span", _durations(spans))
 
     def assign(self, prompt: str, own: list[str] | None = None) -> str:
         """Save the version of the work every seat is given, before any seat is dispatched: a digest, no prompt.
@@ -561,15 +798,19 @@ class Recorder(_Log):
         version = prompt_digest(prompt)
         if not self.note("assigned", assignment=version, **({"assignments": own} if own else {})):
             raise Unavailable("the run's assignment could not be saved under --record")
+        self._planned = monotonic.now() if self.schema == EVIDENCE else None  # where every seat's wait begins
         return version
 
     def admit(self, seat: int) -> None:
         """Save that the seat has capacity, before its alias is claimed. An unsaved admission claims nothing."""
         if not self.note("admitted", seat=seat):
             raise Unavailable("the seat's admission could not be saved under --record")
+        self.mark(seat, "admitted")
 
     def identity(self, seat: int, alias: str, code: str) -> bool:
-        return self.note("identity", seat=seat, alias=alias, code=code if FIELDS["code"](code) else None)
+        kept = self.note("identity", seat=seat, alias=alias, code=code if FIELDS["code"](code) else None)
+        self.mark(seat, "bound")
+        return kept
 
     def start(self, seat: int, assignment: str) -> bool:
         """Make the seat's `intact` marker and send log, then save that its client may start. False means do not."""
@@ -591,10 +832,18 @@ class Recorder(_Log):
             log.close()
             if not opened:
                 self.close()
-            return opened and self.note("starting", seat=seat, assignment=assignment)
+            started = opened and self.note("starting", seat=seat, assignment=assignment)
+            if started:  # the readings so far go into the log now, so a launcher that dies leaves them
+                self._flush(seat)  # no reading is taken here: only `ran` says a client's process was run
+            return started
 
-    def settle(self, seat: int, killed: bool) -> None:
+    def settle(self, seat: int, killed: bool, read: Any = ...) -> None:
         """Close the seat's send log once its turn is over, so no bridge can add a send to it afterwards.
+
+        `read` is the caller's reading of `baton.monotonic` from the moment the turn's outcome was decided,
+        or None when the machine gave none then. It is what the closing line keeps, and no later reading is
+        taken in its place, so nothing done between the turn's end and this call moves it. Left out, the
+        reading is taken here.
 
         The close is clean only for an undamaged log that is still safe to write, with the marker this
         launcher made still beside it. A bridge removes the marker when it cannot keep the log. Every send must
@@ -605,7 +854,8 @@ class Recorder(_Log):
         The closing line of a log that holds an inspection also keeps a reading of `baton.monotonic`, taken
         here after the client returned. A report compares it with the host's reading of a round's close.
         """
-        read = monotonic.now()  # before any wait for a lock, and always after the turn it speaks of
+        if read is ...:
+            read = monotonic.now()  # before any wait for a lock, and always after the turn it speaks of
         with self._lock:
             if not self.saved:
                 return
@@ -624,9 +874,13 @@ class Recorder(_Log):
                 at = {"clock": read[0], "ticks": read[1]} if read is not None and looked else {}
                 # An ordered log counts its notes and attempts whatever they are, so no lost line goes unseen.
                 counts: dict[str, Any] = {"notes": noted} if noted or tries is not None else {}
-                counts |= {} if tries is None else {"attempts": len(tries), "log": log_digest(records)}
+                counts |= {} if tries is None else {"attempts": len(tries), "log": log_digest(_strict(records))}
                 return {"sends": len(sends), **counts, **at}
 
+            try:  # optional, and before the close, after which the log takes nothing
+                self._flush(seat)
+            except Exception:  # nothing optional decides whether or how the log is closed
+                pass
             closed = log._save("closed", {"seat": seat}, counted)
             log.close()
             if not (closed and clean[0]):
@@ -680,7 +934,7 @@ class Unrecorded(Recorder):
     def start(self, seat: int, assignment: str) -> bool:
         return True
 
-    def settle(self, seat: int, killed: bool) -> None:
+    def settle(self, seat: int, killed: bool, read: Any = ...) -> None:
         pass
 
     def evidence(self, seat: int, formed: bool = False) -> dict[str, Any]:
@@ -710,7 +964,7 @@ def create(
 ) -> Recorder:
     """Make the new private directory for this one run and save its plan.
 
-    `schema` is the record's own, one of `SCHEMAS`. A caller asks for `ATTEMPTS` or `DIAGNOSTICS` only once
+    `schema` is the record's own, one of `SCHEMAS`. A caller asks for any but the first of them only once
     every reader of the record is a Baton that lists it there, since an earlier one refuses the plan. Anything
     else is refused before a directory is made.
 
@@ -1093,6 +1347,144 @@ def _ordered(records: list[dict]) -> bool:
     return _schema(records) in ORDERED
 
 
+def _strict(records: list[dict]) -> list[dict]:
+    """A log's lines as its strict account reads them: without the `OPTIONAL` lines of an `EVIDENCE` log.
+
+    The closing line's counts and its digest are of these lines alone. A log of any other schema is returned
+    as it is, so an optional line in it stays where `_scan` finds it out of place.
+    """
+    if _schema(records) != EVIDENCE:
+        return records
+    return [record for record in records if record["event"] not in OPTIONAL]
+
+
+Spare = list[tuple[int, dict]]
+
+
+def _spares(run: str, seat: int, records: list[dict], event: str) -> Spare:
+    """This seat's lines of one `OPTIONAL` event with the place of each, in order. `_scan` never reads them.
+
+    Only an `EVIDENCE` log has any, after its opening line and before the first closing line. One anywhere
+    else, for another run or under another seat's number is left out, and what it held is unknown.
+    """
+    found: Spare = []
+    for place, record in enumerate(records if _schema(records) == EVIDENCE else ()):
+        if record["event"] == "closed":
+            break
+        if place and record["event"] == event and record["run"] == run and record.get("seat") == seat:
+            found.append((place, record))
+    return found
+
+
+def _binding(
+    run: str, seat: int, records: list[dict], conclusion: Any, message_id: Any, opening: Any = None
+) -> dict[str, Any] | None:
+    """A conclusion as a line keeps it, bound to what these lines prove of this seat, or None when they prove none.
+
+    The post must be one the lines hold this seat's own receipt for: an inspection the host answered, or an
+    exact assigned read. An inspected post is bound to its opening. `opening` must then be one the seat
+    inspected, and left out it is the one opening the seat inspected. Two inspected openings with none named
+    bind nothing, so no conclusion is ever put on a round the seat did not name. A post that was only read
+    has no opening. Nothing else of a call is kept, and a word that is not one of `CONCLUSIONS` binds nothing.
+    """
+    if not (FIELDS["conclusion"](conclusion) and FIELDS["message_id"](message_id)):
+        return None
+    looked = [one["opening"] for one in _inspected(run, seat, records) if one["message_id"] == message_id]
+    looked = list(dict.fromkeys(looked))
+    read = any(one["message_id"] == message_id for one in _exact_reads(run, seat, records))
+    row = {"conclusion": conclusion, "message_id": message_id}
+    if opening is not None:
+        return row | {"opening": opening} if opening in looked else None
+    if len(looked) == 1:
+        return row | {"opening": looked[0]}
+    return row if read and not looked else None
+
+
+def _concluded(
+    run: str, seat: int, records: list[dict], sealed: str | None = None
+) -> tuple[list[dict[str, Any]], list[bool], int]:
+    """Each distinct conclusion this seat's log keeps, whether each is bound, and how many more were refused.
+
+    A conclusion is bound when the lines before it prove what `_binding` asks of it, so an inspection made
+    afterwards changes nothing, and when its `assignment` is `sealed`: `binding_digest` of the binding the
+    run's record proves for this seat as it is read now. With no such binding, or with another, as after a
+    plan and its `bound` line were replaced by another revision's, no conclusion is bound. A bridge saves only
+    a bound one, and only one, so a second or an unbound one is a hand's work and a reader trusts none of them.
+    """
+    names = ("conclusion", "message_id", "opening")
+    kept: list[dict[str, Any]] = []
+    bound: list[bool] = []
+    refused = 0
+    for place, line in _spares(run, seat, records, "concluded"):
+        row = {name: line[name] for name in (*names, "assignment") if name in line}
+        if not row:
+            refused += 1
+        elif row not in kept:
+            kept.append(row)
+            proven = _binding(run, seat, records[:place], *(row.get(name) for name in names))
+            ours = sealed is not None and row.get("assignment") == sealed
+            bound.append(ours and proven is not None and proven | {"assignment": sealed} == row)
+    return kept, bound, refused
+
+
+def _witnessed(run: str, seat: int, records: list[dict], sealed: str | None = None) -> dict[str, Any]:
+    """What an `EVIDENCE` log holds beside its strict account, as `inspect` shows it. Nothing for any other log.
+
+    Each list is what the lines hold and no more: an empty one is no finding that nothing happened. `sealed`
+    is the digest of the binding the run's record proves for the seat now, which a conclusion must name.
+    """
+    if _schema(records) != EVIDENCE:
+        return {}
+    kept, bound, refused = _concluded(run, seat, records, sealed)
+    kept = [{name: value for name, value in row.items() if name != "assignment"} for row in kept]
+
+    def listed(event: str, *names: str) -> list[dict[str, Any]]:
+        lines = [line for _, line in _spares(run, seat, records, event)]
+        return [{name: line[name] for name in names if name in line} for line in lines]
+
+    return {
+        "evidence": {
+            "conclusions": [row | {"bound": proven} for row, proven in zip(kept, bound, strict=True)],
+            "refused_conclusions": refused,
+            "observed": listed("observed", "source", "action", "requested", "failed", "returned"),
+            "marks": listed("mark", "phase", "clock", "ticks"),
+            "spans": listed("span", "phase", "seconds"),
+        }
+    }
+
+
+def _row(event: str, row: dict[str, Any]) -> bool:
+    """Whether `row` would be a whole line of `event` for some seat."""
+    return _valid({"at": "00000000T000000Z", "run": "00000000", "event": event, "seat": 1, **row})
+
+
+def _observations(given: Any) -> list[dict[str, Any]]:
+    """An adapter's counts as `observed` rows: each a whole entry in fixed words, once for a source and an action.
+
+    An entry is `action` and `requested`, with `failed` and `returned` only where the adapter can prove them
+    and `source` when it is not the adapter's own. A None is the same as leaving the key out. Anything else is
+    left out entry by entry, and so is an action one source gives twice, since neither count can be told from
+    the other. What is left out stays unknown.
+    """
+    names = {"source", "action", "requested", "failed", "returned"}
+    kept: dict[tuple[str, str], dict[str, Any] | None] = {}
+    for entry in given[:64] if isinstance(given, list) else ():
+        if not isinstance(entry, dict) or not entry.keys() <= names:
+            continue
+        row = {"source": SOURCES[0]} | {name: value for name, value in entry.items() if value is not None}
+        if _row("observed", row):
+            key = (row["source"], row["action"])
+            kept[key] = None if key in kept else row
+    return [row for row in kept.values() if row is not None]
+
+
+def _durations(given: Any) -> list[dict[str, Any]]:
+    """An adapter's own durations as `span` rows: seconds for each of `SPANS` it measured. Any other is left out."""
+    spans = given if isinstance(given, dict) and len(given) <= len(SPANS) else {}
+    rows = [{"phase": phase, "seconds": seconds} for phase, seconds in spans.items()]
+    return [row for row in rows if _row("span", row)]
+
+
 def _cut(tries: list[dict[str, Any]] | None) -> bool:
     """Whether any attempt has no line that ends it, so its submission was cut short at an unknown point."""
     return any(one["outcome"] == "interrupted" for one in tries or ())
@@ -1151,14 +1543,18 @@ def _scan(run: str, seat: int, records: list[dict]) -> Scan:
     line may. A repeat, a second ending, a number out of turn and a result with no attempt are all out of
     place. An attempt that no line ends is `interrupted`.
 
-    Only a log of schema `DIAGNOSTICS` holds a line with any of `DETAIL`, and in any other such a line is out
+    Only a log of a `DETAILED` schema holds a line with any of `DETAIL`, and in any other such a line is out
     of place. There an attempt keeps what the line that ended it says of its field, reason or cause.
+
+    The `OPTIONAL` lines of an `EVIDENCE` log are set aside before any of this (`_strict`), so none is counted,
+    sealed or out of place. In a log of any other schema one is out of place like any other stray line.
     """
     listed: dict[str, dict[str, Any]] = {}
     tries: dict[int, dict[str, Any]] = {}
     closed, rejections, counted = False, 0, 0
     damaged = int(not records)
-    sealed, ordered, detailed = _sealed(records), _ordered(records), _schema(records) == DIAGNOSTICS
+    records = _strict(records)  # the optional lines of an `EVIDENCE` log are no part of this account
+    sealed, ordered, detailed = _sealed(records), _ordered(records), _schema(records) in DETAILED
     for position, record in enumerate(records):
         event, key = record["event"], str(record.get("send"))
         ours = event in SEND_EVENTS and record["run"] == run and record.get("seat") == seat
@@ -1258,7 +1654,10 @@ class SendLog(_Log):
         self.seat, self.alias_id = int(record["seat"]), str(record["alias_id"])
         self.schema = record.get("schema", SCHEMA)  # the launcher's choice, which the log itself must repeat
         self.ordered = self.schema in ORDERED
-        self.detailed = self.schema == DIAGNOSTICS  # only then is any of `DETAIL` saved
+        self.detailed = self.schema in DETAILED  # only then is any of `DETAIL` saved
+        self.evident = self.schema == EVIDENCE  # only then is any line of `OPTIONAL` saved
+        self._read: set[str] = set()  # the steps of `BRIDGE_MARKS` this process has read, each once
+        self._began = False  # whether this process's own `bridge_started` reading is in the log
         self.limits = limits or {}  # the `policy` and `form` of the seat's private file, which `bound` checks
         # A form that names its kinds is written with `restriction`, and leaves a correction only after a
         # refusal before any send. `bound` holds the file to the plan's digest, so the key cannot be dropped.
@@ -1475,6 +1874,74 @@ class SendLog(_Log):
         if not self.ordered or receipt["message_id"] not in (self.bound() or {}).get("targets", ()):
             return False
         return self._save("read", {"seat": self.seat, **receipt}, self._open)
+
+    def _spared(self, fd: int) -> dict[str, Any] | None:
+        """`_open` for an `OPTIONAL` line: a log that keeps none, takes no more or is not whole is left as it is."""
+        try:
+            return self._open(fd) if self.evident else None
+        except OSError:
+            return None
+
+    def mark(self, phase: str) -> bool:
+        """Save one reading of `baton.monotonic` at a step of this bridge's start, once for this process.
+
+        Only an `EVIDENCE` log keeps it, and no more than `MAX_MARKS` for one seat however often a client
+        starts its bridge. A machine with no such clock keeps none. False means nothing was written, and
+        nothing may depend on the answer: a bridge serves the same with or without it.
+        """
+        if not self.evident or phase not in BRIDGE_MARKS or phase in self._read:
+            return False
+        self._read.add(phase)
+        # A process whose own `bridge_started` is not in the log saves no later step. So a log with one
+        # `bridge_started` holds the steps of one process, and a reader never joins two starts into one span.
+        first = phase == BRIDGE_MARKS[0]
+        read = monotonic.now() if first or self._began else None
+        if read is None:
+            return False
+
+        def room(fd: int) -> dict[str, Any] | None:
+            if self._spared(fd) is None:
+                return None
+            return {} if len(_spares(self.run, self.seat, _parsed(fd)[0], "mark")) < MAX_MARKS else None
+
+        kept = self.spare("mark", [{"seat": self.seat, "phase": phase, "clock": read[0], "ticks": read[1]}], room)
+        self._began = self._began or (first and kept)
+        return kept
+
+    def conclude(self, conclusion: Any, message_id: Any, opening: Any = None) -> str:
+        """Save this seat's one private conclusion about a post its own log shows it read or inspected.
+
+        The answer is one of `CONCLUDED`. `recorded` means the line is saved: the word, the post and, for an
+        inspected post, its opening (`_binding`), in this run's log for this seat, whose assignment the run's
+        record seals. `repeated` means the same conclusion is already saved, and nothing is written. `conflict`
+        means another is saved, which stays as it is. `unbound` means the log holds no receipt of this seat for
+        that post, or for that opening, or the word is not one of `CONCLUSIONS`. Either leaves one bare line,
+        up to `MAX_REFUSED` of them, that holds nothing of the call. `unavailable` means this log keeps none,
+        takes no more, is not bound by the run's record or could not be written.
+
+        All of it is judged under the same lock as the line. Nothing is forwarded, no attempt is made and no
+        send is settled. A failure here stops no later send and unsettles no earlier one.
+        """
+        told: list[str] = []
+
+        def judged(fd: int) -> dict[str, Any] | None:
+            bound = None if self._spared(fd) is None else self.bound()
+            if bound is None or "assignment_id" not in bound:  # no assignment the run's record seals for the seat
+                return None
+            sealed = binding_digest(bound)
+            records = _parsed(fd)[0]
+            kept, _, refused = _concluded(self.run, self.seat, records, sealed)
+            row = _binding(self.run, self.seat, records, conclusion, message_id, opening)
+            row = None if row is None else row | {"assignment": sealed}
+            if row is not None and kept in ([], [row]):
+                told.append(CONCLUDED[1] if kept else CONCLUDED[0])
+                return None if kept else row
+            told.append(CONCLUDED[3] if row is None else CONCLUDED[2])
+            return {} if refused < MAX_REFUSED else None
+
+        saved = self.spare("concluded", [{"seat": self.seat}], judged)
+        word = told[0] if told else CONCLUDED[4]
+        return word if saved or word != CONCLUDED[0] else CONCLUDED[4]
 
     def inspected(self, receipt: dict[str, str], reply_path: str | None = None) -> bool:
         """Save the host's receipt for one inspection: the observation's ID, the post and the opening.
@@ -1714,6 +2181,12 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
     stopped = {number: len(_noted(plan["run"], number, log[0], "blocked")) for number, log in logs.items()}
     settled = {number: _settled(plan["run"], number, log[0]) for number, log in logs.items()}
     reads = {number: _exact_reads(plan["run"], number, log[0]) for number, log in logs.items()}
+    # Only an `EVIDENCE` plan's logs hold optional lines. They are shown apart and change nothing else here.
+    spare = plan["schema"] == EVIDENCE
+    seals = {number: binding_digest(line) for number, line in bound.items()}  # only of a binding the plan seals
+    witnessed = {
+        number: _witnessed(plan["run"], number, log[0], seals.get(number)) for number, log in logs.items() if spare
+    }
     ordered = plan["schema"] in ORDERED
     read = {number: _sends(plan["run"], number, logs.pop(number, None), plan["schema"]) for number in seats}
     # Sends where the launcher's lines say no client ran, and files for seats the plan lacks, are damage too.
@@ -1751,6 +2224,8 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
                 **({"settled": settled[number]} if settled.get(number) else {}),
                 # Only a seat whose log orders them has its attempts, each with how it ended, and its exact reads.
                 **({} if tries is None else {"attempts": tries, "reads": reads.get(number, [])}),
+                # Only a seat with a log of an `EVIDENCE` record has `evidence`, the optional lines it holds.
+                **witnessed.get(number, {}),
             }
         )
     ended = "finished" if "finished" in run else "aborted" if "aborted" in run else "unfinished"
