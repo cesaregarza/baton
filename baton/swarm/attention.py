@@ -108,10 +108,12 @@ from baton import aliases
 from baton.database import Connection
 from baton.errors import InvalidRequest
 from baton.messages import inspections
-from baton.swarm import policy, receipts, results
+from baton.swarm import evidence, policy, receipts, results
 from baton.swarm.recovery import CONVERSATION_ID
 
 SCHEMA = 1
+# What `host_evidence` returns for `evidence.offers`. Raise the version when a key changes meaning.
+HOST_EVIDENCE = evidence.HOST
 GROUPS = ("linked_responders", "completed_without_follow_up", "other_or_unknown")
 SELECTIONS = (*receipts.SELECTIONS, "unknown")
 EXPLICIT = {"none": "abstained", "contested": "contested"}  # a checked result's kind, as the report names it
@@ -262,6 +264,96 @@ def report(
         "rounds": listed,
         **strict,
     }
+
+
+def host_evidence(
+    conn: Connection,
+    config: Any,
+    value: str | Path,
+    *,
+    reconciled: Any = (),
+    collected: Any = (),
+) -> dict[str, Any]:
+    """What this host alone can show of a saved run's seats, for `evidence.offers(host=...)`. It only reads.
+
+    The record at `value` is read as `evidence.view` reads it, with the same `reconciled` and `collected`. A
+    seat is on this host when the record is of this host's workspace and the alias the launcher saved for it
+    exists here under that name with that code. For each such seat, at one snapshot:
+
+    - `inspections` is every inspection the host kept for that alias in this workspace, in the order kept, as
+      `observation`, `message_id` and `opening`. So one whose reply never reached the seat's bridge is here.
+      An ordinary read leaves no row and is never one.
+    - `linked` has, for each target of the seat's sealed assignment that it followed up, the posts of that
+      alias that reply to the target or name it in `references`, oldest first. So a post whose receipt was
+      lost is here once the host stored it. A target with none is left out, and that is a finding: every
+      target of the seat was looked up.
+
+    Each entry also has `identity`, which is `evidence.seat_identity` of the seat and so names the alias and
+    code it was looked up under, the `assignment` and `revision` it was taken for, `state`, which is
+    `evidence.seat_state` of the seat as the record read here, and `stored`, each post the record proves for
+    the seat that this host holds under that alias. The whole answer has a `seal` over everything else in it.
+    `offers` proves an absence only from an entry that is still whole and still about the seat as it reads then,
+    so an answer taken before a turn settled or before a recovery is taken again afterwards.
+
+    A seat whose alias is not found, or whose code differs, is left out, and `offers` then treats it as it does
+    with no host at all. Nothing is written, no inspection is recorded, and no post, step, quota or count on
+    the host changes. This is evidence for a caller to weigh. It releases, schedules and scores nothing, and
+    it is no part of `report`, whose counts it does not touch. The answer holds IDs and nothing else.
+    """
+    seen = evidence.view(value, reconciled=reconciled, collected=collected)
+    workspace = inspections.workspace_of(config)
+    ours = bool(workspace) and seen["run"]["workspace"] == workspace
+    seats = []
+    with conn.snapshot():
+        through = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM post_inspections").one()[0]
+        for seat in seen["seats"] if ours else ():
+            named = conn.execute("SELECT id FROM aliases WHERE name = ?", (seat["alias"],)).fetchone()
+            if named is not None and aliases.alias_code(named["id"]) == seat["code"]:
+                seats.append(_on_host(conn, workspace, seat, named["id"]))
+    found = {
+        "evidence": HOST_EVIDENCE,
+        "workspace": workspace or None,
+        "run": seen["run"]["id"],
+        "observations_through": through,
+        "seats": seats,
+    }
+    # The seal covers all of it, so `offers` uses none of an answer that lost or gained anything since.
+    return found | {"seal": evidence.host_seal(found)}
+
+
+def _on_host(conn: Connection, workspace: str, seat: dict[str, Any], alias_id: str) -> dict[str, Any]:
+    """One seat's entry of `host_evidence`: its alias's inspections, and its follow-ups to each of its targets.
+
+    Both are found by index: the inspections of one post and opening, and the replies and references of one
+    target, as `inspections._followed` finds them. No other post of any thread is read.
+    """
+    kept = conn.execute(
+        "SELECT id, post_id, opening FROM post_inspections"
+        " WHERE workspace = ? AND kind = 'alias' AND inspector = ? ORDER BY seq",
+        (workspace, alias_id),
+    ).fetchall()
+    linked: dict[str, list[str]] = {}
+    for target in seat["targets"] or ():
+        rows = conn.execute(
+            "SELECT m.id, m.conversation_seq AS seq FROM posts m"
+            " WHERE m.reply_to = :target AND m.sender = 'guest' AND m.alias_id = :alias"
+            " UNION SELECT m.id, r.source_seq FROM post_references r JOIN posts m ON m.id = r.source_post_id"
+            " WHERE r.target_post_id = :target AND m.sender = 'guest' AND m.alias_id = :alias ORDER BY 2",
+            {"target": target, "alias": alias_id},
+        ).fetchall()
+        if rows:
+            linked[target] = list(dict.fromkeys(row["id"] for row in rows))
+    looked = [{"observation": row["id"], "message_id": row["post_id"], "opening": row["opening"]} for row in kept]
+    # Each post the record proves for the seat that this host holds under the seat's own alias, by its ID.
+    held = "SELECT 1 FROM posts WHERE id = ? AND sender = 'guest' AND alias_id = ?"
+    proven = [post["message_id"] for post in seat["posts"]]
+    stored = [post for post in proven if conn.execute(held, (post, alias_id)).fetchone() is not None]
+    # What the answer is bound to: the seat's assignment and revision, and the seat as the record read just now.
+    # `identity` is of the alias and code this host was just found to hold under that name, as the record saved them.
+    bound = {"identity": evidence.seat_identity(seat)}
+    bound |= {"assignment": seat["assignment_id"], "revision": seat["assignment_version"]}
+    bound |= {"state": evidence.seat_state(seat)}
+    return {"seat": seat["seat"], **bound, "inspections": looked, "linked": linked, "stored": stored}
 
 
 def _submitted(submission: Any, seal: Any) -> tuple[dict, dict[str, Any]]:

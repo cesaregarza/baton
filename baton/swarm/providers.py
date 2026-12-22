@@ -3,6 +3,26 @@
 An adapter knows its client's flags, environment and output. The launcher owns seats, credentials,
 concurrency, deadlines, cancellation and receipts. To add a provider, write a class with these three methods
 and add it to `PROVIDERS`.
+
+An adapter may also have either of two optional methods, which only a launch that asks for
+`receipts.EVIDENCE` calls, each with the output of a client that was started. Neither is part of `Provider`,
+so a client without them runs exactly as before, and neither decides an outcome.
+
+    def observed(self, stdout: bytes) -> list[dict]:
+        # [{"action": "search", "requested": 2, "failed": 0, "returned": None, "source": "tool"}, ...]
+
+    def timings(self, stdout: bytes) -> dict[str, float]:
+        # {"relay": 1.5, "native_setup": 40.2, "session": 44.0}
+
+`observed` gives bounded counts of what the client's tools did, by `receipts.ACTIONS`. `requested` is how
+many calls the client's own output shows were made. `failed` and `returned` are given only where that output
+proves a call failed or content came back, and are left out or None otherwise. `source` is `provider` for
+the client's own account, the default, or `tool` for a count read from a tool's own completion event. A count
+of searches is never a count of pages opened. `timings` gives seconds the client itself measured for
+`receipts.SPANS`, on its own clock: the outer relay or wrapper before the client proper, the client's own
+setup, and its start to a usable session. Only the adapter can tell those apart, so the launcher never
+guesses them. Return only counts and seconds: no query, address, argument, path or text is kept, and
+anything that is not a whole entry in those fixed words is dropped.
 """
 
 from __future__ import annotations

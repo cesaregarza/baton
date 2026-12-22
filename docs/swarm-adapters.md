@@ -154,6 +154,13 @@ policy with only a `revision` leaves a seat as it is without one, apart from `in
 leaves it out, so a policy written before the tool existed offers what it always did. When offered, it is
 held to `conversation` and to `messages` like the other reads by ID, and keeps `resolution_seen`.
 
+`report_outcome` must be named the same way, and is the one name in `tools` that no host has. It is the
+bridge's own tool for a seat's one private conclusion about a post it inspected or read. It posts nothing. A
+launch takes a policy that names it only with `record_schema=receipts.EVIDENCE`, and refuses it on any other
+record before anything is made.
+[Private conclusions, client counts and startup steps](swarm.md#private-conclusions-client-counts-and-startup-steps)
+says what is kept.
+
 `parents`, `messages` and `reviews` are three separate lists. A post the seat may read is not thereby one it
 may reply to or review. Give the same IDs to each limit you mean.
 

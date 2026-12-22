@@ -30,8 +30,8 @@ from typing import Any
 from baton.errors import InvalidRequest
 from baton.swarm.assignments import Assignment
 from baton.swarm.bridge import TOOLS
-from baton.swarm.policy import Policy
-from baton.swarm.receipts import SCHEMA, SELECTION, SELECTIONS
+from baton.swarm.policy import OUTCOME, Policy
+from baton.swarm.receipts import EVIDENCE, SCHEMA, SELECTION, SELECTIONS
 from baton.swarm.results import TOOL, ResultForm, bind
 
 # Raised when `seat`, `observe`, an event or a `Policy` field changes meaning. An adapter names the one it knows.
@@ -114,7 +114,8 @@ def seats(
 
     A result form needs a `recorded` run, since the seat's send log is what counts its results. `schema` is
     the one that record is written in. A form that names its `kinds` or its check's `reasons` is refused under
-    a schema that would not seal or keep them (`ResultForm.record_schema`).
+    a schema that would not seal or keep them (`ResultForm.record_schema`). So is a policy that names
+    `report_outcome` on a run whose record would keep no conclusion (`receipts.EVIDENCE`).
     """
     known = getattr(adapter, "interface", None) == INTERFACE
     if not (known and all(callable(getattr(adapter, name, None)) for name in ("seat", "observe"))):
@@ -130,8 +131,13 @@ def seats(
             raise InvalidRequest(f"the launch adapter must return a Seat for seat {number}, with a Policy or none")
         if brief is not None and not (isinstance(brief, str) and brief.strip() and len(brief) <= MAX_BRIEF):
             raise InvalidRequest(f"the brief of seat {number} must be 1 to {MAX_BRIEF} characters that are not blank")
-        if policy is not None and policy.tools is not None and not policy.tools <= set(TOOLS):
+        if policy is not None and policy.tools is not None and not policy.tools <= {*TOOLS, OUTCOME}:
             raise InvalidRequest(f"the policy of seat {number} names a tool that no swarm seat is offered")
+        if policy is not None and policy.offers(OUTCOME) and not (recorded and schema >= EVIDENCE):
+            raise InvalidRequest(
+                f"the policy of seat {number} offers {OUTCOME}, which needs a recorded launch with "
+                f"record_schema {EVIDENCE}"
+            )
         if own.selection is not None and not (isinstance(own.selection, str) and own.selection in SELECTIONS):
             raise InvalidRequest(f"the selection of seat {number} must be one of {', '.join(SELECTIONS)}, or None")
         if own.form is not None:

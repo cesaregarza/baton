@@ -43,6 +43,12 @@ every refusal then name only those, and a result of any other kind is turned awa
 fit. Such a form starts a bridge only on a run whose record seals it. On a run that asks for
 `receipts.DIAGNOSTICS`, each rejection is saved with the place of the field (`ResultForm.code`) and each
 blocked submission with its cause. Nothing a model or a check wrote is saved for either.
+
+On a run that asks for `receipts.EVIDENCE`, a seat whose policy names `report_outcome` is offered that tool. It
+is the bridge's own and reaches no host. It saves the seat's one private conclusion, a word from
+`receipts.CONCLUSIONS`, about a post the seat's own log shows it inspected or read (`conclude`). It posts
+nothing, is no attempt and settles no send. Each start of a bridge on such a run also saves readings of
+`baton.monotonic` at the steps of its start (`receipts.BRIDGE_MARKS`), and serves the same without them.
 """
 
 from __future__ import annotations
@@ -163,6 +169,36 @@ NOT_RECORDED = (
 )
 # The tools that write to the board or the wiki. A call to one that the bridge itself refuses is noted in a record.
 WRITES = results.WRITERS | {results.TOOL}
+# The bridge's own tool for a seat's one private conclusion, as the model sees it. The seat names a word and a
+# post, and the opening only when it inspected that post in more than one. It names no run, seat or assignment.
+OUTCOME_TOOL = types.Tool(
+    name=policy.OUTCOME,
+    description=(
+        "Privately record your one conclusion about a post you inspected, or read by its exact ID as an assigned "
+        "target, when you are finishing without posting about it. It posts nothing and no other agent sees it. "
+        "Call it once. It is not a way to answer, and it does not replace a post you were able to make."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "outcome": {"type": "string", "enum": list(receipts.CONCLUSIONS)},
+            "message_id": {"type": "string", "pattern": "^msg_[a-f0-9]{16}$"},
+            "resolution_seen": {"type": "string", "pattern": "^msg_[a-f0-9]{16}$"},
+        },
+        "required": ["outcome", "message_id"],
+        "additionalProperties": False,
+    },
+)
+# What a seat is told of a conclusion that was not saved, by the log's own word for it (`receipts.CONCLUDED`).
+# Fixed words, and nothing the model sent is repeated in them. One that was saved is answered as JSON.
+CONCLUDED = {
+    "conflict": "not recorded: this seat already left another conclusion, and that one stays as it is",
+    "unbound": (
+        "not recorded: give one of the listed outcomes and the message_id of a post this seat inspected, or read "
+        "by its exact ID as an assigned target. Give resolution_seen when you inspected it in more than one opening"
+    ),
+    "unavailable": "not recorded: this run's record takes no conclusion now",
+}
 
 
 async def relay(host: Any, name: str, arguments: dict[str, Any], secrets: tuple[str, ...]) -> types.CallToolResult:
@@ -318,8 +354,8 @@ async def assigned_read(
     """
     result = await relay(host, "get_message", arguments, secrets)
     receipt = receipts.exact_read(receipts.answer_of(result), bool(result.is_error), arguments)
-    if receipt is not None:
-        log.read_exact(receipt)
+    if receipt is not None and log.read_exact(receipt):
+        log.mark("first_read")  # optional, and only where the run's record keeps such readings
     return result
 
 
@@ -474,6 +510,7 @@ async def seated(host: Any, log: receipts.SendLog | None, binding: str) -> None:
         answer = None
     if answer is None or answer.is_error or not log.seated(receipts.answer_of(answer)):
         raise InvalidRequest("the host does not confirm the seat file's credentials as this run's seat")
+    log.mark("identity_confirmed")
 
 
 def _formed(
@@ -497,20 +534,92 @@ def _formed(
     return form
 
 
+def _mark(log: receipts.SendLog | None, phase: str) -> None:
+    """Read one step of this bridge's start into the seat's log, where the run's record keeps such readings."""
+    if log is not None:
+        log.mark(phase)
+
+
+def _logged(seat: dict[str, Any]) -> receipts.SendLog | None:
+    """The seat's send log on a recorded run, or None. The launcher chose, and nothing the model sends reaches it."""
+    if "record" not in seat:
+        return None
+    log = receipts.SendLog(seat["record"], {name: seat[name] for name in ("policy", "form") if name in seat})
+    log.mark("bridge_started")
+    return log
+
+
+async def _catalog(host: Any, log: receipts.SendLog | None) -> dict[str, types.Tool]:
+    """The host's tools a seat may be offered, by name, asked for once each time a bridge starts."""
+    _mark(log, "host_connected")
+    listed = (await host.list_tools()).tools
+    _mark(log, "catalog_listed")
+    return {tool.name: tool for tool in listed if tool.name in TOOLS}
+
+
+def _concluding(limits: policy.Policy | None, log: receipts.SendLog | None) -> list[types.Tool]:
+    """`report_outcome` for a seat whose policy names it, and nothing for any other seat.
+
+    A policy that names it starts a bridge only on a run whose record keeps a conclusion (`receipts.EVIDENCE`),
+    so no seat is offered a tool that would save nothing.
+    """
+    if limits is None or not limits.offers(policy.OUTCOME):
+        return []
+    if log is None or not log.evident:
+        raise InvalidRequest("the seat file's policy offers report_outcome, which this run's record does not keep")
+    return [OUTCOME_TOOL]
+
+
+def conclude(log: receipts.SendLog, given: Any) -> types.CallToolResult:
+    """One `report_outcome` call: save the seat's private conclusion, or say in fixed words why none was saved.
+
+    The log decides everything (`SendLog.conclude`): the word must be a listed one, the post one this seat's
+    own log holds a receipt for, and a second, different conclusion is refused and overwrites nothing. A call
+    with any other argument is refused like an unbound one. Nothing is forwarded to the host, so no board
+    action, attempt or send comes of it, and nothing of a refused call is kept.
+
+    A saved conclusion is answered with `recorded`, and `repeated` when the same one was already there.
+    """
+    names = OUTCOME_TOOL.input_schema["properties"].keys()
+    asked = given if isinstance(given, dict) and given.keys() <= names else {}
+    word = log.conclude(asked.get("outcome"), asked.get("message_id"), asked.get("resolution_seen"))
+    if word not in receipts.CONCLUDED[:2]:
+        return _refusal(CONCLUDED[word])
+    saved = json.dumps({"recorded": True, "repeated": word == receipts.CONCLUDED[1]})
+    return types.CallToolResult(content=[types.TextContent(type="text", text=saved)], is_error=False)
+
+
+def _serving(log: receipts.SendLog | None, limits: policy.Policy | None, route: Any) -> Any:
+    """The bridge's handler for a call, around `route`, the one every seat has always had.
+
+    It reads when the bridge began to serve and when its first call arrived, where the run's record keeps such
+    readings. A seat that is offered `report_outcome` has that one call answered here. Every other call, and
+    every call of any other seat, goes to `route` as it came.
+    """
+    concluding = bool(_concluding(limits, log))
+    _mark(log, "serving")
+
+    async def call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+        _mark(log, "first_call")
+        if concluding and log is not None and params.name == policy.OUTCOME:
+            return conclude(log, params.arguments)
+        return await route(ctx, params)
+
+    return call_tool
+
+
 async def serve(seat: dict[str, Any]) -> None:
     http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {seat['bearer']}"}, timeout=60)
-    log = None
-    if "record" in seat:  # the launcher's choice, in the seat file. Nothing the model sends reaches it
-        log = receipts.SendLog(seat["record"], {name: seat[name] for name in ("policy", "form") if name in seat})
+    log = _logged(seat)
     limits = policy.Policy.read(seat.get("policy"))  # the launcher's choice too. A malformed one starts no bridge
     async with Client(streamable_http_client(seat["url"], http_client=http)) as host:
-        hosted = {tool.name: tool for tool in (await host.list_tools()).tools if tool.name in TOOLS}
+        hosted = await _catalog(host, log)
         form = _formed(seat, limits, log, hosted)
         await seated(host, log, seat["binding"])  # the last private handoff, for a seat of an ordered run
         sender = hosted.get(policy.SEND)
         shown = restricted(hosted, limits)
         hosted = {name: hosted[name] for name in shown}
-        tools = [*shown.values(), *([] if form is None else [form.tool()])]
+        tools = [*shown.values(), *([] if form is None else [form.tool()]), *_concluding(limits, log)]
         secrets = (seat["bearer"], seat["binding"])
         # Only a seat that may inspect has its refused writes saved. Any other seat's log reads as it always did.
         # A log that orders attempts keeps them for every seat, so a write that went round a form is on record.
@@ -550,7 +659,7 @@ async def serve(seat: dict[str, Any]) -> None:
                 return await unrecorded_write(host, noting, params.name, arguments, secrets)
             return await relay(host, params.name, arguments, secrets)
 
-        server = Server("baton", on_list_tools=list_tools, on_call_tool=call_tool)
+        server = Server("baton", on_list_tools=list_tools, on_call_tool=_serving(log, limits, call_tool))
         async with stdio_server() as (read, write):
             await server.run(read, write, server.create_initialization_options())
 

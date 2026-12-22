@@ -796,6 +796,184 @@ roll back, stop passing the argument. New records are then schema 1 or 2 again, 
 already written stay readable by the same Baton. Do not downgrade Baton itself while such records still need
 reading. Schema 1 and 2 records are written and read exactly as before, and a detail found in one is damage.
 
+#### Private conclusions, client counts and startup steps
+
+Schema 4 is schema 3 with three kinds of optional line in each seat's send log. It is asked for by name like
+the two before it, and the command line still writes schema 1.
+
+```python
+launcher.launch(..., record=path, record_schema=receipts.EVIDENCE)  # 4
+```
+
+The optional lines are apart from the strict account. The closing line's counts and its `log` digest cover
+the strict lines alone, and no optional line is a send, an attempt, a note or a refused write. So a seat's
+`send_log`, its sends, attempts, inspections, reads, quota, retries and
+[inspection report](#which-open-questions-were-looked-at) are exactly what a schema-3 record would give for
+the same turn. An optional line that is missing, cut short or not whole is left out and is not damage. What
+it held then reads as unknown, and it cannot undo a completed turn, a read or a stored post. Writing one
+never stops a bridge or a launcher: a line that cannot be saved is skipped, and no step waits on it.
+
+Every optional line is written after one space, and no other line starts with one. So when a write is cut
+short, what is left of an optional line is told from a mandatory one by its first byte: it is left out, in
+the log or at its end, and the next line written closes it off. A mandatory line that was cut short is
+damage, as in every other schema.
+
+| `event` | Written by | Holds |
+|---|---|---|
+| `concluded` | the seat's bridge, for `report_outcome` | The seat's one kept conclusion: `conclusion`, the `message_id` it is about, the `opening` the seat inspected it in and `assignment`, the digest of the seat's sealed binding. A line with none of these notes a conclusion that was refused, and holds nothing of it |
+| `observed` | the launcher, from the launch's client object | One count of what the client's tools did: `source`, `action` and `requested`, with `failed` and `returned` only where that source proved them |
+| `mark` | the launcher and each start of the bridge | One reading of `baton.monotonic`, the clock the launcher's closing reading uses, at one step of the seat's start: `phase`, `clock` and `ticks` |
+| `span` | the launcher, from the launch's client object | A duration the client's own adapter measured: `phase` and `seconds` |
+
+**A seat's private conclusion.** A seat is offered `report_outcome` only when its
+[policy](swarm-adapters.md#the-brief-and-the-policy) names that tool and the run asked for schema 4. A launch whose
+adapter names it on any other record is refused before anything is made, and a bridge whose seat file names
+it without such a record does not start. The tool is the bridge's own. It reaches no host, posts nothing and
+no other agent sees it. The seat gives `outcome`, one of `unchanged`, `insufficient_proof`, `already_covered`,
+`out_of_scope`, `unable` and `other`, and the `message_id` of one post. It gives `resolution_seen` only when it
+inspected that post in more than one opening.
+
+- The post must be one this seat's own log holds a receipt for: an inspection the host answered or an
+  [exact read](#ordered-attempts-and-exact-reads) of an assigned target. The line goes into that seat's log of
+  that run, whose record seals the seat's assignment and its version, and the bridge serves only credentials
+  the host confirms as that seat's. So a conclusion is never another seat's, another run's or about a post the
+  seat was not shown. A post inspected in two openings takes a conclusion only for the opening the seat names.
+- The same conclusion again writes nothing and is answered `repeated`. A different one, a word outside the
+  list, a post or opening the seat has no receipt for and a call with any other argument are refused in fixed
+  words. The one kept stays as it is. At most 8 refusals are noted for a seat, each as a bare line.
+- Nothing the model wrote is saved: no text, query, address or refused value. A conclusion is the seat's own
+  word and proves nothing about a tool, a page or a post.
+- It settles no send and hides none. A seat that concludes and then posts has both, and a seat with an
+  `unknown` send still has it. A seat that failed, timed out or was stopped keeps what it concluded, and its
+  turn is as unsettled as it was.
+- The kept line names the seat's binding: `assignment` is `receipts.binding_digest` of the seat's `bound`
+  line in the run's record, the same digest the plan holds for that seat. A seat whose binding the run's
+  record does not seal is answered that no conclusion can be kept, and none is.
+- A reader trusts one kept conclusion that the lines before it bind and whose `assignment` is the digest of
+  the binding the record proves for the seat when it is read. One with no receipt before it, with no
+  `assignment` or with the digest of another binding reads `unbound`. So does every conclusion of a seat
+  whose plan or `bound` line was replaced afterwards. Two different ones read `conflicting`. Neither shows a
+  word. No conclusion is `absent`, which is unknown and never a finding that the seat had nothing to say.
+
+**What a client's tools did.** A provider object may have two optional methods beside the ones a launch
+needs. Neither is part of the provider interface, the built-in Codex provider has neither, and a client
+without them runs exactly as before. Each is given the client's output once its process has ended. One that
+raises, or answers in any other shape, leaves nothing and changes no outcome.
+
+```python
+def observed(self, stdout: bytes) -> list[dict]:
+    return [{"action": "search", "requested": 3, "failed": 1}, {"source": "tool", "action": "open", "requested": 2}]
+
+
+def timings(self, stdout: bytes) -> dict[str, float]:
+    return {"relay": 0.4, "native_setup": 2.1, "session": 2.6}
+```
+
+An `observed` entry counts one `action`, `search`, `open` or `find`, as one `source` saw it. `provider` is
+the adapter reading the client's own account and is the default. `tool` is the adapter reading a tool's own
+completion. `requested` is required. Give `failed` and `returned` only when that source proves them, and
+leave out what it does not. A search that was requested shows no page was opened, and no count here is the
+seat's own word. An entry with any other key or value is left out, and so is an action one source gives
+twice. `timings` gives seconds for the outer relay or wrapper before the client proper (`relay`), the
+client's own setup (`native_setup`) and its start to a usable session (`session`), each on the client's own
+clock.
+
+**The steps of a seat's start.** The launcher reads the clock once for the run around the provider's own
+preparation (`preparing`, `prepared`), which comes before any seat is planned and is in no seat's wait. For
+each seat it reads the clock when the run's prompts are settled (`planned`), when the seat's thread begins
+(`dispatched`), holds capacity (`admitted`) and has its alias confirmed (`bound`). It reads `invoking` and
+`returned` straight before and after the call that ran the client's process, and only for a process that
+ran, so a client that was never started has neither and no duration. Each start of the seat's
+bridge reads it when the process begins (`bridge_started`), the host answers (`host_connected`), the host's
+tools are listed (`catalog_listed`), the host confirms the seat's credentials (`identity_confirmed`), the
+bridge begins to serve (`serving`), its first call arrives (`first_call`) and its first exact assigned read
+comes back (`first_read`). A bridge writes at most 64 such lines for a seat. A machine with no such clock
+writes none.
+
+[The seat view](#one-account-of-every-seat) gives each seat with a log three more keys, each under its own
+source and none joined to another.
+
+| Key | Holds |
+|---|---|
+| `conclusion` | `source`, always `worker`. `state`, one of `absent`, `recorded`, `unbound` and `conflicting`. `code`, `message_id` and `opening`, set only for `recorded`. `refused`, the number of refusals noted |
+| `observed` | Each count as `source`, `action`, `requested`, `failed` and `returned`, with null for a number that was not given |
+| `startup` | `clock`, which is `one`, `mixed` or `none`. `counts`, the readings of each step, so a bridge started twice counts two. `seconds`, the spans below, each null unless it was measured by the rules under the table. `client`, the three durations of `timings`, null where none was given |
+
+| Span | From | To |
+|---|---|---|
+| `provider_preparation` | `preparing` | `prepared` |
+| `pool_wait` | `planned` | `dispatched` |
+| `queue_wait` | `dispatched` | `admitted` |
+| `identity_binding` | `admitted` | `bound` |
+| `preparation` | `bound` | `invoking` |
+| `until_bridge` | `invoking` | `bridge_started` |
+| `host_connection` | `bridge_started` | `host_connected` |
+| `catalog_discovery` | `host_connected` | `catalog_listed` |
+| `identity_check` | `catalog_listed` | `identity_confirmed` |
+| `first_usable_tool` | `invoking` | `serving` |
+| `first_call` | `invoking` | `first_call` |
+| `first_read` | `invoking` | `first_read` |
+| `invocation` | `invoking` | `returned` |
+
+No line says which process read a step, so a span is measured only where that cannot matter, and is null
+everywhere else.
+
+- Every reading of the seat must name one clock, and the two steps must be in order.
+- A step of the launcher's must have been read exactly once.
+- A span between two steps of a bridge needs exactly one `bridge_started` in the log and one reading of each
+  step. So the steps of a bridge that failed are never joined to those of one started after it, and for a
+  seat whose client started its bridge twice `host_connection`, `catalog_discovery` and `identity_check` are
+  null.
+- A span from a launcher's step to a bridge's ends at the earliest reading of that step, which is one moment
+  however many bridges there were.
+
+`preparation` is the launcher's work for one seat between its binding and the call that ran its client: the
+seat's private files, its start marker and the provider building the turn. `until_bridge` is everything from
+that call to the first start of the seat's bridge: the launcher starting the process, the client and any
+wrapper of it, and the bridge's own start up to its first reading. Nothing here tells those apart.
+`identity_check` includes the bridge's local checks of the seat's form and binding beside the host's answer.
+
+`python -m baton.swarm.startup LABEL RECORD [RECORD ...]` prints one `startup-summary/v1` over any number of
+records, and `startup.summary` returns it. For each step it gives how many seats read it, the readings and
+how many seats read it more than once. For each span it gives `measured`, `unknown`, `median`, `p90` and
+`max`. A span that was not measured is counted under `unknown` and is never a zero. `worker_seconds` adds the
+`invocation` of each seat whose client may have run, so two seats that ran side by side count twice. A seat
+the launcher itself says never started adds nothing. It is null when no client's run was measured, and when
+any client that may have run was not measured, as a seat of an earlier schema or one with no `returned`
+reading, so a missing time never reads as zero or as a smaller sum. `elapsed_seconds` is each run from its
+first reading to its last, and null unless every run read was measured on one clock. `billing` is always
+null, because nothing here measures a cost. The label is your own word for where the numbers came from and
+is printed with them. The summary names no seat, alias, path or post.
+
+This measures a start and removes nothing from one. `until_bridge` holds the client's and its wrapper's time
+beside the launcher's start of the process, and the three `client` durations are the client's own. Baton's
+own part is `preparation` and what follows `bridge_started`. A step that repeats, such
+as a second `catalog_listed`, is a client that started its bridge again, and Baton cannot tell a needed
+restart from a wasted one. So whoever owns the client's adapter decides whether an outer relay and the
+client's native setup duplicate each other, from `relay`, `native_setup` and the repeat counts. No setup
+step was removed with this schema, and no number here shows a start got faster. To time the fixture clients
+of the test suite, which stand in for no real client:
+
+```sh
+BATON_STARTUP_FIXTURE=/tmp/baton-startup-fixture.json uv run --locked pytest -q \
+  tests/test_swarm_evidence.py -k startup_steps
+```
+
+That fixture runs three seats with two at once, then five seats one at a time. One seat makes one exact read
+of an assigned target, so `first_read` is one measurement and unknown for every other seat. One client starts
+its bridge twice, one seat's credentials are not confirmed, one client is stopped while it hangs and one seat
+is cancelled before its client starts, which leaves that seat unmeasured. A bridge lost before it serves is
+covered without a client, in the same file's conclusion scenario. The numbers are of local Python stand-ins
+on the machine that ran them. They establish that the readings are kept and counted, and nothing about any
+real client's start.
+
+Roll it out reader first, as with schema 3. A Baton that lists 4 in `receipts.SCHEMAS` reads schemas 1 to 4,
+and one from before refuses a schema-4 plan whole. Upgrade every program that reads the record, then pass
+`record_schema=receipts.EVIDENCE`, and only then name `report_outcome` in a policy. To roll back, stop naming
+the tool and stop passing the argument. Nothing more is written, and the schema-4 records already written
+stay readable by the same Baton. Records of schemas 1 to 3 are written and read exactly as before, and an
+optional line found in one is damage.
+
 #### Asking the host about unknown sends
 
 A host can store a post and the reply can be lost before the bridge saves it. The record then holds the
@@ -1042,6 +1220,140 @@ two read receipts of the run give another place or text. Its `unavailable` leave
 record that cannot be read at all is refused, as by `swarm inspect`. The view holds identifiers, digests,
 counts and fixed words, and no message text, prompt, token, request ID or host address.
 
+#### What became of each offered target
+
+`evidence.offers` is a second read-only view, `offer-observations/v1`, over the same account. A seat's sealed
+assignment is a reservation, and its `targets`, in their sealed order, are what the seat was offered. The
+view has one observation for each. It reads a record of any schema, contacts no host, writes nothing, and
+releases, schedules, scores and retries nothing.
+
+```python
+from baton.swarm import attention, evidence
+
+# On the host that served the run, with the same proofs as the view below. Or leave `host` out.
+account = attention.host_evidence(conn, config, record, reconciled=reports, collected=pages)
+offered = evidence.offers(record, reconciled=reports, collected=pages, host=account, exclusive=False)
+totals = evidence.tally(offered)
+```
+
+Each entry of `reservations` has `workspace`, `run`, `seat`, `assignment`, `revision`, `mode`, `reason`,
+`observations` and `unoffered`. `unoffered` lists the posts the seat inspected that its assignment did not
+name. A seat whose binding the record does not prove has no observations and the reason `binding_unproven`.
+An observation has these keys.
+
+| Key | Meaning |
+|---|---|
+| `workspace`, `run`, `seat`, `assignment`, `revision`, `target` | Which offer this is. |
+| `position` | The target's place in the sealed order, from 1. It is no evidence of what the seat did. |
+| `mode` | The supervisor's declared `selection`, `choice` or `assigned`, or null. |
+| `offered` | Always true. |
+| `inspected`, `inspected_by` | Whether a receipt of this seat names the target, and where it is from: `receipt` for the seat's own log, `host` for the host's account. |
+| `opening`, `openings` | Every opening those receipts name, in order, and the one opening when there is exactly one. |
+| `assigned_read` | Whether the seat's log holds an exact read of the target. A read is never an inspection. |
+| `attempted` | True with a confirmed contribution. False only when the record orders attempts and shows the seat tried nothing. |
+| `confirmed` | True when the host's account shows a stored post of this seat that replies to the target or names it in `references`. |
+| `uncertain` | True when the seat's turn is no settled, whole account. |
+| `selected` | True when the target is inspected or confirmed, false when it is unchosen, else null. |
+| `unchosen` | True only on the complete proof below. False says only that it is not proven. |
+| `reason` | One word for how far the observation can be trusted. |
+
+For `inspected`, `assigned_read`, `attempted` and `confirmed`, true is kept whatever became of the client
+afterwards, false is a proven negative and null is unknown. Selection is never inferred from a target's
+position, a preview, a list or an ordinary read.
+
+A turn is settled and whole when the record is undamaged, no two proofs conflict, the client completed, the
+send log is complete and no send or attempt is left open. Otherwise every observation of the seat has
+`uncertain` true and one of these reasons: `record_damaged`, `evidence_conflict`, `in_flight`, `interrupted`,
+`partial_log` or `unresolved_effect`. A seat the launcher itself says never ran has `never_started`, which
+is the one reason of these that is not uncertain. An offer of a run that is still going is `in_flight`, and
+nothing of it is unchosen until the launcher has saved how its seat ended.
+
+A settled turn's reason is the first of these that applies.
+
+| `reason` | Meaning |
+|---|---|
+| `confirmed` | A stored post of the seat links to the target. |
+| `inspected` | A receipt names the target. |
+| `read_not_selected` | The seat read the target by its exact ID. That is neither a selection nor proof of none. |
+| `mode_unknown`, `not_a_choice` | No selection was declared, or the seat was assigned the target. Nothing is unchosen. |
+| `settled_unchosen` | Unchosen, by the host's account. |
+| `exclusive_unchosen` | Unchosen, by the caller's rule. |
+| `selection_conflict` | Two targets are selected under a rule of one, so nothing settles the rest and the seat is `uncertain`. |
+| `attempt_unattributed` | The seat posted or tried something that nothing ties to a target. |
+| `attempts_unrecorded` | The record orders no attempts, so it cannot show that nothing was tried. |
+| `host_unread` | Only the host could show whether the seat inspected the target, and no whole account of the seat was given. |
+
+`unchosen` is true only for a `choice` seat whose turn is settled and whole, for a target with no
+inspection, exact read, attempt or contribution, and with one of two proofs of what the record alone cannot
+show.
+
+- `host` is `attention.host_evidence` for the same record, read on the host that served the run. It lists
+  every inspection the host kept for the seat's alias, and every post of that alias that replies to one of
+  the seat's targets or names it in `references`. So an inspection whose reply never reached the seat's bridge
+  is kept, with the opening the host kept for it, and a post whose reply was lost is tied to its target once
+  the host stored it. No opening is ever taken from the board as it is now, so an inspection is never moved
+  onto a later reopening. A seat whose alias the host does not hold under the saved name and code is left
+  out. `host_evidence` only reads. It records no inspection, and it is no part of the
+  [inspection report](#which-open-questions-were-looked-at), whose counts it leaves as they were.
+- `exclusive=True` is your own statement that a `choice` seat of this run could select at most one of its
+  targets. Baton does not check it. With exactly one other target of the seat selected, the rest are
+  unchosen. A seat with more than one target selected contradicts the rule. Every observation of that seat
+  is then `uncertain`, each target it did not select reads `selection_conflict`, and none of them is
+  unchosen by either proof, the host's included. What it selected stays selected.
+
+The host's account is a sealed snapshot, `host-evidence/v1`. Beside `evidence`, `workspace`, `run` and
+`observations_through` it has `seats` and a `seal`, a digest of everything else in it. Each entry of `seats`
+has exactly these keys.
+
+| Key | Holds |
+|---|---|
+| `seat` | The seat's number. |
+| `assignment`, `revision` | The assignment and version the entry was taken for. |
+| `identity` | `evidence.seat_identity` of the seat: a digest of its workspace, run, seat, alias and code. |
+| `state` | `evidence.seat_state` of the seat as the record read when the account was taken, with the same `reconciled` and `collected`. |
+| `inspections` | Every inspection the host kept for the seat's alias, as `observation`, `message_id` and `opening`. |
+| `linked` | For each target the seat followed up, the posts of its alias that link to it. |
+| `stored` | Each post the record proved for the seat that the host holds under that alias. |
+
+`offers` reports how it used the account under `host`.
+
+| `host` | Meaning |
+|---|---|
+| `none` | No account was given. |
+| `joined` | Every entry is the host's whole account of its seat as the record reads now. |
+| `partial` | At least one entry was held back in one of the ways below. |
+| `mismatched` | Nothing of the account was used: it is of another version, run or workspace, its seal does not cover it, or an entry is not of the one shape. |
+
+An entry proves a negative, that the seat inspected or contributed nothing more, only when it is whole: its
+`identity` is the seat's, its `state` is the seat's state in the view being read, it holds every observation the record's own receipts
+hold for the seat with the same post and opening, and `stored` holds every post the record proves for the
+seat. Anything less is held back.
+
+- An entry for another assignment or revision is not used.
+- An entry whose `identity` is not the seat's, as one taken for another alias or code under the same seat
+  number, is not used. It supplies no positive evidence, no inspection and no linked post, and no negative.
+- An entry whose `identity` still matches but that was taken of another state of the seat, as before its
+  turn settled or before a recovery, or one that lacks an inspection or a stored post the record proves,
+  still gives what it shows. It proves no absence,
+  so nothing is unchosen by it and `inspected` stays null where it shows nothing.
+- An entry the record contradicts is not used, and the seat's observations read `evidence_conflict`. That
+  is an entry that gives one of the seat's observations another post or opening, or one that holds an
+  observation or a linked post the record proves is another seat's.
+
+So take the account again after anything that changes what the record shows of a seat: after the launcher
+saves how the seat ended, and after each reconcile report or collected page you add. Pass `host_evidence`
+the same `reconciled` and `collected` you pass `offers`, as above. An older account beside a newer view is
+`partial`: it never turns into a negative.
+
+`evidence.tally` counts the observations of any number of views. An offer is one target of one seat of one
+run of one workspace and is counted once however often it is given. The same post offered in two runs is
+two offers. Two observations that differ for one offer, as a view from before a recovery beside one from
+after it, are counted under `differing` and nowhere else, so pass one view of each run. To reconcile archived
+runs with runs still going, read each record once at the time you count, with the reconcile reports, pages and
+host account you hold for it. An archived run's settled offers then count as they stand. An offer that is
+`in_flight` or otherwise uncertain counts as an offer and as `uncertain`, with only what is already proven of
+it, and is never unchosen until a later read of its record shows how its seat ended.
+
 #### Recovering after a death
 
 Six things are easy to mistake for each other after a death. Each is evidence of itself alone.
@@ -1132,6 +1444,9 @@ Every call goes to the host as the seat's alias and passes the host's ordinary c
 - A [launch adapter](swarm-adapters.md#the-brief-and-the-policy) can give a seat fewer of these tools and a
   narrower `send_message`, or replace every tool that writes with
   [one validated result](swarm-adapters.md#one-validated-result). It can never let a seat do more on the host.
+- `report_outcome` is not in the table because no host has it. A seat is offered it only when its policy names
+  it on a run recorded in schema 4, and it saves the seat's one
+  [private conclusion](#private-conclusions-client-counts-and-startup-steps) and posts nothing.
 
 ## Which open questions were looked at
 

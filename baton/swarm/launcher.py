@@ -13,6 +13,7 @@ fixed category, so a credential echoed in a failure message stays out of the out
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -20,13 +21,13 @@ import secrets
 import sys
 import tempfile
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from baton import remote
+from baton import monotonic, remote
 from baton.config import ROLE_NAME
 from baton.config.models import MAX_SWARM_GOAL, usable_swarm_goal
 from baton.errors import BatonError, Forbidden, InvalidRequest
@@ -85,8 +86,11 @@ def launch(
 
     `record_schema` is the schema `record` is written in. `receipts.ATTEMPTS` also orders each seat's submitted
     results and saves its exact assigned reads. `receipts.DIAGNOSTICS` also saves the field and reason of each
-    rejected result and the cause of each blocked one. Ask for either only when everything that reads the
-    record is a Baton whose `receipts.SCHEMAS` lists it. A schema this Baton does not read, and one without
+    rejected result and the cause of each blocked one. `receipts.EVIDENCE` also keeps optional private lines:
+    the one conclusion a seat left through `report_outcome`, what the client object's optional `observed`
+    and `timings` gave, and readings of the steps of each seat's start. Ask for any of them only when
+    everything that reads the record is a Baton whose `receipts.SCHEMAS` lists it. A schema this Baton does
+    not read, and one without
     `record`, are refused before anything is made or asked. So is a result form that needs a later schema
     than the one asked for (`ResultForm.record_schema`).
     """
@@ -237,15 +241,34 @@ def _seats(
         ready = credentials is not None and reporter.tell("starting", number, assignment=version)
         if credentials is None or not (ready and recorder.start(number, version)):
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
-        receipt |= _turn(client, prepared, model, prompt, credentials, timeout, stop, descriptors)
-        recorder.settle(number, receipt["outcome"] in ("timed_out", "interrupted"))
+        # The strict reading of the turn's end is taken once its outcome is decided, before any optional account
+        # of it is asked for or saved. A turn with no started client has none, and its close reads its own.
+        strict: list[tuple[str, int] | None] = []
+        # The ninth argument hands the record the client's optional account of the turn, and decides nothing.
+        receipt |= _turn(
+            client,
+            prepared,
+            model,
+            prompt,
+            credentials,
+            timeout,
+            stop,
+            descriptors,
+            functools.partial(_witness, recorder, client, number),
+            recorder.reading,
+            functools.partial(recorder.ran, number),
+            lambda: strict.append(monotonic.now()),
+        )
+        recorder.settle(number, receipt["outcome"] in ("timed_out", "interrupted"), *strict)
         if any(secret in json.dumps(receipt) for secret in (bearer, bound["binding_token"])):
             receipt["reason"] = "withheld"  # an adapter's category quoted a credential
         return receipt
 
     with tempfile.TemporaryDirectory(prefix="baton-swarm-") as made:
         directory = Path(made)
+        began = recorder.reading()  # the provider's own preparation is the run's, before any seat is planned
         prepared = client.prepare(model, directory)
+        recorder.prepare(began, recorder.reading())
         shared_goal = PROMPT.format(agents=agents, workspace=workspace, goal=_preflight(host, bearer, workspace, goal))
         given = _prompts(recorder, shared_goal, agents, work)
         with ThreadPoolExecutor(concurrency) as pool:
@@ -288,6 +311,7 @@ def _capacity(
     queue ticket's local ID when there is a queue. An entry or an admission it does not keep admits nothing.
     """
     held: dict[str, str] = {}
+    recorder.mark(number, "dispatched")  # optional, and kept only on a run that asked for such readings
 
     def entered(ticket: str) -> None:
         held["ticket"] = ticket
@@ -415,6 +439,25 @@ def _seat_files(credentials: Path, seat_file: dict[str, Any]) -> Path | None:
     return credentials
 
 
+def _witness(recorder: receipts.Recorder, client: Any, number: int, stdout: bytes) -> None:
+    """Hand the record what the launch's client object can say of one turn beyond how it ended.
+
+    Only a run that asked for `receipts.EVIDENCE` keeps any of it. `observed` and `timings` are optional
+    methods of a provider object, each given the client's output. A client without them, one that raises
+    and one that answers in any other shape leave nothing, and the turn's outcome is decided as it always
+    was. Nothing here is printed, put in a receipt or told to a launch adapter.
+    """
+    if recorder.schema != receipts.EVIDENCE:
+        return
+    for name, keep in (("observed", recorder.observed), ("timings", recorder.timed)):
+        try:  # looking the method up is inside too, since a property may raise as well as a call
+            told = getattr(client, name, None)
+            if callable(told):
+                keep(number, told(stdout))
+        except Exception:  # whatever an optional account raised, nothing of it is kept
+            continue
+
+
 def _turn(
     client: Provider,
     prepared: Any,
@@ -424,12 +467,34 @@ def _turn(
     timeout: float,
     stop: threading.Event,
     descriptors: tuple[int, ...],
+    saw: Callable[[bytes], None] | None = None,
+    clock: Callable[[], Any] | None = None,
+    ran: Callable[[Any, Any], None] | None = None,
+    settled: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run the seat's one turn in the empty directory made beside its credentials, and say how it ended.
 
-    `run_process` checks `stop` once more right before it would start the client.
+    `run_process` checks `stop` once more right before it would start the client. `saw` is given the output of
+    a client that was started, whatever became of it, and decides nothing here.
+
+    `settled` is called once for a client that was started, as soon as how it ended is decided and before
+    `ran` and `saw`. The caller reads there the clock its strict close keeps, so nothing optional, however
+    slow, is before that reading. It is no optional step, and what it raises is not dropped.
+
+    `clock` is read straight before and after the call that runs the process, and `ran` is given the two
+    readings only for a process that was started. So nothing the provider does to build the turn, read its
+    output or judge it is between them, and a client that never started has no readings. Neither decides
+    anything, and whatever either raises is dropped.
     """
     turn = client.turn(prepared, model, prompt, [sys.executable, "-m", "baton.swarm.bridge", str(credentials)])
+
+    def spare(optional: Callable[..., Any] | None, *given: Any) -> Any:
+        try:
+            return None if optional is None else optional(*given)
+        except Exception:  # an optional reading or account that failed leaves the turn exactly as it was
+            return None
+
+    began = spare(clock)
     try:
         result = run_process(
             turn.argv,
@@ -443,8 +508,19 @@ def _turn(
         )
     except TransportError:
         return {"outcome": "failed", "reason": "client_not_started"}
+    ended = spare(clock)
     if result.cancelled and result.returncode is None:  # stopped before the client was started
         return {"outcome": "not_started"}
+    receipt = _outcome(client, result)
+    if settled is not None:  # the strict reading of the turn's end, before anything optional can take time
+        settled()
+    spare(ran, began, ended)
+    spare(saw, result.stdout)
+    return receipt
+
+
+def _outcome(client: Provider, result: Any) -> dict[str, Any]:
+    """How a client that was started ended, from its process and the provider's own word on its output."""
     seconds = {"seconds": round(result.elapsed, 1)}
     if result.cancelled:
         return {"outcome": "interrupted", **seconds}

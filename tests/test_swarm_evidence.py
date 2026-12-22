@@ -2,12 +2,25 @@
 
 The mixed run goes through `launcher.launch` on a real local host and is read back through `receipts.inspect`.
 Reports and pages come from `recovery.reconcile` and `collector.collect`. Everything here is synthetic.
+
+The last three scenarios are for a record of schema `receipts.EVIDENCE` and the `offer-observations/v1` view:
+a seat's private conclusion, a trusted adapter's counts, the steps of a seat's start and what became of each
+target a seat was offered. The launch among them prints fixture results of `baton.swarm.startup`, and writes them
+to the file `BATON_STARTUP_FIXTURE` names when it is set. They time a fixture and say nothing of a real client.
+
+Where each case of a seat's start is exercised. In the launch: one seat and two at once, one real exact read
+of an assigned target, a second caller that starts the seat's bridge again, an identity the host does not
+confirm, a client stopped while it hangs and a seat cancelled before its client starts. In the conclusion
+scenario, with no client: a bridge that starts and is lost before it serves, and a restarted bridge. None of
+them shows that any setup step is redundant or that any start got faster.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import sys
 import threading
 import time
@@ -39,10 +52,25 @@ from test_swarm import (
 from test_swarm_adapter import FOUND, PROBE, SENDER, Probe, load_example, note_form, submitted
 from test_swarm_send_proof import TWICE, Replies, replied
 
-from baton import remote
+from baton import monotonic, remote
 from baton.cli.main import main
+from baton.database import connection
 from baton.errors import InvalidRequest
-from baton.swarm import bridge, collector, evidence, launcher, receipts, recovery, results
+from baton.swarm import (
+    adapter,
+    assignments,
+    attention,
+    bridge,
+    collector,
+    evidence,
+    launcher,
+    policy,
+    receipts,
+    recovery,
+    results,
+    startup,
+)
+from baton.swarm.adapter import LaunchAdapter, Seat
 from baton.swarm.policy import Policy
 from baton.swarm.providers import Turn
 from baton.swarm.results import AssignedForm
@@ -1301,4 +1329,908 @@ def test_an_ordered_launch_keeps_a_bypass_an_exact_read_and_every_attempt_of_a_r
     assert seat["reads"] == [{"message_id": asked, "seq": place, "content": content}]
     kept = saved_bytes(record) + json.dumps(seat).encode()
     for private in (question, "synthetic outside post", "weekday", thread, *north.tokens.values()):
+        assert private.encode() not in kept, private
+
+
+# What follows is for a record of schema `receipts.EVIDENCE`: a seat's private conclusion, a trusted adapter's
+# counts, the steps of a seat's start, and the `offer-observations/v1` view, which reads a record of any schema.
+LATER = "msg_" + "9a" * 8  # a reopening of ASKED
+FIRST, SECOND, THIRD, STRAY, REOPENED = ("msg_" + pair * 8 for pair in ("a1", "b2", "c3", "d4", "e5"))
+# What `found_by` shows of one observation, and two observations that recur below: a target of a settled turn
+# that nothing but the host could vouch for, and one the host's own account proves went unchosen.
+SHOWN = ("inspected", "assigned_read", "attempted", "confirmed", "uncertain", "selected", "unchosen", "reason")
+UNVOUCHED = (None, False, False, False, False, None, False, "host_unread")
+UNCHOSEN = (False, False, False, False, False, False, True, "settled_unchosen")
+PRIVATE = ("conclusion", "observed", "startup")  # the keys only a seat of an `EVIDENCE` record has
+
+
+class Gives(LaunchAdapter):
+    """A supervisor that gives each assignment the seat it planned for it."""
+
+    def __init__(self, seats: dict[str, Seat]) -> None:
+        self.seats = seats
+
+    def seat(self, plan) -> Seat:
+        return self.seats[plan.assignment.id]
+
+
+class Witness(Probe):
+    """`Probe` with the optional account of a turn: counts and durations, some of which are not whole."""
+
+    def observed(self, stdout: bytes) -> list:
+        return [
+            {"action": "search", "requested": 3, "failed": 1},
+            {"source": "tool", "action": "open", "requested": 2, "returned": 2},
+            {"action": "find", "requested": 1, "returned": 5},  # more came back than were asked for
+            {"action": "open", "requested": 1, "query": "a private query"},  # a key of its own
+            "a private remark",
+        ]
+
+    def timings(self, stdout: bytes) -> dict:
+        return {"relay": 0.25, "native_setup": 1.5, "session": "a private remark"}
+
+
+class Restarts(Probe):
+    """`Probe` with no such account. Seat 1's client starts its bridge twice, seat 2's fails and seat 4's hangs."""
+
+    def turn(self, prepared: str, model: str, prompt: str, mcp_server: list[str]) -> Turn:
+        made = super().turn(prepared, model, prompt, mcp_server)
+        seat = json.loads(Path(mcp_server[-1]).read_text())["record"]["seat"]
+        script = PROBE.replace("anyio.run(work)\n", "anyio.run(work)\nanyio.run(work)\n") if seat == 1 else PROBE
+        script += {2: "\nsys.exit(3)\n", 4: "\nimport time\n\ntime.sleep(600)\n"}.get(seat, "")
+        return Turn([script if part == PROBE else part for part in made.argv], made.env, made.stdin)
+
+
+def strict_events(record: Path, seat: int = 1) -> list[str]:
+    """A seat's log by event, without the optional readings, counts and durations."""
+    return [line["event"] for line in lines(record, seat) if line["event"] not in ("mark", "observed", "span")]
+
+
+def added(record: Path, seat: int, /, **fields) -> None:
+    """Put one line into a seat's send log by hand, as nothing of Baton's would."""
+    opened = lines(record, seat)[0]
+    line = {"at": opened["at"], "run": opened["run"], **fields}
+    with (record / f"sends-{seat}.jsonl").open("a") as file:
+        file.write(json.dumps(line, separators=(",", ":")) + "\n")
+
+
+def sealed(record: Path, seat: int = 1) -> str:
+    """The digest of the binding the run's own record holds for a seat, which the plan seals at its place."""
+    run = [json.loads(line) for line in (record / receipts.RUN_LOG).read_text().splitlines()]
+    [bound] = [line for line in run if line["event"] == "bound" and line["seat"] == seat]
+    [plan] = [line for line in run if line["event"] == "plan"]
+    digest = receipts.binding_digest(bound)
+    assert plan["bindings"][seat - 1] == digest
+    return digest
+
+
+def looked(log: receipts.SendLog, post: str, opening: str | None = None, number: int = 1) -> bool:
+    """One inspection of `post` at `opening` through the seat's bridge, which the host answers with its receipt."""
+    opening = opening or post
+    shown = {"message_id": post, "conversation_id": "conv_1", "seq": 4, "text": "private words"}
+    shown["resolution"] = {"state": "open"} | ({} if opening == post else {"by": {"message_id": opening, "seq": 6}})
+    asked = {"message_id": post, "resolution_seen": opening}
+    receipt = {"observation_id": "obs_" + f"{number:02x}" * 16, **asked, "post": shown}
+    host = Replies(lambda sent: replied(receipt))
+    return not anyio.run(bridge.inspect, host, log, asked, ("the-binding",)).is_error
+
+
+def reads(log: receipts.SendLog, post: str) -> bool:
+    """One `get_message` of `post` by its ID through the seat's bridge, which the host answers with the post."""
+    shown = {"message_id": post, "conversation_id": "conv_1", "seq": 4, "text": "private words"}
+    host, asked = Replies(lambda sent: replied(shown)), {"message_id": post, "token": "the-binding"}
+    return not anyio.run(bridge.assigned_read, host, log, asked, ("the-binding",)).is_error
+
+
+def without(seat: dict) -> dict:
+    """A seat of a view without the keys its optional lines gave it."""
+    return {name: value for name, value in seat.items() if name not in PRIVATE}
+
+
+def test_a_private_conclusion_is_kept_once_for_a_post_the_seat_read_and_changes_nothing_else(tmp_path, monkeypatch):
+    form, clocked = note_form(), monotonic.now() is not None
+    word = {"source": "worker", "state": "recorded"}
+    none = {"source": "worker", "code": None, "message_id": None, "opening": None}
+
+    record = tmp_path / "run"
+    recorder, log = ordered_run(record, form, seats=2, schema=receipts.EVIDENCE)
+    # Before the seat has read anything a conclusion is bound to nothing, and only that one was refused is kept.
+    assert log.conclude("unchanged", SEEN) == "unbound"
+    assert reads(log, SEEN) and log.conclude("unchanged", SEEN) == "recorded"
+    assert strict_events(record) == ["opened", "concluded", "read", "concluded"]
+    saved = lines(record)[-1]
+    # The line names the binding the run's record seals for this seat, which is not the second seat's.
+    told = {"event": "concluded", "seat": 1, "conclusion": "unchanged", "message_id": SEEN}
+    assert {name: saved[name] for name in saved if name not in ("at", "run")} == told | {"assignment": sealed(record)}
+    assert sealed(record) != sealed(record, 2)
+    # The same conclusion again writes nothing, whichever way it arrives.
+    again = bridge.conclude(log, {"outcome": "unchanged", "message_id": SEEN})
+    assert (again.is_error, json.loads(again.content[0].text)) == (False, {"recorded": True, "repeated": True})
+    assert log.conclude("unchanged", SEEN) == "repeated" and len(strict_events(record)) == 4
+    # Another conclusion, a word of the model's own, a post the seat never read, an argument of its own and an
+    # opening it never inspected are each refused in fixed words, and the one kept stays as it is.
+    refusals = (
+        ({"outcome": "unable", "message_id": SEEN}, "conflict"),
+        ({"outcome": "a private remark", "message_id": SEEN}, "unbound"),
+        ({"outcome": "unchanged", "message_id": ASKED}, "unbound"),
+        ({"outcome": "unchanged", "message_id": SEEN, "note": "a private remark"}, "unbound"),
+        ({"outcome": "unchanged", "message_id": SEEN, "resolution_seen": SEEN}, "unbound"),
+    )
+    for given, why in refusals:
+        refused = bridge.conclude(log, given)
+        assert (refused.is_error, refused.content[0].text) == (True, bridge.CONCLUDED[why]), given
+    # However many are refused, the log notes only so many, each a bare line with nothing of the call.
+    for _ in range(receipts.MAX_REFUSED):
+        assert log.conclude("unable", SEEN) == "conflict"
+    bare = [line for line in lines(record) if line["event"] == "concluded" and "conclusion" not in line]
+    assert len(bare) == receipts.MAX_REFUSED and all(line.keys() == {"at", "run", "event", "seat"} for line in bare)
+
+    # The second seat read nothing, so its bridge keeps no conclusion about the first seat's post. The first
+    # seat's line in its log is nobody's, whichever binding it names. One forged under its own number and its
+    # own binding is bound to nothing it read.
+    other = bridge_of(recorder, form, 2)
+    assert other.conclude("unchanged", SEEN) == "unbound"
+    other.close()
+    forged = {"event": "concluded", "conclusion": "unchanged", "message_id": SEEN}
+    added(record, 2, seat=1, assignment=sealed(record), **forged)
+    added(record, 2, seat=1, assignment=sealed(record, 2), **forged)
+    assert evidence.view(record)["seats"][1]["conclusion"] == none | {"state": "absent", "refused": 1}
+    added(record, 2, seat=2, assignment=sealed(record, 2), **forged | {"conclusion": "unable"})
+
+    # A result the seat posts afterwards is stored, counted and shown exactly as it would have been.
+    host = RecordedHost(stored)
+    assert submitted(host, log, form, FOUND) is None and len(host.calls) == 1
+    log.close()
+    for number in (1, 2):
+        recorder.settle(number, False)
+        assert recorder.outcome(number, {"outcome": "completed"})
+    assert recorder.note("finished") and recorder.saved
+    recorder.close()
+    whole = lines(record)
+    strict = [line for line in whole[:-1] if line["event"] not in receipts.OPTIONAL]
+    # The close counts and seals the strict lines alone.
+    counts = {"sends": 1, "notes": 1, "attempts": 1, "log": receipts.log_digest(strict)}
+    assert {name: whole[-1][name] for name in counts} == counts
+    assert [line["event"] for line in strict] == ["opened", "read", "attempt", "intent", "result", "saved"]
+    seen = evidence.view(record)
+    one, two = seen["seats"]
+    assert (seen["run"]["state"], receipts.inspect(record)["run"]["record_schema"]) == ("finished", receipts.EVIDENCE)
+    assert one["conclusion"] == word | {"code": "unchanged", "message_id": SEEN, "opening": None, "refused": 8}
+    assert two["conclusion"] == none | {"state": "unbound", "refused": 1}
+    assert (one["coverage"], one["gaps"], one["rejected"], one["blocked_writes"]) == ("complete", [], [], None)
+    assert [post["message_id"] for post in one["posts"]] == [NEW] and one["intents"][0]["local"] == "confirmed"
+    assert [entry["outcome"] for entry in one["attempts"]["entries"]] == ["intent_saved"]
+    assert (one["inspections"], len(one["reads"]), one["observed"], two["coverage"]) == ([], 1, [], "complete")
+    if clocked:  # the launcher's own readings, each once. No client's process ran and no bridge started here,
+        # so there is no reading of either and no duration of a run. The launch below covers both.
+        steps = ("planned", "dispatched", "admitted", "bound", "invoking", "returned", "first_read", "serving")
+        assert [one["startup"]["counts"][step] for step in steps] == [1, 0, 1, 1, 0, 0, 0, 0]
+        timed = one["startup"]["seconds"]
+        assert one["startup"]["clock"] == "one" and timed["invocation"] is None
+        assert (timed["queue_wait"], timed["first_usable_tool"]) == (None, None)  # not measured, and never a zero
+
+    # Without its optional lines the log is the same whole account, and what they held is unknown.
+    absent = none | {"state": "absent"}
+    rewrite(record, [line for line in whole if line["event"] not in receipts.OPTIONAL])
+    [stripped, _] = evidence.view(record)["seats"]
+    assert without(stripped) == without(one) and stripped["conclusion"] == absent | {"refused": 0}
+    assert (stripped["startup"]["clock"], any(stripped["startup"]["counts"].values())) == ("none", False)
+    # One that is not whole is left out and damages nothing. Nothing of it is read back.
+    place = next(number for number, line in enumerate(whole) if "conclusion" in line)
+    for torn in ({"conclusion": "a private remark"}, {"message_id": "msg_1"}, {"opening": "a private remark"}):
+        rewrite(record, [*whole[:place], whole[place] | torn, *whole[place + 1 :]])
+        [seat, _] = evidence.view(record)["seats"]
+        assert (seat["coverage"], seat["gaps"], seat["conclusion"]) == ("complete", [], absent | {"refused": 8}), torn
+        assert without(seat) == without(one), torn
+        assert "private remark" not in json.dumps([seat, receipts.inspect(record)]), torn
+    # A conclusion from before the read it names is bound to nothing, and a second one leaves neither trusted.
+    early = [line for number, line in enumerate(whole) if number != place]
+    rewrite(record, [early[0], whole[place], *early[1:]])
+    assert evidence.view(record)["seats"][0]["conclusion"] == none | {"state": "unbound", "refused": 8}
+    # One that names no binding, or the binding of another seat, is bound to nothing, whatever the seat read.
+    unnamed = {name: value for name, value in whole[place].items() if name != "assignment"}
+    for unsealed in (unnamed, whole[place] | {"assignment": sealed(record, 2)}):
+        rewrite(record, [*whole[:place], unsealed, *whole[place + 1 :]])
+        [seat, _] = evidence.view(record)["seats"]
+        assert seat["conclusion"] == none | {"state": "unbound", "refused": 8}, unsealed
+        assert (seat["coverage"], without(seat)) == ("complete", without(one)), unsealed
+    rewrite(record, [*whole[: place + 1], whole[place] | {"conclusion": "unable"}, *whole[place + 1 :]])
+    [seat, _] = evidence.view(record)["seats"]
+    assert seat["conclusion"] == none | {"state": "conflicting", "refused": 8}
+    assert (seat["coverage"], without(seat)) == ("complete", without(one))
+    rewrite(record, whole)
+    assert evidence.view(record) == seen
+    # Only fixed words and IDs are kept: no text, no word of the model's, no credential and no conversation.
+    kept = saved_bytes(record) + json.dumps(seen).encode()
+    for private in ("private", "the-binding", "conv_1", "quiet"):
+        assert private.encode() not in kept, private
+    # A reader from before the schema refuses the record whole.
+    with monkeypatch.context() as patch:
+        patch.setattr(receipts, "SCHEMAS", (receipts.SCHEMA, receipts.ATTEMPTS, receipts.DIAGNOSTICS))
+        with pytest.raises(receipts.Unavailable):
+            evidence.view(record)
+
+    # A post the seat inspected in two openings takes a conclusion only for an opening the seat names.
+    record = tmp_path / "openings"
+    recorder, log = ordered_run(record, form, schema=receipts.EVIDENCE)
+    assert looked(log, ASKED, SEEN, 1) and looked(log, ASKED, LATER, 2)
+    tried = [log.conclude("out_of_scope", ASKED, opening) for opening in (None, NEW, LATER, SEEN)]
+    assert tried == ["unbound", "unbound", "recorded", "conflict"]
+    log.close()
+    recorder.close()
+    [seat] = evidence.view(record)["seats"]
+    assert seat["conclusion"] == word | {"code": "out_of_scope", "message_id": ASKED, "opening": LATER, "refused": 3}
+
+    # One inspected in a single opening is bound to it. A bridge that starts again finds the conclusion there,
+    # and a bridge that is lost before it serves leaves a start with no later step, which is unknown and no zero.
+    record = tmp_path / "opening"
+    recorder, log = ordered_run(record, form, schema=receipts.EVIDENCE)
+    assert looked(log, ASKED, SEEN) and log.conclude("already_covered", ASKED) == "recorded"
+    log.close()
+    restarted = bridge._logged(recorder.seat_file(1, "synthetic-alias-id") | limits_of(form))
+    assert restarted.conclude("already_covered", ASKED) == "repeated"
+    assert restarted.conclude("unable", ASKED) == "conflict"
+    [before] = evidence.view(record)["seats"]
+    kept_word = word | {"code": "already_covered", "message_id": ASKED, "opening": SEEN, "refused": 1}
+    assert (before["conclusion"], before["coverage"]) == (kept_word, "incomplete")
+    if clocked:
+        counts = before["startup"]["counts"]
+        assert (counts["bridge_started"], counts["serving"], counts["returned"]) == (1, 0, 0)
+        assert before["startup"]["seconds"]["first_usable_tool"] is None
+    # What an optional write left unfinished is no damage, at the log's end or once the next line closes it off.
+    with (record / "sends-1.jsonl").open("ab") as file:
+        file.write(receipts.SPARE_LEAD + b'{"at":"2026')
+    assert evidence.view(record)["seats"] == [before]
+    # Once the launcher has closed the log it takes no conclusion, and the one it holds reads as it did.
+    recorder.settle(1, True)
+    assert recorder.outcome(1, {"outcome": "interrupted"})
+    assert restarted.conclude("already_covered", ASKED) == "unavailable"
+    restarted.close()
+    recorder.close()
+    [after] = evidence.view(record)["seats"]
+    assert (after["conclusion"], after["coverage"]) == (kept_word, "complete")
+    assert after["execution"]["outcome"] == "interrupted"
+
+    # A record of the schema before keeps none of it: nothing is saved, and such a line put there is damage.
+    record = tmp_path / "earlier"
+    recorder, earlier = ordered_run(record, form, schema=receipts.DIAGNOSTICS)
+    assert reads(earlier, SEEN)
+    assert (earlier.conclude("unchanged", SEEN), earlier.mark("first_read")) == ("unavailable", False)
+    refused = bridge.conclude(earlier, {"outcome": "unchanged", "message_id": SEEN})
+    assert (refused.is_error, refused.content[0].text) == (True, bridge.CONCLUDED["unavailable"])
+    assert events(record) == ["opened", "read"] and "evidence" not in seat_of(record)
+    assert not set(PRIVATE) & evidence.view(record)["seats"][0].keys()
+    added(record, 1, event="concluded", seat=1, conclusion="unchanged", message_id=SEEN)
+    assert seat_of(record)["send_log"] == "damaged"
+
+    # The tool is offered only to a seat whose policy names it, and only on a record that keeps a conclusion.
+    names = Policy("r", tools=["whoami", policy.OUTCOME], conversation=THREAD)
+    plain = Policy("r", tools=["whoami"], conversation=THREAD)
+    assert bridge._concluding(names, log) == [bridge.OUTCOME_TOOL]
+    assert bridge._concluding(plain, log) == [] and bridge._concluding(None, None) == []
+    assert not Policy("open").offers(policy.OUTCOME)
+    for unkept in (earlier, None):
+        with pytest.raises(InvalidRequest, match=policy.OUTCOME):
+            bridge._concluding(names, unkept)
+    earlier.close()
+    recorder.close()
+    task = {"id": "one", "version": 1, "task": "Synthetic task"}
+    work = assignments.load(assignments_file(tmp_path / "tasks.json", "north", task), "north")
+    supervisor = Gives({"one": Seat(policy=names)})
+    for recorded, schema in ((True, receipts.DIAGNOSTICS), (False, receipts.EVIDENCE)):
+        with pytest.raises(InvalidRequest, match=policy.OUTCOME):
+            adapter.seats(supervisor, "0a1b2c3d", "north", work, recorded=recorded, schema=schema)
+    [seat] = adapter.seats(supervisor, "0a1b2c3d", "north", work, recorded=True, schema=receipts.EVIDENCE)
+    assert seat.policy == names
+
+
+def offering(path: Path, *seats: dict, run: str = "0a1b2c3d", schema: int = receipts.ATTEMPTS):
+    """A record whose seats were each offered their `targets`, and the bridge of each seat that started."""
+    work = [
+        {"assignment_id": f"pick-{number}", "assignment_version": 1}
+        | {name: value for name, value in seat.items() if name != "started"}
+        for number, seat in enumerate(seats, 1)
+    ]
+    recorder = receipts.create(path, agents=len(seats), work=work, schema=schema, **(PLAN | {"run": run}))
+    own = [receipts.prompt_digest(f"the prompt of seat {number}") for number in range(1, len(seats) + 1)]
+    recorder.assign("the prompt", own)
+    logs: dict[int, receipts.SendLog] = {}
+    for number, seat in enumerate(seats, 1):
+        if not seat.get("started", True):  # the launcher's own word that no client ran
+            assert recorder.outcome(number, {"outcome": "not_started"})
+            continue
+        recorder.admit(number)
+        assert recorder.identity(number, f"swarm-{run}-{number}", "a41c") and recorder.start(number, own[number - 1])
+        logs[number] = receipts.SendLog(recorder.seat_file(number, f"synthetic-alias-{number}")["record"])
+    return recorder, logs
+
+
+def completed(recorder: receipts.Recorder, logs: dict[int, receipts.SendLog], *numbers: int) -> None:
+    """Each of these seats' clients returned, and the launcher closed its log and saved that it completed."""
+    for number in numbers:
+        logs[number].close()
+        recorder.settle(number, False)
+        assert recorder.outcome(number, {"outcome": "completed"}) and recorder.saved
+
+
+def host_account(
+    record: Path, lost: dict[int, list[tuple[str, str]]], linked: dict[int, dict] | None = None, **proofs
+) -> dict:
+    """A host's own sealed account of the run at `record`, as `attention.host_evidence` gives it for the record
+    as it reads now with these `proofs`.
+
+    Each seat named in `lost` has an entry for its assignment and revision and the seat's state in that view.
+    Its inspections are every one the record holds, under the same observation, post and opening, and then each
+    of `lost`, a post and an opening the host kept whose reply never reached the seat's bridge. `linked` is the
+    posts of its alias that link to each of its targets, and `stored` every post the view proves for the seat.
+    """
+    seen = evidence.view(record, **proofs)
+    seats = []
+    for seat in seen["seats"]:
+        if seat["seat"] not in lost:
+            continue
+        kept = [{name: one[name] for name in ("observation", "message_id", "opening")} for one in seat["inspections"]]
+        for place, (post, opening) in enumerate(lost[seat["seat"]], 1):
+            # One observation of its own for each seat and place, and none that a bridge's receipt here has.
+            unseen = "obs_" + f"{0xA0 + seat['seat']:02x}{place:02x}" * 8
+            kept.append({"observation": unseen, "message_id": post, "opening": opening})
+        entry = {"seat": seat["seat"], "assignment": seat["assignment_id"], "revision": seat["assignment_version"]}
+        entry |= {"identity": evidence.seat_identity(seat), "state": evidence.seat_state(seat), "inspections": kept}
+        entry |= {"linked": (linked or {}).get(seat["seat"], {})}
+        seats.append(entry | {"stored": [post["message_id"] for post in seat["posts"]]})
+    found = {"evidence": attention.HOST_EVIDENCE, "workspace": seen["run"]["workspace"], "run": seen["run"]["id"]}
+    found |= {"observations_through": sum(len(seat["inspections"]) for seat in seats), "seats": seats}
+    return found | {"seal": evidence.host_seal(found)}
+
+
+def resealed(account: dict, seat: int | None = None, /, **changed) -> dict:
+    """A host's account with these keys changed, in one seat's entry when one is named, and sealed whole again."""
+    found = account | changed
+    if seat is not None:
+        found = account | {"seats": [one | changed if one["seat"] == seat else one for one in account["seats"]]}
+    return found | {"seal": evidence.host_seal(found)}
+
+
+def found_by(offered: dict, seat: int) -> dict[str, tuple]:
+    """What one seat's observations found, by target, in the order of `SHOWN`."""
+    [reservation] = [one for one in offered["reservations"] if one["seat"] == seat]
+    return {seen["target"]: tuple(seen[name] for name in SHOWN) for seen in reservation["observations"]}
+
+
+def observations(offered: dict) -> list[dict]:
+    return [seen for one in offered["reservations"] for seen in one["observations"]]
+
+
+def test_each_offered_target_has_one_observation_and_goes_unchosen_only_on_complete_proof(tmp_path):
+    choice = {"selection": "choice"}
+    pair = choice | {"targets": [FIRST, SECOND]}
+    inspected = (True, False, False, False, False, True, False, "inspected")
+
+    # One seat with three options inspects the first, reads the second by its exact ID and leaves the third.
+    one = tmp_path / "one"
+    recorder, logs = offering(one, choice | {"targets": [FIRST, SECOND, THIRD]})
+    assert looked(logs[1], FIRST) and reads(logs[1], SECOND)
+    early = host_account(one, {1: []})  # the host's account of the seat from before its turn settled
+    completed(recorder, logs, 1)
+    assert recorder.note("finished")
+    recorder.close()
+    assert events(one) == ["opened", "inspected", "read", "closed"]
+    alone = evidence.offers(one)
+    assert (alone["view"], alone["host"], alone["exclusive"], alone["released"]) == (evidence.OFFERS, "none", False, 0)
+    [reservation] = alone["reservations"]
+    about = {"workspace": "north", "run": "0a1b2c3d", "seat": 1, "assignment": "pick-1", "revision": 1}
+    rest = {"mode": "choice", "reason": None, "unoffered": []}
+    assert {name: reservation[name] for name in (*about, *rest)} == about | rest
+    chosen = dict(zip(SHOWN, inspected, strict=True)) | {"inspected_by": ["receipt"], "offered": True}
+    chosen |= {"target": FIRST, "position": 1, "mode": "choice", "opening": FIRST, "openings": [FIRST]}
+    assert reservation["observations"][0] == about | chosen
+    assert [seen["position"] for seen in reservation["observations"]] == [1, 2, 3]
+    # A read is no inspection and no selection. Nothing here says the third was passed over: its place in the
+    # list proves nothing, and only the host knows whether the seat inspected it.
+    read = (None, True, False, False, False, None, False, "read_not_selected")
+    assert found_by(alone, 1) == {FIRST: inspected, SECOND: read, THIRD: UNVOUCHED}
+    # The caller's rule that the seat could select one settles the third, and never the one that was read.
+    ruled = (None, False, False, False, False, False, True, "exclusive_unchosen")
+    assert found_by(evidence.offers(one, exclusive=True), 1) == {FIRST: inspected, SECOND: read, THIRD: ruled}
+    # So does the host's whole account of the seat's alias, which is then named beside the receipt.
+    # It is the account of the seat as the record reads now, sealed, with the seat's own observation in it.
+    account = host_account(one, {1: []})
+    [entry] = account["seats"]
+    assert entry.keys() == set(evidence.HOSTED)
+    assert entry["state"] == evidence.seat_state(evidence.view(one)["seats"][0])
+    assert [look["observation"] for look in entry["inspections"]] == ["obs_" + "01" * 16]
+    proven = evidence.offers(one, host=account)
+    assert found_by(proven, 1) == {FIRST: inspected, SECOND: (False, *read[1:]), THIRD: UNCHOSEN}
+    assert proven["host"] == "joined"
+    assert proven["reservations"][0]["observations"][0]["inspected_by"] == ["receipt", "host"]
+    # An account of another run or workspace is not used, however it is sealed. Neither is one that changed
+    # under its seal, one with no seal, or one in which an entry is not of the one shape.
+    unused = [resealed(account, run="ffffffff"), resealed(account, workspace="south"), resealed(account, 1, extra=1)]
+    unused += [account | {"seats": []}, account | {"seal": None}, resealed(account, evidence="host-evidence/v0")]
+    unused += [{name: value for name, value in account.items() if name != "seal"}]
+    for elsewhere in unused:
+        outside = evidence.offers(one, host=elsewhere)
+        assert (outside["host"], outside["reservations"]) == ("mismatched", alone["reservations"]), elsewhere
+    # The account from before the turn settled is of another state of the seat. What it shows is kept, and it
+    # proves no negative: nothing is uninspected by its word and nothing is unchosen.
+    stale = evidence.offers(one, host=early)
+    assert early["seal"] == evidence.host_seal(early) and early["seats"][0]["state"] != entry["state"]
+    assert (stale["host"], found_by(stale, 1)) == ("partial", {FIRST: inspected, SECOND: read, THIRD: UNVOUCHED})
+    assert stale["reservations"][0]["observations"][0]["inspected_by"] == ["receipt", "host"]
+    # So is one of the seat as it reads now that lacks the inspection the record holds.
+    short = evidence.offers(one, host=resealed(account, 1, inspections=[]))
+    assert (short["host"], found_by(short, 1)) == ("partial", found_by(alone, 1))
+    # An entry for another revision of the assignment is no entry of this seat's.
+    revised = evidence.offers(one, host=resealed(account, 1, revision=2))
+    assert (revised["host"], revised["reservations"]) == ("partial", alone["reservations"])
+    # One that gives the seat's own observation another opening contradicts the record. It is not used, and
+    # the seat's turn is then no settled account: every observation is uncertain and none is unchosen.
+    moved = [look | {"opening": REOPENED} for look in entry["inspections"]]
+    disputed = evidence.offers(one, host=resealed(account, 1, inspections=moved))
+    conflict = evidence.HOLDS[1]
+    assert (disputed["host"], disputed["reservations"][0]["reason"]) == ("partial", conflict)
+    assert found_by(disputed, 1) == {
+        FIRST: (True, None, None, None, True, True, False, conflict),
+        SECOND: (None, True, None, None, True, None, False, conflict),
+        THIRD: (None, None, None, None, True, None, False, conflict),
+    }
+    assert disputed["reservations"][0]["observations"][0]["inspected_by"] == ["receipt"]
+
+    # A second run offers the same posts again: two seats that chose nothing, one whose inspection never
+    # reached its bridge, one that inspected two posts and one of them in two openings, one still running,
+    # one that never started and one whose supervisor declared no selection.
+    many = tmp_path / "many"
+    idle = {"selection": "assigned", "targets": [FIRST], "started": False}
+    seats = (pair, pair, choice | {"targets": [FIRST, SECOND, THIRD]}, pair, idle, {"targets": [SECOND]})
+    recorder, logs = offering(many, *seats, run="1b2c3d4e")
+    assert looked(logs[3], FIRST, number=1) and looked(logs[3], FIRST, REOPENED, 2)
+    assert looked(logs[3], SECOND, number=3)
+    completed(recorder, logs, 1, 2, 3, 6)
+    logs[4].close()
+    recorder.close()
+    before = evidence.offers(many)
+    assert [held["reason"] for held in before["reservations"]] == [None, None, None, "in_flight", "never_started", None]
+    # A turn that ended without a selection leaves every target unknown, and never passed over.
+    assert found_by(before, 1) == found_by(before, 2) == {FIRST: UNVOUCHED, SECOND: UNVOUCHED}
+    assert found_by(before, 3) == {FIRST: inspected, SECOND: inspected, THIRD: UNVOUCHED}
+    twice = before["reservations"][2]["observations"][0]
+    assert (twice["opening"], twice["openings"]) == (None, [FIRST, REOPENED])  # two openings, and neither is the one
+    waiting = (None, None, None, None, True, None, False, "in_flight")
+    assert found_by(before, 4) == {FIRST: waiting, SECOND: waiting}
+    assert found_by(before, 5) == {FIRST: (False, False, False, False, False, None, False, "never_started")}
+    assert found_by(before, 6) == {SECOND: (None, False, False, False, False, None, False, "mode_unknown")}
+    # Two selected targets contradict a rule of one, so the rule then settles nothing: the seat's whole account
+    # is uncertain, what it selected stays selected and nothing of it is unchosen.
+    clash = (None, False, False, False, True, None, False, "selection_conflict")
+    doubted = (True, False, False, False, True, True, False, "inspected")
+    ruled_out = evidence.offers(many, exclusive=True)
+    assert found_by(ruled_out, 3) == {FIRST: doubted, SECOND: doubted, THIRD: clash}
+    assert found_by(ruled_out, 1) == found_by(before, 1)
+
+    # The host's account of the run as it reads now: every inspection the record holds, and three it does not.
+    account = host_account(many, {1: [], 2: [(FIRST, FIRST)], 3: [(STRAY, STRAY)], 4: [(FIRST, FIRST)], 6: []})
+    held = {look["observation"] for look in account["seats"][2]["inspections"]}
+    assert len(held) == 4 and held > {look["observation"] for look in evidence.view(many)["seats"][2]["inspections"]}
+    after = evidence.offers(many, host=account)
+    assert after["host"] == "joined"
+    assert found_by(after, 1) == {FIRST: UNCHOSEN, SECOND: UNCHOSEN}
+    # The inspection whose reply was lost is kept from the host, with the opening the host kept for it.
+    lost = after["reservations"][1]["observations"][0]
+    assert (lost["inspected_by"], lost["opening"]) == (["host"], FIRST)
+    assert found_by(after, 2) == {FIRST: inspected, SECOND: UNCHOSEN}
+    assert found_by(after, 3) == {FIRST: inspected, SECOND: inspected, THIRD: UNCHOSEN}
+    assert after["reservations"][2]["unoffered"] == [{"target": STRAY, "opening": STRAY}]
+    # A seat that is still running keeps what is proven of it, and nothing of it is settled or unchosen.
+    assert found_by(after, 4) == {FIRST: (True, None, None, None, True, True, False, "in_flight"), SECOND: waiting}
+    assert found_by(after, 5) == found_by(before, 5)
+    assert found_by(after, 6) == {SECOND: (False, False, False, False, False, None, False, "mode_unknown")}
+    assert evidence.offers(many, host=account) == after
+    # Under the rule of one, the host's whole account unchooses nothing of the seat that contradicts the rule,
+    # and still settles a seat that does not.
+    both = evidence.offers(many, host=account, exclusive=True)
+    assert found_by(both, 3)[THIRD] == (False, False, False, False, True, None, False, "selection_conflict")
+    assert found_by(both, 1) == found_by(after, 1)
+    assert not any(seen["unchosen"] for seen in both["reservations"][2]["observations"])
+    # An entry that gives one seat an observation the record proves is another seat's is not used. That seat is
+    # then no settled account, and the seat whose observation it is reads as it did.
+    theirs = [look for look in account["seats"][2]["inspections"] if look["observation"] == "obs_" + "01" * 16]
+    taken = evidence.offers(many, host=resealed(account, 2, inspections=theirs))
+    unsettled = (None, None, None, None, True, None, False, evidence.HOLDS[1])
+    assert (taken["host"], found_by(taken, 2)) == ("partial", {FIRST: unsettled, SECOND: unsettled})
+    assert found_by(taken, 3) == found_by(after, 3) and found_by(taken, 1) == found_by(after, 1)
+
+    # A post whose reply was lost leaves the whole turn uncertain. The host's later proof settles the send, and
+    # only the host's account of what it linked to says which target it was for.
+    late = tmp_path / "late"
+    recorder, logs = offering(late, pair, run="2c3d4e5f")
+    assert bridge_send(RecordedHost(), logs[1]).is_error
+    completed(recorder, logs, 1)
+    recorder.close()
+    unsettled = (None, None, None, None, True, None, False, "unresolved_effect")
+    assert found_by(evidence.offers(late), 1) == {FIRST: unsettled, SECOND: unsettled}
+    proof = reconciled(late, message_id=NEW, conversation_id=THREAD, seq=7)
+    assert first(proof)["host"]["status"] == "committed"
+    unplaced = (None, False, None, None, False, None, False, "attempt_unattributed")
+    assert found_by(evidence.offers(late, reconciled=[proof]), 1) == {FIRST: unplaced, SECOND: unplaced}
+    # The host's account from before the recovery is of the seat while its send was unknown. It shows the post
+    # that links to the first target, and the record then proves no post for it to hold.
+    old = host_account(late, {1: []}, {1: {FIRST: [NEW]}})
+    kept = (None, None, True, True, True, True, False, "unresolved_effect")
+    waited = evidence.offers(late, host=old)
+    assert (waited["host"], found_by(waited, 1)) == ("joined", {FIRST: kept, SECOND: unsettled})
+    # Beside the recovery that old account is of another state of the seat. What it shows is kept, and it
+    # proves no negative: nothing is uninspected by its word and the second target is not unchosen.
+    shown = (None, False, True, True, False, True, False, "confirmed")
+    outdated = evidence.offers(late, reconciled=[proof], host=old)
+    assert (outdated["host"], found_by(outdated, 1)) == ("partial", {FIRST: shown, SECOND: unplaced})
+    # The host's account taken again of the reconciled view holds the recovered post, and only that one settles
+    # the turn: the first target is confirmed and the second went unchosen.
+    fresh = host_account(late, {1: []}, {1: {FIRST: [NEW]}}, reconciled=[proof])
+    assert (old["seats"][0]["stored"], fresh["seats"][0]["stored"]) == ([], [NEW])
+    assert old["seats"][0]["state"] != fresh["seats"][0]["state"]
+    recovered = evidence.offers(late, reconciled=[proof], host=fresh)
+    confirmed = (False, False, True, True, False, True, False, "confirmed")
+    assert (recovered["host"], found_by(recovered, 1)) == ("joined", {FIRST: confirmed, SECOND: UNCHOSEN})
+    # It is the account of that view alone, and beside the record without the recovery it proves no more.
+    apart = evidence.offers(late, host=fresh)
+    assert (apart["host"], found_by(apart, 1)) == ("partial", {FIRST: kept, SECOND: unsettled})
+
+    # A record that orders no attempts cannot show that nothing was tried, so nothing of it is unchosen.
+    plain = tmp_path / "plain"
+    recorder, logs = offering(plain, choice | {"targets": [FIRST]}, run="3d4e5f6a", schema=receipts.SCHEMA)
+    completed(recorder, logs, 1)
+    recorder.close()
+    untold = (False, None, None, False, False, None, False, "attempts_unrecorded")
+    assert found_by(evidence.offers(plain, host=host_account(plain, {1: []})), 1) == {FIRST: untold}
+    # A seat with no sealed assignment was offered nothing that a record can show.
+    recorder, log = started_run(tmp_path / "unassigned", seats=1)
+    log.close()
+    recorder.close()
+    [unbound] = evidence.offers(tmp_path / "unassigned")["reservations"]
+    assert (unbound["reason"], unbound["observations"], unbound["mode"]) == ("binding_unproven", [], None)
+
+    # Each offer is counted once however often its view is given, and the same post offered in two runs is two
+    # offers. Two views that differ for one offer, as before and after the host's account, count it nowhere.
+    counted = evidence.tally(proven, after)
+    zero = dict.fromkeys(evidence.COUNTED, 0)
+    assert counted == {
+        "view": evidence.OFFERS,
+        "offers": 14,
+        "differing": 0,
+        "targets": {
+            FIRST: zero | {"offers": 6, "inspected": 4, "uncertain": 1, "unchosen": 1},
+            SECOND: zero | {"offers": 6, "inspected": 1, "assigned_read": 1, "uncertain": 1, "unchosen": 2},
+            THIRD: zero | {"offers": 2, "unchosen": 2},
+        },
+    }
+    assert evidence.tally(proven, after, after, proven) == counted
+    apart = evidence.tally(before, after)
+    differing = sum(was != now for was, now in zip(observations(before), observations(after), strict=True))
+    assert (apart["differing"], apart["offers"]) == (differing, 11 - differing) and differing > 0
+
+
+def test_an_evidence_launch_keeps_conclusions_counts_and_startup_steps_and_changes_nothing_else(
+    workspace, tmp_path, capsys
+):
+    clocked = monotonic.now() is not None
+    north = workspace("north", max_claims_per_credential_per_hour=40)
+    thread = board_thread(north)
+
+    def planner(text: str, **fields) -> str:
+        return as_role(north, "planner", "send_message", conversation_id=thread, text=text, **fields)["message_id"]
+
+    questions = ("Which ferry runs on Sunday?", "Which bus meets it?")
+    asked, other = (planner(text, resolution="open") for text in questions)
+    choosing = ["whoami", "list_open_posts", "inspect_open_post", "send_message"]
+    picks = Policy("pick-1", tools=choosing, conversation=thread)
+    concludes = Policy("pick-2", tools=[*choosing, policy.OUTCOME], conversation=thread)
+
+    def looks(question: str) -> tuple[str, dict]:
+        return "inspect_open_post", {"message_id": question, "resolution_seen": question}
+
+    def says(word: str, question: str) -> tuple[str, dict]:
+        return policy.OUTCOME, {"outcome": word, "message_id": question}
+
+    def launch(name: str, probe: Probe, seats: dict[str, tuple[Seat, list[str]]], **more) -> tuple[dict, Path]:
+        work = [
+            {"id": one, "version": 1, "task": f"Synthetic task {one}", "targets": targets}
+            for one, (_, targets) in seats.items()
+        ]
+        record = tmp_path / f"record-{name}"
+        made = launcher.launch(
+            north.base,
+            north.tokens["guest"],
+            workspace="north",
+            provider="probe",
+            client=probe,
+            model="m",
+            assignments=assignments_file(tmp_path / f"{name}.json", "north", *work),
+            goal="synthetic goal",
+            record=str(record),
+            adapter=Gives({one: seat for one, (seat, _) in seats.items()}),
+            **more,
+        )
+        return made, record
+
+    def read(function, *arguments, **options):
+        with connection(north.config.db_path, read_only=True) as db:
+            return function(db, north.config, *arguments, **options)
+
+    def inspections() -> int:
+        with connection(north.config.db_path, read_only=True) as db:
+            return db.execute("SELECT COUNT(*) FROM post_inspections").fetchone()[0]
+
+    def attended(*records: Path, **options) -> dict:
+        """The host owner's inspection report over these records, without its cursor, which seals each record."""
+        told = read(attention.report, thread, records=[str(one) for one in records], **options)
+        return {name: value for name, value in told.items() if name != "page"}
+
+    # Two seats at once and a third. The first inspects and ends with a private conclusion, the second
+    # concludes and then replies, and the third's policy does not name the tool. The third reads its one
+    # assigned target by its exact ID, which is an ordinary read and no inspection.
+    choosing_seat = Seat(policy=concludes, selection="choice")
+    reading = Policy("read-1", tools=[*choosing, "get_message"], conversation=thread)
+    seats = {
+        "quiet": (choosing_seat, [asked, other]),
+        "replies": (choosing_seat, [asked, other]),
+        "plain": (Seat(policy=reading, selection="assigned"), [asked]),
+    }
+    reply = {"conversation_id": thread, "text": "synthetic finding", "reply_to": other}
+    calls = {
+        "1": {
+            "look": looks(asked),
+            "said": says("already_covered", asked),
+            "again": says("already_covered", asked),
+            "another": says("unable", asked),
+            "unread": says("unchanged", other),
+        },
+        "2": {"look": looks(other), "said": says("out_of_scope", other), "reply": ("send_message", reply)},
+        "3": {"said": says("unchanged", asked), "read": ("get_message", {"message_id": asked})},
+    }
+    witness = Witness(tmp_path / "notes-one", calls)
+    report, record = launch("one", witness, seats, record_schema=receipts.EVIDENCE, concurrency=2)
+    assert [seat["outcome"] for seat in report["seats"]] == ["completed"] * 3 and report["record"]["saved"]
+    quiet, replies, plain = (witness.note(seat["alias"]) for seat in report["seats"])
+    # Only a seat whose policy names it is shown the tool, which names a word and a post and nothing else.
+    assert quiet["tools"][policy.OUTCOME] == bridge.OUTCOME_TOOL.input_schema and policy.OUTCOME not in plain["tools"]
+    saved = {"recorded": True, "repeated": False}
+    assert (quiet["answers"]["said"], quiet["answers"]["again"]) == (saved, saved | {"repeated": True})
+    assert quiet["answers"]["another"] == {"is_error": bridge.CONCLUDED["conflict"]}
+    assert quiet["answers"]["unread"] == {"is_error": bridge.CONCLUDED["unbound"]}
+    assert replies["answers"]["said"] == saved and replies["answers"]["reply"]["created"] is True
+    assert "not offered" in plain["answers"]["said"]["is_error"]
+    assert plain["answers"]["read"]["text"] == questions[0]
+    posted = replies["answers"]["reply"]["message_id"]
+
+    board, files, kept_rows = board_rows(north), saved_bytes(record), inspections()
+    rounds, strict = attended(record), attended(record, submission={})
+    assert kept_rows == 2  # the exact read left no inspection
+    # The host owner's report counts these turns as it would without a conclusion: the first seat completed
+    # in silence and is a possible pass, and the second is a linked responder.
+    by_question = {found["message_id"]: found for found in strict["rounds"]}
+    assert list(by_question) == [asked, other]
+    weighed = ("inspectors", "linked_responders", "possible_passes", "eligible_choice_turns")
+    assert [by_question[asked][name] for name in weighed] == [1, 0, 1, 1]
+    assert [by_question[other][name] for name in weighed] == [1, 1, 0, 1]
+    quietly = by_question[asked]["completed_without_follow_up"]
+    assert (quietly["total"], quietly["silent"]) == (1, 1)
+    assert by_question[other]["completed_without_follow_up"]["total"] == 0
+    # The stricter count is asked for with no evidence of the caller's, so nothing is eligible and each turn
+    # is left out for that reason alone. A conclusion is no such evidence and makes no turn a clean silence.
+    nothing = {"eligible": 0, "clean_silent": 0, "rate": None}
+    unread = "evidence_missing" if clocked else "settlement_unread"  # a silence ends at the launcher's reading
+    for question, why in ((asked, unread), (other, "evidence_missing")):
+        counted = nothing | {"responded": 0, "explicit": 0, "excluded": {why: 1}, "by_model": {"m": nothing}}
+        assert by_question[question]["eligibility"] == counted, question
+    assert strict["eligibility"] == {"version": attention.ELIGIBILITY, "evidence": 0}
+    assert {name: value for name, value in strict.items() if name != "eligibility"}.keys() == rounds.keys()
+    # A disposable copy of the record without one optional line gives the same two reports, count for count,
+    # and the same seats apart from the three keys those lines gave.
+    bare = tmp_path / "record-bare"
+    shutil.copytree(record, bare)
+    for path in bare.glob("sends-*.jsonl"):
+        whole = path.read_text().splitlines()
+        needed = [line for line in whole if json.loads(line)["event"] not in receipts.OPTIONAL]
+        path.write_text("".join(line + "\n" for line in needed))
+        assert len(needed) < len(whole)  # every seat's log held some
+    assert (attended(bare), attended(bare, submission={})) == (rounds, strict)
+    seen = evidence.view(record)
+    assert [without(seat) for seat in evidence.view(bare)["seats"]] == [without(seat) for seat in seen["seats"]]
+    one, two, three = seen["seats"]
+    assert (len(three["reads"]), three["inspections"]) == (1, [])
+    word = {"source": "worker", "state": "recorded"}
+    assert one["conclusion"] == word | {"code": "already_covered", "message_id": asked, "opening": asked, "refused": 2}
+    assert two["conclusion"] == word | {"code": "out_of_scope", "message_id": other, "opening": other, "refused": 0}
+    none = {"source": "worker", "state": "absent", "code": None, "message_id": None, "opening": None, "refused": 0}
+    assert three["conclusion"] == none
+    # A conclusion is no post, no attempt, no refused write and no gap, and it hides no post that followed it.
+    for seat in seen["seats"]:
+        assert (seat["coverage"], seat["gaps"]) == ("complete", [])
+        assert (seat["blocked_writes"], seat["rejected"]) == (None, None)
+        assert seat["attempts"]["entries"] == [] and seat["execution"]["outcome"] == "completed"
+    assert (one["posts"], one["intents"], len(one["inspections"])) == ([], [], 1)
+    assert [post["message_id"] for post in two["posts"]] == [posted] and two["uncertain"] == []
+    # The adapter's counts are kept under their source, each number only where it was given whole.
+    counts = [
+        {"source": "provider", "action": "search", "requested": 3, "failed": 1, "returned": None},
+        {"source": "tool", "action": "open", "requested": 2, "failed": None, "returned": 2},
+    ]
+    spans = {"relay": 0.25, "native_setup": 1.5, "session": None}
+    assert all(seat["observed"] == counts and seat["startup"]["client"] == spans for seat in seen["seats"])
+    if clocked:  # each step of each seat's start was read once on one clock, and only the third seat read
+        for seat, read_once in zip(seen["seats"], (0, 0, 1), strict=True):
+            assert seat["startup"]["counts"] == dict.fromkeys(receipts.MARKS, 1) | {"first_read": read_once}
+            measured = {name for name, value in seat["startup"]["seconds"].items() if value is not None}
+            unmeasured = set() if read_once else {"first_read"}
+            assert (seat["startup"]["clock"], measured) == ("one", set(evidence.STARTUP) - unmeasured)
+        # The one real read came back after the bridge began to serve and before the client returned.
+        timed = three["startup"]["seconds"]
+        assert timed["first_usable_tool"] <= timed["first_read"] <= timed["invocation"]
+
+    # The host's own account of the run, and what it adds to the record's: only the host knows that a seat
+    # inspected nothing else, and which post of a seat links to which of its targets.
+    account = read(attention.host_evidence, record)
+    assert (account["evidence"], account["workspace"], account["run"]) == ("host-evidence/v1", "north", report["run"])
+    hosted = [
+        (seat["seat"], [look["message_id"] for look in seat["inspections"]], seat["linked"])
+        for seat in account["seats"]
+    ]
+    assert hosted == [(1, [asked], {}), (2, [other], {other: [posted]}), (3, [], {})]
+    # It is sealed, and each entry is of its seat's assignment and of the seat as the record reads now, with
+    # the post the record proves for the second seat.
+    assert account["seal"] == evidence.host_seal(account) and account["observations_through"] > 0
+    for entry, seat in zip(account["seats"], seen["seats"], strict=True):
+        assert entry.keys() == set(evidence.HOSTED)
+        assert (entry["assignment"], entry["revision"]) == (seat["assignment_id"], seat["assignment_version"])
+        assert entry["state"] == evidence.seat_state(seat)
+        assert entry["identity"] == evidence.seat_identity(seat)
+    assert [entry["stored"] for entry in account["seats"]] == [[], [posted], []]
+    inspected = (True, False, False, False, False, True, False, "inspected")
+    unplaced = (None, False, None, None, False, None, False, "attempt_unattributed")
+    alone = evidence.offers(record)
+    assert found_by(alone, 1) == {asked: inspected, other: UNVOUCHED}
+    assert found_by(alone, 2) == {asked: unplaced, other: (True, False, None, None, False, True, False, "inspected")}
+    offered = evidence.offers(record, host=account)
+    assert (alone["host"], offered["host"]) == ("none", "joined")
+    assert found_by(offered, 1) == {asked: inspected, other: UNCHOSEN}
+    assert found_by(offered, 2) == {asked: UNCHOSEN, other: (True, False, True, True, False, True, False, "confirmed")}
+    assert found_by(offered, 3) == {asked: (False, True, False, False, False, None, False, "read_not_selected")}
+    zero = dict.fromkeys(evidence.COUNTED, 0)
+    assert evidence.tally(offered, offered)["targets"] == {
+        asked: zero | {"offers": 3, "inspected": 1, "assigned_read": 1, "unchosen": 1},
+        other: zero | {"offers": 2, "inspected": 1, "attempted": 1, "confirmed": 1, "unchosen": 1},
+    }
+    # None of these reads wrote anything: the board, the host's inspections, the record and the strict
+    # attention report are what they were.
+    assert (board_rows(north), saved_bytes(record), inspections()) == (board, files, kept_rows)
+    assert (attended(record), attended(record, submission={})) == (rounds, strict) and evidence.view(record) == seen
+
+    # A second launch under a client with no such account, one seat at a time. The first seat's client starts
+    # its bridge twice, the second fails after its calls, the third is handed the first seat's binding, the
+    # fourth is stopped while it hangs and the fifth is still waiting for its turn when the stop comes.
+    bindings: dict[int, str] = {}
+
+    def swap(seat_file: Path) -> None:
+        seat = json.loads(seat_file.read_text())
+        bindings[seat["record"]["seat"]] = seat["binding"]
+        if seat["record"]["seat"] == 3:
+            seat_file.write_text(json.dumps(seat | {"binding": bindings[1]}))
+
+    calls = {
+        "1": {"look": looks(asked), "said": says("insufficient_proof", asked)},
+        "2": {"look": looks(other), "said": says("unable", other)},
+        "3": {"look": looks(asked)},
+        "4": {"look": looks(other)},
+    }
+    restarts = Restarts(tmp_path / "notes-two", calls, swap)
+    stop = threading.Event()
+
+    def interrupt() -> None:
+        """Stop the launch once the last seat's client has made its calls and hangs. The third leaves no note."""
+        deadline = time.monotonic() + 120
+        while len(list(restarts.notes.glob("*.json"))) < 3 and time.monotonic() < deadline:
+            if stop.wait(0.02):
+                return
+        stop.set()
+
+    watcher = threading.Thread(target=interrupt)
+    watcher.start()
+    try:
+        names = ("again", "crash", "swapped", "hangs", "queued")
+        five = {name: (choosing_seat, [asked, other]) for name in names}
+        again, record_two = launch("two", restarts, five, record_schema=receipts.EVIDENCE, concurrency=1, stop=stop)
+    finally:
+        stop.set()
+        watcher.join()
+    ended = ["completed", "failed", "failed", "interrupted", "not_started"]
+    assert [seat["outcome"] for seat in again["seats"]] == ended
+    assert again["record"]["saved"] is True
+    # The bridge that started again found the conclusion already there and the host's one observation.
+    retold = restarts.note(again["seats"][0]["alias"])["answers"]
+    assert retold["said"] == saved | {"repeated": True} and "observation_id" in retold["look"]
+    restarted = evidence.view(record_two)
+    *ran, queued = restarted["seats"]
+    assert [seat["conclusion"]["state"] for seat in ran] == ["recorded", "recorded", "absent", "absent"]
+    assert [seat["conclusion"]["code"] for seat in ran] == ["insufficient_proof", "unable", None, None]
+    assert [seat["conclusion"]["refused"] for seat in ran] == [0, 0, 0, 0]
+    assert [len(seat["inspections"]) for seat in ran] == [1, 1, 0, 1]
+    # A client with no account of its own leaves none, and its turns end as they always did.
+    assert all(seat["observed"] == [] and not any(seat["startup"]["client"].values()) for seat in ran)
+    assert (ran[0]["coverage"], ran[0]["gaps"]) == ("complete", [])
+    # The seat that was cancelled before its client started has no log, so it has none of the three keys.
+    assert (queued["execution"]["outcome"], queued["coverage"]) == ("not_started", "no_log")
+    assert not set(PRIVATE) & queued.keys()
+    # A conclusion settles nothing about a turn that failed or was stopped.
+    held = [one["reason"] for one in evidence.offers(record_two)["reservations"]]
+    assert held == [None, "interrupted", "interrupted", "interrupted", "never_started"]
+    # The host kept one inspection for each seat that made one, however often its bridge started, and no post.
+    assert inspections() == kept_rows + 3 and board_rows(north)["posts"] == board["posts"]
+    if clocked:
+        twice, _, swapped, stopped = (seat["startup"] for seat in ran)
+        serving = receipts.BRIDGE_MARKS[:-1]
+        assert [twice["counts"][step] for step in serving] == [2] * 6  # the second caller lists the tools again
+        assert twice["counts"]["invoking"] == 1  # and the launcher started the one client once
+        assert [swapped["counts"][step] for step in serving] == [1, 1, 1, 0, 0, 0]  # it was never confirmed
+        assert swapped["seconds"]["catalog_discovery"] is not None
+        assert (swapped["seconds"]["identity_check"], swapped["seconds"]["first_usable_tool"]) == (None, None)
+        # The seat stopped while its client hung was serving, and its turn is timed to the launcher's stop.
+        assert (stopped["counts"]["serving"], stopped["counts"]["returned"]) == (1, 1)
+        assert stopped["seconds"]["first_call"] <= stopped["seconds"]["invocation"]
+
+    # Both runs in one summary, under the caller's own label. An unknown is counted as one and is never a zero.
+    summary = startup.summary([record, record_two, tmp_path / "missing"], "fixture results")
+    assert (summary["summary"], summary["label"], summary["billing"]) == (startup.SUMMARY, "fixture results", None)
+    assert summary["records"] == {"read": 2, "unreadable": 1}
+    outcomes = {"completed": 4, "failed": 2, "interrupted": 1, "not_started": 1}
+    assert summary["seats"] == {"measured": 7, "unmeasured": 1, "outcomes": outcomes}  # the cancelled seat is the one
+    assert summary["client"]["relay"] == {"measured": 3, "unknown": 4, "median": 0.25, "p90": 0.25, "max": 0.25}
+    assert summary["client"]["session"] == {"measured": 0, "unknown": 7, "median": None, "p90": None, "max": None}
+    if clocked:
+        assert summary["clocks"] == {"one": 7}
+        assert summary["counts"]["bridge_started"] == {"seats": 7, "readings": 8, "repeated": 1}
+        assert summary["counts"]["identity_confirmed"] == {"seats": 6, "readings": 7, "repeated": 1}
+        assert summary["counts"]["first_read"] == {"seats": 1, "readings": 1, "repeated": 0}
+        usable, exact = summary["seconds"]["first_usable_tool"], summary["seconds"]["first_read"]
+        assert (usable["measured"], usable["unknown"]) == (6, 1) and usable["median"] <= usable["p90"] <= usable["max"]
+        # One seat made one real exact read, so it is one measurement and six unknowns, and never six zeros.
+        assert (exact["measured"], exact["unknown"]) == (1, 6)
+        assert exact["median"] == exact["p90"] == exact["max"] == seen["seats"][2]["startup"]["seconds"]["first_read"]
+        assert summary["seconds"]["invocation"]["measured"] == 7
+        assert summary["worker_seconds"] > 0 and summary["elapsed_seconds"] > 0
+    # The command prints the same summary. It names no seat, alias, path or post.
+    capsys.readouterr()
+    assert startup.main(["fixture results", str(record), str(record_two)]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed == startup.summary([record, record_two], "fixture results") and startup.main([]) == 2
+    for private in ("swarm-", "msg_", "alias", str(tmp_path)):
+        assert private not in json.dumps(printed), private
+    if os.environ.get("BATON_STARTUP_FIXTURE"):  # for the operator's own copy of these fixture results
+        Path(os.environ["BATON_STARTUP_FIXTURE"]).write_text(json.dumps(printed, indent=2) + "\n")
+
+    # The same two seats on a record that keeps none of this: the same tools but the one, the same outcomes,
+    # the same strict lines, and not one optional line.
+    calls = {"1": {"look": looks(asked)}, "2": {"look": looks(other), "reply": ("send_message", reply)}}
+    unmeasured = Witness(tmp_path / "notes-off", calls)
+    two_seats = {name: (Seat(policy=picks, selection="choice"), [asked, other]) for name in ("quiet", "replies")}
+    earlier, record_off = launch("off", unmeasured, two_seats, record_schema=receipts.DIAGNOSTICS, concurrency=2)
+    assert [seat["outcome"] for seat in earlier["seats"]] == ["completed"] * 2 and earlier["record"]["saved"]
+    silent, answered = (unmeasured.note(seat["alias"]) for seat in earlier["seats"])
+    assert set(silent["tools"]) == set(quiet["tools"]) - {policy.OUTCOME}
+    assert answered["answers"]["reply"]["created"] is True
+    plainly = [line["event"] for line in lines(record_off, 2)]
+    assert plainly == [line["event"] for line in lines(record, 2) if line["event"] not in receipts.OPTIONAL]
+    assert plainly == ["opened", "inspected", "intent", "result", "saved", "closed"]
+    assert not any(set(PRIVATE) & seat.keys() for seat in evidence.view(record_off)["seats"])
+    unread = startup.summary([record_off], "fixture results")
+    assert unread["seats"] == {"measured": 0, "unmeasured": 2, "outcomes": {"completed": 2}}
+    assert unread["worker_seconds"] is None  # two clients ran and neither was measured, so it is unknown, not 0
+    # A policy that names the tool is refused on such a record before anything is made or asked.
+    refused = {"quiet": (choosing_seat, [asked, other])}
+    with pytest.raises(InvalidRequest, match=policy.OUTCOME):
+        launch("refused", Probe(tmp_path / "notes-refused", {}), refused, record_schema=receipts.DIAGNOSTICS)
+    assert not (tmp_path / "record-refused").exists()
+
+    # Neither record nor any view of one holds a post's text, a word of the client's own, a thread or a login.
+    kept = saved_bytes(record, record_two) + json.dumps([seen, restarted, account, offered, summary]).encode()
+    for private in (*questions, "synthetic finding", "private", thread, *north.tokens.values()):
         assert private.encode() not in kept, private
