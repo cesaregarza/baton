@@ -12,16 +12,17 @@ import traceback
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
 
 from baton import events, messages
 from baton.config import ConfigError
-from baton.database import Connection, connect
+from baton.database import Connection, connect, snapshot, transaction
 from baton.database.postgres import PostgresTarget, connect_postgres, create_message_store
 from baton.errors import IdempotencyConflict
 
@@ -82,12 +83,28 @@ def contend(store: Store, *sends: Callable[[Connection], Any]) -> list[Any]:
         clients = [opened.enter_context(store.open()) for _ in sends]
         holder = opened.enter_context(store.open())
         pids = [client.execute("SELECT pg_backend_pid()").one()[0] for client in clients] if store.target else []
+        begun = [] if store.target else [write_begun(client) for client in clients]
         with ThreadPoolExecutor(len(sends)) as pool:
-            with holder.transaction():
+            with transaction(holder):
                 futures = [pool.submit(work, client) for work, client in zip(sends, clients, strict=True)]
                 for pid in pids:
                     wait_for_lock(holder, pid)
+                for event in begun:
+                    # The bound only ends a broken run: a client that asks for the lock sets its event first.
+                    assert event.wait(20), "the client never asked for the store's write lock"
             return [future.result(timeout=40) for future in futures]
+
+
+def write_begun(conn: Connection) -> Event:
+    """Set once this SQLite client starts a BEGIN IMMEDIATE, which it cannot finish while another holds the lock."""
+    begun = Event()
+
+    def trace(sql: str) -> None:
+        if sql == "BEGIN IMMEDIATE":
+            begun.set()
+
+    conn.set_trace_callback(trace)
+    return begun
 
 
 def wait_for_lock(conn: Connection, pid: int) -> None:
@@ -154,14 +171,32 @@ def test_contending_clients_neither_lose_nor_repeat_a_send(store: Store) -> None
         # Event order is commit order, so a cursor that has passed one event has missed none before it.
         assert [row["seq"] for row in conn.execute("SELECT seq FROM events ORDER BY pos")] == list(range(1, 12))
 
+    def exported(conn: Connection) -> int:
+        with transaction(conn) as same:
+            assert same is conn
+            return messages.Post(sender="planner", text="exported").deliver(conn, ["worker"])["worker"]
 
-def test_a_snapshot_keeps_its_first_view_while_another_client_sends(store: Store) -> None:
+    assert sorted(contend(store, exported, exported)) == [12, 13]
+    with store.open() as conn:
+        assert counts(conn) == {**stored(13), "message_requests": 11}
+
+
+def own_snapshot(conn: Connection) -> AbstractContextManager[None]:
+    return conn.snapshot()
+
+
+@pytest.mark.parametrize(("outer", "inner"), [(own_snapshot, snapshot), (snapshot, own_snapshot)])
+def test_a_snapshot_keeps_its_first_view_while_another_client_sends(
+    store: Store,
+    outer: Callable[[Connection], AbstractContextManager[None]],
+    inner: Callable[[Connection], AbstractContextManager[None]],
+) -> None:
     with store.open() as reader, store.open() as writer:
         send(writer, "before")
-        with reader.snapshot():
+        with outer(reader):
             assert (messages.unread(reader, "worker"), counts(reader)) == (1, stored(1))
             send(writer, "during")
-            with reader.snapshot():  # borrows the open one
+            with inner(reader):  # borrows the open one
                 assert (messages.unread(reader, "worker"), counts(reader)) == (1, stored(1))
         assert (messages.unread(reader, "worker"), counts(reader)) == (2, stored(2))
 

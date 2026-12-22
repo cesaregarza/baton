@@ -186,14 +186,24 @@ class Connection:
         )
 
     def transaction(self) -> AbstractContextManager[Connection]:
-        return transaction(self)
+        return _sqlite_transaction(self)
 
     def snapshot(self) -> AbstractContextManager[None]:
-        return snapshot(self)
+        return _sqlite_snapshot(self)
+
+
+def transaction(conn: Any) -> AbstractContextManager[Any]:
+    """Run one write transaction, by the connection's own rules. Any other object is driven as SQLite."""
+    return conn.transaction() if isinstance(conn, Connection) else _sqlite_transaction(conn)
+
+
+def snapshot(conn: Any) -> AbstractContextManager[None]:
+    """Use an existing transaction, or own one read snapshot, by the same choice as `transaction`."""
+    return conn.snapshot() if isinstance(conn, Connection) else _sqlite_snapshot(conn)
 
 
 @contextmanager
-def transaction(conn: Any) -> Generator[Any]:
+def _sqlite_transaction(conn: Any) -> Generator[Any]:
     """Run one immediate write transaction on this connection."""
     if conn.in_transaction:
         raise RuntimeError("nested write transactions are not supported")
@@ -209,7 +219,7 @@ def transaction(conn: Any) -> Generator[Any]:
 
 
 @contextmanager
-def snapshot(conn: Any) -> Generator[None]:
+def _sqlite_snapshot(conn: Any) -> Generator[None]:
     """Use an existing transaction, or own one read snapshot for this block."""
     if conn.in_transaction:
         yield
