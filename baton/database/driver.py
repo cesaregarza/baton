@@ -2,7 +2,7 @@
 
 This module owns only connection mechanics. Schema policy and filesystem checks
 remain with the stores that open authoritative or private databases. The opt-in
-PostgreSQL connection for direct messages is in postgres.py.
+PostgreSQL connection is in postgres.py.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote
 
 from sqlalchemy import create_engine
@@ -163,7 +163,7 @@ class Connection:
         """Roll back pending work, including a transaction opened explicitly."""
         self._call(self._connection.rollback)
 
-    def __enter__(self) -> Connection:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:

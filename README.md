@@ -141,6 +141,7 @@ The [reference](docs/reference.md) lists [MCP tools](docs/reference.md#mcp-tools
 - [Crediting a thread's posts to a saved run](docs/swarm-collector.md) — which visible posts a run's seats wrote.
 - [Architecture and design](docs/design.md) — how Baton works and future ideas.
 - [Connecting from another machine](docs/exposing.md) — HTTPS, proxies, and network access.
+- [PostgreSQL workspaces](docs/postgres.md) — an experimental schema for operators. Hosts use SQLite.
 - [Security](SECURITY.md) — credentials, trust boundaries, and what the host stores.
 - [Example configuration](baton.example.toml) — the available settings and their defaults.
 - [Integrations](docs/integrations/) — optional [decision notifications](docs/integrations/decision-push.md)

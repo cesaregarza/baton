@@ -1,7 +1,8 @@
-"""Experimental, opt-in PostgreSQL connection for direct messages outside any job.
+"""Experimental, opt-in PostgreSQL connection, and version 1 of its schema: direct messages outside any job.
 
 Nothing in Baton selects this module: a developer imports it and passes a `PostgresTarget`. It needs the
-`postgres` extra. SQLite remains the backend for every workspace.
+`postgres` extra. SQLite remains the backend for every workspace. `connect_postgres` checks nothing about the schema
+it reaches; `postgres_workspace.py` installs, upgrades and opens a complete workspace.
 
 Only SQL with named parameters runs here. Statements written for SQLite's `?` are refused, never translated, so an
 operation that has not been ported fails before it writes.
@@ -25,13 +26,18 @@ from baton.config import ConfigError
 
 from .driver import Connection, _Result
 
-__all__ = ["PostgresConnection", "PostgresTarget", "connect_postgres", "create_message_store"]
+__all__ = ["PostgresConnection", "PostgresTarget", "connect_postgres", "create_message_store", "lock_key"]
 
 # Lowercase and unquoted, so the name is the same in SQL text, in `search_path` and in the lock key.
 _SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
-# What `DirectMessage.send` reads and writes, and no more. Columns that belong to jobs, conversations and aliases
-# exist because the shared INSERT names them; their CHECKs refuse a value, since the tables behind them are not here.
+# How long a statement waits for any lock, as long as SQLite's connections wait.
+_LOCK_TIMEOUT = "30s"
+
+# Version 1, which is what `DirectMessage.send` reads and writes, and no more. Columns that belong to jobs,
+# conversations and aliases exist because the shared INSERT names them; their CHECKs refuse a value, since the tables
+# behind them are not here. `postgres_workspace.upgrade_workspace` recognizes a store by exactly these statements, so
+# they never change.
 _MESSAGE_TABLES = (
     """CREATE TABLE message_requests (
         request_id TEXT PRIMARY KEY,
@@ -109,6 +115,12 @@ class PostgresTarget:
             raise ConfigError("a PostgreSQL schema is 1-63 lowercase letters, digits or underscores, no digit first")
 
 
+def lock_key(purpose: str, schema: str) -> int:
+    """One advisory lock per purpose and schema. Such locks are per database, so the schema's name is enough."""
+    digest = hashlib.sha256(f"baton {purpose} {schema}".encode()).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
 class PostgresConnection(Connection):
     """A connection to one PostgreSQL schema, with the transaction and snapshot contract of `Connection`.
 
@@ -121,9 +133,7 @@ class PostgresConnection(Connection):
     def __init__(self, engine: Engine, schema: str) -> None:
         super().__init__(engine, dispose_engine_on_close=True)
         self.schema = schema
-        # Advisory locks are per database, so a key made from the schema's name is one lock per store.
-        digest = hashlib.sha256(f"baton store {schema}".encode()).digest()
-        self._store_key = int.from_bytes(digest[:8], "big", signed=True)
+        self._store_key = lock_key("store", schema)
 
     def execute(self, statement: Any, params: Sequence[Any] | Mapping[str, Any] = ()) -> _Result:
         if isinstance(statement, str):
@@ -226,8 +236,8 @@ def connect_postgres(target: PostgresTarget) -> PostgresConnection:
             connect_args={
                 "connect_timeout": 30,
                 "client_encoding": "utf8",
-                # Only the store's own schema, never `public`, and the same limit on waiting as SQLite's.
-                "options": f"-c search_path={target.schema} -c lock_timeout=30s",
+                # Only the store's own schema, never `public`.
+                "options": f"-c search_path={target.schema} -c lock_timeout={_LOCK_TIMEOUT}",
             },
         )
     except ImportError as exc:
@@ -236,7 +246,7 @@ def connect_postgres(target: PostgresTarget) -> PostgresConnection:
 
 
 def create_message_store(conn: PostgresConnection) -> None:
-    """Create the target's schema with the direct-message tables, refusing a schema that already exists."""
+    """Create a version 1 store, refusing a schema that already exists. New work installs a workspace instead."""
     with conn.transaction():
         conn.execute(f"CREATE SCHEMA {conn.schema}")
         for statement in _MESSAGE_TABLES:

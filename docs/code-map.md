@@ -84,8 +84,9 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change worker scope, checkpoints, submissions or review | `assignments.py` | Pending reviews come from current submissions and verdicts. |
 | Change job transitions | `jobs.py` | `Job.move()` owns revision checks, retries and atomic event recording |
 | Change connection mechanics | `database/driver.py` | `files.py` checks private database files |
-| Change the experimental PostgreSQL connection or its direct-message tables | `database/postgres.py` | Nothing selects it. `messages/direct.py`, `post.py`, `mailbox.py` (`deliver`, `positions`) and `events.py` (`append`, `replayed`) share their SQL with it, so keep their parameters named and their SQL valid on both. A column added to that path in `database/schema.py` is also added to `_MESSAGE_TABLES`. Cases live in `tests/test_postgres_messages.py` |
-| Change the authoritative schema | `database/schema.py`, `database/migrations.py` | `database/store.py` opens and initializes the database |
+| Change the experimental PostgreSQL connection | `database/postgres.py` | Nothing selects it. `messages/direct.py`, `post.py`, `mailbox.py` (`deliver`, `positions`) and `events.py` (`append`, `replayed`) share their SQL with it, so keep their parameters named and their SQL valid on both. `_MESSAGE_TABLES` is version 1 of the PostgreSQL schema and never changes. Cases live in `tests/test_postgres_messages.py`; when that path gains a column, move them to an installed workspace |
+| Change how an operator installs, inspects, upgrades or opens a PostgreSQL workspace | `database/postgres_workspace.py` | No route, tool, command or configuration reaches it. `catalogue` is the shape that `_record` seals and every use compares, and `_check_role` and `_check_rights` hold the two roles to theirs. The guide is `docs/postgres.md` and cases live in `tests/test_postgres_workspace.py` |
+| Change the authoritative schema | `database/schema.py`, `database/migrations.py` | `database/store.py` opens and initializes the database. Make the same change in `database/postgres_schema.py`, raise both versions there and add the upgrade step to `database/postgres_workspace.py`; `tests/test_postgres_workspace.py` fails until the two schemas agree |
 | Change secretary policy validation or installed-instance configuration | `config/secretary.py` | Owns `Policy`, `load_policy`, `fingerprint`, and `IntegrationConfig`; the Baton host TOML format is unchanged |
 | Change offline graph extraction, validation, local persistence or provider calls | `graph/contract.py`, `graph/operations.py`, `graph/validation.py` | `graph/source.py`, `graph/storage.py`, `graph/provider.py`; `python -m baton.graph` and `baton-graph` share `graph/cli.py` |
 | Change graph preflight, evidence selection or local statement labels | `graph/operations.py` (`preflight`, `select_evidence`), `graph/validation.py` (`assign_statement_ids`) | Preflight runs `validation.build_patch` with inexact quotes collected, so a rule added there reaches both it and `apply`. Raise `PREFLIGHT_VERSION` in `graph/contract.py` when the interface changes. The guide is `docs/graph-builder.md` and cases live in `tests/test_graph_builder.py` |
@@ -269,5 +270,6 @@ Python import paths have moved with the implementation. CLI command names, MCP s
 payloads stay the same. New code should import `Agent`, `Permissions` and `Capability` from `baton.agents`, message objects from
 `baton.messages`, `Conversation` from `baton.conversations`, and connection APIs from `baton.database`.
 
-SQLite is the supported backend. An opt-in PostgreSQL connection stores direct messages only, and no workspace can
-select it. The [PostgreSQL roadmap](roadmap.md#postgresql-backend) describes its scope and the remaining work.
+SQLite is the supported backend. An operator can install the complete schema on PostgreSQL, but only direct messages
+run there and no workspace can select it. [PostgreSQL workspaces](postgres.md) has the inventory and the operator's
+steps, and the [roadmap](roadmap.md#postgresql-backend) has the remaining work.

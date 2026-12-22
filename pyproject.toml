@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Only for the experimental baton.database.postgres connection; every workspace uses SQLite.
+# Only for the experimental baton.database.postgres modules; every workspace a host serves uses SQLite.
 postgres = ["psycopg[binary]>=3.2,<4"]
 
 [project.scripts]
