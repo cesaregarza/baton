@@ -62,7 +62,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync --locked --extra postgres
-      - run: uv run --locked --extra postgres pytest -q tests/test_postgres_messages.py
+      - run: uv run --locked --extra postgres pytest -q tests/test_postgres_messages.py tests/test_postgres_workspace.py
 
   secret-scan:
     runs-on: ubuntu-latest
