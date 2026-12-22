@@ -36,7 +36,11 @@ jobs:
 
   postgres:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
     services:
       postgres:
         image: postgres:17
@@ -60,9 +64,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python }}
       - run: uv sync --locked --extra postgres
-      - run: uv run --locked --extra postgres pytest -q tests/test_postgres_messages.py tests/test_postgres_workspace.py
+      - name: Run every PostgreSQL case
+        env:
+          BATON_TEST_POSTGRES_REPORT: contention.jsonl
+        run: uv run --locked --extra postgres pytest -q --durations=10 --junitxml=postgres.xml tests/test_postgres*.py
+      - name: Refuse a skipped case or a file that ran none
+        run: |
+          python3 - <<'EOF'
+          import pathlib
+          import xml.etree.ElementTree as ElementTree
+
+          cases = list(ElementTree.parse("postgres.xml").iter("testcase"))
+          ran = {case.get("classname", "").rpartition(".")[2] for case in cases}
+          idle = {path.stem for path in pathlib.Path("tests").glob("test_postgres*.py")} - ran
+          skipped = [case.get("name") for case in cases if case.find("skipped") is not None]
+          if idle or skipped:
+              raise SystemExit(f"files that ran nothing: {sorted(idle)}, skipped cases: {skipped}")
+          print(f"{len(cases)} cases in {len(ran)} files, none skipped")
+          EOF
+      - name: Show the contention measured on this runner
+        run: cat contention.jsonl
 
   secret-scan:
     runs-on: ubuntu-latest

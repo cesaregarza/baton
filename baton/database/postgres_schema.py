@@ -23,9 +23,9 @@ SQLITE_SCHEMA_VERSION = 31
 # triggers too.
 NOT_PORTED = {
     "schema_version": "baton_workspace holds this schema's own version",
-    "messages_fts": "derived from posts; PostgreSQL search is not implemented",
-    "artifacts_fts": "derived from artifact_versions; PostgreSQL search is not implemented",
-    "wiki_fts": "derived from wiki_revisions; PostgreSQL search is not implemented",
+    "messages_fts": "derived from posts, which a PostgreSQL search reads itself",
+    "artifacts_fts": "derived from artifact_versions, which a PostgreSQL search reads itself",
+    "wiki_fts": "derived from wiki_revisions, which a PostgreSQL search reads itself",
 }
 
 _IDENTITY = "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"

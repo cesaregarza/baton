@@ -2,24 +2,85 @@
 
 ## PostgreSQL backend
 
-**Status:** Complete schema and one operation. SQLite is the supported backend, and every workspace uses it.
+**Status:** Complete schema, and the domain operations written for both databases. SQLite is the supported backend, and
+every workspace uses it.
 
-Behind the optional `postgres` extra, an operator's own code can install, inspect, upgrade and open the schema of one
-workspace on PostgreSQL. No configuration, CLI command or MCP tool selects it.
-[PostgreSQL workspaces](postgres.md) has the steps, the inventory and what each open checks.
+Behind the optional `postgres` extra, an operator's own code can install, inspect, upgrade and open one workspace on
+PostgreSQL, and call Baton's domain operations on it. No configuration, CLI command or MCP tool selects it.
+[PostgreSQL workspaces](postgres.md) has the steps, the inventory, the differences and what each open checks.
 
-One operation runs there, a direct message outside any job, through the same `messages.send` that SQLite uses:
+### Compatibility
 
-- Retries, conflicts, inbox positions, the event and the receipt behave as on SQLite. One advisory lock per store
-  puts its writers in order, and `snapshot()` is a read-only `REPEATABLE READ` transaction.
-- Two differences remain. PostgreSQL refuses text containing a NUL character, and a rolled-back send can leave a gap
-  in event positions, though never in inbox positions.
+The operations are the same functions on both databases. They share their SQL, except for search and
+[a few connection methods](postgres.md#how-operations-run-on-it). The evidence is
+[one hosted run](https://github.com/cesaregarza/baton/actions/runs/51148208184) of revision
+`b5a3ea29e729509a9f6f4855823dbd6631b6adc0`, in the two jobs of `postgres`:
 
-Everything else still requires SQLite, although its tables exist: reading and acknowledging an inbox, jobs,
-conversations, topics, wiki, aliases, wakes, search and derived data. SQL not yet ported uses `?` parameters, which
-the PostgreSQL connection refuses. Remaining work is to port those operations, define equivalent search, copy an
-existing SQLite workspace across, and run the message, retry, permission and concurrency scenarios on both backends.
-Only then can a workspace select PostgreSQL.
+| Job | Server | Result |
+| --- | --- | --- |
+| [Python 3.12](https://github.com/cesaregarza/baton/actions/runs/51148208184/job/157961399351) | PostgreSQL 17 | 92 cases in 7 files passed, none skipped |
+| [Python 3.13](https://github.com/cesaregarza/baton/actions/runs/51148208184/job/157961399369) | PostgreSQL 17 | 92 cases in 7 files passed, none skipped |
+
+The 92 include SQLite controls, so not every case runs on PostgreSQL or on both. The files are
+`tests/test_postgres_*.py`, named here without that prefix. The other suites run on SQLite alone.
+
+| Surface | Cases that reach PostgreSQL | Not exercised there |
+| --- | --- | --- |
+| Direct messages, inbox reads, acknowledgment | `messages`, `parity`, `contention` | A `wait` that blocks |
+| Conversations, private membership, history, paging, attention, rate limits | `parity`, `contention`, `consumers` | |
+| Resolutions, inspections, references, For You | `parity`, `contention`, `consumers` | |
+| Guest aliases, role mapping, topic grants, guest limits, ended accounts | `parity`, `guard`, `contention` | |
+| Worker assignments, result review, peer questions | `parity`, `guard` | |
+| Topics, reference documents, the workspace's own wiki | `parity`, `contention` | |
+| Jobs, wakes and reminders | `parity`, `contention` | |
+| Search of messages, artifacts and wiki, with [its own ranking](postgres-search.md) | `search` | Its cost on a large workspace |
+| Batches, vectors, graph publication and reads | `parity`, `contention`, `search` | The background graph worker |
+| Restricted swarm seats and `reconcile_send` | `parity`, `contention` | Attention reports and host evidence |
+| MCP Events | `consumers`: receipts, outcomes and their import | Subscribing and delivery |
+| Browser seat | `consumers`: sessions, receipts, quotas | Startup and `seat.lock` |
+| Secretary | `parity`: the summary archive | Inbox reads and assessments |
+| Decision push, dashboard, CLI | None | All of it |
+| Install, upgrade, isolation, rights | `workspace` | |
+| Connections lost around a commit, a killed client | `contention`, `messages` | |
+
+The cases open the PostgreSQL store directly, or replace the function that opens `baton.db` in the test process. They
+prove the operations, not that a host can be routed there. The audit log and other
+[local files](postgres.md#left-out) stay local on either.
+
+### Measured contention
+
+The same run timed `tests/test_postgres_contention.py` on each database. In the overlapping case nine clients share one
+workspace: four publishers make 12 posts each in one thread, one client repeats every request to recover its receipt,
+two readers follow a mailbox and the change feed, and two sweepers dispatch wakes to a stub. No post was lost, stored
+twice or out of order. Then one client makes 10 posts alone.
+
+Times are milliseconds for each publisher's whole call, including its wait for the store's lock. Each cell is
+median / p95 / longest:
+
+| Python | Database | Overlapping, 48 posts | Whole overlapping case | Alone, 10 posts |
+| --- | --- | --- | --- | --- |
+| 3.12 | SQLite | 1.0 / 54.7 / 335.6 | 0.44 s | 0.7 / 1.6 / 1.6 |
+| 3.12 | PostgreSQL | 25.1 / 42.8 / 63.2 | 0.60 s | 3.7 / 11.0 / 11.0 |
+| 3.13 | SQLite | 1.7 / 131.0 / 181.7 | 0.39 s | 1.2 / 2.4 / 2.4 |
+| 3.13 | PostgreSQL | 49.2 / 84.6 / 110.6 | 1.07 s | 6.4 / 8.0 / 8.0 |
+
+In both jobs PostgreSQL's overlapping median was higher, and its p95 and longest post were lower. Alone, SQLite was
+faster. These are single samples from shared runners with the server beside the client. They promise no throughput or
+latency, do not rank the databases, and say nothing about Python versions. The two cases also differ in payload: only
+the overlapping posts name their own `request_id`. With 10 posts, p95 is the longest one.
+
+### Open limitations
+
+- **Writers take turns.** One lock for each store allows one writer at a time, as in SQLite, and each write is several
+  round trips to the server while it holds that lock. A distant server, more clients and sustained load are not measured.
+- **Search has no index**, so its cost grows with the text a caller may read.
+- **Nothing routes to PostgreSQL.** Every [part that opens its own store](postgres.md#what-opens-its-own-store) needs
+  the choice at once, and the browser seat's file lock must become a lock in the database.
+- **Some surfaces have no PostgreSQL case**, as the last column above lists.
+- **There is no migration.** An existing SQLite workspace cannot be copied across.
+- **There is no way to seal a workspace again** after a server upgrade that words its catalogue differently.
+
+A workspace can select PostgreSQL only after every surface above has passing cases there and these are settled.
 
 ## Principal feedback for secretary triage
 

@@ -4,17 +4,19 @@ Nothing in Baton selects this module: a developer imports it and passes a `Postg
 `postgres` extra. SQLite remains the backend for every workspace. `connect_postgres` checks nothing about the schema
 it reaches; `postgres_workspace.py` installs, upgrades and opens a complete workspace.
 
-Only SQL with named parameters runs here. Statements written for SQLite's `?` are refused, never translated, so an
-operation that has not been ported fails before it writes.
+Baton's domain modules give this connection the SQL they give SQLite, so that SQL must be valid on both. Only the
+placeholder differs: a `?` is handed to the driver as its own. Nothing else in a statement is changed, so one that is
+SQLite's alone fails on the server. What cannot be written once for both is a method of `Connection`, overridden here.
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from sqlalchemy import create_engine, text
@@ -23,8 +25,10 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
 from baton.config import ConfigError
+from baton.errors import InvalidRequest
 
-from .driver import Connection, _Result
+from .driver import Connection, StoreBusy, _Result
+from .store import SchemaMismatch
 
 __all__ = ["PostgresConnection", "PostgresTarget", "connect_postgres", "create_message_store", "lock_key"]
 
@@ -121,11 +125,57 @@ def lock_key(purpose: str, name: str) -> int:
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
+# A quoted literal or name, a placeholder, or a percent sign, which the driver would read as the start of its own.
+_MARKS = re.compile(r"""'[^']*'|"[^"]*"|\?|%""")
+
+
+@lru_cache(maxsize=512)
+def _placed(statement: str) -> tuple[str, int]:
+    """The statement with the driver's `%s` for each `?` outside quotes, and how many there are.
+
+    It sees no values, and changes nothing but the placeholder and the escaping of a percent sign. Baton's SQL has
+    no comments, dollar quotes or operators that could hold a `?`.
+    """
+    places = 0
+
+    def mark(found: re.Match[str]) -> str:
+        nonlocal places
+        if found[0] == "?":
+            places += 1
+            return "%s"
+        return found[0].replace("%", "%%")
+
+    return _MARKS.sub(mark, statement), places
+
+
+def _positional(statement: str, given: int) -> str:
+    sql, places = _placed(statement)
+    if places != given:
+        raise TypeError(f"this statement has {places} positional parameters and was given {given}")
+    return sql
+
+
+def _value(value: Any) -> Any:
+    """A value as SQLite's driver would bind it. A truth value is 0 or 1, since no column of Baton's is BOOLEAN, and
+    an integer beyond 64 bits is an error. Text with a NUL, which only PostgreSQL cannot hold, is refused by name."""
+    if isinstance(value, int):
+        if not -(2**63) <= value < 2**63:
+            raise OverflowError("Python int too large to convert to PostgreSQL BIGINT")
+        return int(value)
+    if isinstance(value, str) and "\0" in value:
+        raise InvalidRequest("text may not contain a NUL character on this host")
+    return value
+
+
+def _named(params: Mapping[str, Any]) -> dict[str, Any]:
+    return {name: _value(value) for name, value in params.items()}
+
+
 class PostgresConnection(Connection):
     """A connection to one PostgreSQL schema, with the transaction and snapshot contract of `Connection`.
 
-    The driver is in autocommit, and each block sends its own BEGIN. Methods not overridden here are SQLite's and
-    fail on this connection.
+    The driver is in autocommit, and each block sends its own BEGIN. `set_trace_callback` is SQLite's alone and fails
+    on this connection.
 
     It is one server session for life. What a caller checked and the locks it holds end with that session, so once it
     is lost every use raises, where SQLAlchemy alone would connect again after a rollback.
@@ -139,11 +189,62 @@ class PostgresConnection(Connection):
         self._store_key = lock_key("store", schema)
 
     def execute(self, statement: Any, params: Sequence[Any] | Mapping[str, Any] = ()) -> _Result:
-        if isinstance(statement, str):
-            if not isinstance(params, Mapping) and len(params):
-                raise TypeError("this statement has positional parameters and is not ported to PostgreSQL")
-            statement = text(statement)
-        return super().execute(statement, params)
+        if not isinstance(statement, str):
+            return super().execute(statement, params)
+        if isinstance(params, Mapping):
+            return super().execute(text(statement), _named(params))
+        sql = _positional(statement, len(params))
+        if not params:
+            return super().execute(text(statement))
+        return super().execute(sql, tuple(_value(value) for value in params))
+
+    def executemany(self, statement: str, params: Iterable[tuple[Any, ...] | Mapping[str, Any]]) -> _Result:
+        """Run one statement for each row, bound as `execute` binds it. An empty batch does no work.
+
+        Every row is read, once, and checked before the first is sent."""
+        named: list[dict[str, Any]] = []
+        rows: list[tuple[Any, ...]] = []
+        for row in params:
+            if isinstance(row, Mapping):
+                named.append(_named(row))
+            else:
+                rows.append(tuple(_value(value) for value in row))
+        if named and rows:
+            raise TypeError("the rows of one batch are all named or all positional")
+        if named:
+            return _Result(self._call(self._connection.execute, text(statement), named))
+        for width in {len(row) for row in rows}:
+            _positional(statement, width)
+        return super().executemany(_placed(statement)[0], rows)
+
+    @property
+    def max_parameters(self) -> int:
+        self._refuse_lost()
+        return 65535  # The protocol counts them in 16 bits.
+
+    def table_exists(self, name: str) -> bool:
+        found = self.execute(
+            "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+            " WHERE n.nspname = :schema AND c.relname = :name AND c.relkind = 'r'",
+            {"schema": self.schema, "name": name},
+        )
+        return found.fetchone() is not None
+
+    def create_optional_tables(self, statements: Iterable[str]) -> None:
+        """Refuse. A workspace is installed with every table, and one more would make a version 1 store unknown to
+        its upgrade."""
+        raise SchemaMismatch(
+            f"PostgreSQL schema {self.schema} lacks this feature's tables, which only installing or upgrading the"
+            " workspace adds"
+        )
+
+    @property
+    def driver_error(self) -> type[Exception]:
+        return self._engine.dialect.loaded_dbapi.Error
+
+    @staticmethod
+    def utf8_size(column: str) -> str:
+        return f"octet_length(convert_to({column}, 'UTF8'))"
 
     @property
     def _lost(self) -> bool:
@@ -194,8 +295,8 @@ class PostgresConnection(Connection):
             self.execute("ROLLBACK")
             raise RuntimeError("a statement failed inside this PostgreSQL transaction, so it was rolled back")
 
-    def transaction(self) -> AbstractContextManager[Connection]:
-        return _transaction(self)
+    def transaction(self, *, wait: bool = True) -> AbstractContextManager[Connection]:
+        return _transaction(self, wait=wait)
 
     def snapshot(self) -> AbstractContextManager[None]:
         return _snapshot(self)
@@ -217,7 +318,7 @@ def _block(conn: PostgresConnection, begin: str) -> Generator[None]:
 
 
 @contextmanager
-def _transaction(conn: PostgresConnection) -> Generator[Connection]:
+def _transaction(conn: PostgresConnection, *, wait: bool) -> Generator[Connection]:
     """Run one write transaction, alone in its store from its first read to its commit.
 
     READ COMMITTED is named because each statement must take a new snapshot. Under a stricter level the wait for the
@@ -226,7 +327,11 @@ def _transaction(conn: PostgresConnection) -> Generator[Connection]:
     if conn.in_transaction:
         raise RuntimeError("nested write transactions are not supported")
     with _block(conn, "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"):
-        conn.execute("SELECT pg_advisory_xact_lock(:store)", {"store": conn._store_key}).one()
+        store = {"store": conn._store_key}
+        if wait:
+            conn.execute("SELECT pg_advisory_xact_lock(:store)", store).one()
+        elif not conn.execute("SELECT pg_try_advisory_xact_lock(:store)", store).one()[0]:
+            raise StoreBusy(f"another writer holds PostgreSQL schema {conn.schema}")
         yield conn
 
 

@@ -235,18 +235,22 @@ def attention_signals(
 
     `subject` filters signals but never grants access. A projected role's replies can be limited to
     person-authored messages; a human seat always requests that restriction for its own replies.
+    Both lists are newest first. Posts of one time and position, in different threads, are latest stored first.
     """
     visible, params = board_read.message_condition(config, viewer)
-    params.update(subject=subject, topic=check_topic(topic))
+    params["subject"] = subject
+    under, topic = "", check_topic(topic)
+    if topic is not None:
+        under = " AND (c.topic = :topic OR c.topic LIKE :topic || '/%')"
+        params["topic"] = topic
     mine, others, replied = [], [], set()
     summaries = {}
     with conn.snapshot():
         rows = conn.execute(
             "SELECT m.*, m.conversation_seq AS seq FROM posts m JOIN conversations c ON c.id = m.conversation_id"
-            " WHERE (:topic IS NULL OR c.topic = :topic OR c.topic LIKE :topic || '/%')"
-            " AND ((m.sender = :subject AND m.reply_to IS NOT NULL)"
-            " OR (m.sender NOT IN (:reader, :subject) AND (m.needs_decision OR m.attention IS NOT NULL)))"
-            f" AND {visible} ORDER BY m.at DESC, m.conversation_seq DESC",
+            " WHERE ((m.sender = :subject AND m.reply_to IS NOT NULL)"
+            " OR (m.sender NOT IN (:reader, :subject) AND (m.needs_decision <> 0 OR m.attention IS NOT NULL)))"
+            f"{under} AND {visible} ORDER BY m.at DESC, m.conversation_seq DESC, m.post_key DESC",
             params,
         )
         for batch in batched(rows, messages.MAX_PAGE_MESSAGES):

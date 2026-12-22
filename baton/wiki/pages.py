@@ -281,7 +281,7 @@ def listing(conn: Connection, *, prefix: Any = None, after: Any = None, limit: A
         raise InvalidRequest(f"limit is 1-{MAX_LISTED}")
     # One past the limit, to tell a last full page from one with more after it.
     rows = conn.execute(
-        f"SELECT p.path, {REVISIONS.described} FROM wiki_pages p {CURRENT}"
+        f"SELECT p.path, {REVISIONS.described(conn)} FROM wiki_pages p {CURRENT}"
         f" WHERE p.path > :after{scope} ORDER BY p.path LIMIT :limit",
         {**values, "after": after or "", "limit": limit + 1},
     ).fetchall()

@@ -1,9 +1,9 @@
 # PostgreSQL workspaces
 
-**Experimental, and not a backend a host can use.** The complete schema of one workspace can be installed on
-PostgreSQL, but only direct messages outside a job run there. No configuration, CLI command or MCP tool selects it.
-Every workspace a host serves stays on SQLite, and nothing here reads or changes a SQLite file. The
-[roadmap](roadmap.md#postgresql-backend) lists the remaining work.
+**Experimental, and not a backend a host can use.** One workspace can be installed on PostgreSQL, and Baton's domain
+operations run on a connection to it. No configuration, CLI command or MCP tool selects it. Every workspace a host
+serves stays on SQLite, and nothing here reads or changes a SQLite file. The
+[roadmap](roadmap.md#postgresql-backend) says what is covered and what is left.
 
 ## Install and open one
 
@@ -81,6 +81,82 @@ upgrade, do not edit its record: there is no supported way to seal it again yet.
 A version 1 store has no name in it, so `upgrade_workspace` records the one its operator gives. Its schema and tables
 must already belong to the owner role.
 
+## How operations run on it
+
+`open_workspace` returns a `Connection`, and the domain modules take it as they take SQLite's. They hold one SQL text
+for both databases. The connection hands each `?` or `:name` parameter to the driver and changes nothing else in a
+statement, so SQL that only SQLite knows fails on the server. Values are never put into SQL.
+
+What cannot be written once is a method of `Connection` in `database/driver.py`, overridden in `database/postgres.py`:
+
+| Method | SQLite | PostgreSQL |
+| --- | --- | --- |
+| `transaction()` | `BEGIN IMMEDIATE` | `READ COMMITTED`, then one advisory lock for the store, so its writers take turns |
+| `transaction(wait=False)` | `busy_timeout = 0` for one attempt | `pg_try_advisory_xact_lock`. Both raise `StoreBusy` |
+| `snapshot()` | A deferred `BEGIN` | `REPEATABLE READ READ ONLY`, so a write inside one is refused |
+| `table_exists()` | `sqlite_master` | `pg_class`, in the workspace's schema alone |
+| `create_optional_tables()` | Creates a feature's tables on first use | Always raises `SchemaMismatch` and creates nothing |
+| `utf8_size()` | `LENGTH(CAST(... AS BLOB))` | `octet_length(convert_to(..., 'UTF8'))` |
+| `max_parameters` | The library's limit | 65535 |
+| `driver_error` | `sqlite3.Error` | `psycopg.Error` |
+
+A complete workspace already has every optional table, so no feature reaches that refusal. A version 1 store has none:
+there worker assignments, result review, peer questions and For You are refused, even to the owner role, and the store
+stays unchanged and ready for `upgrade_workspace`.
+
+Search is the one other difference in SQL. [Search on PostgreSQL](postgres-search.md) has its rules and ranking.
+
+These SQLite forms were replaced by ones that both databases take:
+
+| Was | Now | Where |
+| --- | --- | --- |
+| `INSERT OR IGNORE`, `INSERT OR REPLACE` | `ON CONFLICT` naming the key | Rekey and enrolment arms, inspections, batch pages, summaries, MCP Events records |
+| `SUM(column = ?)` | `COUNT(*) FILTER (WHERE column = ?)` | Hourly alias limits |
+| `MAX(a, b)` of two values | `CASE`, or a condition on the `UPDATE` | Read positions, For You places |
+| `CAST` beside `LIKE` in one `AND` | `CASE`, which fixes the order | Superseding a read batch's wakes |
+| `:topic IS NULL OR ...`, an integer as a condition | The filter only when there is a topic, and `<> 0` | Attention signals |
+| `LIMIT -1 OFFSET ?` | A slice of the few live rows | Browser seat sessions |
+| `sqlite_master` | `table_exists()` | Worker assignments |
+
+Other SQL was already valid on both. No runtime path uses `rowid`, `lastrowid` or SQLite's JSON functions on workspace
+data: JSON is read in Python, and generated numbers come from `RETURNING` or a second read by a unique key. `PRAGMA`,
+FTS tables and `sqlite_master` remain in SQLite's own modules (`driver.py`, `store.py` and `migrations.py` in
+`database/`), in the SQLite side of search and in the local files [listed below](#left-out).
+
+### Behavior that differs
+
+- **NUL characters.** PostgreSQL cannot store one in text. An argument with a NUL is refused as `invalid_request`
+  before its statement is sent, and the operation is rolled back. SQLite accepts it. Search and exact message reads
+  [answer it](postgres-search.md#the-same-on-both-backends) as a name that nothing has.
+- **Numbers of events and other identity rows** can have gaps, as [below](#intentional-differences). Their order is
+  still commit order.
+- **For You telemetry** that finds the store busy is queued, and a thread writes it on a connection of its own. Give
+  `Recorder` a `reopen` function for that. Without one the observation is dropped with a warning, and never goes to
+  the host's SQLite file.
+- **Errors of the database itself** have the driver's own class. Neither is a `BatonError`.
+
+### After an uncertain outcome
+
+Baton never repeats a write by itself. If the session is lost before the server confirms a `COMMIT`, the operation
+raises, and the write is stored either whole or not at all. The connection refuses further use. Open another and repeat
+the call with the same `request_id`: a stored request answers with its first receipt and `created: false`, or
+`replayed: true` for an assignment. An operation without a request ID must be read back before it is repeated.
+
+### What opens its own store
+
+These open `baton.db` by its path and do not take a connection, so on their own they always use SQLite. The operations
+they then call are the shared ones. Tests replace the function that opens the store for some of them, and the
+[roadmap](roadmap.md#compatibility) lists what no test has run on PostgreSQL.
+
+- The MCP server and its guard, the worker bearer check in `auth.py`, the dashboard, the browser seat and the CLI.
+- The wake dispatcher, the graph worker, decision push and MCP Events.
+- A secretary's reads of its inbox and the shared summary archive.
+
+A route to PostgreSQL has to reach every one of them. The seat's lock also needs a replacement first. `seat.lock` is a
+file in the host's data directory, and it lets one host at a time free the places of sends that a crash cut off. It
+keeps out a second host over one SQLite file, but not one with another data directory that opens the same PostgreSQL
+workspace.
+
 ## Inventory
 
 `baton/database/postgres_schema.py` corresponds to SQLite schema 31. The tests compare it with the database SQLite
@@ -119,10 +195,13 @@ really creates, by table, column, type, default, key, foreign key, number of che
 ### Left out
 
 - **Search indexes.** `messages_fts`, `artifacts_fts` and `wiki_fts`, with their triggers and shadow tables, are
-  derived from tables that are ported. PostgreSQL has no search yet.
+  derived from tables that are ported. A search on PostgreSQL reads those tables and has [no index](postgres-search.md).
 - **SQLite upgrade steps.** Versions 2 to 30 upgrade on SQLite as before. Copying an existing workspace to PostgreSQL
   is separate work.
 - **State outside `baton.db`.** A secretary's private assessments, backlog, health and delivery files, the shared
   `general` and `operator` wiki layers, OAuth and revoked-token files, `audit.jsonl`, graph worker checkpoints and
-  ledger, integration state, and swarm records and queues all stay in files of their own. The graph builder's search
-  tables are in memory only.
+  ledger, integration state files, and swarm records and queues all stay in files of their own. Those that are databases
+  stay on SQLite and keep its syntax. The graph builder's search tables are in memory only.
+- **MCP Events subscriptions.** Callback URLs, secrets and expiry times stay in `openai-mcp-events.json` in the host's
+  data directory, under a file lock. What the integration records is in the workspace: delivery receipts, outcomes,
+  occurrence times, secret rotations (never the secrets) and the alias each grant acts for, in the `events_*` tables.

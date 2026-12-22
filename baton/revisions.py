@@ -128,14 +128,13 @@ class Revisions:
     key: str
     own: tuple[str, ...]
 
-    @property
-    def described(self) -> str:
-        """A revision as every answer describes it, without its text. SQLite counts the size in UTF-8 bytes, so a
-        list of documents or a page of history never loads a body."""
+    def described(self, conn: Connection) -> str:
+        """A revision as every answer describes it, without its text. The database counts the size in UTF-8 bytes, so
+        a list of documents or a page of history never loads a body."""
         return (
             "revision, base_revision, at, author_role, author_alias_id, author_alias_name, author_alias_code, "
             + "".join(f"{column}, " for column in self.own)
-            + "LENGTH(CAST(body AS BLOB)) AS size"
+            + f"{conn.utf8_size('body')} AS size"
         )
 
     def append(
@@ -183,7 +182,8 @@ class Revisions:
         it differently.
         """
         return conn.execute(
-            f"SELECT {self.described}, body FROM {self.table} WHERE {self.key} = ? AND revision = ?", (document, number)
+            f"SELECT {self.described(conn)}, body FROM {self.table} WHERE {self.key} = ? AND revision = ?",
+            (document, number),
         ).one()
 
     def summary(self, row: Row) -> dict[str, Any]:
@@ -208,7 +208,7 @@ class Revisions:
             []
             if after_revision >= current
             else conn.execute(
-                f"SELECT {self.described} FROM {self.table} "
+                f"SELECT {self.described(conn)} FROM {self.table} "
                 f"WHERE {self.key} = ? AND revision > ? ORDER BY revision LIMIT ?",
                 (document, after_revision, limit),
             ).fetchall()

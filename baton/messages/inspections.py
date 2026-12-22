@@ -112,9 +112,10 @@ def inspect(
             raise InvalidRequest(NOT_OPEN)
         reached = conn.execute("SELECT last_seq FROM conversations WHERE id = ?", (row["conversation_id"],)).one()
         conn.execute(
-            "INSERT OR IGNORE INTO post_inspections"
+            "INSERT INTO post_inspections"
             " (id, post_id, opening, workspace, kind, inspector, through_seq, at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (post_id, opening, workspace, kind, inspector) DO NOTHING",
             (f"obs_{secrets.token_hex(16)}", *key, reached["last_seq"], events.now()),
         )
         kept = conn.execute(

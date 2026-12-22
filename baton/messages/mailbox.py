@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 from baton import events
@@ -81,20 +82,23 @@ def mark_read(conn: Connection, recipient: str, seq: int) -> None:
 
     A wake for messages now read would only replay them, and that holds for a batch's reminders as
     well: scheduled, deferred over the cap, or already leased by a worker. Every state that is not
-    terminal goes, in this transaction, so a send that completes afterwards cannot revive one.
+    terminal goes, in one transaction with the position, so a send that completes afterwards cannot
+    revive one. That is the caller's transaction, or one of its own when the caller has none open.
 
     The two are matched differently on purpose. An original wake is found by the seq in its key, as
     it always was. A reminder is found by the read position its batch had when it was scheduled, so
-    nothing here has to parse `messages:9:r2` or rely on how SQLite casts the text after the seq.
+    nothing here has to parse `messages:9:r2`. The CASE keeps the cast from every other key: PostgreSQL may
+    evaluate the terms of an AND in any order, and refuses to cast text that is no number.
     """
-    conn.execute("UPDATE mailboxes SET read_seq = MAX(read_seq, ?) WHERE recipient = ?", (seq, recipient))
-    conn.execute(
-        "UPDATE wakes SET status = 'superseded', finished_at = ? WHERE role = ?"
-        " AND status IN ('pending', 'scheduled', 'capped') AND ("
-        "   (ordinal IS NULL AND key LIKE 'messages:%' AND CAST(substr(key, 10) AS INTEGER) <= ?)"
-        "   OR (ordinal IS NOT NULL AND baseline_seq < ?))",
-        (events.now(), recipient, seq, seq),
-    )
+    with nullcontext() if conn.in_transaction else conn.transaction():
+        conn.execute("UPDATE mailboxes SET read_seq = ? WHERE recipient = ? AND read_seq < ?", (seq, recipient, seq))
+        conn.execute(
+            "UPDATE wakes SET status = 'superseded', finished_at = ? WHERE role = ?"
+            " AND status IN ('pending', 'scheduled', 'capped')"
+            " AND CASE WHEN ordinal IS NOT NULL THEN baseline_seq < ?"
+            " WHEN key LIKE 'messages:%' THEN CAST(substr(key, 10) AS BIGINT) <= ? END",
+            (events.now(), recipient, seq, seq),
+        )
 
 
 def positions(conn: Connection, recipient: str) -> tuple[int, int]:

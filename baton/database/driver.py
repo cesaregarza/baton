@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sqlite3 as _sqlite3
 from collections import OrderedDict
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from threading import RLock
@@ -23,7 +23,20 @@ from sqlalchemy.exc import DBAPIError, NoResultFound
 from sqlalchemy.pool import NullPool, StaticPool
 
 OperationalError = _sqlite3.OperationalError
-__all__ = ["Connection", "Row", "OperationalError", "connect_sqlite", "memory", "transaction", "snapshot"]
+__all__ = [
+    "Connection",
+    "OperationalError",
+    "Row",
+    "StoreBusy",
+    "connect_sqlite",
+    "memory",
+    "snapshot",
+    "transaction",
+]
+
+
+class StoreBusy(Exception):
+    """Another writer holds the store, and the caller asked not to wait for it. Nothing was written."""
 
 
 class Row:
@@ -120,7 +133,7 @@ class Connection:
             result = self._call(self._connection.execute, statement, core_params)
         return _Result(result)
 
-    def executemany(self, statement: str, params: Sequence[tuple[Any, ...] | Mapping[str, Any]]) -> _Result:
+    def executemany(self, statement: str, params: Iterable[tuple[Any, ...] | Mapping[str, Any]]) -> _Result:
         batch = list(params)
         # SQLAlchemy treats [] as an execution without parameters; an empty batch must do no work.
         return _Result(self._call(self._connection.exec_driver_sql, statement, batch) if batch else None)
@@ -185,8 +198,24 @@ class Connection:
             is not None
         )
 
-    def transaction(self) -> AbstractContextManager[Connection]:
-        return _sqlite_transaction(self)
+    def create_optional_tables(self, statements: Iterable[str]) -> None:
+        """Create a feature's tables on first use, in the caller's transaction. Only SQLite may: see postgres.py."""
+        for statement in statements:
+            self.execute(statement)
+
+    @property
+    def driver_error(self) -> type[Exception]:
+        """The base of every error this connection's driver raises, for a caller whose work must not fail for one."""
+        return _sqlite3.Error
+
+    @staticmethod
+    def utf8_size(column: str) -> str:
+        """SQL for a text column's size in bytes of UTF-8. `column` is the caller's own SQL and never a value."""
+        return f"LENGTH(CAST({column} AS BLOB))"
+
+    def transaction(self, *, wait: bool = True) -> AbstractContextManager[Connection]:
+        """One write transaction. Without `wait` it raises StoreBusy at once while another writer holds the store."""
+        return _sqlite_transaction(self) if wait else _sqlite_transaction_now(self)
 
     def snapshot(self) -> AbstractContextManager[None]:
         return _sqlite_snapshot(self)
@@ -216,6 +245,22 @@ def _sqlite_transaction(conn: Any) -> Generator[Any]:
         raise
     else:
         conn.execute("COMMIT")
+
+
+@contextmanager
+def _sqlite_transaction_now(conn: Connection) -> Generator[Connection]:
+    """Try once for the write lock, and leave the connection's own wait for it unchanged afterwards."""
+    timeout = conn.execute("PRAGMA busy_timeout").one()[0]
+    conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        with _sqlite_transaction(conn):
+            yield conn
+    except _sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorname", "").startswith("SQLITE_BUSY"):
+            raise StoreBusy("another writer holds the database") from exc
+        raise
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {timeout}")
 
 
 @contextmanager

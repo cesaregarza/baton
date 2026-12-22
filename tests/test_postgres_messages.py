@@ -24,7 +24,7 @@ from baton import events, messages
 from baton.config import ConfigError
 from baton.database import Connection, connect, snapshot, transaction
 from baton.database.postgres import PostgresTarget, connect_postgres, create_message_store
-from baton.errors import IdempotencyConflict
+from baton.errors import IdempotencyConflict, InvalidRequest
 
 ENV = "BATON_TEST_POSTGRES_"
 
@@ -212,9 +212,12 @@ def test_postgres_failure_states_never_report_a_lost_write_as_stored(postgres: S
                 assert conn.in_transaction
         assert not conn.in_transaction
 
-        # SQL that is not ported, and rows whose tables are absent, are refused with nothing kept.
-        with pytest.raises(TypeError, match="not ported"):
+        # Version 1 has no tables for jobs or conversations, so the server refuses both and nothing is kept.
+        with pytest.raises(conn.driver_error, match='relation "jobs" does not exist') as refused:
             messages.send(conn, sender="planner", recipient="worker", text="about a job", job_id="job_example")
+        assert getattr(refused.value, "sqlstate", None) == "42P01"  # undefined_table
+        assert not conn.in_transaction
+        assert counts(conn) == stored(0)
         with pytest.raises(Exception, match="check constraint"):
             with conn.transaction():
                 messages.Post(sender="planner", text="board").deliver(
@@ -237,6 +240,74 @@ def test_postgres_failure_states_never_report_a_lost_write_as_stored(postgres: S
         assert not conn.in_transaction
         assert counts(other) == stored(0)
         assert send(other, "after the loss")["seq"] == 1
+
+        # Version 1 has no wakes for a read to retire, so a read on its own must not keep its position either.
+        with pytest.raises(other.driver_error, match='relation "wakes" does not exist'):
+            messages.mark_read(other, "worker", 1)
+        assert not other.in_transaction
+    with postgres.open() as conn:
+        assert (messages.unread(conn, "worker"), messages.read_seq(conn, "worker")) == (1, 0)
+
+
+def test_quoted_marks_stay_text_and_bound_values_stay_values(store: Store) -> None:
+    hostile = "it's \"100%\"? :name %s'); DROP TABLE mailboxes --"
+    with store.open() as conn:
+        quoted = "SELECT '?', 'it''s 100% %s?'"
+        assert tuple(conn.execute(quoted).one()) == ("?", "it's 100% %s?")
+        row = conn.execute(f'{quoted}, ? AS "what?"', (hostile,)).one()
+        assert (tuple(row), row["what?"]) == (("?", "it's 100% %s?", hostile), hostile)
+        assert tuple(conn.execute(f"{quoted}, :text", {"text": hostile}).one()) == ("?", "it's 100% %s?", hostile)
+
+        # Python's True is the number 1, and the largest 64-bit integer is kept whole. Rows that can be read only once
+        # are all stored.
+        rows = iter([(hostile, 2**63 - 1), ("positional", True)])
+        conn.executemany("INSERT INTO mailboxes (recipient, last_seq, read_seq) VALUES (?, ?, 0)", rows)
+        conn.executemany(
+            "INSERT INTO mailboxes (recipient, last_seq, read_seq) VALUES (:recipient, :last, 0)",
+            iter([{"recipient": "named?", "last": 2}, {"recipient": "named too", "last": 3}]),
+        )
+        conn.executemany(
+            "UPDATE mailboxes SET read_seq = ? WHERE recipient = ? AND recipient NOT LIKE '%?'",
+            [(1, hostile), (1, "positional"), (1, "named?")],
+        )
+        found = conn.execute("SELECT recipient, last_seq, read_seq FROM mailboxes ORDER BY last_seq")
+        assert [tuple(row) for row in found] == [
+            ("positional", 1, 1),
+            ("named?", 2, 0),
+            ("named too", 3, 0),
+            (hostile, 2**63 - 1, 1),
+        ]
+
+
+def test_postgres_refuses_a_bad_binding_before_the_server_sees_it(postgres: Store) -> None:
+    positional = "INSERT INTO mailboxes (recipient, last_seq, read_seq) VALUES (?, ?, 0)"
+    named = "INSERT INTO mailboxes (recipient, last_seq, read_seq) VALUES (:recipient, :last, 0)"
+    good, good_named = ("fine", 1), {"recipient": "fine", "last": 1}
+    cases: list[tuple[str, Any, Any, type[Exception], str]] = [
+        (positional, good, (), TypeError, "positional parameters"),
+        (positional, good, ("worker",), TypeError, "positional parameters"),
+        (positional, good, ("worker", 1, 2), TypeError, "positional parameters"),
+        (positional, good, ("wor\0ker", 1), InvalidRequest, "NUL"),
+        (positional, good, ("worker", 2**63), OverflowError, "too large"),
+        (positional, good, ("worker", -(2**63) - 1), OverflowError, "too large"),
+        (named, good_named, {"recipient": "wor\0ker", "last": 1}, InvalidRequest, "NUL"),
+        (named, good_named, {"recipient": "worker", "last": 2**63}, OverflowError, "too large"),
+    ]
+    with postgres.open() as conn:
+        # A statement that failed on the server would make this block raise when it ends.
+        with conn.transaction():
+            for statement, fine, bad, error, reason in cases:
+                with pytest.raises(error, match=reason):
+                    conn.execute(statement, bad)
+                for batch in ([fine, bad], iter([fine, bad])):  # A good row before it is not written either.
+                    with pytest.raises(error, match=reason):
+                        conn.executemany(statement, batch)
+            with pytest.raises(TypeError, match="positional parameters"):
+                conn.execute("SELECT '?'", ("worker",))  # The quoted mark is not a place for a value.
+            for mixed in ([good, good_named], iter([good, good_named])):
+                with pytest.raises(TypeError, match="all named or all positional"):
+                    conn.executemany(positional, mixed)
+        assert conn.execute("SELECT COUNT(*) FROM mailboxes").one()[0] == 0
 
 
 def test_an_unreachable_postgres_is_an_error_without_its_password(postgres: Store) -> None:

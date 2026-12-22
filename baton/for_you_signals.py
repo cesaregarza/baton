@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import sqlite3
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from itertools import islice
 from typing import Any, NamedTuple
 
 from baton.config import Config
-from baton.database import Connection, connection
+from baton.database import Connection, StoreBusy, connection
+from baton.database.postgres import PostgresConnection
 from baton.database.schema import FOR_YOU_IMPRESSIONS
 from baton.errors import Forbidden, InvalidRequest
 
@@ -31,6 +32,8 @@ class Impression(NamedTuple):
 
 
 def ensure_schema(conn: Connection) -> None:
+    if isinstance(conn, PostgresConnection):
+        return  # Installed with the workspace, whose runtime role may create nothing.
     with conn.transaction():
         for statement in FOR_YOU_IMPRESSIONS:
             conn.execute(statement)
@@ -53,22 +56,17 @@ _MAX_PENDING = 256
 _log = logging.getLogger(__name__)
 
 
-def _write_now(conn: Connection, write: Callable[[Connection], None]) -> None:
-    """Try once on the caller's connection. Leave its normal write timeout unchanged."""
-    timeout = conn.execute("PRAGMA busy_timeout").one()[0]
-    conn.execute("PRAGMA busy_timeout = 0")
-    try:
-        with conn.transaction():
-            write(conn)
-    finally:
-        conn.execute(f"PRAGMA busy_timeout = {timeout}")
-
-
 class Recorder:
-    """One ordered queue per host. Only a busy writer starts a thread, which exits when caught up."""
+    """One ordered queue per host. Only a busy writer starts a thread, which exits when caught up.
 
-    def __init__(self, config: Config) -> None:
+    The thread needs a connection of its own to the store the callers write to. That is the host's SQLite database,
+    or what `reopen` opens. A PostgreSQL caller without `reopen` loses the observation a busy store cannot take: it
+    never goes to another store.
+    """
+
+    def __init__(self, config: Config, reopen: Callable[[], AbstractContextManager[Connection]] | None = None) -> None:
         self._path = config.db_path
+        self._reopen = reopen
         self._lock = threading.Lock()
         self._pending: deque[Callable[[Connection], None]] = deque()
 
@@ -77,12 +75,17 @@ class Recorder:
         with self._lock:
             if not self._pending:
                 try:
-                    _write_now(conn, write)
+                    with conn.transaction(wait=False):  # once, on the caller's connection
+                        write(conn)
                     return
-                except sqlite3.Error as exc:
-                    if not getattr(exc, "sqlite_errorname", "").startswith("SQLITE_BUSY"):
-                        _log.warning("For You telemetry unavailable (%s)", type(exc).__name__)
-                        return
+                except StoreBusy:
+                    pass
+                except conn.driver_error as exc:
+                    _log.warning("For You telemetry unavailable (%s)", type(exc).__name__)
+                    return
+            if self._reopen is None and isinstance(conn, PostgresConnection):
+                _log.warning("For You telemetry store busy, dropped one observation")
+                return
             if len(self._pending) >= _MAX_PENDING:
                 _log.warning("For You telemetry queue full, dropped one observation")
                 return
@@ -97,9 +100,9 @@ class Recorder:
 
     def _drain(self) -> None:
         try:
-            with connection(self._path) as conn:
+            with self._reopen() if self._reopen else connection(self._path) as conn:
                 while True:
-                    # Wait on SQLite without holding the queue lock. Keep each write transaction short.
+                    # Wait for the store without holding the queue lock. Keep each write transaction short.
                     with conn.transaction():
                         with self._lock:
                             batch = list(islice(self._pending, 32))
