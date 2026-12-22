@@ -99,8 +99,7 @@ def ensure_schema(conn: Connection, *, telemetry_days: int = 0) -> None:
     """Create the places and offers tables on a host that has the read switched on."""
     if not (conn.table_exists("for_you_places") and conn.table_exists("for_you_offers")):
         with conn.transaction():
-            for statement in FOR_YOU_TABLES:
-                conn.execute(statement)
+            conn.create_optional_tables(FOR_YOU_TABLES)
     if telemetry_days:
         for_you_signals.ensure_schema(conn)
 

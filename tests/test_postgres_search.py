@@ -6,6 +6,8 @@ same thing in one test, or cover what only one of them could get wrong. docs/pos
 
 from __future__ import annotations
 
+import re
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -20,7 +22,7 @@ from test_postgres_workspace import service  # noqa: F401 -- fixture, asked for 
 from baton import aliases, conversations, messages, search
 from baton.config import Config, Role
 from baton.database import Connection, connect
-from baton.database.postgres_search import excerpt
+from baton.database.postgres_search import _separators, excerpt
 from baton.database.postgres_workspace import install_workspace, open_workspace
 from baton.errors import BatonError
 from baton.wiki import pages
@@ -290,6 +292,13 @@ def test_words_beyond_latin_are_whole_on_postgresql(workspace: Board) -> None:
         assert {sent[found] for found in workspace.ids(query)} == expected, query
 
 
+def test_the_pattern_sent_splits_all_of_unicode_as_a_query_is_split() -> None:
+    sent = re.compile(_separators())  # Python reads its ranges as PostgreSQL does.
+    for start in range(1, sys.maxunicode + 1, 0x10000):
+        part = "".join(map(chr, range(start, min(start + 0x10000, sys.maxunicode + 1))))
+        assert sent.findall(part) == re.findall(r"[\W_]+", part), hex(start)
+
+
 def test_an_excerpt_is_twelve_words_around_the_first_match() -> None:
     numbered = " ".join(f"w{number}" for number in range(20))
     for text, terms, expected in (
@@ -301,3 +310,21 @@ def test_an_excerpt_is_twelve_words_around_the_first_match() -> None:
         ("... !!!", ["absent"], "... !!!"),
     ):
         assert excerpt(text, terms) == expected
+
+
+def test_an_excerpt_stays_short_around_long_words_and_runs_of_marks() -> None:
+    dots, letters, accents = "." * 32000, "x" * 32000, "\u0301" * 32000
+    for text, term, visible in (
+        (f"{dots}needle", "needle", r"\[needle\]$"),
+        (f"needle{dots}", "needle", r"^\[needle\]"),
+        (f"{letters} needle {letters}", "needle", r"x \[needle\] x"),
+        (f"needle{dots}needle", "needle", r"^\[needle\]"),
+        (f"build{dots}status", "build_status", r"^\[build\.+…\.+status\]$"),
+        (f"cafe{accents} needle", "cafe", r"^\[cafe.*\] needle$"),
+        (letters, "absent", "^x"),
+        (f"{dots}word", "absent", r"^\."),
+    ):
+        shown = excerpt(text, [term])
+        assert re.search(visible, shown), (text[:10], term)
+        assert len(shown) < 700, (text[:10], term)
+        assert "…" in shown, (text[:10], term)

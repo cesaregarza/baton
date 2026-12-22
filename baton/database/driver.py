@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sqlite3 as _sqlite3
 from collections import OrderedDict
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from threading import RLock
@@ -133,7 +133,7 @@ class Connection:
             result = self._call(self._connection.execute, statement, core_params)
         return _Result(result)
 
-    def executemany(self, statement: str, params: Sequence[tuple[Any, ...] | Mapping[str, Any]]) -> _Result:
+    def executemany(self, statement: str, params: Iterable[tuple[Any, ...] | Mapping[str, Any]]) -> _Result:
         batch = list(params)
         # SQLAlchemy treats [] as an execution without parameters; an empty batch must do no work.
         return _Result(self._call(self._connection.exec_driver_sql, statement, batch) if batch else None)
@@ -197,6 +197,11 @@ class Connection:
             self.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
             is not None
         )
+
+    def create_optional_tables(self, statements: Iterable[str]) -> None:
+        """Create a feature's tables on first use, in the caller's transaction. Only SQLite may: see postgres.py."""
+        for statement in statements:
+            self.execute(statement)
 
     @property
     def driver_error(self) -> type[Exception]:

@@ -36,7 +36,7 @@ from test_wakes import Recorder
 from baton import aliases, auth, changes, conversations, messages, topics, wakes
 from baton.config import Config
 from baton.database import Connection, connect
-from baton.database.postgres import PostgresTarget, connect_postgres
+from baton.database.postgres import PostgresConnection, PostgresTarget, connect_postgres
 from baton.database.postgres_workspace import open_workspace
 from baton.errors import BatonError
 from baton.jobs import Job
@@ -328,14 +328,15 @@ def test_a_wake_outlives_a_dead_sweeper_and_a_read_ends_it_in_flight(
 
 
 class CommitRelay:
-    """A TCP relay to the real service that drops the connection at the first COMMIT after it is armed.
+    """A TCP relay to the real service that drops the connection around the one statement its client sends after `cut`.
 
-    With `delivers` the server gets that COMMIT and has answered it before the client is cut off. Without it the
-    server never sees it. The client is told the same thing either way.
+    With `delivers` the server gets that statement and has answered it before the client is cut off. Without it the
+    server never sees it. The client is told the same thing either way. The relay reads nothing of what it passes on:
+    the client sets `cut` while no other statement is unanswered, so the next bytes are that statement or its answer.
     """
 
     def __init__(self, target: PostgresTarget, *, delivers: bool) -> None:
-        self.target, self.delivers, self.armed, self.dropped = target, delivers, False, Event()
+        self.target, self.delivers, self.cut, self.dropped = target, delivers, Event(), Event()
 
     @contextmanager
     def listening(self) -> Iterator[PostgresTarget]:
@@ -346,17 +347,14 @@ class CommitRelay:
     def _relay(self, listener: socket.socket) -> None:
         client, _ = listener.accept()
         with client, socket.create_connection((self.target.host, self.target.port)) as server:
-            committing = False
             while True:
                 for ready in select.select([client, server], [], [])[0]:
                     data = ready.recv(65536)
                     if not data:
                         return
-                    asks = ready is client and self.armed and b"COMMIT" in data
-                    if (ready is server and committing) or (asks and not self.delivers):
+                    if self.cut.is_set() and (ready is server or not self.delivers):
                         self.dropped.set()
                         return
-                    committing = committing or asks
                     (server if ready is client else client).sendall(data)
 
 
@@ -367,16 +365,23 @@ def test_an_unanswered_commit_is_an_error_and_only_a_question_settles_it(
     runtime = installed(service)
     board = prepared("postgres", Store(lambda: open_workspace(runtime), runtime.target), tmp_path)
     request = {"text": "A finding", "request_id": messages.new_request_id()}
-    delivered, deliver = [], messages.Post.deliver
+    relay = CommitRelay(runtime.target, delivers=delivers)
+    delivered: list[str] = []
+    deliver, execute = messages.Post.deliver, PostgresConnection.execute
 
     def noted(post: messages.Post, *args: Any, **kwargs: Any) -> dict[str, int]:
+        seqs = deliver(post, *args, **kwargs)
         delivered.append(post.message_id)
-        return deliver(post, *args, **kwargs)
+        return seqs
+
+    def cutting(conn: PostgresConnection, statement: Any, params: Any = ()) -> Any:
+        if delivered and statement == "COMMIT":  # the one that ends the transaction the post was written in
+            relay.cut.set()
+        return execute(conn, statement, params)
 
     monkeypatch.setattr(messages.Post, "deliver", noted)
-    relay = CommitRelay(runtime.target, delivers=delivers)
+    monkeypatch.setattr(PostgresConnection, "execute", cutting)
     with relay.listening() as target, open_workspace(replace(runtime, target=target)) as conn:
-        relay.armed = True
         with pytest.raises(Exception, match="(?i)connection") as unanswered:
             board.post(conn, "guest", **request)
         assert type(unanswered.value).__module__.startswith("psycopg")

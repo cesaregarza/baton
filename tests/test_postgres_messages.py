@@ -241,6 +241,13 @@ def test_postgres_failure_states_never_report_a_lost_write_as_stored(postgres: S
         assert counts(other) == stored(0)
         assert send(other, "after the loss")["seq"] == 1
 
+        # Version 1 has no wakes for a read to retire, so a read on its own must not keep its position either.
+        with pytest.raises(other.driver_error, match='relation "wakes" does not exist'):
+            messages.mark_read(other, "worker", 1)
+        assert not other.in_transaction
+    with postgres.open() as conn:
+        assert (messages.unread(conn, "worker"), messages.read_seq(conn, "worker")) == (1, 0)
+
 
 def test_quoted_marks_stay_text_and_bound_values_stay_values(store: Store) -> None:
     hostile = "it's \"100%\"? :name %s'); DROP TABLE mailboxes --"
@@ -251,19 +258,25 @@ def test_quoted_marks_stay_text_and_bound_values_stay_values(store: Store) -> No
         assert (tuple(row), row["what?"]) == (("?", "it's 100% %s?", hostile), hostile)
         assert tuple(conn.execute(f"{quoted}, :text", {"text": hostile}).one()) == ("?", "it's 100% %s?", hostile)
 
-        # Python's True is the number 1, and the largest 64-bit integer is kept whole.
-        rows = [(hostile, 2**63 - 1), ("positional", True)]
+        # Python's True is the number 1, and the largest 64-bit integer is kept whole. Rows that can be read only once
+        # are all stored.
+        rows = iter([(hostile, 2**63 - 1), ("positional", True)])
         conn.executemany("INSERT INTO mailboxes (recipient, last_seq, read_seq) VALUES (?, ?, 0)", rows)
         conn.executemany(
             "INSERT INTO mailboxes (recipient, last_seq, read_seq) VALUES (:recipient, :last, 0)",
-            [{"recipient": "named?", "last": 2}],
+            iter([{"recipient": "named?", "last": 2}, {"recipient": "named too", "last": 3}]),
         )
         conn.executemany(
             "UPDATE mailboxes SET read_seq = ? WHERE recipient = ? AND recipient NOT LIKE '%?'",
             [(1, hostile), (1, "positional"), (1, "named?")],
         )
         found = conn.execute("SELECT recipient, last_seq, read_seq FROM mailboxes ORDER BY last_seq")
-        assert [tuple(row) for row in found] == [("positional", 1, 1), ("named?", 2, 0), (hostile, 2**63 - 1, 1)]
+        assert [tuple(row) for row in found] == [
+            ("positional", 1, 1),
+            ("named?", 2, 0),
+            ("named too", 3, 0),
+            (hostile, 2**63 - 1, 1),
+        ]
 
 
 def test_postgres_refuses_a_bad_binding_before_the_server_sees_it(postgres: Store) -> None:
@@ -286,12 +299,14 @@ def test_postgres_refuses_a_bad_binding_before_the_server_sees_it(postgres: Stor
             for statement, fine, bad, error, reason in cases:
                 with pytest.raises(error, match=reason):
                     conn.execute(statement, bad)
-                with pytest.raises(error, match=reason):  # A good row before it is not written either.
-                    conn.executemany(statement, [fine, bad])
+                for batch in ([fine, bad], iter([fine, bad])):  # A good row before it is not written either.
+                    with pytest.raises(error, match=reason):
+                        conn.executemany(statement, batch)
             with pytest.raises(TypeError, match="positional parameters"):
                 conn.execute("SELECT '?'", ("worker",))  # The quoted mark is not a place for a value.
-            with pytest.raises(TypeError, match="all named or all positional"):
-                conn.executemany(positional, [good, good_named])
+            for mixed in ([good, good_named], iter([good, good_named])):
+                with pytest.raises(TypeError, match="all named or all positional"):
+                    conn.executemany(positional, mixed)
         assert conn.execute("SELECT COUNT(*) FROM mailboxes").one()[0] == 0
 
 

@@ -6,9 +6,9 @@ PostgreSQL workspace yet.
 
 ## How a text is matched
 
-The server puts each text in lower case, drops its accents and turns whatever stands between words into spaces. It does
-the same to each term of the query, then looks for the term as a plain string. `baton/database/postgres_search.py` holds
-the SQL.
+The server puts each text in lower case, drops its [accents](#what-differs) and turns whatever stands between words into
+spaces. It does the same to each term of the query, then looks for the term as a plain string.
+`baton/database/postgres_search.py` holds the SQL.
 
 - A query is never parsed on the server, so no operator, wildcard or quote in it means anything. Terms are bound
   parameters.
@@ -21,12 +21,14 @@ the SQL.
 - Who may find what. The access conditions are the same SQL, applied before the rank and the limit: membership, join
   points, removal, direct messages, guests and the sources of an artifact.
 - The checks on a query: 1 to 8 words, 200 characters, and `limit` from 1 to 50.
-- Every word must appear, as a whole word, in any case and with or without accents. `build_status` finds the two words
-  side by side.
+- Every word must appear, as a whole word, in any case. Latin letters match with or without their accents, so `resume`
+  finds `Résumé`. `build_status` finds the two words side by side.
 - Only a wiki page's current text is searched, at or under `prefix`.
 - Order is by rank, then newest first and last stored for messages, newest first and ID for artifacts, and path for wiki
-  pages. A smaller `limit` returns the start of the same list.
-- Query vectors only reorder keyword matches the caller may read.
+  pages. In this order, a smaller `limit` returns the start of the same list.
+- Query vectors only reorder keyword matches the caller may read. They reorder a pool of up to four times `limit` for
+  messages and as many for artifacts. A larger `limit` widens the pool, and a match that enters it can come first, so
+  with a query vector a smaller `limit` need not return the start of the same list.
 - An ID or a producer with a NUL character in it names nothing, and is answered as one that does not exist.
 
 ## What differs
@@ -36,10 +38,21 @@ the SQL.
 | Rank | BM25, which weighs a term by how rare it is in the whole index | The share of the text that the matches fill, so no other text affects it. The order can differ, most of all for several words |
 | Cost | An index lookup | Each text the other conditions leave is read and folded, so the time grows with their total size |
 | Snippet | Up to 12 words, from the part SQLite scores best | Up to 12 words around the first match, with the same brackets |
-| Accents | Dropped from the letters SQLite's tables list | Dropped from every script, so `й` and `и` match each other |
+| Accents | Dropped from the letters SQLite's tables list | The combining marks U+0300 to U+036F are dropped from any letter, so `й` and `и` match each other. Other marks are not: `が` and `か` are different words, because the Japanese dakuten is U+3099 |
+
+## Cost
 
 The cost is an open limitation. An index would need a new schema version, and there is no measurement yet that says how
 large a workspace can grow without one.
+
+- **For each text** that the other conditions leave, the server runs two regular expression replacements, two
+  normalizations and a change of case over its whole length, then one string search or more for each term. `limit` does
+  not reduce this, since every match has to be ranked first. A narrower thread, topic or `before` does.
+- **For each keyword query**, Baton sends the pattern of what stands between words, as one bound parameter. It takes 21
+  bytes for each of several hundred ranges, so some tens of kilobytes at most. A search of messages and artifacts is two
+  queries. PostgreSQL compiles the pattern and keeps it for the session, so a new connection compiles it again.
+- **Once in each host process**, the first search makes that pattern from Python's own Unicode data. It looks at 1.1
+  million code points one at a time and keeps only the ranges. First searches that overlap may each do so.
 
 ## Not on PostgreSQL
 

@@ -36,8 +36,7 @@ def ensure_schema(conn: Connection) -> None:
 def _create_tables(conn: Connection) -> None:
     """Create the peer tables in the caller's transaction. SQLite rolls the DDL back with it."""
     if not conn.table_exists("worker_peer_questions"):
-        for statement in WORKER_PEER_TABLES:
-            conn.execute(statement)
+        conn.create_optional_tables(WORKER_PEER_TABLES)
 
 
 def require_enabled(config: Config) -> None:

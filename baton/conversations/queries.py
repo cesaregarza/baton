@@ -235,6 +235,7 @@ def attention_signals(
 
     `subject` filters signals but never grants access. A projected role's replies can be limited to
     person-authored messages; a human seat always requests that restriction for its own replies.
+    Both lists are newest first. Posts of one time and position, in different threads, are latest stored first.
     """
     visible, params = board_read.message_condition(config, viewer)
     params["subject"] = subject
@@ -249,7 +250,7 @@ def attention_signals(
             "SELECT m.*, m.conversation_seq AS seq FROM posts m JOIN conversations c ON c.id = m.conversation_id"
             " WHERE ((m.sender = :subject AND m.reply_to IS NOT NULL)"
             " OR (m.sender NOT IN (:reader, :subject) AND (m.needs_decision <> 0 OR m.attention IS NOT NULL)))"
-            f"{under} AND {visible} ORDER BY m.at DESC, m.conversation_seq DESC",
+            f"{under} AND {visible} ORDER BY m.at DESC, m.conversation_seq DESC, m.post_key DESC",
             params,
         )
         for batch in batched(rows, messages.MAX_PAGE_MESSAGES):

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -28,6 +28,7 @@ from baton.config import ConfigError
 from baton.errors import InvalidRequest
 
 from .driver import Connection, StoreBusy, _Result
+from .store import SchemaMismatch
 
 __all__ = ["PostgresConnection", "PostgresTarget", "connect_postgres", "create_message_store", "lock_key"]
 
@@ -197,10 +198,17 @@ class PostgresConnection(Connection):
             return super().execute(text(statement))
         return super().execute(sql, tuple(_value(value) for value in params))
 
-    def executemany(self, statement: str, params: Sequence[tuple[Any, ...] | Mapping[str, Any]]) -> _Result:
-        """Run one statement for each row, bound as `execute` binds it. An empty batch does no work."""
-        named = [_named(row) for row in params if isinstance(row, Mapping)]
-        rows = [tuple(_value(value) for value in row) for row in params if not isinstance(row, Mapping)]
+    def executemany(self, statement: str, params: Iterable[tuple[Any, ...] | Mapping[str, Any]]) -> _Result:
+        """Run one statement for each row, bound as `execute` binds it. An empty batch does no work.
+
+        Every row is read, once, and checked before the first is sent."""
+        named: list[dict[str, Any]] = []
+        rows: list[tuple[Any, ...]] = []
+        for row in params:
+            if isinstance(row, Mapping):
+                named.append(_named(row))
+            else:
+                rows.append(tuple(_value(value) for value in row))
         if named and rows:
             raise TypeError("the rows of one batch are all named or all positional")
         if named:
@@ -221,6 +229,14 @@ class PostgresConnection(Connection):
             {"schema": self.schema, "name": name},
         )
         return found.fetchone() is not None
+
+    def create_optional_tables(self, statements: Iterable[str]) -> None:
+        """Refuse. A workspace is installed with every table, and one more would make a version 1 store unknown to
+        its upgrade."""
+        raise SchemaMismatch(
+            f"PostgreSQL schema {self.schema} lacks this feature's tables, which only installing or upgrading the"
+            " workspace adds"
+        )
 
     @property
     def driver_error(self) -> type[Exception]:

@@ -31,8 +31,7 @@ def ensure_schema(conn: Connection) -> None:
     """Initialize optional assignment tables only on an enabled host or authorized issuance path."""
     if not conn.table_exists("worker_goals"):
         with conn.transaction():
-            for statement in WORKER_TABLES:
-                conn.execute(statement)
+            conn.create_optional_tables(WORKER_TABLES)
 
 
 def ensure_result_schema(conn: Connection) -> None:
@@ -40,8 +39,7 @@ def ensure_result_schema(conn: Connection) -> None:
     ensure_schema(conn)
     if not conn.table_exists("worker_result_submissions"):
         with conn.transaction():
-            for statement in WORKER_RESULT_TABLES:
-                conn.execute(statement)
+            conn.create_optional_tables(WORKER_RESULT_TABLES)
 
 
 def require_enabled(config: Config) -> None:

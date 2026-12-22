@@ -12,7 +12,7 @@ import re
 import time
 import traceback
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -20,11 +20,13 @@ from threading import Event
 from typing import Any
 
 import pytest
+from conftest import make_config
 from test_postgres_messages import ENV, counts, send, stored
+from test_worker_assignments import provision_arguments
 
 import baton
-from baton import messages
-from baton.config import ConfigError
+from baton import assignment_peers, assignments, for_you, messages
+from baton.config import Assignments, ConfigError
 from baton.database import SCHEMA_VERSION, Connection, SchemaMismatch, connect, postgres, postgres_workspace, schema
 from baton.database.postgres import PostgresConnection, PostgresTarget, connect_postgres, create_message_store, lock_key
 from baton.database.postgres_schema import (
@@ -508,6 +510,49 @@ def test_a_version_1_store_upgrades_whole_or_not_at_all(service: Service, monkey
         assert send(conn, "after the upgrade")["seq"] == 3
         assert [row["seq"] for row in conn.execute("SELECT seq FROM events ORDER BY pos")] == [1, 2, 3]
         assert counts(conn) == stored(3)
+
+
+def test_features_refused_on_a_version_1_store_leave_it_ready_to_upgrade(
+    service: Service, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one = service.workspace("one")
+    host = make_config(tmp_path).config
+    config = replace(host, assignments=Assignments(enabled=True, issuer_roles=("planner",)))
+    request_id = messages.new_request_id()
+    # The owner made this store, so the server itself would let it add the tables.
+    with connect_postgres(one.target) as conn:
+        create_message_store(conn)
+        sent = send(conn, "kept", request_id)
+        before, made = rows(conn), postgres_workspace.catalogue(conn)
+
+        def refused(use: Callable[[], object]) -> None:
+            with pytest.raises(SchemaMismatch, match="lacks this feature's tables"):
+                use()
+            assert not conn.in_transaction
+            assert (postgres_workspace.catalogue(conn), rows(conn)) == (made, before)
+
+        arguments = provision_arguments(membership_token_digest="0" * 64)
+        refused(lambda: assignments.provision(conn, config, "planner", **arguments))
+        refused(lambda: assignments.revoke(conn, config, "planner", member_id="member-measure"))
+        refused(lambda: for_you.ensure_schema(conn))
+        refused(lambda: for_you.ensure_schema(conn, telemetry_days=30))
+        with monkeypatch.context() as patched:  # Past the first tables, the extensions refuse for themselves.
+            patched.setattr(assignments, "ensure_schema", lambda conn: None)
+            refused(lambda: assignments.ensure_result_schema(conn))
+            refused(lambda: assignment_peers.ensure_schema(conn))
+        assert send(conn, "kept", request_id) == {**sent, "created": False}
+        assert send(conn, "still version 1")["seq"] == 2
+
+    assert inspect_workspace(one) == Inspection(state="proof")
+    upgraded = upgrade_workspace(one)
+    assert upgraded.upgraded_from == 1
+    with open_workspace(service.runtime(one, upgraded)) as conn:
+        assert send(conn, "kept", request_id) == {**sent, "created": False}
+        assert send(conn, "after the upgrade")["seq"] == 3
+        assert counts(conn) == stored(3)
+        # The same calls find their tables now.
+        for_you.ensure_schema(conn, telemetry_days=30)
+        assert assignments.provision(conn, config, "planner", **arguments)["replayed"] is False
 
 
 def test_concurrent_installs_agree_and_opens_wait_for_a_schema_change(
