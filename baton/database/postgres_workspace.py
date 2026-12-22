@@ -1,7 +1,8 @@
-"""Install, inspect, upgrade and open one PostgreSQL workspace. For an operator's own code only.
+"""Install, inspect, upgrade and open one PostgreSQL workspace.
 
-No configuration, CLI command, MCP tool or route reaches this module, and SQLite remains the backend of every
-workspace a host serves. docs/postgres.md is the operator's guide.
+Installing, inspecting and upgrading are for an operator's own code only: no configuration, CLI command or MCP tool
+reaches them. A host opens a workspace through `route.py`, when its configuration names one. docs/postgres.md is the
+operator's guide.
 
 Two database roles are involved. The owner creates the schema and changes it. The runtime role reads and writes rows,
 and can neither change the schema nor reach another workspace. Every function here checks the whole schema and both
@@ -133,14 +134,16 @@ def inspect_workspace(owner: WorkspaceOwner) -> Inspection:
         return Inspection(state="current", installation=_verified_for(conn, owner))
 
 
-def open_workspace(runtime: WorkspaceRuntime) -> PostgresConnection:
-    """Open the workspace as its runtime role, or raise. The caller closes the connection.
+def open_workspace(runtime: WorkspaceRuntime, *, read_only: bool = False) -> PostgresConnection:
+    """Open the workspace as its runtime role, or raise. The caller closes the connection. `read_only` can only read.
 
     Until then it holds a shared lock that keeps an owner from changing the schema under it. If the server session is
     lost, so are the lock and these checks, and the connection refuses any further use.
     """
     conn = connect_postgres(runtime.target)
     try:
+        if read_only:
+            conn.refuse_writes()
         _check_login(conn, runtime.target.user)
         _lock(conn, "schema", conn.schema, shared=True)
         with conn.snapshot():

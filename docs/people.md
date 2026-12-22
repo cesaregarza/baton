@@ -111,8 +111,8 @@ policy allows that one file from the dashboard's own origin, and nothing inline.
 ## Browser seat
 
 The browser seat lets one human role read conversations, acknowledge messages, and reply from a browser.
-It is off by default. It listens on loopback and needs a proxy that terminates HTTPS at the configured
-origin. Give the seat its own host name:
+It is off by default, and is refused for a workspace [served from PostgreSQL](postgres-routing.md). It listens
+on loopback and needs a proxy that terminates HTTPS at the configured origin. Give the seat its own host name:
 
 ```toml
 [roles.operator]

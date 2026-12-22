@@ -54,16 +54,17 @@ from typing import Any
 from urllib.parse import parse_qs, quote
 from zoneinfo import ZoneInfo
 
-from baton import auth, board_read, conversations, datadir, jobs, messages
-from baton.config import Config, ConfigError
-from baton.database import Connection, Row
-from baton.database.store import connect
 from baton.errors import (
     BatonError,
     ConversationRateLimited,
     IdempotencyConflict,
     NotAParticipant,
 )
+
+from baton import auth, board_read, conversations, datadir, jobs, messages
+from baton.config import Config, ConfigError
+from baton.database import Connection, Row
+from baton.database.store import connect
 
 from .models import Response as Response
 from .models import _Refusal as _Refusal
@@ -134,7 +135,7 @@ def respond(config: Config, method: str, target: str, headers: list[tuple[str, s
     """Answer one request. `headers` keeps every (name, value) pair as received, repeats included."""
     try:
         request = _parse(config, method, target, headers, body)
-        conn = connect(config.db_path)
+        conn = connect(config.store)
         try:
             return _route(config, conn, request)
         finally:
@@ -243,7 +244,7 @@ def _login(config: Config, conn: Connection, request: _Request) -> Response:
         ).rowcount
     if not fresh or not _same(request.cookies.get(PRE_COOKIE, ""), pre):
         return _login_form(conn, 403, '<p class="notice-box">That login form had expired. Paste the token again.</p>')
-    key = str(config.db_path)
+    key = str(config.data_dir)
     with _failures_lock:
         failures = _failures.setdefault(key, deque())
         while failures and now - failures[0] > 3600:
@@ -349,7 +350,7 @@ def _logout(conn: Connection, session: _Session) -> Response:
 
 def logout_all(config: Config) -> int:
     """End every seat session at once; `baton seat logout-all`."""
-    conn = connect(config.db_path)
+    conn = connect(config.store)
     try:
         with conn.transaction():
             live, now = conn.execute("SELECT digest FROM seat_sessions WHERE ended_at IS NULL").fetchall(), _now()
@@ -891,7 +892,7 @@ def _free_cut_off_sends(config: Config) -> None:
     request in flight and nothing is legitimately held: every form's holders go to 0, and a form with no stored
     message (in `message_requests`) has its place freed. A stored send stays counted.
     """
-    conn = connect(config.db_path)
+    conn = connect(config.store)
     try:
         with conn.transaction():
             conn.execute("UPDATE seat_requests SET holders = 0 WHERE holders != 0")

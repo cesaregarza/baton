@@ -11,10 +11,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from baton.errors import InvalidRequest
+
 from baton import changes, derived, for_you_signals
 from baton.config import Config, config_path
 from baton.database.store import connection
-from baton.errors import InvalidRequest
 
 
 def add_commands(commands: Any) -> None:
@@ -154,7 +155,7 @@ def _add_generation_commands(index: Any) -> None:
 
 
 def _index(config: Config, operation: Any, *, read_only: bool = False) -> Any:
-    with connection(config.db_path, read_only=read_only) as conn:
+    with connection(config.store, read_only=read_only) as conn:
         return operation(conn)
 
 
@@ -205,8 +206,9 @@ def _graph_export(config: Config, args: Any) -> Any:
 
 
 def _graph_publish(config: Config, args: Any) -> Any:
-    from baton.graph.export import invalid_graph
     from baton.graph.publication import publish_graph
+
+    from baton.graph.export import invalid_graph
 
     return invalid_graph(
         lambda: _index(

@@ -6,14 +6,16 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from baton import events
-from baton.agents.secretary.inbox import sources
-from baton.database import Connection, connect, connect_read_only, snapshot, transaction
 from baton.database.driver import Row
 from baton.errors import Forbidden, InvalidRequest
 
+from baton import events
+from baton.agents.secretary.inbox import sources
+from baton.database import Connection, connect, connect_read_only, snapshot, transaction
+
 if TYPE_CHECKING:
     from baton.agents.agent import Agent
+
     from baton.config import Config
 
 MAX_PAGE_SIZE = 100
@@ -53,7 +55,7 @@ class SummaryArchive:
             return None
         deliverable = {key: result[key] for key in _DELIVERABLE_FIELDS if key in result}
         encoded = json.dumps(deliverable, ensure_ascii=False, separators=(",", ":"))
-        with connect(self.config.db_path) as conn, transaction(conn):
+        with connect(self.config.store) as conn, transaction(conn):
             conn.execute(
                 "INSERT INTO secretary_summaries"
                 " (secretary_id,principal,decision_id,result,created_at) VALUES (?,?,?,?,?)"
@@ -85,7 +87,7 @@ class SummaryArchive:
 
     def _page(self, principal: str, *, after: int, limit: int) -> dict:
         _page_args(after, limit)
-        with connect_read_only(self.config.db_path) as conn, snapshot(conn):
+        with connect_read_only(self.config.store) as conn, snapshot(conn):
             rows = conn.execute(
                 "SELECT cursor,secretary_id,principal,decision_id,result,created_at FROM secretary_summaries"
                 " WHERE principal=? AND cursor>? ORDER BY cursor LIMIT ?",

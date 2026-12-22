@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from baton.config import Config
 from baton.config.secretary import Policy, fingerprint
-from baton.database.store import connect_read_only
 from baton.errors import InvalidRequest
+
+from baton.config import Config
+from baton.database.store import connect_read_only
 
 from . import read, sources
 
@@ -35,7 +36,7 @@ class ReferenceWindow:
     @classmethod
     def read(cls, config: Config, policy: Policy, since: int, through: int) -> ReferenceWindow:
         """Snapshot source identities even when a range no longer fits the model's input limits."""
-        with connect_read_only(config.db_path) as baton, baton.snapshot():
+        with connect_read_only(config.store) as baton, baton.snapshot():
             epoch = sources._epoch(baton)
             head = baton.execute("SELECT COALESCE(MAX(pos),0) FROM events").one()[0]
             if not 0 <= since <= through <= head:

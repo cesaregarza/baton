@@ -12,15 +12,18 @@ including optional search indexes.
 
 from __future__ import annotations
 
+import fcntl
+import os
 import secrets
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from baton import datadir
-from baton.config import ConfigError
 from baton.database.files import open_private
+
+from baton import datadir
+from baton.config import ConfigError, PostgresStore
 
 from . import migrations as _migrations
 from .driver import Connection, OperationalError
@@ -48,15 +51,64 @@ class SchemaMismatch(ConfigError):
     code = "schema_mismatch"
 
 
-def connect(path: Path) -> Connection:
+# A host's own SQLite database, and the file beside it that says its rows are on PostgreSQL instead: see route.py.
+HOST_DATABASE = "baton.db"
+ROUTE_FILE = "postgres.json"
+
+
+def _refuse_moved(path: Path) -> None:
+    """Refuse `baton.db` where PostgreSQL has been the store. A new, empty one would hide what is there."""
+    if path.name == HOST_DATABASE and os.path.lexists(path.parent / ROUTE_FILE):
+        raise ConfigError(
+            f"{path.parent / ROUTE_FILE} says that this workspace is on PostgreSQL, so {HOST_DATABASE} is not opened "
+            "here. Restore [workspace.postgres], or follow docs/postgres-routing.md to return to SQLite"
+        )
+
+
+@contextmanager
+def first_open(data_dir: Path) -> Generator[int]:
+    """Hold the checked data directory while its one store is chosen, and yield its descriptor.
+
+    Creating `baton.db` and writing `postgres.json` each happen in here, after looking for the other, so two first
+    opens cannot both win. The lock is on the directory, so it adds no file and touches none of SQLite's own locks.
+    Hold it for local file work only, never while waiting for a server.
+    """
+    with datadir.opened(data_dir) as directory:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+        except OSError as error:
+            raise ConfigError(f"{data_dir} cannot be locked to choose its store: {error.strerror}") from None
+        try:
+            yield directory
+        finally:
+            fcntl.flock(directory, fcntl.LOCK_UN)  # Not left to the close: a child being started may hold a copy.
+
+
+def _open_file(path: Path) -> Connection:
+    """Open the database file. Only creating a host's own needs the lock, since route.py refuses an existing one."""
+    if path.name != HOST_DATABASE or os.path.lexists(path):
+        _refuse_moved(path)
+        return open_private(path)
+    with first_open(path.parent):
+        _refuse_moved(path)
+        return open_private(path)
+
+
+def connect(path: Path | PostgresStore) -> Connection:
     """Open the database in a checked data directory, creating the schema on first use.
+
+    A host passes its `Config.store`. For one on PostgreSQL that is no path, and route.py opens it or raises.
 
     The file is created 0600 before SQLite opens it, and SQLite gives its WAL
     and shared-memory files the database's permissions. The connection uses
     autocommit between explicit transaction blocks. A current schema opens without a write
     transaction; only a new or older database runs initialization and migration.
     """
-    conn = open_private(path)
+    if isinstance(path, PostgresStore):
+        from .route import open_store  # which imports this module
+
+        return open_store(path)
+    conn = _open_file(path)
     try:
         version = _refuse_other_schema(conn)
         if conn.execute("PRAGMA journal_mode").one()[0] != "wal":
@@ -73,7 +125,7 @@ def connect(path: Path) -> Connection:
 
 
 @contextmanager
-def connection(path: Path, *, read_only: bool = False) -> Generator[Connection]:
+def connection(path: Path | PostgresStore, *, read_only: bool = False) -> Generator[Connection]:
     """Own a connection's lifetime; domain operations still own their transactions."""
     conn = connect_read_only(path) if read_only else connect(path)
     try:
@@ -263,13 +315,18 @@ def _ensure_wiki_index(conn: Connection) -> None:
     )
 
 
-def connect_read_only(path: Path) -> Connection:
+def connect_read_only(path: Path | PostgresStore) -> Connection:
     """Open the database for reading only, as the local `baton index` commands do.
 
     Read-only twice over: the file is opened `mode=ro`, and `PRAGMA query_only` refuses any write the
     connection is asked for. It never creates or upgrades the schema, so a database another version made is
-    refused: start the host once to migrate it.
+    refused: start the host once to migrate it. On PostgreSQL the server refuses the writes.
     """
+    if isinstance(path, PostgresStore):
+        from .route import open_store  # which imports this module
+
+        return open_store(path, read_only=True)
+    _refuse_moved(path)
     directory = datadir.canonical(path.parent)
     path = directory / path.name
     with datadir.opened(directory):

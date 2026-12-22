@@ -8,14 +8,20 @@ from baton.graph.source import canonical, load_source
 from baton.graph.storage import atomic_json, distinct_paths, state_lock
 from baton.messages.rendering import attribution, author_label
 
+from baton.config import PostgresStore
+
 MAX_POSTS = 10_000
 MAX_BYTES = 20_000_000
 
 
 def checked_paths(config, *, protected_paths=(), **paths):
     """Artifacts cannot alias host state or any explicitly protected configuration file."""
-    host = config.db_path
-    protected = [host, Path(str(host) + "-wal"), Path(str(host) + "-shm"), *protected_paths]
+    store = config.store
+    if isinstance(store, PostgresStore):  # Its rows are in no file here, but its credentials are.
+        host = [store.password_file, *([store.ca_file] if store.ca_file else [])]
+    else:
+        host = [store, Path(str(store) + "-wal"), Path(str(store) + "-shm")]
+    protected = [*host, *protected_paths]
     if paths.get("receipt") is not None:
         paths["receipt lock"] = Path(str(Path(paths["receipt"]).resolve()) + ".lock")
     distinct_paths(**paths, **{f"protected {i}": path for i, path in enumerate(protected)})

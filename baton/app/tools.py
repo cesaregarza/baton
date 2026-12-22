@@ -8,24 +8,24 @@ import secrets
 from contextlib import AbstractContextManager
 from typing import Annotated, Any
 
+from baton.app.for_you_tools import ForYouTools
+from baton.app.graph_tools import GraphTools
+from baton.app.reference_tools import ReferenceTools
+from baton.app.topic_tools import TopicTools
+from baton.errors import Forbidden, InvalidRequest
+from baton.jobs import Job
+from baton.messages import inspections
+from baton.swarm import recovery
 from mcp.server.auth.middleware.auth_context import get_access_token
 from pydantic import Field, StrictInt
 
 from baton import aliases, assignment_peers, assignments, conversations, for_you_signals, jobs, messages, topics
 from baton import search as search_module
 from baton.agents import Agent
-from baton.app.for_you_tools import ForYouTools
-from baton.app.graph_tools import GraphTools
-from baton.app.reference_tools import ReferenceTools
-from baton.app.topic_tools import TopicTools
 from baton.app.wiki_tools import WikiTools
 from baton.config import Config
 from baton.database import Connection
 from baton.database.store import connection
-from baton.errors import Forbidden, InvalidRequest
-from baton.jobs import Job
-from baton.messages import inspections
-from baton.swarm import recovery
 
 MAX_WAIT_SECONDS = 30
 
@@ -1021,4 +1021,4 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         return self._config.conversations.guest_history_page_bytes if role == "guest" else None
 
     def _conn(self) -> AbstractContextManager[Connection]:
-        return connection(self._config.db_path)
+        return connection(self._config.store)

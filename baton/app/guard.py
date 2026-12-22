@@ -3,6 +3,7 @@
 import functools
 import inspect
 import json
+import logging
 import os
 import threading
 import time
@@ -11,6 +12,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
+from baton.agents.permissions import Permissions
+from baton.app.reference_tools import LiteralArguments
+from baton.app.tool_policy import BY_NAME, ToolPolicy
+from baton.errors import BatonError, Forbidden, InvalidRequest
+from baton.wiki import pages as wiki_pages
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.context import CallNext, HandlerResult, ServerMiddleware, ServerRequestContext
 from mcp.server.mcpserver.tools import Tool
@@ -19,13 +25,9 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, TextContent
 
 from baton import aliases, auth, datadir, messages, topics
-from baton.agents.permissions import Permissions
-from baton.app.reference_tools import LiteralArguments
-from baton.app.tool_policy import BY_NAME, ToolPolicy
 from baton.config import Config
+from baton.database.route import failed as store_failed
 from baton.database.store import connect
-from baton.errors import BatonError, Forbidden, InvalidRequest
-from baton.wiki import pages as wiki_pages
 
 from .catalog import (
     AUDITED_IDS,
@@ -35,6 +37,13 @@ from .catalog import (
     TOKEN_ARGUMENT,
 )
 
+log = logging.getLogger("baton.app.guard")
+# All that a client is told when PostgreSQL cannot be opened or fails under a call. The driver's own text can name the
+# server, its roles and stored values.
+STORE_FAILED = (
+    "the workspace's database is unavailable or failed during this call. A write may already be stored: repeat it only "
+    "with the same request_id, or read the state first"
+)
 HOURLY_LIMITS = {auth.SCOPE_READ: 1200, auth.SCOPE_WRITE: 300, auth.SCOPE_WORKER: 1200}
 WORKER_METHODS = frozenset(
     {
@@ -115,6 +124,17 @@ def worker_protocol_guard(config: Config) -> ServerMiddleware[Any]:
     return cast(ServerMiddleware[Any], guard)
 
 
+async def hide_store_failure(ctx: Any, call_next: Any) -> Any:
+    """Server middleware: what `Guard.wrap` does for a tool, for the methods that integrations add."""
+    try:
+        return await call_next(ctx)
+    except Exception as error:
+        if not store_failed(error):
+            raise
+        log.error("a request failed on the workspace's database (%s)", type(error).__name__)
+        raise MCPError(-32603, STORE_FAILED) from None
+
+
 class Guard:
     """Scope check, hourly limit and audit line around every tool call; binds the caller's role."""
 
@@ -131,7 +151,14 @@ class Guard:
 
         @functools.wraps(body)
         def guarded(**kwargs: Any) -> Any:
-            return self._guarded_call(name, scope, body, policy, passes_context, kwargs)
+            try:
+                return self._guarded_call(name, scope, body, policy, passes_context, kwargs)
+            except Exception as error:
+                if not store_failed(error):
+                    raise
+                # An error and not a refusal, which would say that nothing was stored.
+                log.error("%s failed on the workspace's database (%s)", name, type(error).__name__)
+                raise RuntimeError(STORE_FAILED) from None
 
         # The role is bound from the credential, so it is not part of the tool's schema; `token` is everyone's.
         guarded.__dict__["__signature__"] = _tool_signature(name, body)
@@ -236,7 +263,7 @@ class Guard:
         """A present token selects the alias, and the alias's mapping the role the call runs as."""
         if call["credential_role"] != "guest":
             raise Forbidden("a binding token is accepted only on a guest credential")
-        conn = connect(self._config.db_path)
+        conn = connect(self._config.store)
         try:
             call["identity"] = aliases.resolve_binding(conn, proof)
         finally:
@@ -266,7 +293,7 @@ class Guard:
     def _admit_post(self, principal: Any, call: dict[str, Any]) -> None:
         if call["identity"] is None:
             raise Forbidden("alias binding is missing, invalid or expired")
-        conn = connect(self._config.db_path)
+        conn = connect(self._config.store)
         try:
             aliases.admit_post(conn, self._config, principal, call["identity"])
         finally:

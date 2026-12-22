@@ -1,8 +1,8 @@
-"""Experimental, opt-in PostgreSQL connection, and version 1 of its schema: direct messages outside any job.
+"""Opt-in PostgreSQL connection, and version 1 of its schema: direct messages outside any job.
 
-Nothing in Baton selects this module: a developer imports it and passes a `PostgresTarget`. It needs the
-`postgres` extra. SQLite remains the backend for every workspace. `connect_postgres` checks nothing about the schema
-it reaches; `postgres_workspace.py` installs, upgrades and opens a complete workspace.
+It needs the `postgres` extra, and SQLite remains the default. `connect_postgres` takes a `PostgresTarget` and checks
+nothing about the schema it reaches; `postgres_workspace.py` installs, upgrades and opens a complete workspace, and
+`route.py` opens the one that a host's configuration names.
 
 Baton's domain modules give this connection the SQL they give SQLite, so that SQL must be valid on both. Only the
 placeholder differs: a `?` is handed to the driver as its own. Nothing else in a statement is changed, so one that is
@@ -19,13 +19,13 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
+from baton.errors import InvalidRequest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
 from baton.config import ConfigError
-from baton.errors import InvalidRequest
 
 from .driver import Connection, StoreBusy, _Result
 from .store import SchemaMismatch
@@ -104,7 +104,8 @@ _MESSAGE_TABLES = (
 class PostgresTarget:
     """Where one store lives, given by trusted host-side code and never by a tool caller.
 
-    It takes separate fields, not a URL. Without a password, libpq uses its own sources, such as `~/.pgpass`.
+    It takes separate fields, not a URL. Without a password, libpq uses its own sources, such as `~/.pgpass`. The two
+    TLS settings are libpq's own, which also chooses them when they are None.
     """
 
     host: str
@@ -113,6 +114,8 @@ class PostgresTarget:
     schema: str
     port: int = 5432
     password: str | None = field(default=None, repr=False)
+    sslmode: str | None = None
+    sslrootcert: str | None = None
 
     def __post_init__(self) -> None:
         if not _SCHEMA_NAME.fullmatch(self.schema):
@@ -181,12 +184,18 @@ class PostgresConnection(Connection):
     is lost every use raises, where SQLAlchemy alone would connect again after a rollback.
     """
 
-    __slots__ = ("schema", "_store_key")
+    __slots__ = ("schema", "_store_key", "_access")
 
     def __init__(self, engine: Engine, schema: str) -> None:
         super().__init__(engine, dispose_engine_on_close=True)
         self.schema = schema
         self._store_key = lock_key("store", schema)
+        self._access = "READ WRITE"
+
+    def refuse_writes(self) -> None:
+        """Only read from now on, as SQLite's `query_only` does. The server refuses a write, in any block or in none."""
+        self.execute("SET default_transaction_read_only = on")
+        self._access = "READ ONLY"
 
     def execute(self, statement: Any, params: Sequence[Any] | Mapping[str, Any] = ()) -> _Result:
         if not isinstance(statement, str):
@@ -326,7 +335,7 @@ def _transaction(conn: PostgresConnection, *, wait: bool) -> Generator[Connectio
     """
     if conn.in_transaction:
         raise RuntimeError("nested write transactions are not supported")
-    with _block(conn, "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"):
+    with _block(conn, f"BEGIN ISOLATION LEVEL READ COMMITTED {conn._access}"):
         store = {"store": conn._store_key}
         if wait:
             conn.execute("SELECT pg_advisory_xact_lock(:store)", store).one()
@@ -355,6 +364,7 @@ def connect_postgres(target: PostgresTarget) -> PostgresConnection:
         port=target.port,
         database=target.database,
     )
+    tls = {"sslmode": target.sslmode, "sslrootcert": target.sslrootcert}
     try:
         # Each connection owns its engine, so no password stays in the driver's engine cache.
         engine = create_engine(
@@ -367,6 +377,7 @@ def connect_postgres(target: PostgresTarget) -> PostgresConnection:
                 "client_encoding": "utf8",
                 # Only the store's own schema, never `public`.
                 "options": f"-c search_path={target.schema} -c lock_timeout={_LOCK_TIMEOUT}",
+                **{name: value for name, value in tls.items() if value is not None},
             },
         )
     except ImportError as exc:

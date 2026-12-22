@@ -12,12 +12,13 @@ import os
 import re
 from pathlib import Path
 
+from baton.errors import BatonError, InvalidRequest
+
 from baton import config as config_module
 from baton import datadir, messages
 from baton.config import Config, ConfigError
 from baton.config import secretary as policy_module
 from baton.database import Connection, Row, store
-from baton.errors import BatonError, InvalidRequest
 
 from . import sources
 
@@ -40,7 +41,7 @@ def read(
 ) -> dict:
     """One page for the policy's principal: after an event position, or for the given message ids."""
     _check(after, ids, limit, max_bytes)
-    baton = store.connect_read_only(config.db_path)
+    baton = store.connect_read_only(config.store)
     try:
         with store.snapshot(baton):
             principal = policy_module.load_policy(config, policy_path).principal

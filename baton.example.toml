@@ -17,6 +17,17 @@ data_dir = "~/.local/share/baton"
 # name = "research"
 # Optional standing goal for `baton swarm launch` runs that give no --goal. Guests can read it.
 # swarm_goal = "Identify restaurants whose opening hours need rechecking from the existing evidence"
+# Optional: serve this workspace from PostgreSQL instead of SQLite. Read docs/postgres-routing.md first. Adding this
+# copies nothing, and it is refused while the data directory still holds baton.db or the browser seat is enabled.
+# [workspace.postgres]
+# installation_id = "install_<32 hex characters>"   # what installing the workspace returned
+# host = "127.0.0.1"                          # another machine is reached only over verified TLS; see ca_file
+# port = 5432
+# database = "example"
+# user = "example_runtime"                    # the runtime role, never the owner
+# schema = "baton_example"
+# password_file = "/etc/baton-example/password"   # one line, mode 0600, in a private directory of its own
+# ca_file = "/etc/baton-example-ca.pem"       # optional, only with a remote host; the system's authorities otherwise
 
 # Roles are the names agents act as. Each credential maps to exactly one role.
 [roles.planner]

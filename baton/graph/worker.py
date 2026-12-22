@@ -21,15 +21,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from baton.config import Config
 from baton.config.graph_worker import CONVERSATION_ID
-from baton.database.store import connection
 from baton.errors import BatonError
-from baton.graph import compact
-from baton.graph import snapshot as snapshot_module
 from baton.graph.context import require_search
 from baton.graph.contract import SCHEMA, GraphError, current
-from baton.graph.export import export_source
 from baton.graph.failure import DURABLE, REFUSALS, Category, TransportError
 from baton.graph.ledger import RETRY_DELAY, Budget, Ledger, WorkerBusy, meter_report, next_utc_day, refusal_delay
 from baton.graph.operations import InputOverflow, apply, prepare, restore_copies
@@ -37,6 +32,12 @@ from baton.graph.publication import publish_graph
 from baton.graph.source import canonical, digest, load_json, load_source
 from baton.graph.storage import atomic_json, load_state, state_lock
 from baton.graph.transport import Limits, Transport, for_config
+
+from baton.config import Config
+from baton.database.store import connection
+from baton.graph import compact
+from baton.graph import snapshot as snapshot_module
+from baton.graph.export import export_source
 
 log = logging.getLogger("baton.graph.worker")
 EXTRACTION_CALLS = 2
@@ -211,7 +212,7 @@ class Worker:
 
     def poll(self, ledger: Ledger) -> None:
         """Compare canonical heads with graph W in one read snapshot; an idle thread is pending once a batch is due."""
-        with connection(self.config.db_path) as conn, conn.snapshot():
+        with connection(self.config.store) as conn, conn.snapshot():
             for conversation_id in self.settings.conversations:
                 row = conn.execute("SELECT last_seq FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
                 if row is None:
@@ -246,7 +247,7 @@ class Worker:
         One publication covers at most `indexer.max_manifest_items` posts, so the summary is also published before a
         further batch would leave more unpublished posts than that.
         """
-        with connection(self.config.db_path) as conn:
+        with connection(self.config.store) as conn:
             due = self._due(conn, conversation_id, target_head, accepted)
         unpublished = accepted - published
         room = self.config.indexer.max_manifest_items - self.settings.batch_size
@@ -357,7 +358,7 @@ class Worker:
         paths = self.paths(conversation_id)
         paths.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
-            with connection(self.config.db_path) as conn:
+            with connection(self.config.store) as conn:
                 export_source(conn, self.config, conversation_id, paths.source)
         except GraphError:
             raise Blocked("unsafe_source") from None
@@ -518,7 +519,7 @@ class Worker:
             raise Blocked("publication_failed")
         ledger.update(conversation_id, attempts=record["attempts"] + 1)
         try:
-            with connection(self.config.db_path) as conn:
+            with connection(self.config.store) as conn:
                 publish_graph(
                     conn,
                     self.config,

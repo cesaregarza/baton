@@ -4,8 +4,9 @@ A trace goes through the real MCP app, its guard and its tools, or through the o
 answer and refusal, then the number of rows in every table and the audit log. Random IDs are named by their first
 appearance and times are left out, so two equal transcripts mean the same answers, order, links and stored rows.
 
-Baton has no route to PostgreSQL. `route` makes one inside this process, for the workspace database alone. Keyword
-search has its own cases in tests/test_postgres_search.py. Everything here is fictional.
+`route` replaces the functions that open `baton.db` inside this process, so the host's configuration stays the same on
+both. Hosts that their configuration puts on PostgreSQL are in tests/test_postgres_routing.py, and keyword search is in
+tests/test_postgres_search.py. Everything here is fictional.
 """
 
 from __future__ import annotations
@@ -20,6 +21,12 @@ from typing import Any
 import pytest
 import test_postgres_workspace
 import test_swarm
+from baton.database.postgres_schema import TABLES
+from baton.errors import BatonError
+from baton.jobs import Job
+from baton.swarm import launcher, receipts
+from baton.swarm.policy import Policy
+from baton.topics import grants
 from conftest import Host
 from test_aliases import dispatch, payload, rpc
 from test_graph_reader import TEXTS, build_graph
@@ -38,13 +45,7 @@ from baton.agents.secretary.attention import archive
 from baton.app import guard
 from baton.config import Role
 from baton.database import Connection, store
-from baton.database.postgres_schema import TABLES
 from baton.database.postgres_workspace import WorkspaceRuntime, install_workspace, open_workspace
-from baton.errors import BatonError
-from baton.jobs import Job
-from baton.swarm import launcher, receipts
-from baton.swarm.policy import Policy
-from baton.topics import grants
 
 service = test_postgres_workspace.service
 workspace = test_swarm.workspace

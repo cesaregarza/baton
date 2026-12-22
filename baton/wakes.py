@@ -144,7 +144,7 @@ class Dispatcher:
 
     def pass_once(self) -> int:
         """Retry wakes whose lease ran out, then wake for every new event; return how many deliveries were tried."""
-        conn = connect(self._config.db_path)
+        conn = connect(self._config.store)
         try:
             tried = 0
             for row in conn.execute(

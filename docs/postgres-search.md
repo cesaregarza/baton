@@ -1,8 +1,8 @@
 # Search on a PostgreSQL workspace
 
 Message, artifact and wiki search run on an opened [PostgreSQL workspace](postgres.md) through the same functions as on
-SQLite. `keyword_index` reports `words` there. SQLite keeps `fts5`, or `like` where it has no FTS5. No host can select a
-PostgreSQL workspace yet.
+SQLite. `keyword_index` reports `words` there. SQLite keeps `fts5`, or `like` where it has no FTS5. A host searches this
+way once its operator has [routed it to PostgreSQL](postgres-routing.md).
 
 ## How a text is matched
 

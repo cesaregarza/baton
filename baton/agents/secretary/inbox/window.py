@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from baton.config import Config
 from baton.config.secretary import MAX_COMMAND_RESPONSE_BYTES, Policy, fingerprint
+from baton.errors import BatonError, InvalidRequest
+
+from baton.config import Config
 from baton.database import Connection
 from baton.database.store import connect_read_only
-from baton.errors import BatonError, InvalidRequest
 
 from . import read, sources
 
@@ -64,13 +65,13 @@ class InboxWindow:
     @classmethod
     def head(cls, config: Config) -> tuple[str, int]:
         """Return the log epoch and event head from one read-only database snapshot."""
-        with connect_read_only(config.db_path) as baton, baton.snapshot():
+        with connect_read_only(config.store) as baton, baton.snapshot():
             return sources._epoch(baton), baton.execute("SELECT COALESCE(MAX(pos),0) FROM events").one()[0]
 
     @classmethod
     def read(cls, config: Config, policy: Policy, since: int, *, through: int | None = None) -> InboxWindow:
         """Read a complete bounded prefix, or the exact requested range when revalidating."""
-        with connect_read_only(config.db_path) as baton, baton.snapshot():
+        with connect_read_only(config.store) as baton, baton.snapshot():
             epoch = sources._epoch(baton)
             head = baton.execute("SELECT COALESCE(MAX(pos),0) FROM events").one()[0]
             end = head if through is None else through
