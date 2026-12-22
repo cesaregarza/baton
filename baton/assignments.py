@@ -29,7 +29,7 @@ SUPPORTED_ACTIONS = frozenset({"checkpoint", "submit_result", "peer_question"})
 
 def ensure_schema(conn: Connection) -> None:
     """Initialize optional assignment tables only on an enabled host or authorized issuance path."""
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'worker_goals'").fetchone() is None:
+    if not conn.table_exists("worker_goals"):
         with conn.transaction():
             for statement in WORKER_TABLES:
                 conn.execute(statement)

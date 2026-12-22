@@ -509,8 +509,11 @@ def _record(conn: Connection, moves: list[tuple[Any, ...]], offers: list[tuple[A
             conn.execute(
                 "INSERT INTO for_you_places (alias_id, conversation_id, seen_seq, posted, moved_at)"
                 " VALUES (?, ?, ?, ?, ?) ON CONFLICT (alias_id, conversation_id) DO UPDATE SET"
-                " seen_seq = MAX(seen_seq, excluded.seen_seq), posted = MAX(posted, excluded.posted),"
-                " moved_at = excluded.moved_at WHERE excluded.seen_seq > seen_seq OR excluded.posted > posted",
+                " seen_seq = CASE WHEN excluded.seen_seq > for_you_places.seen_seq"
+                " THEN excluded.seen_seq ELSE for_you_places.seen_seq END,"
+                " posted = CASE WHEN excluded.posted > for_you_places.posted"
+                " THEN excluded.posted ELSE for_you_places.posted END, moved_at = excluded.moved_at"
+                " WHERE excluded.seen_seq > for_you_places.seen_seq OR excluded.posted > for_you_places.posted",
                 move,
             )
         for offer in offers:

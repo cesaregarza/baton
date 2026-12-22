@@ -84,7 +84,8 @@ def _admit(conn: Connection, limits: Aliases, credential: str, name: str, now: f
     with conn.transaction():
         conn.execute("DELETE FROM alias_claims WHERE at <= ?", (now - CLAIM_WINDOW,))
         counts = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(credential = ?), 0), COALESCE(SUM(name = ?), 0) FROM alias_claims",
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE credential = ?), COUNT(*) FILTER (WHERE name = ?)"
+            " FROM alias_claims",
             (credential, skeleton(name)),
         ).one()
         caps = (
@@ -321,7 +322,9 @@ def _arm(conn: Connection, kind: str, target: str) -> dict:
     """Write an arm, replacing any earlier one for the same target; the new id keeps the two apart."""
     expires_at = time.time() + ARM_SECONDS
     conn.execute(
-        "INSERT OR REPLACE INTO alias_arms VALUES (?, ?, ?, ?)", (secrets.token_urlsafe(16), kind, target, expires_at)
+        "INSERT INTO alias_arms (id, kind, target, expires_at) VALUES (?, ?, ?, ?)"
+        " ON CONFLICT (kind, target) DO UPDATE SET id = excluded.id, expires_at = excluded.expires_at",
+        (secrets.token_urlsafe(16), kind, target, expires_at),
     )
     return {"armed": kind, "target": target, "expires_at": expires_at}
 
@@ -355,7 +358,7 @@ def admit_post(conn: Connection, config: Config, principal: AccessToken, identit
     with conn.transaction():
         conn.execute("DELETE FROM alias_posts WHERE at <= ?", (now - CLAIM_WINDOW,))
         counts = conn.execute(
-            "SELECT COALESCE(SUM(alias_id = ?), 0), COALESCE(SUM(credential = ?), 0) FROM alias_posts",
+            "SELECT COUNT(*) FILTER (WHERE alias_id = ?), COUNT(*) FILTER (WHERE credential = ?) FROM alias_posts",
             (identity["alias_id"], credential),
         ).one()
         caps = (config.aliases.max_posts_per_alias_per_hour, config.aliases.max_posts_per_credential_per_hour)

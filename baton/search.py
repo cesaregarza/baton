@@ -5,6 +5,7 @@ or to a role with `can_view_all_conversations`. Only the sender and recipient
 can see a direct message. Search checks access before applying the limit.
 Each post contributes one document to FTS5 regardless of audience size.
 Without FTS5 a bounded LIKE scan uses the same access checks.
+PostgreSQL has no index and scans too, but matches whole words and ranks them (`baton.database.postgres_search`).
 
 The wiki's search (`baton.wiki.search`) takes its query rules, its limit, the index choice and its snippets from here.
 """
@@ -20,7 +21,8 @@ from typing import Any
 from baton import aliases, board_read, derived, messages
 from baton.config import Config
 from baton.conversations import utc_iso
-from baton.database import Connection, Row
+from baton.database import Connection, Row, postgres_search
+from baton.database.postgres import PostgresConnection
 from baton.errors import Forbidden, InvalidRequest, UnknownMessage, UnsupportedKind
 from baton.topics.paths import check_topic
 
@@ -36,6 +38,8 @@ HAS_GRAPH = "EXISTS (SELECT 1 FROM graph_snapshots g WHERE g.version_id = v.id) 
 
 
 def keyword_mode(conn: Connection, index: str = "messages_fts") -> str:
+    if isinstance(conn, PostgresConnection):
+        return "words"
     return "fts5" if conn.table_exists(index) else "like"
 
 
@@ -82,12 +86,12 @@ def get_message(
     """One message the caller may read. Missing and not permitted give the same refusal."""
     condition, values = readable(config, role)
     if message_id is not None and conversation_id is None and seq is None:
-        target = "m.id = :message_id"
-        values["message_id"] = message_id
+        target = _named("m.id", "message_id", message_id, values)
         label = message_id
     elif message_id is None and conversation_id and type(seq) is int and 1 <= seq < 2**63:
-        target = "m.conversation_id = :conversation_id AND m.conversation_seq = :seq"
-        values.update(conversation_id=conversation_id, seq=seq)
+        target = f"{_named('m.conversation_id', 'conversation_id', conversation_id, values)} AND"
+        target += " m.conversation_seq = :seq"
+        values["seq"] = seq
         label = f"{conversation_id}#{seq}"
     else:
         raise InvalidRequest("supply either message_id or both conversation_id and a positive integer seq")
@@ -164,10 +168,10 @@ def search(
             conn, config, role, terms, mode, pool, wanted, conversation_id, topic, before, producer
         )
         # Merge the two independently ranked sources only for artifact searches.
-        if mode == "fts5":
-            ranked.sort(key=lambda pair: pair[0])  # bm25: lower is better
-        else:
+        if mode == "like":  # the one scan without a rank
             ranked.sort(key=lambda pair: pair[1]["at"], reverse=True)
+        else:
+            ranked.sort(key=lambda pair: pair[0])  # lower is better
     hits = [hit for _, hit in ranked]
     if profiles:
         assert query_vector is not None and model is not None  # _query_profiles validates both together.
@@ -370,20 +374,21 @@ def _message_hits(
     values: dict[str, Any],
 ) -> list[tuple[Any, dict]]:
     indexed = mode == "fts5" and bool(terms)
+    values = {**values, "limit": limit}
     if indexed:
         values["match"] = fts_match(terms)
         source = "messages_fts JOIN posts m ON m.post_key = messages_fts.rowid"
         match = "messages_fts MATCH :match"
         result = f"{fts_snippet('messages_fts')} AS snippet, bm25(messages_fts) AS best"
     else:
-        source = "posts m"
-        match = like_all(terms, "m.text", values) if terms else "1"
-        result = "m.text, 0 AS best"
+        joined, match, rank = scan(mode, terms, "m.text", values) if terms else ("", "1 = 1", "0")
+        source = f"posts m{joined}"
+        result = f"m.text, {rank} AS best"
     rows = conn.execute(
         f"SELECT m.id AS message_id, m.conversation_id, {_POSITION} AS seq, m.sender,"
         f" m.alias_id, m.alias, m.alias_code, m.at, {result} FROM {source}"
-        f" WHERE {match} AND {condition} ORDER BY best, m.at DESC LIMIT :limit",
-        {**values, "limit": limit},
+        f" WHERE {match} AND {condition} ORDER BY best, m.at DESC, m.post_key DESC LIMIT :limit",
+        values,
     ).fetchall()
     return [
         (
@@ -395,7 +400,7 @@ def _message_hits(
                 "seq": row["seq"],
                 "from_role": row["sender"],
                 "at": row["at"],
-                "snippet": row["snippet"] if indexed else snippet(row["text"], terms),
+                "snippet": row["snippet"] if indexed else scanned_snippet(mode, row["text"], terms),
                 "derived": False,
             },
         )
@@ -419,7 +424,7 @@ def _artifact_hits(
     """Artifact versions served to `role`, filtered in SQL before they are ranked or limited."""
     condition, values = served(config, role)
     filters, extra = _artifact_filters(kinds, conversation_id, topic, before, producer)
-    values |= extra
+    values |= {**extra, "limit": limit}
     if mode == "fts5":
         values["match"] = fts_match(terms)
         rows = conn.execute(
@@ -429,16 +434,16 @@ def _artifact_hits(
             " JOIN artifact_versions v ON v.id = artifacts_fts.version_id"
             " JOIN conversations c ON c.id = v.conversation_id"
             f" WHERE artifacts_fts MATCH :match AND {condition}{filters})"
-            " SELECT * FROM matched ORDER BY score, created_at DESC LIMIT :limit",
-            {**values, "limit": limit},
+            " SELECT * FROM matched ORDER BY score, created_at DESC, id LIMIT :limit",
+            values,
         ).fetchall()
     else:
-        likes = like_all(terms, "v.body", values)
+        joined, match, rank = scan(mode, terms, "v.body", values)
         rows = conn.execute(
-            f"SELECT v.*, c.last_seq, {FIRST_INPUT}, {HAS_GRAPH}, 0 AS score FROM artifact_versions v"
-            f" JOIN conversations c ON c.id = v.conversation_id WHERE {likes} AND {condition}{filters}"
-            " ORDER BY v.created_at DESC LIMIT :limit",
-            {**values, "limit": limit},
+            f"SELECT v.*, c.last_seq, {FIRST_INPUT}, {HAS_GRAPH}, {rank} AS score FROM artifact_versions v"
+            f" JOIN conversations c ON c.id = v.conversation_id{joined} WHERE {match} AND {condition}{filters}"
+            " ORDER BY score, v.created_at DESC, v.id LIMIT :limit",
+            values,
         ).fetchall()
     return [
         (
@@ -446,7 +451,7 @@ def _artifact_hits(
             {
                 **_labels(row),
                 "at": row["created_at"],
-                "snippet": row["snippet"] if mode == "fts5" else snippet(row["body"], terms),
+                "snippet": row["snippet"] if mode == "fts5" else scanned_snippet(mode, row["body"], terms),
             },
         )
         for row in rows
@@ -464,7 +469,8 @@ def read_artifacts(
     filters, extra = _artifact_filters(list(ARTIFACT_KINDS), str(conversation_id), None, None, producer)
     rows = conn.execute(
         f"SELECT v.*, c.last_seq, {FIRST_INPUT}, {HAS_GRAPH} FROM artifact_versions v"
-        f" JOIN conversations c ON c.id = v.conversation_id WHERE {condition}{filters} ORDER BY v.kind, v.producer",
+        f" JOIN conversations c ON c.id = v.conversation_id WHERE {condition}{filters}"
+        " ORDER BY v.kind, v.producer, v.scope_id, v.id",
         {**values, **extra},
     ).fetchall()
     return {"artifacts": [_artifact(row) for row in rows]}
@@ -478,7 +484,8 @@ def served_summaries(
     filters, extra = _artifact_filters(["summary"], str(conversation_id), None, None, producer)
     return conn.execute(
         f"SELECT v.*, c.last_seq, {FIRST_INPUT}, {HAS_GRAPH} FROM artifact_versions v"
-        f" JOIN conversations c ON c.id = v.conversation_id WHERE {condition}{filters} ORDER BY v.producer",
+        f" JOIN conversations c ON c.id = v.conversation_id WHERE {condition}{filters}"
+        " ORDER BY v.producer, v.scope_id, v.id",
         {**values, **extra},
     ).fetchall()
 
@@ -563,8 +570,7 @@ def _artifact_filters(
     values: dict[str, Any] = {f"kind{index}": kind for index, kind in enumerate(kinds)}
     sql = f" AND v.kind IN ({', '.join(f':kind{index}' for index in range(len(kinds)))})"
     if conversation_id is not None:
-        sql += " AND v.conversation_id = :conversation_id"
-        values["conversation_id"] = str(conversation_id)
+        sql += f" AND {_named('v.conversation_id', 'conversation_id', str(conversation_id), values)}"
     topic_sql, topic_values = _topic_filter("v", topic)
     sql += topic_sql
     values.update(topic_values)
@@ -572,9 +578,28 @@ def _artifact_filters(
         sql += " AND v.created_at < :before"
         values["before"] = utc_iso(before, "before")
     if producer is not None:
-        sql += " AND v.producer = :producer"
-        values["producer"] = producer
+        sql += f" AND {_named('v.producer', 'producer', producer, values)}"
     return sql, values
+
+
+def _named(column: str, key: str, value: str, values: dict[str, Any]) -> str:
+    """The condition that `column` is the name or id a caller gave. None stored holds NUL, and PostgreSQL refuses it
+    even as a parameter, so such a one matches nothing on either backend."""
+    if "\0" in value:
+        return "1 = 0"
+    values[key] = value
+    return f"{column} = :{key}"
+
+
+def scan(mode: str, terms: list[str], column: str, values: dict[str, Any]) -> tuple[str, str, str]:
+    """For a search without an index: what to join, the condition that `column` holds every term, and the rank."""
+    if mode == "words":
+        return postgres_search.matching(terms, column, values)
+    return "", like_all(terms, column, values), "0"
+
+
+def scanned_snippet(mode: str, text: str, terms: list[str]) -> str:
+    return postgres_search.excerpt(text, terms) if mode == "words" and terms else snippet(text, terms)
 
 
 def fts_match(terms: list[str]) -> str:
@@ -596,8 +621,7 @@ def like_all(terms: list[str], column: str, values: dict[str, Any]) -> str:
 def _filters(conversation_id: str | None, topic: str | None, before: str | None) -> tuple[str, dict[str, Any]]:
     sql, values = "", {}
     if conversation_id is not None:
-        sql += " AND m.conversation_id = :conversation_id"
-        values["conversation_id"] = str(conversation_id)
+        sql += f" AND {_named('m.conversation_id', 'conversation_id', str(conversation_id), values)}"
     topic_sql, topic_values = _topic_filter("m", topic)
     sql += topic_sql
     values.update(topic_values)

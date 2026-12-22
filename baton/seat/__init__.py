@@ -267,11 +267,11 @@ def _login(config: Config, conn: Connection, request: _Request) -> Response:
     raw = "seat_" + secrets.token_urlsafe(32)
     with conn.transaction():
         _end_lapsed(config, conn, now)
-        for row in conn.execute(
-            "SELECT digest FROM seat_sessions WHERE role = ? AND ended_at IS NULL"
-            " ORDER BY last_seen DESC LIMIT -1 OFFSET ?",
-            (config.seat.role, MAX_SESSIONS - 1),
-        ).fetchall():
+        live = conn.execute(
+            "SELECT digest FROM seat_sessions WHERE role = ? AND ended_at IS NULL ORDER BY last_seen DESC",
+            (config.seat.role,),
+        ).fetchall()
+        for row in live[MAX_SESSIONS - 1 :]:
             _end(conn, row["digest"], now, "cap")
         conn.execute(
             "INSERT INTO seat_sessions (digest, role, authority, created_at, last_seen) VALUES (?, ?, ?, ?, ?)",

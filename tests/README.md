@@ -76,21 +76,28 @@ and reports its ten slowest test phases. Use `--durations=10` locally when inves
 
 `tests/test_postgres_messages.py` runs one direct-message contract on SQLite and PostgreSQL.
 `tests/test_postgres_workspace.py` compares the complete PostgreSQL schema with SQLite's and covers its installation,
-upgrade, isolation and refusals. Without a service the PostgreSQL cases skip; the SQLite ones and the check that every
-SQLite table and index is ported or named as left out still run. To run all, start a disposable service and name it:
+upgrade, isolation and refusals. `tests/test_postgres_parity.py` runs one trace of each surface through the MCP app on
+both engines and compares every answer, refusal, row count and audit line. When a surface gains a tool or a refusal,
+extend its trace there. `tests/test_postgres_guard.py` holds one guarded trace to its exact audit and stored rows, and
+`tests/test_postgres_search.py` owns keyword search. `tests/test_postgres_contention.py` overlaps clients, contests
+writes and drops connections around a commit. Without a service the PostgreSQL cases skip; the SQLite ones and the check
+that every SQLite table and index is ported or named as left out still run. To run all, start a disposable service and
+name it:
 
 ```sh
 docker run --rm -d --name baton-test-postgres -p 127.0.0.1:5432:5432 \
   -e POSTGRES_USER=baton -e POSTGRES_PASSWORD=baton -e POSTGRES_DB=baton_test postgres:17
 export BATON_TEST_POSTGRES_HOST=127.0.0.1 BATON_TEST_POSTGRES_DATABASE=baton_test
 export BATON_TEST_POSTGRES_USER=baton BATON_TEST_POSTGRES_PASSWORD=baton
-uv run --locked --extra postgres pytest -q tests/test_postgres_messages.py tests/test_postgres_workspace.py
+uv run --locked --extra postgres pytest -q tests/test_postgres*.py
 ```
 
 `BATON_TEST_POSTGRES_PORT` defaults to 5432. Once the host is set, a missing driver or service is a failure and not a
-skip. The CI job `postgres` always sets it. Each case creates randomly named `baton_test_` schemas, and the workspace
-cases also login roles, for which the user must be a superuser. They drop only what they made, but use a throwaway
-service anyway. All other tests need SQLite.
+skip. The CI job `postgres` always sets it, runs Python 3.12 and 3.13, and fails if any case skipped or a file ran none.
+It also prints the counts and durations that the overlapping case appends to the file `BATON_TEST_POSTGRES_REPORT`
+names. They are evidence from one shared runner, and no case asserts a speed. Each case creates randomly named
+`baton_test_` schemas, and all but the direct-message cases also login roles, for which the user must be a superuser.
+They drop only what they made, but use a throwaway service anyway. All other tests need SQLite.
 
 All scenarios use temporary state and synthetic model/host commands. No paid inference or deployed hooks
 are needed. See [code quality](../docs/code-quality.md) for Ruff, formatting, and static type checks.

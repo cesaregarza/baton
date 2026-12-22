@@ -151,7 +151,8 @@ def read_batch(conn: Connection, config: Config, producer: str, batch_id: str, p
             raise InvalidRequest(f"page is 1 to {manifest['pages']} for this batch")
         served = [dict(row) for row in provenance._checked_posts(conn, manifest, page)]
         conn.execute(
-            "INSERT OR IGNORE INTO batch_pages (batch_id, page, delivered_at) VALUES (?, ?, ?)",
+            "INSERT INTO batch_pages (batch_id, page, delivered_at) VALUES (?, ?, ?)"
+            " ON CONFLICT (batch_id, page) DO NOTHING",
             (batch_id, page, storage._now()),
         )
     return {"batch_id": batch_id, "page": page, "pages": manifest["pages"], "items": served}

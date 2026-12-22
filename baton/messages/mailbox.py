@@ -85,14 +85,15 @@ def mark_read(conn: Connection, recipient: str, seq: int) -> None:
 
     The two are matched differently on purpose. An original wake is found by the seq in its key, as
     it always was. A reminder is found by the read position its batch had when it was scheduled, so
-    nothing here has to parse `messages:9:r2` or rely on how SQLite casts the text after the seq.
+    nothing here has to parse `messages:9:r2`. The CASE keeps the cast from every other key: PostgreSQL may
+    evaluate the terms of an AND in any order, and refuses to cast text that is no number.
     """
-    conn.execute("UPDATE mailboxes SET read_seq = MAX(read_seq, ?) WHERE recipient = ?", (seq, recipient))
+    conn.execute("UPDATE mailboxes SET read_seq = ? WHERE recipient = ? AND read_seq < ?", (seq, recipient, seq))
     conn.execute(
         "UPDATE wakes SET status = 'superseded', finished_at = ? WHERE role = ?"
-        " AND status IN ('pending', 'scheduled', 'capped') AND ("
-        "   (ordinal IS NULL AND key LIKE 'messages:%' AND CAST(substr(key, 10) AS INTEGER) <= ?)"
-        "   OR (ordinal IS NOT NULL AND baseline_seq < ?))",
+        " AND status IN ('pending', 'scheduled', 'capped')"
+        " AND CASE WHEN ordinal IS NOT NULL THEN baseline_seq < ?"
+        " WHEN key LIKE 'messages:%' THEN CAST(substr(key, 10) AS BIGINT) <= ? END",
         (events.now(), recipient, seq, seq),
     )
 

@@ -55,8 +55,9 @@ class SummaryArchive:
         encoded = json.dumps(deliverable, ensure_ascii=False, separators=(",", ":"))
         with connect(self.config.db_path) as conn, transaction(conn):
             conn.execute(
-                "INSERT OR IGNORE INTO secretary_summaries"
-                " (secretary_id,principal,decision_id,result,created_at) VALUES (?,?,?,?,?)",
+                "INSERT INTO secretary_summaries"
+                " (secretary_id,principal,decision_id,result,created_at) VALUES (?,?,?,?,?)"
+                " ON CONFLICT (secretary_id, decision_id) DO NOTHING",
                 (secretary_id, principal, decision_id, encoded, events.now()),
             )
             row = conn.execute(

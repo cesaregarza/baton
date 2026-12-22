@@ -101,6 +101,17 @@ MAX_RECEIPTS = 500
 # The fields of a core wake that may appear in an event. Anything else stays out.
 WAKE_FIELDS = ("role", "reason", "first_unread_seq", "job_id", "event_seq")
 
+# Each keeps the first row written for its key.
+_KEEP_OCCURRENCE = "INSERT INTO events_occurrences (wake_id, at) VALUES (?, ?) ON CONFLICT (wake_id) DO NOTHING"
+_KEEP_OUTCOME = (
+    "INSERT INTO events_outcomes (wake_id, subscription, outcome) VALUES (?, ?, ?)"
+    " ON CONFLICT (wake_id, subscription) DO NOTHING"
+)
+_KEEP_RECEIPT = (
+    "INSERT INTO events_receipts (at, wake_id, subscription, owner, outcome)"
+    " VALUES (:at, :wake_id, :subscription, :owner, :outcome) ON CONFLICT (wake_id, subscription, at) DO NOTHING"
+)
+
 EVENT_DEFINITION = {
     "name": EVENT_NAME,
     "description": "Something on the baton host is waiting for your role. Call read_messages or wait.",
@@ -639,7 +650,7 @@ class McpEvents:
         """When the host first handled this wake; every retry carries the same time. Its state pass drops expired
         subscriptions and replaced secrets, as every delivery always has."""
         with self._state(), self._db() as conn:
-            conn.execute("INSERT OR IGNORE INTO events_occurrences (wake_id, at) VALUES (?, ?)", (wake_id, time.time()))
+            conn.execute(_KEEP_OCCURRENCE, (wake_id, time.time()))
             at = conn.execute("SELECT at FROM events_occurrences WHERE wake_id = ?", (wake_id,)).one()["at"]
         return datetime.fromtimestamp(at, UTC).isoformat()
 
@@ -661,15 +672,17 @@ class McpEvents:
         now = time.time()
         with self._state(), self._db() as conn:
             if outcome in FINAL_OUTCOMES:
-                conn.execute("INSERT OR IGNORE INTO events_occurrences (wake_id, at) VALUES (?, ?)", (wake_id, now))
-                conn.execute(
-                    "INSERT OR IGNORE INTO events_outcomes (wake_id, subscription, outcome) VALUES (?, ?, ?)",
-                    (wake_id, sub["id"], outcome),
-                )
+                conn.execute(_KEEP_OCCURRENCE, (wake_id, now))
+                conn.execute(_KEEP_OUTCOME, (wake_id, sub["id"], outcome))
             conn.execute(
-                "INSERT OR IGNORE INTO events_receipts (at, wake_id, subscription, owner, outcome)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (now, wake_id, sub["id"], _shown_owner(sub), outcome),
+                _KEEP_RECEIPT,
+                {
+                    "at": now,
+                    "wake_id": wake_id,
+                    "subscription": sub["id"],
+                    "owner": _shown_owner(sub),
+                    "outcome": outcome,
+                },
             )
 
     def _deactivate(self, sub_id: str) -> None:
@@ -721,18 +734,9 @@ class McpEvents:
         that follows leaves them out of the file; a crash before it imports them again, which the tables ignore."""
         with self._db() as conn:
             for wake_id, entry in stored.get("outcomes", {}).items():
-                conn.execute(
-                    "INSERT OR IGNORE INTO events_occurrences (wake_id, at) VALUES (?, ?)", (wake_id, entry["at"])
-                )
-                conn.executemany(
-                    "INSERT OR IGNORE INTO events_outcomes (wake_id, subscription, outcome) VALUES (?, ?, ?)",
-                    [(wake_id, *pair) for pair in entry["destinations"].items()],
-                )
-            conn.executemany(
-                "INSERT OR IGNORE INTO events_receipts (at, wake_id, subscription, owner, outcome)"
-                " VALUES (:at, :wake_id, :subscription, :owner, :outcome)",
-                stored.get("receipts", []),
-            )
+                conn.execute(_KEEP_OCCURRENCE, (wake_id, entry["at"]))
+                conn.executemany(_KEEP_OUTCOME, [(wake_id, *pair) for pair in entry["destinations"].items()])
+            conn.executemany(_KEEP_RECEIPT, stored.get("receipts", []))
 
     def with_settings(self, **changes: Any) -> McpEvents:
         """A copy with changed settings (used by tests)."""

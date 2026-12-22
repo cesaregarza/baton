@@ -182,7 +182,7 @@ def _existing(conn: Connection, topic_id: str, path: str, name: str) -> tuple[st
 def _listing(conn: Connection, topic_id: str) -> list[dict[str, Any]]:
     """The topic's own documents by name, each described by its current revision."""
     rows = conn.execute(
-        f"SELECT d.name, {REVISIONS.described} FROM reference_docs d JOIN reference_revisions r"
+        f"SELECT d.name, {REVISIONS.described(conn)} FROM reference_docs d JOIN reference_revisions r"
         " ON r.doc_id = d.id WHERE d.topic_id = ? AND r.revision ="
         " (SELECT MAX(revision) FROM reference_revisions WHERE doc_id = d.id) ORDER BY d.name",
         (topic_id,),
