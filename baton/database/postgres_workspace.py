@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -122,7 +123,7 @@ def upgrade_workspace(owner: WorkspaceOwner) -> Installation:
 
 def inspect_workspace(owner: WorkspaceOwner) -> Inspection:
     """Say what the schema holds, changing nothing. It may run while hosts have the workspace open."""
-    with _as_owner(owner, lock="pg_advisory_lock_shared") as conn:
+    with _as_owner(owner, changes=False) as conn:
         schema = _owned_schema(conn)
         if schema is None:
             return Inspection(state="absent")
@@ -135,16 +136,18 @@ def inspect_workspace(owner: WorkspaceOwner) -> Inspection:
 def open_workspace(runtime: WorkspaceRuntime) -> PostgresConnection:
     """Open the workspace as its runtime role, or raise. The caller closes the connection.
 
-    Until then it holds a shared lock that keeps an owner from changing the schema under it.
+    Until then it holds a shared lock that keeps an owner from changing the schema under it. If the server session is
+    lost, so are the lock and these checks, and the connection refuses any further use.
     """
     conn = connect_postgres(runtime.target)
     try:
-        _lock_schema(conn, "pg_advisory_lock_shared")
+        _check_login(conn, runtime.target.user)
+        _lock(conn, "schema", conn.schema, shared=True)
         with conn.snapshot():
             found = _verified(conn, runtime.workspace)
             if found.installation_id != runtime.installation_id:
                 raise SchemaMismatch(f"PostgreSQL schema {conn.schema} is another installation of this workspace")
-            if conn.execute("SELECT current_user").one()[0] != found.runtime_role:
+            if runtime.target.user != found.runtime_role:
                 raise ConfigError(f"PostgreSQL schema {conn.schema} opens only as its runtime role")
     except BaseException:
         conn.close()
@@ -153,21 +156,36 @@ def open_workspace(runtime: WorkspaceRuntime) -> PostgresConnection:
 
 
 @contextmanager
-def _as_owner(owner: WorkspaceOwner, *, lock: str = "pg_advisory_lock") -> Generator[PostgresConnection]:
-    """One transaction as the owner. The schema lock comes first: writers hold it before they ask for the store's."""
+def _as_owner(owner: WorkspaceOwner, *, changes: bool = True) -> Generator[PostgresConnection]:
+    """One transaction as the owner. The schema lock comes first: writers hold it before they ask for the store's.
+
+    A runtime role belongs to one workspace, which no schema's lock can protect. So a change also locks the role, from
+    before its grants until after its commit, and the next one to name that role sees them.
+    """
     with connect_postgres(owner.target) as conn:
-        _lock_schema(conn, lock)
+        _check_login(conn, owner.target.user)
+        _lock(conn, "schema", conn.schema, shared=not changes)
+        if changes:
+            _lock(conn, "runtime role", owner.runtime_role)
         with conn.transaction():
             yield conn
 
 
-def _lock_schema(conn: PostgresConnection, function: str) -> None:
-    """Take the schema's own lock until the connection closes, shared to use the schema and exclusive to change it."""
+def _check_login(conn: PostgresConnection, login: str) -> None:
+    """Refuse a login that its own settings switch to another role: it could switch back to its own rights."""
+    session, current = conn.execute("SELECT session_user, current_user").one()
+    if (session, current) != (login, login):
+        raise ConfigError(f"PostgreSQL login {login} must act as itself, and it is {session} acting as {current}")
+
+
+def _lock(conn: PostgresConnection, purpose: str, name: str, *, shared: bool = False) -> None:
+    """Take a lock until the connection closes. A schema's is shared to use the schema and exclusive to change it."""
+    function = "pg_advisory_lock_shared" if shared else "pg_advisory_lock"
     try:
-        conn.execute(f"SELECT {function}(:key)", {"key": lock_key("schema", conn.schema)}).one()
+        conn.execute(f"SELECT {function}(:key)", {"key": lock_key(purpose, name)}).one()
     except Exception as exc:
         if getattr(exc, "sqlstate", None) == "55P03":  # lock_not_available, after the connection's lock_timeout
-            raise ConfigError(f"PostgreSQL schema {conn.schema} is in use or being changed, try again later") from exc
+            raise ConfigError(f"PostgreSQL {purpose} {name} is in use or being changed, try again later") from exc
         raise
 
 
@@ -210,6 +228,10 @@ _CATALOGUE = (
     " FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid LEFT JOIN pg_collation o ON o.oid = a.attcollation"
     " LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum"
     f" {_IN_SCHEMA} AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND a.attnum > 0 AND NOT a.attisdropped",
+    # A sequence's settings and not its position. With a CACHE above 1, each session would hand out numbers of its own
+    # block, and a later event could get a lower `pos` than one a reader has passed.
+    "SELECT 'sequence', c.relname, format_type(s.seqtypid, NULL), s.seqstart, s.seqincrement, s.seqmin, s.seqmax,"
+    f" s.seqcache, s.seqcycle FROM pg_class c JOIN pg_sequence s ON s.seqrelid = c.oid {_IN_SCHEMA}",
     # PostgreSQL 18 also lists NOT NULL here. The columns above already say that on every version.
     "SELECT 'constraint', c.relname, k.conname, k.contype::text, k.convalidated, pg_get_constraintdef(k.oid, true)"
     f" FROM pg_class c JOIN pg_constraint k ON k.conrelid = c.oid {_IN_SCHEMA} AND k.contype <> 'n'",
@@ -312,6 +334,28 @@ def _seed(conn: PostgresConnection) -> None:
     )
 
 
+def _is_time(value: str) -> bool:
+    try:
+        return datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
+# The rows of `_seed`, which every store keeps. Their values may change, but only to another of the same form.
+_LOG_META: dict[str, Callable[[str], bool]] = {
+    "log_epoch": lambda value: re.fullmatch(r"[0-9a-f]{32}", value) is not None,
+    "pruned_through": lambda value: re.fullmatch(r"[0-9]{1,19}", value) is not None and int(value) < 2**63,
+    "inspections_since": _is_time,
+}
+
+
+def _check_log_meta(conn: PostgresConnection) -> None:
+    found = {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM log_meta")}
+    for key, valid in _LOG_META.items():
+        if key not in found or not valid(found[key]):
+            raise SchemaMismatch(f"PostgreSQL schema {conn.schema} has no valid {key} in log_meta: it is incomplete")
+
+
 def _record(conn: PostgresConnection, owner: WorkspaceOwner, *, upgraded_from: int | None) -> None:
     """Give the runtime role its rights, and write the workspace's identity and shape."""
     role = f'"{owner.runtime_role}"'
@@ -342,7 +386,7 @@ def _verified_for(conn: PostgresConnection, owner: WorkspaceOwner) -> Installati
 
 
 def _verified(conn: PostgresConnection, workspace: str) -> Installation:
-    """The installed workspace, once its version, shape, name and both roles' rights are what Baton left."""
+    """The installed workspace, once its version, shape, name, log rows and both roles' rights are as they must be."""
     schema = _schema(conn)
     if schema is None:
         raise SchemaMismatch(f"there is no PostgreSQL schema {conn.schema}")
@@ -367,6 +411,7 @@ def _verified(conn: PostgresConnection, workspace: str) -> Installation:
         raise SchemaMismatch(f"PostgreSQL schema {conn.schema} belongs to another workspace")
     _check_role(conn, record["runtime_role"])
     _check_rights(conn, record["runtime_role"])
+    _check_log_meta(conn)
     return Installation(
         workspace=record["workspace"],
         installation_id=record["installation_id"],
@@ -382,19 +427,25 @@ _ROLE = """
     SELECT NOT r.rolcanlogin OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls
              OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid)
              OR has_database_privilege(r.oid, current_database(), 'CREATE') AS broad,
-           NOT has_schema_privilege(r.oid, n.oid, 'USAGE') OR has_schema_privilege(r.oid, n.oid, 'CREATE') AS misplaced,
+           NOT has_schema_privilege(r.oid, n.oid, 'USAGE') OR has_schema_privilege(r.oid, n.oid, 'CREATE')
+             OR EXISTS (SELECT 1 FROM aclexplode(n.nspacl) a WHERE a.grantee = r.oid AND a.is_grantable) AS misplaced,
            EXISTS (SELECT 1 FROM pg_class c WHERE c.relname = 'baton_workspace' AND c.relnamespace <> n.oid
                      AND has_schema_privilege(r.oid, c.relnamespace, 'USAGE')) AS elsewhere,
            EXISTS (SELECT 1 FROM aclexplode(n.nspacl) a WHERE a.grantee NOT IN (n.nspowner, r.oid)) AS shared,
            EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace = n.oid AND c.relowner <> n.nspowner) AS foreign_owner
       FROM pg_roles r CROSS JOIN pg_namespace n
      WHERE r.rolname = :role AND n.nspname = :schema"""
-_ACTIONS = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
-_RIGHTS = (
-    "SELECT c.relname, "
-    + ", ".join(f"has_table_privilege(r.oid, c.oid, '{action}')" for action in _ACTIONS)
-    + f" FROM pg_class c JOIN pg_roles r ON r.rolname = :role {_IN_SCHEMA} AND c.relkind IN ('r', 'v')"
-)
+# What the role holds on each table, view and sequence, itself or through PUBLIC (grantee 0), and on single columns.
+# The grants are read as they stand, so an action that a newer server adds is not missed.
+_RIGHTS = f"""
+    SELECT c.relname, ARRAY(
+             SELECT a.privilege_type || CASE WHEN a.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END
+               FROM aclexplode(c.relacl) a WHERE a.grantee IN (0, r.oid)
+              UNION ALL
+             SELECT a.privilege_type || ' (' || t.attname || ')'
+               FROM pg_attribute t, aclexplode(t.attacl) a WHERE t.attrelid = c.oid AND a.grantee IN (0, r.oid)
+           ) AS held
+      FROM pg_class c JOIN pg_roles r ON r.rolname = :role {_IN_SCHEMA} AND c.relkind NOT IN ('i', 'I')"""
 
 
 def _check_role(conn: PostgresConnection, role: str) -> None:
@@ -403,7 +454,7 @@ def _check_role(conn: PostgresConnection, role: str) -> None:
         raise ConfigError(f"there is no PostgreSQL role {role}")
     for flaw, reason in (
         ("broad", f"role {role} must be a plain login role: no attributes, memberships or CREATE on the database"),
-        ("misplaced", f"role {role} must have USAGE and not CREATE on schema {conn.schema}"),
+        ("misplaced", f"role {role} must have USAGE and not CREATE on schema {conn.schema}, and grant neither"),
         ("elsewhere", f"role {role} also reaches another workspace: give each workspace its own"),
         ("shared", f"schema {conn.schema} is granted to a role other than its owner and {role}"),
         ("foreign_owner", f"schema {conn.schema} holds a relation its owner does not own"),
@@ -413,7 +464,12 @@ def _check_role(conn: PostgresConnection, role: str) -> None:
 
 
 def _check_rights(conn: PostgresConnection, role: str) -> None:
-    for name, *held in conn.execute(_RIGHTS, {"role": role, "schema": conn.schema}).fetchall():
-        writes = name in TABLES  # The views and the workspace's own record are read-only.
-        if held != [True, writes, writes, writes, False, False, False]:
+    for name, held in conn.execute(_RIGHTS, {"role": role, "schema": conn.schema}).fetchall():
+        if name in TABLES:
+            expected = ["DELETE", "INSERT", "SELECT", "UPDATE"]
+        elif name in VIEWS or name == "baton_workspace":
+            expected = ["SELECT"]
+        else:  # An identity column's sequence, which needs no grant to number a row.
+            expected = []
+        if sorted(held) != expected:
             raise ConfigError(f"PostgreSQL role {role} does not have a runtime role's exact rights on {name}")

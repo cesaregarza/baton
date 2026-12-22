@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -92,6 +93,25 @@ def service() -> Iterator[Service]:
                 conn.execute(f"DROP OWNED BY {role} CASCADE")
             for role in roles:
                 conn.execute(f"DROP ROLE {role}")
+
+
+def cut_off(service: Service, conn: Connection) -> None:
+    """End the connection's server session, which the client learns from its next statement."""
+    pid = conn.execute("SELECT pg_backend_pid()").one()[0]
+    with connect_postgres(service.admin) as admin:
+        admin.execute("SELECT pg_terminate_backend(:pid, 5000)", {"pid": pid}).one()
+
+
+def wait_for_locks(admin: Connection, role: str, number: int) -> None:
+    """Return once that many of the role's sessions are waiting for an advisory lock."""
+    waiting = (
+        "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid"
+        " WHERE l.locktype = 'advisory' AND NOT l.granted AND a.usename = :role"
+    )
+    deadline = time.monotonic() + 20
+    while admin.execute(waiting, {"role": role}).one()[0] < number:
+        assert time.monotonic() < deadline, f"{number} sessions of {role} never waited for a lock"
+        time.sleep(0.01)
 
 
 def whole_sqlite(tmp_path: Path) -> Connection:
@@ -291,6 +311,25 @@ def test_a_wrong_target_identity_or_role_is_refused(service: Service) -> None:
         upgrade_workspace(third)
     open_workspace(runtime).close()
 
+    # A login that its settings switch to the right role could switch back, so the role it acts as is not enough.
+    login = service.role("two")
+    switched = replace(one.target, user=login, password=login)
+    for role, operation, argument in (
+        (one.runtime_role, open_workspace, replace(runtime, target=switched)),
+        (one.target.user, inspect_workspace, replace(one, target=switched)),
+        (one.target.user, install_workspace, replace(one, target=switched)),
+        (one.target.user, upgrade_workspace, replace(one, target=switched)),
+    ):
+        with connect_postgres(service.admin) as admin:
+            admin.execute(f"GRANT {role} TO {login}")
+            admin.execute(f"ALTER ROLE {login} SET role = '{role}'")
+            with connect_postgres(switched) as conn:
+                assert tuple(conn.execute("SELECT session_user, current_user").one()) == (login, role)
+            with pytest.raises(ConfigError, match="must act as itself"):
+                operation(argument)
+            admin.execute(f"ALTER ROLE {login} RESET role")
+            admin.execute(f"REVOKE {role} FROM {login}")
+
 
 def test_any_change_to_the_schema_version_or_rights_is_refused(service: Service) -> None:
     one = service.workspace("one")
@@ -309,12 +348,69 @@ def test_any_change_to_the_schema_version_or_rights_is_refused(service: Service)
         (one.target, "CREATE TABLE stray (x BIGINT)", "DROP TABLE stray", "has changed"),
         (
             one.target,
+            "ALTER SEQUENCE events_pos_seq CACHE 20",
+            "ALTER SEQUENCE events_pos_seq CACHE 1",
+            "has changed",
+        ),
+        # Each undo puts back another valid value, as a prune or a new epoch would. An INSERT also proves that the
+        # refused operations had not put the row back themselves.
+        (
+            one.target,
+            "DELETE FROM log_meta WHERE key = 'log_epoch'",
+            f"INSERT INTO log_meta (key, value) VALUES ('log_epoch', '{'f' * 32}')",
+            "no valid log_epoch",
+        ),
+        (
+            one.target,
+            "DELETE FROM log_meta WHERE key = 'pruned_through'",
+            "INSERT INTO log_meta (key, value) VALUES ('pruned_through', '7')",
+            "no valid pruned_through",
+        ),
+        (
+            one.target,
+            "DELETE FROM log_meta WHERE key = 'inspections_since'",
+            "INSERT INTO log_meta (key, value) VALUES ('inspections_since', '2026-01-02T03:04:05+00:00')",
+            "no valid inspections_since",
+        ),
+        (
+            one.target,
+            "UPDATE log_meta SET value = '-1' WHERE key = 'pruned_through'",
+            "UPDATE log_meta SET value = '8' WHERE key = 'pruned_through'",
+            "no valid pruned_through",
+        ),
+        (
+            one.target,
             f"UPDATE baton_workspace SET schema_version = {newer}",
             f"UPDATE baton_workspace SET schema_version = {POSTGRES_SCHEMA_VERSION}",
             f"is version {newer}",
         ),
         (one.target, f"REVOKE INSERT ON posts FROM {role}", f"GRANT INSERT ON posts TO {role}", "rights on posts"),
         (one.target, f"GRANT TRUNCATE ON posts TO {role}", f"REVOKE TRUNCATE ON posts FROM {role}", "exact rights"),
+        (one.target, f"GRANT MAINTAIN ON posts TO {role}", f"REVOKE MAINTAIN ON posts FROM {role}", "rights on posts"),
+        (
+            one.target,
+            f"GRANT UPDATE (workspace) ON baton_workspace TO {role}",
+            f"REVOKE UPDATE (workspace) ON baton_workspace FROM {role}",
+            "rights on baton_workspace",
+        ),
+        (
+            one.target,
+            f"GRANT SELECT ON posts TO {role} WITH GRANT OPTION",
+            f"REVOKE GRANT OPTION FOR SELECT ON posts FROM {role}",
+            "rights on posts",
+        ),
+        (
+            one.target,
+            f"GRANT UPDATE ON SEQUENCE events_pos_seq TO {role}",
+            f"REVOKE UPDATE ON SEQUENCE events_pos_seq FROM {role}",
+            "rights on events_pos_seq",
+        ),
+        (
+            one.target,
+            f"GRANT USAGE ON SCHEMA {name} TO {role} WITH GRANT OPTION",
+            f"REVOKE GRANT OPTION FOR USAGE ON SCHEMA {name} FROM {role}",
+            "grant neither",
+        ),
         (
             one.target,
             f"GRANT CREATE ON SCHEMA {name} TO {role}",
@@ -371,9 +467,7 @@ def test_a_version_1_store_upgrades_whole_or_not_at_all(service: Service, monkey
 
     def loses_its_connection(conn: PostgresConnection) -> None:
         seed(conn)
-        pid = conn.execute("SELECT pg_backend_pid()").one()[0]
-        with connect_postgres(service.admin) as admin:
-            admin.execute("SELECT pg_terminate_backend(:pid, 5000)", {"pid": pid}).one()
+        cut_off(service, conn)
         conn.execute("SELECT 1")
 
     for broken, why in (
@@ -391,13 +485,17 @@ def test_a_version_1_store_upgrades_whole_or_not_at_all(service: Service, monkey
             assert rows(conn) == before
 
     # A store that somebody started to change by hand is not taken for version 1.
-    with connect_postgres(one.target) as conn:
-        conn.execute("ALTER TABLE posts DROP CONSTRAINT posts_job_id_check")
-        for operation in (inspect_workspace, install_workspace, upgrade_workspace):
-            with pytest.raises(SchemaMismatch):
-                operation(one)
-        assert rows(conn) == before
-        conn.execute("ALTER TABLE posts ADD CHECK (job_id IS NULL)")
+    for change, undo in (
+        ("ALTER TABLE posts DROP CONSTRAINT posts_job_id_check", "ALTER TABLE posts ADD CHECK (job_id IS NULL)"),
+        ("ALTER SEQUENCE events_pos_seq CACHE 20", "ALTER SEQUENCE events_pos_seq CACHE 1"),
+    ):
+        with connect_postgres(one.target) as conn:
+            conn.execute(change)
+            for operation in (inspect_workspace, install_workspace, upgrade_workspace):
+                with pytest.raises(SchemaMismatch):
+                    operation(one)
+            assert rows(conn) == before
+            conn.execute(undo)
 
     upgraded = upgrade_workspace(one)
     assert upgraded.upgraded_from == 1
@@ -425,18 +523,11 @@ def test_concurrent_installs_agree_and_opens_wait_for_a_schema_change(
         with open_workspace(runtime) as conn:
             return send(conn, f"from {number}")["seq"]
 
-    waiting = (
-        "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid"
-        " WHERE l.locktype = 'advisory' AND NOT l.granted AND a.usename = :role"
-    )
     with connect_postgres(service.admin) as admin, ThreadPoolExecutor(3) as pool:
         with connect_postgres(one.target) as holder:  # as an owner holds it while changing the schema
             holder.execute("SELECT pg_advisory_lock(:key)", {"key": lock_key("schema", one.target.schema)}).one()
             futures = [pool.submit(work, number) for number in range(3)]
-            deadline = time.monotonic() + 20
-            while admin.execute(waiting, {"role": one.runtime_role}).one()[0] < 3:
-                assert time.monotonic() < deadline, "the opens never waited for the schema's lock"
-                time.sleep(0.01)
+            wait_for_locks(admin, one.runtime_role, 3)
         assert sorted(future.result(timeout=40) for future in futures) == [1, 2, 3]
 
     # The two never overlap: neither a change under an open workspace, nor an open in the middle of a change.
@@ -457,6 +548,71 @@ def test_concurrent_installs_agree_and_opens_wait_for_a_schema_change(
     monkeypatch.setattr(postgres_workspace, "_seed", opened_too_early)
     second = install_workspace(two)
     open_workspace(service.runtime(two, second)).close()
+
+
+def test_two_schemas_changed_at_once_cannot_share_a_runtime_role(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one = service.workspace("one")
+    absent = replace(service.workspace("two"), runtime_role=one.runtime_role)
+    proof = replace(service.workspace("three"), runtime_role=one.runtime_role)
+    with connect_postgres(proof.target) as conn:
+        create_message_store(conn)
+        send(conn, "kept")
+        before = rows(conn)
+    granted, resume, record = Event(), Event(), postgres_workspace._record
+
+    def holds_its_grants(conn: PostgresConnection, owner: WorkspaceOwner, *, upgraded_from: int | None) -> None:
+        record(conn, owner, upgraded_from=upgraded_from)
+        if owner == one:
+            granted.set()
+            assert resume.wait(40), "the test never let the first installation commit"
+
+    monkeypatch.setattr(postgres_workspace, "_record", holds_its_grants)
+    with connect_postgres(service.admin) as admin, ThreadPoolExecutor(3) as pool:
+        first = pool.submit(install_workspace, one)
+        try:
+            assert granted.wait(20), "the first installation never reached its grants"
+            others = [pool.submit(install_workspace, absent), pool.submit(upgrade_workspace, proof)]
+            wait_for_locks(admin, one.target.user, 2)
+        finally:
+            resume.set()
+        installed = first.result(timeout=40)
+        for other in others:
+            with pytest.raises(ConfigError, match="reaches another workspace"):
+                other.result(timeout=40)
+    assert (inspect_workspace(absent).state, inspect_workspace(proof).state) == ("absent", "proof")
+    with connect_postgres(proof.target) as conn:
+        assert rows(conn) == before
+    open_workspace(service.runtime(one, installed)).close()
+
+
+def test_a_lost_connection_never_reaches_the_installation_that_replaced_its_own(service: Service) -> None:
+    one = service.workspace("one")
+    runtime = service.runtime(one, install_workspace(one))
+    with open_workspace(runtime) as conn:
+        cut_off(service, conn)
+        with pytest.raises(Exception, match="terminating connection|server closed the connection"):
+            conn.execute("SELECT 1")
+        with connect_postgres(one.target) as owner:  # The lock that kept the owner out went with the session.
+            owner.execute(f"DROP SCHEMA {one.target.schema} CASCADE")
+        replaced = install_workspace(one)
+        insert = "INSERT INTO cursors (name, pos) VALUES ('worker', 1)"
+        for use in (
+            lambda: conn.execute(insert),
+            lambda: conn.executemany("INSERT INTO cursors (name, pos) VALUES (%(name)s, 1)", [{"name": "worker"}]),
+            lambda: send(conn, "to the old one"),
+            lambda: conn.max_parameters,
+            conn.commit,
+        ):
+            conn.rollback()  # After this SQLAlchemy would connect again.
+            with pytest.raises(RuntimeError, match="was lost"):
+                use()
+    with pytest.raises(SchemaMismatch, match="another installation"):
+        open_workspace(runtime)
+    with open_workspace(service.runtime(one, replaced)) as conn:
+        assert counts(conn) == stored(0)
+        assert conn.execute("SELECT COUNT(*) FROM cursors").one()[0] == 0
 
 
 def test_an_unreachable_service_is_an_error_without_its_password(service: Service) -> None:

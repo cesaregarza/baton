@@ -115,9 +115,9 @@ class PostgresTarget:
             raise ConfigError("a PostgreSQL schema is 1-63 lowercase letters, digits or underscores, no digit first")
 
 
-def lock_key(purpose: str, schema: str) -> int:
-    """One advisory lock per purpose and schema. Such locks are per database, so the schema's name is enough."""
-    digest = hashlib.sha256(f"baton {purpose} {schema}".encode()).digest()
+def lock_key(purpose: str, name: str) -> int:
+    """One advisory lock per purpose and schema or role. Such locks are per database, so the name is enough."""
+    digest = hashlib.sha256(f"baton {purpose} {name}".encode()).digest()
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
@@ -126,6 +126,9 @@ class PostgresConnection(Connection):
 
     The driver is in autocommit, and each block sends its own BEGIN. Methods not overridden here are SQLite's and
     fail on this connection.
+
+    It is one server session for life. What a caller checked and the locks it holds end with that session, so once it
+    is lost every use raises, where SQLAlchemy alone would connect again after a rollback.
     """
 
     __slots__ = ("schema", "_store_key")
@@ -141,6 +144,27 @@ class PostgresConnection(Connection):
                 raise TypeError("this statement has positional parameters and is not ported to PostgreSQL")
             statement = text(statement)
         return super().execute(statement, params)
+
+    @property
+    def _lost(self) -> bool:
+        return self._connection.invalidated and not self._connection.closed
+
+    def _refuse_lost(self) -> None:
+        if self._lost:
+            raise RuntimeError("this PostgreSQL connection was lost and cannot be used again: open a new one")
+
+    # Every use of the session goes through one of these two, and either could make SQLAlchemy reconnect.
+    def _call(self, function: Any, *args: Any) -> Any:
+        self._refuse_lost()
+        return super()._call(function, *args)
+
+    def _driver_connection(self) -> Any:
+        self._refuse_lost()
+        return super()._driver_connection()
+
+    def rollback(self) -> None:
+        if not self._lost:  # The server has already rolled back what a lost session left.
+            super().rollback()
 
     @staticmethod
     def _translate_error(exc: DBAPIError) -> None:

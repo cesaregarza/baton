@@ -49,7 +49,11 @@ with open_workspace(runtime) as conn:
 | `open_workspace` | runtime | Returns a checked connection for the caller to close |
 
 Install and upgrade are one transaction each: an error or a lost connection leaves what was there before. They wait up
-to 30 seconds for every open connection to close, and an open waits as long for them. After that each is refused.
+to 30 seconds for every open connection to close, and an open waits as long for them. After that each is refused. Two
+that name the same runtime role also take turns, in whichever schemas, so only the first can have it.
+
+An open connection is one server session. If that is lost, so are its checks and its lock: every later use raises, even
+after `rollback()`, and the host must call `open_workspace` again.
 
 ## What is refused
 
@@ -59,9 +63,13 @@ Each operation raises, and never repairs anything or uses another store, when:
 - the workspace's name, its `installation_id` or its runtime role is not the one given;
 - the version is not the one this Baton has. Versions are PostgreSQL's own: 1 is the five-table store that
   `create_message_store` makes, and 2 is the first complete schema;
+- the login acts as any role but itself, for example after `ALTER ROLE ... SET role`;
 - any table, column, constraint, index, view, trigger, rule or function was added, changed or removed since the
-  installation. The record keeps a digest of the server's own description of the schema;
-- the runtime role can do more or less than read and write the workspace's rows, or reaches another workspace;
+  installation, or a sequence's settings were, such as its `CACHE`. The record keeps a digest of the server's own
+  description of the schema. A sequence's next number is not part of it;
+- `log_meta` lacks a valid `log_epoch`, `pruned_through` or `inspections_since`, as after an incomplete restore;
+- the runtime role can do more or less than read and write the workspace's rows, or reaches another workspace. Grants
+  on single columns or sequences and grant options count as more;
 - any role besides these two is granted the schema. A backup should use the owner or `pg_read_all_data`.
 
 The database enforces the roles too: a runtime role gets `permission denied` in another workspace's schema, and cannot
