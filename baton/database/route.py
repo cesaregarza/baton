@@ -177,25 +177,35 @@ def _exists(directory: int, name: str) -> bool:
 
 
 def _password(path: Path) -> str:
-    """The one line of the operator's private file, read through the checks that the data directory gets."""
-    path = datadir.canonical(path)
+    """The one line of the operator's private file, read through the checks that the data directory gets.
+
+    No error repeats the path, or another error's text that has it: the setting may hold the password by mistake.
+    """
+    where = "workspace.postgres.password_file"
     try:
+        path = datadir.canonical(path)
         with datadir.opened(path.parent, create=False) as directory:
             try:
                 fd = datadir.open_file(directory, path.name, os.O_RDONLY, directory=path.parent)
             except FileNotFoundError:
-                raise ConfigError(f"workspace.postgres.password_file does not exist: {path}") from None
+                raise ConfigError(f"{where} does not exist") from None
             with os.fdopen(fd, "rb") as file:
                 found = file.read(_PASSWORD_BYTES + 1)  # One byte more than fits is enough to refuse a longer file.
-    except (OSError, datadir.UnsafeDataDir) as error:
-        raise ConfigError(f"workspace.postgres.password_file cannot be used: {error}") from None
+    except datadir.UnsafeDataDir:
+        raise ConfigError(
+            f"{where} cannot be used: it needs a private directory of its own, with only regular files in it. The user "
+            "that runs Baton must own them all, with no group or other permissions, and the path may have no symlink "
+            "or '..' and no parent that others can write. See docs/postgres-routing.md"
+        ) from None
+    except OSError as error:
+        raise ConfigError(f"{where} cannot be used: {error.strerror or type(error).__name__}") from None
     try:
         password = found.decode().removesuffix("\n").removesuffix("\r")
     except UnicodeDecodeError:
         password = ""
     # An empty password would send libpq to look for another one.
     if not 1 <= len(password) <= _MAX_PASSWORD or not password.isprintable():
-        raise ConfigError(f"workspace.postgres.password_file must hold one password on one line: {path}")
+        raise ConfigError(f"{where} must hold one password on one line")
     return password
 
 

@@ -90,8 +90,6 @@ the overlapping posts name their own `request_id`. With 10 posts, p95 is the lon
   the database is not proof of each surface.
 - **Moving a workspace takes downtime.** The operator must stop every process that uses it. Once anything has started on
   the new store, the way back is another offline copy and not the old store.
-- **`baton oauth revoke-all` does not check the binding** of the data directory, as `baton token revoke` does. In a wrong
-  directory it ends nothing, and [answers `0`](postgres-routing.md#revoked-tokens) if no grant is there.
 - **There is no way to seal a workspace again** after a server upgrade that words its catalogue differently.
 
 Moving a live workspace is a separate decision for its operator, to be reviewed against these limits.

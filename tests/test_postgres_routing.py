@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import traceback
@@ -202,7 +203,9 @@ def refused(host: Host, why: str, *, unbound: bool = False) -> str:
 # Settings and local files, with no service ----------------------------------------------------------------------
 
 
-def test_the_setting_names_one_installation_and_can_carry_no_secret_url_or_second_server(tmp_path: Path) -> None:
+def test_the_setting_names_one_installation_and_can_carry_no_secret_url_or_second_server(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     plain = operator_file(tmp_path)
     assert plain.config.store == plain.config.db_path == tmp_path / "lab" / "workspaces" / "one" / "baton.db"
 
@@ -237,6 +240,28 @@ def test_the_setting_names_one_installation_and_can_carry_no_secret_url_or_secon
         with pytest.raises(ConfigError, match=f"needs {key}"):
             operator_file(tmp_path, {name: value for name, value in EXAMPLE.items() if name != key})
 
+    # Neither file's setting takes a credential in place of a path, and no diagnostic repeats what was written there.
+    remote = {**EXAMPLE, "host": "db.example.test"}
+    for key in ("password_file", "ca_file"):
+        for value in (
+            f"postgresql://example:{SECRET}@db.example.test/example",
+            f"postgres:/example:{SECRET}@db.example.test/example",
+            f"example:{SECRET}@db.example.test/example",
+            f"password={SECRET}",
+            f"host=db.example.test password = '{SECRET}'",
+            f"secrets/password={SECRET}",
+            f"{SECRET}\n",
+            f"~{SECRET}/runtime",
+        ):
+            with pytest.raises(ConfigError, match=rf"workspace\.postgres\.{key} must be a path") as error:
+                operator_file(tmp_path, {**remote, key: value})
+            code, answer = command(tmp_path, capsys, "wakes")
+            assert (code, answer["error"]) == (2, "config")
+            shown = "".join(traceback.format_exception(error.value)) + json.dumps(answer)
+            assert SECRET not in shown, (key, value)
+    # A bare word could be a file's name, so it loads. It is still not shown.
+    assert SECRET not in repr(operator_file(tmp_path, {**remote, "password_file": SECRET, "ca_file": SECRET}).config)
+
 
 def test_the_browser_seat_is_refused_however_the_config_is_made(tmp_path: Path) -> None:
     seated = operator_file(tmp_path, extra=SEAT).config
@@ -249,7 +274,7 @@ def test_the_browser_seat_is_refused_however_the_config_is_made(tmp_path: Path) 
 
 
 def test_an_unsafe_password_file_is_refused_and_never_replaced_by_another_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("PGPASSWORD", SECRET)
     host = operator_file(tmp_path, EXAMPLE)
@@ -271,15 +296,27 @@ def test_an_unsafe_password_file_is_refused_and_never_replaced_by_another_source
         (lambda: os.truncate(path, 1 << 40), "one password on one line"),
         (lambda: (secret(tmp_path, SECRET), path.chmod(0o640)), "group or other permissions"),
         (lambda: (path.chmod(0o600), path.parent.chmod(0o750)), "group or other permissions"),
-        (lambda: (path.parent.chmod(0o700), linked()), "is a symlink"),
+        (lambda: (path.parent.chmod(0o700), linked()), "may have no symlink"),
     )
     for prepare, why in states:
         prepare()
-        assert SECRET not in refused(host, why)
+        shown = refused(host, why)
+        assert SECRET not in shown and str(path) not in shown
     assert local_files(host) == {ROUTE_FILE}
+    path.unlink()
+
+    # The password itself, written where its file's path belongs, is not shown whichever check refuses it.
+    for value, why in (
+        (SECRET, "password_file cannot be used: it needs a private directory"),
+        (f"{SECRET}/{SECRET}", "password_file cannot be used: No such file"),
+        (f"secrets/{SECRET}", "password_file does not exist"),
+    ):
+        shown = refused(operator_file(tmp_path, {**EXAMPLE, "password_file": value}), why)
+        code, answer = command(tmp_path, capsys, "wakes")
+        assert (code, answer["error"]) == (2, "store_unavailable")
+        assert SECRET not in shown + json.dumps(answer), value
 
     # These are usable, so the next check is the one that refuses.
-    path.unlink()
     monkeypatch.setitem(sys.modules, "psycopg", None)
     for text in (SECRET, LONGEST + "\r\n"):
         secret(tmp_path, text)
@@ -288,21 +325,35 @@ def test_an_unsafe_password_file_is_refused_and_never_replaced_by_another_source
 
 def test_two_stores_are_never_active_for_one_workspace(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     sqlite = operator_file(tmp_path)
+    sent = {"sender": "planner", "recipient": "worker", "text": "kept on SQLite"}
     with store.connect(sqlite.config.store) as conn:
-        messages.send(conn, sender="planner", recipient="worker", text="kept on SQLite")
+        receipt = messages.send(conn, **sent)
     database = sqlite.config.db_path
 
-    # Turning PostgreSQL on neither copies nor touches the database that is still there, or what it left behind.
+    # Turning PostgreSQL on neither copies nor touches the database that is still there. SQLite decides which of its
+    # other files stay beside it after a close, so only the database itself is sure to be named.
     routed = operator_file(tmp_path, EXAMPLE)
-    refused(routed, r"still holds baton\.db\. ")
+    refused(routed, r"still holds baton\.db[,.] ")
     with store.connect_read_only(sqlite.config.store) as conn:
         assert messages.unread(conn, "worker") == 1
-    backup = tmp_path / "backup.db"
-    database.rename(backup)
-    leftover = database.with_name("baton.db-wal")
-    leftover.touch(mode=0o600)
-    refused(routed, r"still holds baton\.db-wal\. ")
-    leftover.unlink()
+
+    # The offline backup is every file that SQLite left, moved together and under the same names.
+    names = [database.name + suffix for suffix in ("", "-wal", "-shm", "-journal")]
+    backup = tmp_path / "backup"
+    backup.mkdir(mode=0o700)
+    for name in names:
+        if (database.parent / name).exists():
+            (database.parent / name).rename(backup / name)
+    assert (backup / database.name).exists() and local_files(routed) == set()
+
+    # Any one of them left behind is refused, even an empty one, and several are all named.
+    for left in (*([name] for name in names), names[1:3], names[1:], names):
+        for name in left:
+            (database.parent / name).touch(mode=0o600)
+        refused(routed, rf"still holds {re.escape(', '.join(left))}\. ")
+        assert local_files(routed) == set(left)
+        for name in left:
+            (database.parent / name).unlink()
 
     # Neither the setting nor an empty place for the database chooses PostgreSQL. Only the operator's binding does.
     refused(routed, "is not bound", unbound=True)
@@ -324,9 +375,15 @@ def test_two_stores_are_never_active_for_one_workspace(tmp_path: Path, capsys: p
     # Any other path still opens, as an offline restore needs. Returning is the operator's explicit step.
     store.connect(database.with_name("restored.db")).close()
     marker.rename(tmp_path / "moved-aside.json")
-    backup.rename(database)
+    assert not local_files(sqlite) & set(names)
+    for path in list(backup.iterdir()):
+        path.rename(database.parent / path.name)
     code, answer = command(tmp_path, capsys, "read", "--as", "worker")
     assert (code, [message["text"] for message in answer["messages"]]) == (0, ["kept on SQLite"])
+    assert answer["messages"][0]["message_id"] == receipt["message_id"]
+    with store.connect(sqlite.config.store) as conn:  # The first receipt still answers a retry, so nothing was lost.
+        again = messages.send(conn, **sent, request_id=receipt["request_id"])
+    assert again == {**receipt, "created": False}
 
 
 # A real host on the service ---------------------------------------------------------------------------------------

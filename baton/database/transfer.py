@@ -44,7 +44,7 @@ from .schema import (
     WORKER_RESULT_TABLES,
     WORKER_TABLES,
 )
-from .store import HOST_DATABASE, SchemaMismatch, _refuse_moved, connection
+from .store import HOST_DATABASE, SchemaMismatch, _refuse_moved, connection, first_open
 from .transfer_sqlite import check_known, check_made, check_search, rebuild_search
 
 __all__ = [
@@ -597,6 +597,7 @@ def _build(path: Path, seal: str, source: Connection, contents: Contents, still:
     It grows under a name of its own beside `path`, one transaction for each table, so an interrupted build continues
     with the first table that is missing. Anybody could guess that name, so a file found there is checked first.
     """
+    _refuse_moved(path)  # Before anything is made. `_publish` asks again, since an operator can bind it meanwhile.
     partial = path.with_name(f".{path.name}.{seal[:16]}.partial")
     _refuse_side_files(path)
     if os.path.lexists(path):
@@ -649,9 +650,14 @@ def _check_partial(partial: Path, contents: Contents) -> None:
             if not found[0] or found == (contents.rows[table.name], contents.digests[table.name]):
                 continue
             if table.name != "log_meta" or not _as_created(conn):
-                raise TransferError(
-                    f"the unfinished copy is damaged at {table.name}: export again into a new directory"
-                )
+                raise _damaged(table)
+
+
+def _damaged(table: _Table) -> TransferError:
+    # A new export of the same rows has the same seal, so it would lead back to this very file.
+    return TransferError(
+        f"the unfinished copy is damaged at {table.name}: move its .partial file away and repeat the call"
+    )
 
 
 def _as_created(conn: Connection) -> bool:
@@ -672,18 +678,25 @@ def _complete(conn: Connection, table: _Table, source: Connection, contents: Con
         if table.name == "log_meta":
             conn.execute("DELETE FROM log_meta")  # the rows that every new SQLite file starts with
         elif held:
-            raise TransferError(f"the unfinished copy is damaged at {table.name}: export again into a new directory")
+            raise _damaged(table)
         _write(conn, table, _read(source, table))
 
 
 def _publish(partial: Path, path: Path) -> None:
-    """Give the closed file its name. A link, unlike a rename, fails if something took the name meanwhile."""
+    """Give the closed file its name. A link, unlike a rename, fails if something took the name meanwhile.
+
+    A host's own `baton.db` gets it under the lock that a host's first open and `bind_workspace` take, after looking
+    for `postgres.json` again. So a data directory never has both stores. The slow write to disk comes before the lock.
+    """
     with datadir.opened(path.parent, create=False) as dir_fd:
         fd = datadir.open_file(dir_fd, partial.name, os.O_RDONLY, directory=path.parent)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
+    chosen = first_open(path.parent) if path.name == HOST_DATABASE else datadir.opened(path.parent, create=False)
+    with chosen as dir_fd:
+        _refuse_moved(path)
         try:
             os.link(partial.name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
         except FileExistsError:

@@ -215,4 +215,4 @@ def revoke_token(config: Config, name: str) -> dict[str, Any]:
 def revoke_all(config: Config, args: argparse.Namespace) -> dict[str, Any]:
     from baton.auth import revoke_all as revoke
 
-    return {"revoked": revoke(config.oauth_state_path)}
+    return {"revoked": revoke(config.oauth_state_path, config.store)}

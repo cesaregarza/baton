@@ -106,7 +106,9 @@ print(saved.seal, saved.contents.rows)
 ```
 
 Before you approve the copy, check that it is of the right workspace. **A SQLite file does not record its workspace's
-name.** Unless kept inspections name another one, a wrong path is copied without complaint under the name you gave:
+name.** Two things are refused: `workspaces/<name>/baton.db`, or `baton-return.db` beside it, under any name but that
+one, and a source with an inspection that has no name or another one. A wrong file at any other path is copied without
+complaint under the name you gave:
 
 - `source.path` in `checkpoint.json` must be the `baton.db` that the host being moved uses. With the host's config still
   on SQLite, `baton.config.load("north.toml").store` gives that path for your own config file.
@@ -145,8 +147,9 @@ doubt whether something ran, treat it as if it had. Come back only as follows.
 
 Stop everything as above, and record and back up the other files again, under new names. Always export afresh: an older
 checkpoint lacks what was written since. Export from PostgreSQL into a new directory and restore to a file that does not
-exist yet. Do not name it `baton.db` in the data directory: that name is refused
-there while `postgres.json` says that the workspace is on PostgreSQL.
+exist yet. Do not name it `baton.db` in the data directory: `restore` refuses that name there while `postgres.json` says
+that the workspace is on PostgreSQL, and looks for that file again just before it gives a new `baton.db` its name. Leave
+`postgres.json` where it is until `verify` has returned.
 
 ```python
 back = SqliteWorkspace(workspace="example", path=Path("/srv/baton/workspaces/example/baton-return.db"))
@@ -181,7 +184,13 @@ already right.
 | `restore` to SQLite was interrupted | A file `.baton-return.db.….partial`, and no `baton-return.db` | Repeat it. It continues |
 | "the source has changed since the checkpoint" | The target is as it was before the call | Find what is still running, stop it, and export into a new directory |
 | "begun from other rows" | An old or foreign checkpoint | Export into a new directory |
-| "the checkpoint is damaged", "the unfinished copy is damaged" | An altered copy | Export into a new directory. Find out what altered it |
+| "the checkpoint is damaged" | An altered copy | Export into a new directory. Find out what altered it |
+| "the unfinished copy is damaged" | An altered `.partial` file, left as it is | [Move it away](#a-file-that-is-refused) and repeat the call. A new export of the same rows leads to the same file |
+| "says that this workspace is on PostgreSQL" | `postgres.json`, and no new `baton.db`. If it was written during the call, also a `.partial` file | Export for `baton-return.db` and restore to that. Do not move `postgres.json` to get past this |
+| "has a second name" | One file under two names. An interruption at the end of a call leaves its `.partial` name too | Repeat the `export` or `restore` that made the file, which removes that name. If it is refused again, find the other name with `find DIRECTORY -samefile FILE` and remove that one |
+| "was left by another database, or by a host" | A `-wal`, `-shm` or `-journal` file beside the file named | If a host has this file open, stop it, and take the target as [written to](#give-up-or-switch). If none has, move the side file to the backup of the database it belongs to. Then repeat |
+| "the search index … does not match its rows" | A finished file that was altered. A source's own stale index is never refused, since indexes are not copied | [Move it away](#a-file-that-is-refused) and repeat the call |
+| "is not as this version of Baton makes it" | A file that was altered, or made by another Baton or with a SQLite that differs in FTS5 | Use the same installation for every call. If you did, [move the file away](#a-file-that-is-refused) and repeat the call |
 | "not the checkpoint that this seal approves" | Another manifest than you approved | Do not use it |
 | "not a workspace just installed" | A target with rows, used numbers or a changed log epoch of its own, unchanged | Install a new workspace, and export for it |
 | "already holds something else" | A file at the target's path, unchanged | Choose a new path, and export for it |
@@ -197,6 +206,19 @@ and compared.
 
 Delete checkpoints and unfinished `.partial` files once the backups that you mean to keep are confirmed.
 
+### A file that is refused
+
+The error names the file, or says that it is the unfinished one. What to do depends on which it is:
+
+- **The target, such as `baton-return.db`**: if no host or background process has ever opened it, move it out of the
+  data directory and repeat `restore`, which makes a new one. If one has, it may hold writes that nothing else has. Keep
+  it and find out what happened first.
+- **An unfinished `.….partial` file**: move it out of its directory, together with any `-wal`, `-shm` and `-journal` file
+  that begins with its whole name, and repeat the same call. It starts again from the first table.
+- **`workspace.db` in a checkpoint**: export into a new directory.
+
+Never move a source, or `postgres.json`, because of one of these errors.
+
 ## Limits
 
 - **Downtime** covers the export, the restore and the verification. Each reads both sides several times, so measure it
@@ -210,11 +232,15 @@ Delete checkpoints and unfinished `.partial` files once the backups that you mea
   more than that. A checkpoint and a file made by a return declare both `AUTOINCREMENT`, so they do remember a higher
   number that PostgreSQL gave out. Nothing else in their schema differs.
 - **Optional tables** are all in a file made by a return, and empty if unused. A table being there enables nothing.
-- **A workspace's name** is not in a SQLite file, so there it is your word. Only kept inspections name one. A source with
-  any inspection of a workspace by another name is refused, so one that was renamed after an inspection cannot be moved.
+- **A workspace's name** is not in a SQLite file. For `baton.db` and `baton-return.db` in a directory
+  `workspaces/<name>`, the name you give must be that one. At any other path it is your word.
+- **Inspections** are the only rows that name their workspace, and every one must have the name you give. A source with
+  even one that names another workspace or none is refused whole, and nothing is renamed or left out. So a workspace
+  that was inspected before it was renamed, or on a host without `[workspace]`, cannot be moved.
 - **Another Baton version** refuses a checkpoint if its schemas or its manifest format differ. Finish a move with the
   version that began it.
 - The digests show loss, damage and mistakes. They are no protection from somebody who can write to your files.
 
 `tests/test_postgres_transfer.py`, `test_postgres_watermarks.py` and `test_postgres_cutover.py` rehearse this on fictional
-workspaces, in both directions.
+workspaces, in both directions. `tests/test_postgres_checkpoint.py` covers the file that a return makes: unfinished and
+damaged ones, search indexes, second names and a data directory that is bound to PostgreSQL. It needs no server.

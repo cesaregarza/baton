@@ -5,6 +5,7 @@ No case needs a PostgreSQL service or its driver: a stand-in replaces the server
 
 from __future__ import annotations
 
+import argparse
 import json
 import threading
 import traceback
@@ -17,10 +18,12 @@ import anyio
 import httpx
 import pytest
 from anyio import from_thread
-from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.provider import AccessToken, AuthorizationCode
 from mcp.server.mcpserver import MCPServer
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 from baton import auth, datadir
+from baton.cli import identity
 from baton.config import Config, ConfigError, OAuth, PostgresStore, StaticToken, parse
 from baton.database import store
 from baton.database.route import StoreUnavailable
@@ -136,6 +139,7 @@ def test_a_store_that_fails_is_an_error_without_its_text_and_never_a_denial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, oauth: bool
 ) -> None:
     config = configured(tmp_path)
+    bind(config)
     if not oauth:
         config = replace(config, oauth=OAuth())
     verify = verifier(config)
@@ -280,6 +284,84 @@ def test_a_bearer_token_is_checked_and_revoked_only_in_the_directory_its_operato
     home.rmdir()
     away.rename(home)
     ended()
+
+
+def test_oauth_grants_are_read_issued_and_ended_only_in_the_directory_the_operator_bound(tmp_path: Path) -> None:
+    """There is no server or password file here either. The provider keeps its grants in memory all the while."""
+    config = configured(tmp_path)
+    home = config.data_dir
+
+    def revoke_all() -> dict[str, Any]:
+        return identity.revoke_all(config, argparse.Namespace())
+
+    def unusable(why: str, *uses: Callable[[], Any]) -> None:
+        before = {path.name for path in home.iterdir()} if home.exists() else None
+        for use in (lambda: auth.PassphraseProvider(config), revoke_all, *uses):
+            with pytest.raises(StoreUnavailable, match=why):
+                use()
+        assert ({path.name for path in home.iterdir()} if home.exists() else None) == before
+
+    unusable("does not exist")
+    datadir.check(home)
+    unusable("is not bound")
+    bind(config)
+
+    provider = auth.PassphraseProvider(config)
+    client, newcomer = (
+        OAuthClientInformationFull.model_validate({"client_id": name, "redirect_uris": ["http://127.0.0.1:5000/cb"]})
+        for name in ("example", "newcomer")
+    )
+    code = AuthorizationCode.model_construct(code="fictional", scopes=auth.ALL_SCOPES, client_id="example")
+
+    async def issue() -> OAuthToken:
+        provider.codes[code.code] = (code, "planner")  # as a login that the operator approved leaves it
+        return await provider.exchange_authorization_code(client, code)
+
+    anyio.run(provider.register_client, client)
+    issued = anyio.run(issue)
+    held = anyio.run(provider.load_access_token, issued.access_token)
+    refresh = anyio.run(provider.load_refresh_token, client, issued.refresh_token)
+    assert held is not None and held.subject == "planner" and refresh is not None
+    authority = auth.credential_authority(held)
+    assert auth.authority_live(config, authority)
+    stored = config.oauth_state_path.read_bytes()
+
+    def refused(why: str) -> None:
+        unusable(
+            why,
+            lambda: anyio.run(provider.get_client, "example"),
+            lambda: anyio.run(provider.register_client, newcomer),
+            lambda: anyio.run(issue),
+            lambda: anyio.run(provider.load_access_token, issued.access_token),
+            lambda: anyio.run(provider.load_refresh_token, client, issued.refresh_token),
+            lambda: anyio.run(provider.exchange_refresh_token, client, refresh, []),
+            lambda: anyio.run(provider.revoke_token, refresh),
+            lambda: auth.authority_live(config, authority),
+        )
+
+    # Only the marker goes. Then the whole directory does, and others take its place.
+    (home / store.ROUTE_FILE).unlink()
+    refused("is not bound")
+    bind(config)
+    away = home.with_name("away")
+    home.rename(away)
+    refused("does not exist")
+    home.mkdir(mode=0o700)
+    refused("is not bound")
+    bind(config, "install_" + "1" * 32)
+    refused("names another installation")
+    (home / store.ROUTE_FILE).unlink()
+    home.rmdir()
+    away.rename(home)
+
+    # Nothing was changed, and the same process uses and ends the grant in the right directory.
+    assert config.oauth_state_path.read_bytes() == stored
+    assert auth.authority_live(config, authority)
+    assert revoke_all() == {"revoked": 2}
+    assert anyio.run(provider.load_access_token, issued.access_token) is None
+    assert not auth.authority_live(config, authority)
+    assert ask(config, issued.access_token).status_code == 401
+    assert revoke_all() == {"revoked": 0}
 
 
 def test_a_sqlite_host_keeps_the_error_that_says_what_to_do(tmp_path: Path) -> None:

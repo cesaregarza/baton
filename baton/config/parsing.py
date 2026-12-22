@@ -246,8 +246,13 @@ def _postgres(value: Any, workspace: Workspace, base: Path) -> PostgresStore:
 
 # Tables that an operator may write for [workspace]. Nothing reads them, at the top level or in [host].
 _STORE_TABLES = ("workspace", "database", "storage", "store", "db")
-# A value that chooses PostgreSQL by name or by URL.
-_POSTGRES_VALUE = re.compile(r"postgres(ql)?(\+\w+)?(://.*)?", re.IGNORECASE | re.DOTALL)
+# The last word of a key that chooses a backend. No setting that Baton reads in [host] ends in one, so a host, directory
+# or label that happens to be called postgres is never taken for a choice.
+_BACKEND_KEYS = frozenset(
+    ("backend", "engine", "driver", "dialect", "type", "kind", "provider", "database", "db", "storage", "store")
+)
+_POSTGRES_NAME = re.compile(r"postgres(ql)?(\+\w+)?", re.IGNORECASE)
+_POSTGRES_URL = re.compile(r"postgres(ql)?(\+\w+)?://", re.IGNORECASE)
 
 
 def _refuse_misplaced_postgres(raw: Mapping[str, Any], host: Mapping[str, Any]) -> None:
@@ -269,14 +274,21 @@ def _refuse_misplaced_postgres(raw: Mapping[str, Any], host: Mapping[str, Any]) 
 
 
 def _means_postgres(key: str, value: Any) -> bool:
+    """Whether the key names PostgreSQL or a setting of its own, the value is its URL, or a backend key chooses it."""
     words = re.findall(r"[a-z0-9]+", key.lower())
     name = "".join(words)
-    return (
+    if (
         "postgres" in name
         or _close(name, ("installationid", "passwordfile"))
         or any(word in ("pg", "pgsql", "psql") or _close(word, ("postgres", "postgresql")) for word in words)
-        or (isinstance(value, str) and _POSTGRES_VALUE.fullmatch(value.strip()) is not None)
-    )
+    ):
+        return True
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    if _POSTGRES_URL.match(value):
+        return True
+    return bool(words) and words[-1] in _BACKEND_KEYS and _POSTGRES_NAME.fullmatch(value) is not None
 
 
 def _close(name: str, known: tuple[str, ...]) -> bool:
@@ -285,9 +297,23 @@ def _close(name: str, known: tuple[str, ...]) -> bool:
 
 
 def _file(value: Any, where: str, base: Path) -> Path:
-    if not isinstance(value, str) or not value.strip() or "\0" in value or ".." in Path(value).parts:
-        raise ConfigError(f"{where} must be a path to a file, without '..'")
-    return base / Path(value).expanduser()
+    """A path to a credential's file. Without ':' and '=' it can be no URL, `user:password@host` or conninfo string.
+
+    The error never repeats the value, which may be the credential itself."""
+    if (
+        isinstance(value, str)
+        and value.strip()
+        and value.isprintable()
+        and not set(value) & set(":=")
+        and ".." not in Path(value).parts
+    ):
+        try:
+            return base / Path(value).expanduser()
+        except RuntimeError:  # `~name` for a user that does not exist.
+            pass
+    raise ConfigError(
+        f"{where} must be a path to a file, without '..', ':' or '='. It takes no URL, connection string or password"
+    )
 
 
 def _assignments(value: Any, roles: dict[str, Role]) -> Assignments:

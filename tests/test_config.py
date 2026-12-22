@@ -79,6 +79,11 @@ def test_a_misplaced_postgresql_setting_never_leaves_the_host_on_sqlite(tmp_path
         {"database_url": url},
         {url: True},
         {"backend": "postgres"},
+        {"database": "PostgreSQL"},
+        {"db_engine": " postgresql+psycopg "},
+        {"storage": {"type": "postgres"}},
+        {"data_dir": url},
+        {"listen_host": url},
         {"workspaces": {**workspace, "postgres": settings}},
         {"Workspace": {"postgres": settings}},
         {"database": {**settings, "password": secret}},
@@ -100,13 +105,21 @@ def test_a_misplaced_postgresql_setting_never_leaves_the_host_on_sqlite(tmp_path
     # The word is a fair name elsewhere, and any other key that nothing reads is still ignored.
     unrelated = {
         **BASE,
-        "host": {**host, "data_dir": "data", "port": 1, "label": "progress"},
+        "host": {**host, "data_dir": "data", "port": 1, "label": "postgres"},
         "roles": {**BASE["roles"], "postgres": {"description": "Looks after postgres"}},
         "integrations": {"postgres": {"enabled": False, "password_file": "elsewhere"}},
         "progress": {"note": "postgres"},
-        "storage": {"note": "a nightly copy"},
+        "storage": {"note": "postgres"},
+        "store_label": "postgres",
     }
     assert parse(unrelated, base=tmp_path).store == tmp_path / "data" / "baton.db"
+
+    # So is it for what a SQLite host already reads: its address, its directory and its workspace.
+    for name in ("postgres", "postgresql"):
+        served = parse({**BASE, "host": {**host, "listen_host": name, "data_dir": name}}, base=tmp_path)
+        assert (served.listen_host, served.store) == (name, tmp_path / name / "baton.db")
+        named = {**BASE, "host": {**host, "listen_host": name}, "workspace": {"root": name, "name": name}}
+        assert parse(named, base=tmp_path).store == tmp_path / name / "workspaces" / name / "baton.db"
 
 
 def test_a_minimal_config_gets_the_default_job_graph() -> None:

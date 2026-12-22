@@ -160,6 +160,7 @@ class PostgresStore:
     """Where an operator has put one workspace's rows, in place of `baton.db`. `[workspace.postgres]` gives it.
 
     It is not a path, so no code can open a file by it, and it names the password's file and never the password.
+    Its repr leaves out both files' paths, in case an operator wrote a credential in place of one.
     `database/route.py` opens it.
     """
 
@@ -171,9 +172,9 @@ class PostgresStore:
     database: str
     user: str
     schema: str
-    password_file: Path
+    password_file: Path = field(repr=False)
     # Only for a server on another machine, which is always reached over verified TLS. None is the system's roots.
-    ca_file: Path | None = None
+    ca_file: Path | None = field(default=None, repr=False)
 
     @property
     def local(self) -> bool:

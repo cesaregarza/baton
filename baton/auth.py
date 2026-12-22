@@ -205,20 +205,20 @@ _revoked_cache: dict[Path, tuple[tuple[int, int, int], frozenset[str]]] = {}
 
 
 @contextmanager
-def _credential_directory(config: Config) -> Generator[int]:
-    """The checked data directory, for the list of revoked tokens.
+def _credential_directory(directory: Path, store: Path | PostgresStore | None) -> Generator[int]:
+    """The checked data directory, for the list of revoked tokens and the OAuth state. `store` is `Config.store`.
 
     On PostgreSQL it must be the one that the operator bound, or StoreUnavailable is raised. In a missing or another
     directory every revoked token would work again, and a new revocation would end nothing. No server is asked.
     """
-    if isinstance(config.store, PostgresStore):
+    if isinstance(store, PostgresStore):
         # Import lazily, as `_worker_member` does.
         from baton.database.route import bound_directory
 
-        with bound_directory(config.store) as dir_fd:
+        with bound_directory(store) as dir_fd:
             yield dir_fd
     else:
-        with datadir.opened(config.data_dir) as dir_fd:
+        with datadir.opened(directory) as dir_fd:
             yield dir_fd
 
 
@@ -232,7 +232,7 @@ def revoked_digests(config: Config) -> frozenset[str]:
     """
     path = config.revoked_tokens_path
     if isinstance(config.store, PostgresStore):
-        with _credential_directory(config) as dir_fd:
+        with _credential_directory(config.data_dir, config.store) as dir_fd:
             found = datadir.read_file(dir_fd, path.name, directory=config.data_dir)
         return frozenset(json.loads(found[1])["revoked"]) if found else frozenset()
     try:
@@ -261,7 +261,7 @@ def revoke_token(config: Config, name: str) -> dict:
         raise ConfigError(f"auth.tokens has more than one entry named {name!r}; nothing was revoked")
     entry = matches[0]
     directory = config.data_dir
-    with _credential_directory(config) as dir_fd:
+    with _credential_directory(directory, config.store) as dir_fd:
         lock = datadir.open_file(
             dir_fd, config.revoked_tokens_path.stem + ".lock", os.O_RDWR | os.O_CREAT, directory=directory
         )
@@ -331,7 +331,7 @@ def authority_live(config: Config, authority: dict) -> bool:
     ):
         return False
     # Parsed again only when the file changed: ended tokens stay in it, so it only grows.
-    store = _live_stores.setdefault(config.oauth_state_path, TokenStore(config.oauth_state_path))
+    store = _live_stores.setdefault(config.store, TokenStore(config.oauth_state_path, config.store))
     store.sync()
     now = time.time()
     return any(
@@ -413,9 +413,13 @@ class TokenStore:
     REFRESH_TTL past its end moves to the append-only ended record. A
     registration that lapses is refused and not counted from that moment
     (`lapsed`), and the next write deletes it, with its client secret.
+
+    On PostgreSQL every read and write first checks that the operator bound the
+    directory (`_credential_directory`), so nothing loaded before outlives it.
     """
 
     path: Path
+    workspace_store: Path | PostgresStore | None = None  # `Config.store`; without it the binding is not checked
     clients: dict[str, dict] = field(default_factory=dict)
     access: dict[str, dict] = field(default_factory=dict)
     refresh: dict[str, dict] = field(default_factory=dict)
@@ -423,23 +427,25 @@ class TokenStore:
     _signature: tuple[int, int, int] | None = None  # of the file as loaded; None when memory may differ from it
 
     @classmethod
-    def load(cls, path: Path) -> TokenStore:
-        store = cls(path)
+    def load(cls, path: Path, workspace_store: Path | PostgresStore | None = None) -> TokenStore:
+        store = cls(path, workspace_store)
         store.sync()
         return store
 
     def sync(self) -> None:
-        directory = self.path.parent
-        with datadir.opened(directory) as dir_fd:
-            try:
-                fd = datadir.open_file(dir_fd, self.path.name, os.O_RDONLY, directory=directory)
-            except FileNotFoundError:
-                signature, raw = NO_FILE, b"{}"
-            else:
-                with os.fdopen(fd, "rb") as state:
-                    info = os.fstat(state.fileno())
-                    signature = (info.st_ino, info.st_mtime_ns, info.st_size)
-                    raw = state.read() if signature != self._signature else b""
+        with _credential_directory(self.path.parent, self.workspace_store) as dir_fd:
+            self._read(dir_fd)
+
+    def _read(self, dir_fd: int) -> None:
+        try:
+            fd = datadir.open_file(dir_fd, self.path.name, os.O_RDONLY, directory=self.path.parent)
+        except FileNotFoundError:
+            signature, raw = NO_FILE, b"{}"
+        else:
+            with os.fdopen(fd, "rb") as state:
+                info = os.fstat(state.fileno())
+                signature = (info.st_ino, info.st_mtime_ns, info.st_size)
+                raw = state.read() if signature != self._signature else b""
         if signature == self._signature:
             return
         data = json.loads(raw)
@@ -450,12 +456,13 @@ class TokenStore:
     @contextmanager
     def mutation(self) -> Generator[TokenStore]:
         directory = self.path.parent
-        with datadir.opened(directory) as dir_fd:
+        # Read, lock and write through the one descriptor, so that all three are in the directory that was checked.
+        with _credential_directory(directory, self.workspace_store) as dir_fd:
             lock = datadir.open_file(dir_fd, self.path.stem + ".lock", os.O_RDWR | os.O_CREAT, directory=directory)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 self._signature = None
-                self.sync()
+                self._read(dir_fd)
                 self._drop_unused()
                 try:
                     yield self
@@ -463,7 +470,7 @@ class TokenStore:
                     self._save(dir_fd)
                 except BaseException:
                     self._signature = None  # if loading the file fails too, the next read loads it again
-                    self.sync()
+                    self._read(dir_fd)
                     raise
             finally:
                 os.close(lock)
@@ -515,12 +522,16 @@ class TokenStore:
         self._signature = (info.st_ino, info.st_mtime_ns, info.st_size)
 
 
-_live_stores: dict[Path, TokenStore] = {}
+_live_stores: dict[Path | PostgresStore, TokenStore] = {}  # by `Config.store`
 
 
-def revoke_all(state_path: Path) -> int:
-    """End every OAuth grant still in force; registrations stay, so a client can authorize again."""
-    store = TokenStore.load(state_path)
+def revoke_all(state_path: Path, workspace_store: Path | PostgresStore | None = None) -> int:
+    """End every OAuth grant still in force; registrations stay, so a client can authorize again.
+
+    Give a host's `Config.store` too: on PostgreSQL a directory that is not its own is then refused, where `0` would
+    leave the real grants in force.
+    """
+    store = TokenStore.load(state_path, workspace_store)
     with store.mutation():
         now = time.time()
         live = [token for token in [*store.access.values(), *store.refresh.values()] if _in_force(token, now)]
@@ -541,7 +552,7 @@ class PassphraseProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
     def __init__(self, config: Config) -> None:
         self.config = config
         self.issuer = config.public_url  # exactly the metadata's `issuer`; RFC 9207 clients compare it as a string
-        self.store = TokenStore.load(config.oauth_state_path)
+        self.store = TokenStore.load(config.oauth_state_path, config.store)
         self.codes: dict[str, tuple[AuthorizationCode, str]] = {}  # code -> (code, role)
         self.pending: dict[str, PendingLogin] = {}
         self.login_failures: list[float] = []

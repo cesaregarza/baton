@@ -119,13 +119,12 @@ and allow more connections than the calls you expect at once: a waiting `wait` h
 
 ### Revoked tokens
 
-The list of revoked bearer tokens is a local file, so checking a configured token and `baton token revoke` make checks 1
-and 2 by themselves and ask no server. You can revoke a token while the server is down. In a missing, unbound or wrong
-directory the command is refused and nothing was revoked: put the right directory back and run it again. A client
-whose token cannot be checked gets a server error, not a 401.
-
-`baton oauth revoke-all` does not check the binding. Confirm that `workspace.root` leads to the bound directory before
-you run it. An answer of `0` there can mean the wrong directory.
+The list of revoked bearer tokens and the OAuth state are local files. Every use of them makes checks 1 and 2 by itself
+and asks no server: checking a configured token or an OAuth grant, registering a client, issuing or refreshing a grant,
+`baton token revoke` and `baton oauth revoke-all`. So you can revoke either kind while the server is down. In a missing,
+unbound or wrong directory both commands are refused and nothing was revoked: put the right directory back and run the
+command again. A running host refuses there too, even a grant that it had already loaded. A client whose token cannot be
+checked gets a server error, not a 401.
 
 ## Switch an existing workspace
 
