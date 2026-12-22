@@ -37,8 +37,18 @@ spaces. It does the same to each term of the query, then looks for the term as a
 | --- | --- | --- |
 | Rank | BM25, which weighs a term by how rare it is in the whole index | The share of the text that the matches fill, so no other text affects it. The order can differ, most of all for several words |
 | Cost | An index lookup | Each text the other conditions leave is read and folded, so the time grows with their total size |
-| Snippet | Up to 12 words, from the part SQLite scores best | Up to 12 words around the first match, with the same brackets |
+| Snippet | Up to 12 words, from the part SQLite scores best | About 12 words around the first match, with the same brackets and [its own bounds](#snippet-bounds) |
 | Accents | Dropped from the letters SQLite's tables list | The combining marks U+0300 to U+036F are dropped from any letter, so `й` and `и` match each other. Other marks are not: `が` and `か` are different words, because the Japanese dakuten is U+3099 |
+
+### Snippet bounds
+
+A PostgreSQL snippet starts three words before the first match, or earlier near the end of the text, and covers up to
+12 words. An underscore separates words, so `build_status` counts as two. A match that starts within the 12 is not split
+there, so a long underscore phrase can take the snippet past 12 words.
+
+Characters are bounded too. At most 200 are shown on each side of the first match, which can cut a word, and a later
+match that would pass that limit is left out. A match longer than 200 characters is shown as its first and last 100
+with `…` between them. Brackets and `…` come on top of these.
 
 ## Cost
 

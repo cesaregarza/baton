@@ -95,9 +95,14 @@ What cannot be written once is a method of `Connection` in `database/driver.py`,
 | `transaction(wait=False)` | `busy_timeout = 0` for one attempt | `pg_try_advisory_xact_lock`. Both raise `StoreBusy` |
 | `snapshot()` | A deferred `BEGIN` | `REPEATABLE READ READ ONLY`, so a write inside one is refused |
 | `table_exists()` | `sqlite_master` | `pg_class`, in the workspace's schema alone |
+| `create_optional_tables()` | Creates a feature's tables on first use | Always raises `SchemaMismatch` and creates nothing |
 | `utf8_size()` | `LENGTH(CAST(... AS BLOB))` | `octet_length(convert_to(..., 'UTF8'))` |
 | `max_parameters` | The library's limit | 65535 |
 | `driver_error` | `sqlite3.Error` | `psycopg.Error` |
+
+A complete workspace already has every optional table, so no feature reaches that refusal. A version 1 store has none:
+there worker assignments, result review, peer questions and For You are refused, even to the owner role, and the store
+stays unchanged and ready for `upgrade_workspace`.
 
 Search is the one other difference in SQL. [Search on PostgreSQL](postgres-search.md) has its rules and ranking.
 
@@ -140,7 +145,8 @@ the call with the same `request_id`: a stored request answers with its first rec
 ### What opens its own store
 
 These open `baton.db` by its path and do not take a connection, so on their own they always use SQLite. The operations
-they then call are the shared ones. Tests replace the function that opens the store.
+they then call are the shared ones. Tests replace the function that opens the store for some of them, and the
+[roadmap](roadmap.md#compatibility) lists what no test has run on PostgreSQL.
 
 - The MCP server and its guard, the worker bearer check in `auth.py`, the dashboard, the browser seat and the CLI.
 - The wake dispatcher, the graph worker, decision push and MCP Events.
@@ -194,5 +200,8 @@ really creates, by table, column, type, default, key, foreign key, number of che
   is separate work.
 - **State outside `baton.db`.** A secretary's private assessments, backlog, health and delivery files, the shared
   `general` and `operator` wiki layers, OAuth and revoked-token files, `audit.jsonl`, graph worker checkpoints and
-  ledger, integration state, and swarm records and queues all stay in files of their own. Those that are databases stay
-  on SQLite and keep its syntax. The graph builder's search tables are in memory only.
+  ledger, integration state files, and swarm records and queues all stay in files of their own. Those that are databases
+  stay on SQLite and keep its syntax. The graph builder's search tables are in memory only.
+- **MCP Events subscriptions.** Callback URLs, secrets and expiry times stay in `openai-mcp-events.json` in the host's
+  data directory, under a file lock. What the integration records is in the workspace: delivery receipts, outcomes,
+  occurrence times, secret rotations (never the secrets) and the alias each grant acts for, in the `events_*` tables.
