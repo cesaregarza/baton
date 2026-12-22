@@ -15,16 +15,16 @@ import threading
 from urllib.parse import urlparse
 
 import uvicorn
-from baton.app.reference_tools import LiteralArguments as LiteralArguments
-from baton.app.reference_tools import RawReferences
-from baton.app.reference_tools import ReferenceTools as ReferenceTools
-from baton.app.topic_tools import TopicTools as TopicTools
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.types import ASGIApp
 
 from baton import __version__, assignment_peers, assignments, auth, dashboard, datadir, for_you, seat
+from baton.app.reference_tools import LiteralArguments as LiteralArguments
+from baton.app.reference_tools import RawReferences
+from baton.app.reference_tools import ReferenceTools as ReferenceTools
+from baton.app.topic_tools import TopicTools as TopicTools
 from baton.config import Config
 from baton.database.store import connect
 from baton.integrations import Integration, IntegrationUnavailable, load_enabled

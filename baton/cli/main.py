@@ -6,8 +6,6 @@ import argparse
 import logging
 import os
 
-from baton.errors import BatonError
-
 from baton import config as config_module
 from baton import datadir, remote, wakes
 from baton.cli import conversations, identity, index, jobs, messages, secretary, swarm
@@ -15,6 +13,7 @@ from baton.cli import remote as remote_cli
 from baton.cli.common import db, print_json
 from baton.config import Config, ConfigError
 from baton.database.route import failed as store_failed
+from baton.errors import BatonError
 
 
 def main(argv: list[str] | None = None) -> int:

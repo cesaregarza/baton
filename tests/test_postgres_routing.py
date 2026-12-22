@@ -18,8 +18,6 @@ from typing import Any
 
 import pytest
 import test_postgres_workspace
-from baton.config.secretary import load_policy
-from baton.graph.ledger import Ledger
 from conftest import Host
 from secretary_support import explicit_policy
 from test_aliases import dispatch, rpc
@@ -35,11 +33,13 @@ from baton.agents.secretary.inbox import read as inbox
 from baton.agents.secretary.inbox.window import InboxWindow
 from baton.app import create_app
 from baton.config import ConfigError, GraphWorker, PostgresStore
+from baton.config.secretary import load_policy
 from baton.database import route, store
 from baton.database.postgres import connect_postgres
 from baton.database.postgres_workspace import WorkspaceRuntime, install_workspace, open_workspace
 from baton.database.route import StoreUnavailable, bind_workspace
 from baton.database.store import ROUTE_FILE
+from baton.graph.ledger import Ledger
 from baton.graph.worker import Worker
 from baton.integrations import load_enabled, openai_mcp_events
 

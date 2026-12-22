@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 
-from baton.errors import InvalidRequest
-
 from baton import board_read
 from baton.config import Config, ConfigError
 from baton.database import Connection, Row
 from baton.database.store import connect_read_only
+from baton.errors import InvalidRequest
 
 DEFAULT_BATCH = 100
 

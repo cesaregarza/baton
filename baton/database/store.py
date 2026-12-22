@@ -20,10 +20,9 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from baton.database.files import open_private
-
 from baton import datadir
 from baton.config import ConfigError, PostgresStore
+from baton.database.files import open_private
 
 from . import migrations as _migrations
 from .driver import Connection, OperationalError

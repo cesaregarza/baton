@@ -9,16 +9,16 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Annotated, Any, Literal
 
-from baton.datadir import UnsafeDataDir
-from baton.errors import Forbidden, InvalidRequest, UnknownWikiPage, WikiUnavailable
-from baton.wiki import delta, links, pages
-from baton.wiki import search as wiki_search
 from pydantic import Field, StrictInt
 
 from baton import revisions
 from baton import search as keyword
 from baton.config import Config
 from baton.database import Connection, SchemaMismatch, connection
+from baton.datadir import UnsafeDataDir
+from baton.errors import Forbidden, InvalidRequest, UnknownWikiPage, WikiUnavailable
+from baton.wiki import delta, links, pages
+from baton.wiki import search as wiki_search
 
 LAYER = Annotated[
     Literal["workspace", "general", "operator"],

@@ -54,17 +54,16 @@ from typing import Any
 from urllib.parse import parse_qs, quote
 from zoneinfo import ZoneInfo
 
+from baton import auth, board_read, conversations, datadir, jobs, messages
+from baton.config import Config, ConfigError
+from baton.database import Connection, Row
+from baton.database.store import connect
 from baton.errors import (
     BatonError,
     ConversationRateLimited,
     IdempotencyConflict,
     NotAParticipant,
 )
-
-from baton import auth, board_read, conversations, datadir, jobs, messages
-from baton.config import Config, ConfigError
-from baton.database import Connection, Row
-from baton.database.store import connect
 
 from .models import Response as Response
 from .models import _Refusal as _Refusal

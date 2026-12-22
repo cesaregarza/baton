@@ -58,12 +58,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Literal
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlsplit
 
-from baton.errors import BatonError
-
 from baton import board_read, conversations, jobs, messages, topics
 from baton.config import Config, ConfigError
 from baton.database import Connection
 from baton.database.store import connect
+from baton.errors import BatonError
 
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'; "

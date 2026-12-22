@@ -41,7 +41,6 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
 import anyio
-from baton.errors import UnknownToken
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
@@ -63,6 +62,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from baton import datadir
 from baton.config import Config, ConfigError, PostgresStore
+from baton.errors import UnknownToken
 
 log = logging.getLogger("baton.auth")
 

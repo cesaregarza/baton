@@ -5,12 +5,11 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from baton.config.secretary import MAX_COMMAND_RESPONSE_BYTES, Policy, fingerprint
-from baton.errors import BatonError, InvalidRequest
-
 from baton.config import Config
+from baton.config.secretary import MAX_COMMAND_RESPONSE_BYTES, Policy, fingerprint
 from baton.database import Connection
 from baton.database.store import connect_read_only
+from baton.errors import BatonError, InvalidRequest
 
 from . import read, sources
 

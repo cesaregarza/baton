@@ -21,12 +21,6 @@ from typing import Any
 import pytest
 import test_postgres_workspace
 import test_swarm
-from baton.database.postgres_schema import TABLES
-from baton.errors import BatonError
-from baton.jobs import Job
-from baton.swarm import launcher, receipts
-from baton.swarm.policy import Policy
-from baton.topics import grants
 from conftest import Host
 from test_aliases import dispatch, payload, rpc
 from test_graph_reader import TEXTS, build_graph
@@ -45,7 +39,13 @@ from baton.agents.secretary.attention import archive
 from baton.app import guard
 from baton.config import Role
 from baton.database import Connection, store
+from baton.database.postgres_schema import TABLES
 from baton.database.postgres_workspace import WorkspaceRuntime, install_workspace, open_workspace
+from baton.errors import BatonError
+from baton.jobs import Job
+from baton.swarm import launcher, receipts
+from baton.swarm.policy import Policy
+from baton.topics import grants
 
 service = test_postgres_workspace.service
 workspace = test_swarm.workspace

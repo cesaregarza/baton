@@ -19,13 +19,13 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
-from baton.errors import InvalidRequest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
 from baton.config import ConfigError
+from baton.errors import InvalidRequest
 
 from .driver import Connection, StoreBusy, _Result
 from .store import SchemaMismatch

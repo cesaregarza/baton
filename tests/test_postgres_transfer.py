@@ -18,7 +18,6 @@ from typing import Any
 
 import pytest
 import test_postgres_workspace
-from baton.database.postgres_schema import TABLES
 from test_aliases import dispatch, payload, rpc
 from test_conversations import group_config
 from test_messages import rid
@@ -32,6 +31,7 @@ from baton import messages, wakes
 from baton.config import Config, ConfigError
 from baton.database import Connection, StoreBusy, connect, connect_read_only, postgres, transfer
 from baton.database.postgres import PostgresConnection, PostgresTarget
+from baton.database.postgres_schema import TABLES
 from baton.database.postgres_workspace import WorkspaceOwner, inspect_workspace, install_workspace, open_workspace
 from baton.database.transfer import (
     Checkpoint,

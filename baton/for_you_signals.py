@@ -12,12 +12,11 @@ from contextlib import AbstractContextManager
 from itertools import islice
 from typing import Any, NamedTuple
 
-from baton.database.schema import FOR_YOU_IMPRESSIONS
-from baton.errors import Forbidden, InvalidRequest
-
 from baton.config import Config, PostgresStore
 from baton.database import Connection, StoreBusy, connection
 from baton.database.postgres import PostgresConnection
+from baton.database.schema import FOR_YOU_IMPRESSIONS
+from baton.errors import Forbidden, InvalidRequest
 
 POLICY = "reply-activity-v1"
 

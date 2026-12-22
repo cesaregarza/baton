@@ -12,11 +12,6 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from baton.agents.permissions import Permissions
-from baton.app.reference_tools import LiteralArguments
-from baton.app.tool_policy import BY_NAME, ToolPolicy
-from baton.errors import BatonError, Forbidden, InvalidRequest
-from baton.wiki import pages as wiki_pages
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.context import CallNext, HandlerResult, ServerMiddleware, ServerRequestContext
 from mcp.server.mcpserver.tools import Tool
@@ -25,9 +20,14 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, TextContent
 
 from baton import aliases, auth, datadir, messages, topics
+from baton.agents.permissions import Permissions
+from baton.app.reference_tools import LiteralArguments
+from baton.app.tool_policy import BY_NAME, ToolPolicy
 from baton.config import Config
 from baton.database.route import failed as store_failed
 from baton.database.store import connect
+from baton.errors import BatonError, Forbidden, InvalidRequest
+from baton.wiki import pages as wiki_pages
 
 from .catalog import (
     AUDITED_IDS,

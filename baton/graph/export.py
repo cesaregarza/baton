@@ -2,13 +2,12 @@
 
 from pathlib import Path
 
+from baton.config import PostgresStore
 from baton.errors import InvalidRequest
 from baton.graph.contract import require
 from baton.graph.source import canonical, load_source
 from baton.graph.storage import atomic_json, distinct_paths, state_lock
 from baton.messages.rendering import attribution, author_label
-
-from baton.config import PostgresStore
 
 MAX_POSTS = 10_000
 MAX_BYTES = 20_000_000

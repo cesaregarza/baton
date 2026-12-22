@@ -6,16 +6,14 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from baton.database.driver import Row
-from baton.errors import Forbidden, InvalidRequest
-
 from baton import events
 from baton.agents.secretary.inbox import sources
 from baton.database import Connection, connect, connect_read_only, snapshot, transaction
+from baton.database.driver import Row
+from baton.errors import Forbidden, InvalidRequest
 
 if TYPE_CHECKING:
     from baton.agents.agent import Agent
-
     from baton.config import Config
 
 MAX_PAGE_SIZE = 100
