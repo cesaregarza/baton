@@ -84,6 +84,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change worker scope, checkpoints, submissions or review | `assignments.py` | Pending reviews come from current submissions and verdicts. |
 | Change job transitions | `jobs.py` | `Job.move()` owns revision checks, retries and atomic event recording |
 | Change connection mechanics | `database/driver.py` | `files.py` checks private database files |
+| Change the experimental PostgreSQL connection or its direct-message tables | `database/postgres.py` | Nothing selects it. `messages/direct.py`, `post.py`, `mailbox.py` (`deliver`, `positions`) and `events.py` (`append`, `replayed`) share their SQL with it, so keep their parameters named and their SQL valid on both. A column added to that path in `database/schema.py` is also added to `_MESSAGE_TABLES`. Cases live in `tests/test_postgres_messages.py` |
 | Change the authoritative schema | `database/schema.py`, `database/migrations.py` | `database/store.py` opens and initializes the database |
 | Change secretary policy validation or installed-instance configuration | `config/secretary.py` | Owns `Policy`, `load_policy`, `fingerprint`, and `IntegrationConfig`; the Baton host TOML format is unchanged |
 | Change offline graph extraction, validation, local persistence or provider calls | `graph/contract.py`, `graph/operations.py`, `graph/validation.py` | `graph/source.py`, `graph/storage.py`, `graph/provider.py`; `python -m baton.graph` and `baton-graph` share `graph/cli.py` |
@@ -268,6 +269,5 @@ Python import paths have moved with the implementation. CLI command names, MCP s
 payloads stay the same. New code should import `Agent`, `Permissions` and `Capability` from `baton.agents`, message objects from
 `baton.messages`, `Conversation` from `baton.conversations`, and connection APIs from `baton.database`.
 
-SQLite is currently supported. SQLAlchemy supplies the connection boundary for the intended PostgreSQL
-backend, but existing SQL, FTS5 search and writer serialization still need porting. The
-[PostgreSQL roadmap](roadmap.md#postgresql-backend) describes the remaining work and backend validation.
+SQLite is the supported backend. An opt-in PostgreSQL connection stores direct messages only, and no workspace can
+select it. The [PostgreSQL roadmap](roadmap.md#postgresql-backend) describes its scope and the remaining work.

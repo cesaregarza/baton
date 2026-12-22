@@ -70,8 +70,14 @@ class DirectMessage:
             message_id = post.message_id
             conn.execute(
                 "INSERT INTO message_requests (request_id, request_digest, message_id, seq, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (request_id, digest, message_id, seq, created_at.isoformat()),
+                " VALUES (:request_id, :request_digest, :message_id, :seq, :created_at)",
+                {
+                    "request_id": request_id,
+                    "request_digest": digest,
+                    "message_id": message_id,
+                    "seq": seq,
+                    "created_at": created_at.isoformat(),
+                },
             )
         return {"message_id": message_id, "seq": seq, "request_id": request_id, "created": True}
 

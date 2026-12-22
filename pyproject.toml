@@ -14,6 +14,10 @@ dependencies = [
     "sqlalchemy>=2.0,<3",
 ]
 
+[project.optional-dependencies]
+# Only for the experimental baton.database.postgres connection; every workspace uses SQLite.
+postgres = ["psycopg[binary]>=3.2,<4"]
+
 [project.scripts]
 baton = "baton.cli:main"
 baton-graph = "baton.graph.cli:main"

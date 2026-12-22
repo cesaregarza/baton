@@ -1,7 +1,8 @@
 """Small SQLAlchemy-backed connection boundary for Baton's SQLite stores.
 
 This module owns only connection mechanics. Schema policy and filesystem checks
-remain with the stores that open authoritative or private databases.
+remain with the stores that open authoritative or private databases. The opt-in
+PostgreSQL connection for direct messages is in postgres.py.
 """
 
 from __future__ import annotations
@@ -132,12 +133,11 @@ class Connection:
         # Deliberately private: callers get only the explicit tracing hook above.
         return self._connection.connection.driver_connection
 
-    @staticmethod
-    def _call(function: Any, *args: Any) -> Any:
+    def _call(self, function: Any, *args: Any) -> Any:
         try:
             return function(*args)
         except DBAPIError as exc:
-            Connection._translate_error(exc)
+            self._translate_error(exc)
 
     @staticmethod
     def _translate_error(exc: DBAPIError) -> None:
