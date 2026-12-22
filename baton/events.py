@@ -32,10 +32,22 @@ def append(
 ) -> int:
     """Append one event; the caller holds the write lock. A job event without `seq` takes the job's next one."""
     if seq is None:
-        seq = conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE job_id = ?", (job_id,)).one()[0]
+        seq = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE job_id = :job_id", {"job_id": job_id}
+        ).one()[0]
     conn.execute(
-        "INSERT INTO events (job_id, seq, at, actor, audience, kind, summary, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (job_id, seq, now(), actor, audience, kind, summary[:200], json.dumps(data or {})),
+        "INSERT INTO events (job_id, seq, at, actor, audience, kind, summary, data)"
+        " VALUES (:job_id, :seq, :at, :actor, :audience, :kind, :summary, :data)",
+        {
+            "job_id": job_id,
+            "seq": seq,
+            "at": now(),
+            "actor": actor,
+            "audience": audience,
+            "kind": kind,
+            "summary": summary[:200],
+            "data": json.dumps(data or {}),
+        },
     )
     return seq
 
@@ -64,7 +76,7 @@ def request_digest(operation: str, body: dict[str, Any]) -> str:
 
 def replayed(conn: Connection, table: str, request_id: str, digest: str) -> Row | None:
     """The row an earlier request with this id created, or None; a different body under the same id is refused."""
-    row = conn.execute(f"SELECT * FROM {table} WHERE request_id = ?", (request_id,)).fetchone()
+    row = conn.execute(f"SELECT * FROM {table} WHERE request_id = :request_id", {"request_id": request_id}).fetchone()
     if row is not None and row["request_digest"] != digest:
         raise IdempotencyConflict(f"request_id {request_id} was already used with a different body")
     return row

@@ -72,5 +72,22 @@ After the changes are integrated, run `make check` and `make test`. Repeat focus
 do not rerun the entire suite after every helper or documentation edit. CI keeps both Python 3.12 and 3.13
 and reports its ten slowest test phases. Use `--durations=10` locally when investigating runtime.
 
+### PostgreSQL
+
+`tests/test_postgres_messages.py` runs one direct-message contract on SQLite and PostgreSQL. Without a service its
+PostgreSQL cases skip and the SQLite ones still run. To run both, start a disposable service and name it:
+
+```sh
+docker run --rm -d --name baton-test-postgres -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_USER=baton -e POSTGRES_PASSWORD=baton -e POSTGRES_DB=baton_test postgres:17
+export BATON_TEST_POSTGRES_HOST=127.0.0.1 BATON_TEST_POSTGRES_DATABASE=baton_test
+export BATON_TEST_POSTGRES_USER=baton BATON_TEST_POSTGRES_PASSWORD=baton
+uv run --locked --extra postgres pytest -q tests/test_postgres_messages.py
+```
+
+`BATON_TEST_POSTGRES_PORT` defaults to 5432. Once the host is set, a missing driver or service is a failure and not a
+skip. The CI job `postgres` always sets it. Each case creates a randomly named `baton_test_` schema and drops only
+that one, but use a throwaway database anyway. All other tests need SQLite.
+
 All scenarios use temporary state and synthetic model/host commands. No paid inference or deployed hooks
 are needed. See [code quality](../docs/code-quality.md) for Ruff, formatting, and static type checks.

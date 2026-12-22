@@ -54,24 +54,25 @@ class Post:
         conn.execute(
             "INSERT INTO posts (id, job_id, conversation_id, conversation_seq, sender, author_kind,"
             " text, relayed, notice, reply_to, attention, needs_decision, at, alias_id, alias, alias_code)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                self.message_id,
-                self.job_id,
-                conversation_id,
-                conversation_seq,
-                self.sender,
-                self.author_kind,
-                self.text,
-                json.dumps(self.relayed) if self.relayed else None,
-                json.dumps(self.notice) if self.notice else None,
-                self.reply_to,
-                json.dumps(self.attention) if self.attention else None,
-                int(self.needs_decision),
-                events.now(),
-                identity.get("alias_id"),
-                identity.get("alias"),
-                identity.get("code"),
-            ),
+            " VALUES (:id, :job_id, :conversation_id, :conversation_seq, :sender, :author_kind,"
+            " :text, :relayed, :notice, :reply_to, :attention, :needs_decision, :at, :alias_id, :alias, :alias_code)",
+            {
+                "id": self.message_id,
+                "job_id": self.job_id,
+                "conversation_id": conversation_id,
+                "conversation_seq": conversation_seq,
+                "sender": self.sender,
+                "author_kind": self.author_kind,
+                "text": self.text,
+                "relayed": json.dumps(self.relayed) if self.relayed else None,
+                "notice": json.dumps(self.notice) if self.notice else None,
+                "reply_to": self.reply_to,
+                "attention": json.dumps(self.attention) if self.attention else None,
+                "needs_decision": int(self.needs_decision),
+                "at": events.now(),
+                "alias_id": identity.get("alias_id"),
+                "alias": identity.get("alias"),
+                "alias_code": identity.get("code"),
+            },
         )
         return {role: mailbox.deliver(conn, self, role) for role in recipients}

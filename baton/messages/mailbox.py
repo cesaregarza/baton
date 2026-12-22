@@ -18,11 +18,14 @@ HOST_ACTOR = "@host"
 def deliver(conn: Connection, post: Post, recipient: str) -> int:
     """Give a stored post its next position and event in one recipient's inbox."""
     seq = conn.execute(
-        "INSERT INTO mailboxes (recipient, last_seq, read_seq) VALUES (?, 1, 0)"
-        " ON CONFLICT (recipient) DO UPDATE SET last_seq = last_seq + 1 RETURNING last_seq",
-        (recipient,),
+        "INSERT INTO mailboxes (recipient, last_seq, read_seq) VALUES (:recipient, 1, 0)"
+        " ON CONFLICT (recipient) DO UPDATE SET last_seq = mailboxes.last_seq + 1 RETURNING last_seq",
+        {"recipient": recipient},
     ).one()[0]
-    conn.execute("INSERT INTO deliveries (post_id, recipient, seq) VALUES (?, ?, ?)", (post.message_id, recipient, seq))
+    conn.execute(
+        "INSERT INTO deliveries (post_id, recipient, seq) VALUES (:post_id, :recipient, :seq)",
+        {"post_id": post.message_id, "recipient": recipient, "seq": seq},
+    )
     data = {"message_id": post.message_id, "seq": seq}
     if post.identity:
         data["alias_id"] = post.identity["alias_id"]
@@ -95,5 +98,7 @@ def mark_read(conn: Connection, recipient: str, seq: int) -> None:
 
 
 def positions(conn: Connection, recipient: str) -> tuple[int, int]:
-    row = conn.execute("SELECT last_seq, read_seq FROM mailboxes WHERE recipient = ?", (recipient,)).fetchone()
+    row = conn.execute(
+        "SELECT last_seq, read_seq FROM mailboxes WHERE recipient = :recipient", {"recipient": recipient}
+    ).fetchone()
     return (row["last_seq"], row["read_seq"]) if row else (0, 0)
