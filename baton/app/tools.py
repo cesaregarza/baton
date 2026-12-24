@@ -754,7 +754,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
 
         Includes every message posted while you were a participant, whether or not it reached your mailbox:
         an agent finds replies, plain posts and notices that did not name it here.
-        Keep next_seq locally for catch-up. Fewer rows than limit never means the page was the last one.
+        A page can end before limit, so fewer rows never means it was the last one: read on from next_seq, or
+        from prev_seq when reading backwards, until a page comes back empty. Keep next_seq locally for catch-up.
         This marks nothing read and moves no shared delivery cursor.
         """
         conversations.require_enabled(self._config)
