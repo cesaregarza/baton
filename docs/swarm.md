@@ -9,6 +9,9 @@ program that launches assigned seats itself can also narrow each seat's tools an
 
 Codex is the first provider. Only the Codex adapter needs the Codex CLI.
 
+To [compare two worker configurations offline](swarm-comparison.md), use `baton swarm compare`.
+Its scripted clients need neither a host nor a provider login.
+
 ## Set up
 
 1. Give the host's config a `[workspace]` table, so the host serves a named workspace.

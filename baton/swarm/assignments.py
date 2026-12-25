@@ -74,7 +74,7 @@ def load(value: str | Path, workspace: str) -> tuple[Assignment, ...]:
     if not ROLE_NAME.fullmatch(workspace):  # the config's own rule for a name, so the record can hold it
         raise InvalidRequest("with --assignments, --workspace must be a workspace name as a host's config spells one")
     try:
-        document = json.loads(_read(value).decode("utf-8"), object_pairs_hook=receipts.unique_keys)
+        document = json.loads(read_file(value, "--assignments").decode("utf-8"), object_pairs_hook=receipts.unique_keys)
     except (ValueError, RecursionError):  # not UTF-8, not JSON, a key given twice, or nested too deep to read
         raise InvalidRequest("--assignments must hold one JSON object in UTF-8 with no key given twice") from None
     if not isinstance(document, dict) or document.keys() != {"workspace", "assignments"}:
@@ -95,14 +95,14 @@ def load(value: str | Path, workspace: str) -> tuple[Assignment, ...]:
     return tuple(made)
 
 
-def _read(value: str | Path) -> bytes:
+def read_file(value: str | Path, option: str) -> bytes:
     """The bytes of one ordinary local file of a bounded size. A relative path is taken from the working directory.
 
     The file is opened without waiting and without following a link at its last name. So a pipe, a device or
     a directory is refused where it would otherwise hang or never end.
     """
     refused = InvalidRequest(
-        f"--assignments must name a readable regular file of at most {MAX_FILE} bytes, "
+        f"{option} must name a readable regular file of at most {MAX_FILE} bytes, "
         "by a path with no '..' and no symlink as its last name"
     )
     try:

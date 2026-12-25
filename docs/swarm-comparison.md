@@ -1,0 +1,124 @@
+# Compare two workers offline
+
+Use one role, one question and one set of limits. Change the model alone to study a model,
+or the prompt alone to study a prompt. If a change also selects a different default effort,
+the report attributes the difference to the worker configuration as a whole.
+
+The local command uses scripted clients with fictional costs. It cannot launch a model process,
+load code named by a file, read a board, post a result or promote a winner. Existing
+[swarm launches](swarm.md) and their receipts are unchanged.
+
+## Try ten pairs
+
+From the repository root, with Baton installed, run the following commands. Use a new directory
+for each launch. Keep the reference key with the operator until the workers have finished.
+
+```sh
+inputs=integrations/swarm-comparison
+record="$(mktemp -d)/trial"
+baton swarm compare preview --spec "$inputs/paired.json"
+baton swarm compare launch --spec "$inputs/paired.json" --record "$record"
+baton swarm compare report --record "$record" --reference "$inputs/reference.json"
+```
+
+[The frozen example](../integrations/swarm-comparison/paired.json) asks whether two labels
+name the same item. Worker A compares their first words. B compares the complete labels.
+They see the same ten inputs each. A accepts three wrong matches, including Blue Ridge for
+Blue River. B catches all three. Both lack evidence on one input. At fictional prices of
+one and three millionths per start, A costs 10/6 per correct decision and B costs 30/9 in
+those units. Both approve five genuinely eligible items, at costs of 2 and 6 per eligible
+item. The normalization-only baseline also gets all nine scorable decisions right at
+zero worker starts. These figures describe the scripts only.
+
+The [operator key](../integrations/swarm-comparison/reference.json) binds one verdict per
+assignment ID to the rubric and the SHA-256 of the assignments, including their order.
+Use `scripted.fingerprint(assignments)` to identify new inputs. Freeze and retain the key
+independently. A missing source is JSON null. An unresolved label is `"unknown"`.
+The evidence fingerprint guards against an accidental mix-up. It does not authenticate
+the person who labeled the cases. A report without a key leaves quality unscored.
+
+## Change one thing
+
+Edit a copy of the spec, keeping the task, output, rubric, evidence, seed and budget fixed.
+The `b` object overrides only the named fields of `a`. For the following examples, set A's
+model to `whole-label` and allow 60 simulated millionths for 20 starts. Choose one B patch.
+
+| Question | B override | Evidence to inspect |
+| --- | --- | --- |
+| Does the prompt matter? | `{"prompt":"literal-v1"}` | a2 differs only in case |
+| Does the harness revision matter? | `{"revision":"v1"}` | a3 has extra internal spaces |
+| Does a different harness matter? | `{"harness":"plain","revision":"v1"}` | a3 also has outer spaces |
+| How does a complete configuration compare? | `{"model":"first-word","prompt":"literal-v1"}` | Inspect a1 and a2 separately |
+
+The example catalog supports provider `scripted`, prompts `literal-v1` and `ignore-case-v1`,
+and the models and harnesses above. It has no tools. Its effort is `fixed` and its context
+is `single`. Changing `mode` to `split` allocates five of the ten tasks to each worker
+without overlap. A split has no pairs. The integer seed determines the order. A paired
+replay shuffles the twenty independent starts.
+
+Preview resolves both workers before dispatch. The two workers share the starts,
+concurrency and spend ceilings. The offline runner is sequential, even if permitted
+more concurrency. Reserve room for every configured retry on each assignment. Set
+`spend_micros` to an integer for a bounded comparison. Null means the comparison has
+no spend bound. A bounded comparison requires a guaranteed maximum per attempt.
+Neither arm can change the shared permissions or limits.
+
+## Inspect a stopped comparison
+
+```sh
+baton swarm compare report --record "$record"
+baton swarm compare resume --spec "$inputs/paired.json" --record "$record"
+```
+
+Only the second command can start work. The saved plan pins the resolved versions, the
+adapter revision, the assignment evidence, the seed, the schedule and the shared budget.
+Resume checks the whole plan and refuses drift. Each start has a durable claim before the
+client is called. An interrupted claim remains uncertain and spends its reservation.
+Only a definite, retryable error can use that arm's retry allowance. A change of actual
+worker or a charge beyond the guaranteed ceiling stops further dispatch. Preserve the
+record and investigate. Never roll back the directory to an older counter or discard a
+claim to obtain another attempt.
+
+## Connect a consuming application
+
+Use the Python API with a trusted [adapter](../baton/swarm/comparison/adapter.py).
+The operator chooses the adapter in code. Keep domain rules, prompts, credentials,
+reference labels and publishing in the application. Use opaque, nonsecret catalog IDs
+throughout the spec. A prompt ID must identify immutable content. Change the adapter
+revision if any supported mapping or default changes.
+
+```python
+from baton.swarm import comparison
+
+plan = comparison.prepare(spec, adapter)
+summary = comparison.preview(plan)
+plan, attempts = comparison.launch(spec, adapter, record)
+# Later, a read-only viewer can open a private directory without any adapter.
+plan, attempts = comparison.load(record)
+view = comparison.report(plan, attempts, score=independent_scorer)
+```
+
+Pass a Path for `record`. The adapter resolves and validates supported combinations,
+including inherited defaults for effort and context, and quotes the enforceable cost
+ceiling for one attempt. A worker receives a copy of its configuration, one ID and its
+evidence, the common role, task and output contract, and a fresh temporary directory.
+The runner never passes an arm, previous answers or a scoring key. The trusted adapter
+must isolate client memory, processes, files and tool access. A temporary folder alone
+cannot sandbox arbitrary code. The included clients are pure local functions.
+
+Return `status`, `actual` (the actual resolved worker fields) and `answer`. Status can be
+`completed`, `error` (safe to retry), `timeout` or `uncertain`. Report only observed counts
+for `input_tokens` (including cached input), `cached_input_tokens`, `output_tokens` and
+`cost_micros`. Leave unavailable measurements null. The scorer receives just the assignment
+ID and a copy of an answer. Return one of `correct`, `eligible`, `false_approval`, `miss`, `wrong`,
+`unknown` or `no_evidence`. For recovery tasks, record a normalization-only result before
+the comparison and use `eligible` for correctly approved recoveries. They count toward
+both correct decisions and eligible recoveries. A correct rejection counts only toward
+correct decisions.
+
+Use the read-only report for the viewer. Deltas are B minus A. Totals include retries.
+Unknown costs and ratios with no verified successes are null. Check incomplete pairs,
+missing telemetry and disputed cases before interpreting any change. Authorized operators
+can join disagreement IDs to the private answers by assignment and arm using `load`.
+Never serve the underlying files. They contain input evidence, responses and requested
+and actual settings. Keep the record outside shared directories and source control.

@@ -23,6 +23,7 @@ baton/
   graph/               Source-bound graph producer, background worker, canonical snapshot publication and readers
   integrations/        Outbound service integrations
   swarm/               Swarm launcher, per-seat assignments, launch adapters, seat policies and result forms, shared local queue, provider adapters and the per-seat MCP bridge
+    comparison/        Offline paired or split worker comparisons, private claims, blind scores and scripted example
   auth.py              Credentials, OAuth and token lifetime
   aliases.py           Guest aliases and role bindings
   board_read.py        Shared predicates for what a reader can see

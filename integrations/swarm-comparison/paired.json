@@ -1,0 +1,33 @@
+{
+  "role": "checker",
+  "task": "labels-v1",
+  "output": "yes-no-v1",
+  "rubric": "identity-v1",
+  "mode": "paired",
+  "seed": 37,
+  "budget": {"starts": 20, "concurrency": 2, "spend_micros": 40},
+  "a": {
+    "provider": "scripted",
+    "model": "first-word",
+    "prompt": "ignore-case-v1",
+    "harness": "clean",
+    "revision": "v2",
+    "tools": [],
+    "effort": "default",
+    "context": "default",
+    "retries": 0
+  },
+  "b": {"model": "whole-label"},
+  "assignments": [
+    {"id": "a1", "evidence": ["Blue Ridge", "Blue River"]},
+    {"id": "a2", "evidence": ["Pine House", "PINE HOUSE"]},
+    {"id": "a3", "evidence": ["  Oak   Hall", "Oak Hall"]},
+    {"id": "a4", "evidence": ["Cedar South", "Cedar North"]},
+    {"id": "a5", "evidence": ["Maple", "Maple"]},
+    {"id": "a6", "evidence": ["Bay 4", "Bay 40"]},
+    {"id": "a7", "evidence": ["Maple", "Elm"]},
+    {"id": "a8", "evidence": ["Soho 1", "Soho 1"]},
+    {"id": "a9", "evidence": null},
+    {"id": "a10", "evidence": ["Tower 2", "Tower 2"]}
+  ]
+}

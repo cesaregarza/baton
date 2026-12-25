@@ -47,6 +47,19 @@ def add_commands(commands: Any) -> None:
     swarm = commands.add_parser("swarm", help="ephemeral agents on one workspace").add_subparsers(
         dest="swarm_command", required=True
     )
+    compare_commands = swarm.add_parser("compare", help="compare workers offline, without a host").add_subparsers(
+        dest="operation", required=True
+    )
+    for operation in ("preview", "launch", "resume", "report"):
+        command = compare_commands.add_parser(operation, allow_abbrev=False)
+        if operation != "report":
+            command.add_argument("--spec", action=Once, required=True, help="comparison JSON, scripted clients only")
+        if operation != "preview":
+            command.add_argument("--record", action=Once, required=True, help="private comparison directory")
+        if operation == "report":
+            command.add_argument(
+                "--reference", action=Once, help="optional private answer key for the scripted example"
+            )
     status_parser = swarm.add_parser(
         "status", help="show local swarm capacity and waiting seats by workspace, and optionally a saved run's seats"
     )
@@ -147,8 +160,14 @@ def inspect(args: argparse.Namespace) -> Any:
     return inspect(args.record)
 
 
-# Commands that read this machine only. They run before any host, token, config or database is looked at.
-LOCAL = {"status": status, "inspect": inspect}
+def compare(args: argparse.Namespace) -> dict[str, Any]:
+    from baton.cli.comparison import execute
+
+    return execute(args)
+
+
+# These run locally before any host, token, config or database is looked at.
+LOCAL = {"status": status, "inspect": inspect, "compare": compare}
 
 
 def launch(args: argparse.Namespace) -> dict[str, Any]:
