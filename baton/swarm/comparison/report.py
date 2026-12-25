@@ -29,7 +29,16 @@ def _verdict(score: Score, assignment: str, answer: Any) -> str:
 def _final(plan: dict[str, Any], attempts: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
     """Keep one outcome per planned seat, including seats with no start."""
     seats: dict[tuple[str, str], dict[str, Any]] = {(seat["id"], seat["arm"]): {} for seat in plan["order"]}
-    for attempt in attempts:
+    for i, attempt in enumerate(attempts):
+        if attempt.get("plan_id") != plan["id"] or not plan.get("run_id") or attempt.get("run_id") != plan["run_id"]:
+            raise ValueError("Attempt belongs to another comparison")
+        halt = attempt.get("halt_reason")
+        if halt is not None and (
+            i != len(attempts) - 1
+            or halt not in ("worker_drift", "over_ceiling", "invalid_receipt")
+            or attempt["status"] != "uncertain"
+        ):
+            raise ValueError("Invalid comparison stop")
         key = attempt["id"], attempt["arm"]
         previous = seats.get(key)
         if previous is None or (previous and previous["status"] != "error"):
@@ -121,7 +130,16 @@ def report(plan: dict[str, Any], attempts: list[dict[str, Any]], score: Score | 
                     {"id": assignment, **row, "answers_differ": a != b, "verdicts_differ": verdicts_differ}
                 )
 
+    halt = attempts[-1].get("halt_reason") if attempts else None
+    remaining = sum(
+        1
+        for (_, arm), seat in final.items()
+        if not seat or (seat["status"] == "error" and seat["attempt"] <= plan["workers"][arm]["retries"])
+    )
     return result | {
+        "run_id": plan.get("run_id"),
+        "halt_reason": halt,
+        "resumable_seats": remaining if halt is None else 0,
         "scored": score is not None,
         "arms": arms,
         "delta": delta,

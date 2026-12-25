@@ -11,13 +11,14 @@ load code named by a file, read a board, post a result or promote a winner. Exis
 ## Try ten pairs
 
 From the repository root, with Baton installed, run the following commands. Use a new directory
-for each launch. Keep the reference key with the operator until the workers have finished.
+for each launch. Only the operator handles the reference key. To score a comparison,
+pin it before the first worker starts.
 
 ```sh
 inputs=integrations/swarm-comparison
 record="$(mktemp -d)/trial"
-baton swarm compare preview --spec "$inputs/paired.json"
-baton swarm compare launch --spec "$inputs/paired.json" --record "$record"
+baton swarm compare preview --spec "$inputs/paired.json" --reference "$inputs/reference.json"
+baton swarm compare launch --spec "$inputs/paired.json" --record "$record" --reference "$inputs/reference.json"
 baton swarm compare report --record "$record" --reference "$inputs/reference.json"
 ```
 
@@ -35,7 +36,10 @@ assignment ID to the rubric and the SHA-256 of the assignments, including their 
 Use `scripted.fingerprint(assignments)` to identify new inputs. Freeze and retain the key
 independently. A missing source is JSON null. An unresolved label is `"unknown"`.
 The evidence fingerprint guards against an accidental mix-up. It does not authenticate
-the person who labeled the cases. A report without a key leaves quality unscored.
+the person who labeled the cases. Preview and launch compute the normalization baseline
+before dispatch. Only the key digest enters the plan, and workers receive neither.
+Use the same key for resume and scoring. A report without a key leaves quality unscored.
+Omit the key at launch to run without scoring. That record cannot add a scripted key later.
 
 ## Change one thing
 
@@ -67,13 +71,16 @@ Neither arm can change the shared permissions or limits.
 
 ```sh
 baton swarm compare report --record "$record"
-baton swarm compare resume --spec "$inputs/paired.json" --record "$record"
+baton swarm compare resume --spec "$inputs/paired.json" --record "$record" --reference "$inputs/reference.json"
 ```
 
 Only the second command can start work. The saved plan pins the resolved versions, the
 adapter revision, the assignment evidence, the seed, the schedule and the shared budget.
 Resume checks the whole plan and refuses drift. Each start has a durable claim before the
 client is called. An interrupted claim remains uncertain and spends its reservation.
+The plan ID is reproducible. Each launch also has its own run ID, retained through
+resume and checked against every receipt. Check `halt_reason` and `resumable_seats`
+to distinguish a permanent stop from a record that still has work available.
 Only a definite, retryable error can use that arm's retry allowance. A change of actual
 worker or a charge beyond the guaranteed ceiling stops further dispatch. Preserve the
 record and investigate. Never roll back the directory to an older counter or discard a
@@ -98,7 +105,9 @@ plan, attempts = comparison.load(record)
 view = comparison.report(plan, attempts, score=independent_scorer)
 ```
 
-Pass a Path for `record`. The adapter resolves and validates supported combinations,
+Pass a Path for `record`. The adapter's `preflight` checks the shared task, output,
+rubric and evidence and returns the digest of an optional reference key. The consumer
+must verify that digest when grading against a key. The adapter resolves supported combinations,
 including inherited defaults for effort and context, and quotes the enforceable cost
 ceiling for one attempt. A worker receives a copy of its configuration, one ID and its
 evidence, the common role, task and output contract, and a fresh temporary directory.

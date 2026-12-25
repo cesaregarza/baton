@@ -11,6 +11,7 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from uuid import UUID, uuid4
 
 from baton import datadir
 from baton.swarm.comparison.adapter import Adapter
@@ -27,24 +28,29 @@ def _encode(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-def _save(directory: int, name: str, plan_id: str, value: Any) -> None:
-    """Bind each file to its comparison and place, detecting accidental edits and transposed receipts."""
-    digest = hashlib.sha256(_encode([plan_id, name, value])).hexdigest()
-    datadir.replace_file(directory, name, _encode({"digest": digest, "value": value}))
+def _envelope(name: str, plan: dict[str, Any], value: Any) -> dict[str, Any]:
+    """Bind each file to its plan, individual launch and place in that launch."""
+    data = {"plan_id": plan["id"], "run_id": plan["run_id"], "value": value}
+    return data | {"digest": hashlib.sha256(_encode([name, data])).hexdigest()}
 
 
-def _read(directory: int, record: Path, name: str, plan_id: str) -> Any:
+def _save(directory: int, name: str, plan: dict[str, Any], value: Any) -> None:
+    datadir.replace_file(directory, name, _encode(_envelope(name, plan, value)))
+
+
+def _read(directory: int, record: Path, name: str, plan: dict[str, Any] | None = None) -> Any:
     entry = datadir.read_file(directory, name, directory=record)
-    if entry is None or entry[0].st_nlink != 1:
+    # An open snapshot of count.json can have zero links after the writer's atomic rename.
+    if entry is None or entry[0].st_nlink > 1:
         raise ValueError(_INVALID)
     data = json.loads(entry[1])
-    digest = hashlib.sha256(_encode([plan_id, name, data["value"]])).hexdigest()
-    if digest != data["digest"]:
+    value = data["value"]
+    if data != _envelope(name, value if plan is None else plan, value):
         raise ValueError(_INVALID)
-    return data["value"]
+    return value
 
 
-def _outcome(result: dict[str, Any], worker: dict[str, Any], ceiling: int | None) -> tuple[dict[str, Any], bool]:
+def _outcome(result: dict[str, Any], worker: dict[str, Any], ceiling: int | None) -> dict[str, Any]:
     """An invalid receipt, component substitution or broken price guarantee stops further dispatch."""
     if not isinstance(result, dict) or result.keys() - _REPLY or "answer" not in result:
         raise ValueError
@@ -59,17 +65,21 @@ def _outcome(result: dict[str, Any], worker: dict[str, Any], ceiling: int | None
     if result["input_tokens"] is not None and (result["cached_input_tokens"] or 0) > result["input_tokens"]:
         result["cached_input_tokens"] = None
     cost = result["cost_micros"]
-    halt = result["actual"] != worker or (ceiling is not None and cost is not None and cost > ceiling)
-    if halt:
+    result["halt_reason"] = None
+    if result["actual"] != worker:
+        result["halt_reason"] = "worker_drift"
+    elif ceiling is not None and cost is not None and cost > ceiling:
+        result["halt_reason"] = "over_ceiling"
+    if result["halt_reason"]:
         result["status"] = "uncertain"
     if result["status"] != "completed":
         result["answer"] = None
-    return result, halt
+    return result
 
 
 def _dispatch(
     adapter: Adapter, plan: dict[str, Any], assignment: dict[str, Any], claim: dict[str, Any]
-) -> tuple[dict[str, Any], bool]:
+) -> dict[str, Any]:
     worker = plan["workers"][claim["arm"]]
     payload = deepcopy(assignment) | {key: plan[key] for key in ("role", "task", "output")}
     with TemporaryDirectory() as workdir:
@@ -78,16 +88,16 @@ def _dispatch(
             reply = adapter.run(deepcopy(worker), payload, Path(workdir))
         except Exception:
             # A client exception cannot prove that a request failed before reaching the worker.
-            return claim | {"latency_ms": (time.monotonic_ns() - start) // 1_000_000}, False
+            return claim | {"latency_ms": (time.monotonic_ns() - start) // 1_000_000}
         latency = (time.monotonic_ns() - start) // 1_000_000
         try:
-            result, halt = _outcome(reply, worker, plan["ceilings"][claim["arm"]])
+            result = _outcome(reply, worker, plan["ceilings"][claim["arm"]])
             frozen = json.loads(_encode(result))
             if frozen != result:
                 raise ValueError
         except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
-            return claim | {"latency_ms": latency}, True
-        return claim | frozen | {"latency_ms": latency}, halt
+            return claim | {"latency_ms": latency, "halt_reason": "invalid_receipt"}
+        return claim | frozen | {"latency_ms": latency}
 
 
 class _Run:
@@ -100,6 +110,7 @@ class _Run:
         self.number = 1
         self.reserved = 0
         self.halted = False
+        self.pending = False
 
     def next_claim(self) -> dict[str, Any] | None:
         if self.halted or self.index == len(self.plan["order"]):
@@ -112,17 +123,20 @@ class _Run:
             raise ValueError("Comparison budget exhausted")
         return {
             **seat,
+            "plan_id": self.plan["id"],
+            "run_id": self.plan["run_id"],
             "attempt": self.number,
             "status": "uncertain",
+            "halt_reason": None,
             "actual": None,
             "answer": None,
             "latency_ms": None,
             **dict.fromkeys(_TELEMETRY),
         }
 
-    def accept(self, row: dict[str, Any], halt: bool) -> None:
+    def accept(self, row: dict[str, Any]) -> None:
         claim = self.next_claim()
-        if claim is None or row.keys() != claim.keys() or type(halt) is not bool:
+        if claim is None or row.keys() != claim.keys():
             raise ValueError(_INVALID)
         latency = row["latency_ms"]
         if latency is not None and (type(latency) is not int or latency < 0):
@@ -130,16 +144,15 @@ class _Run:
         arm = claim["arm"]
         if row["actual"] is not None:
             reply = {key: row[key] for key in _REPLY}
-            result, stop = _outcome(reply, self.plan["workers"][arm], self.plan["ceilings"][arm])
-            if latency is None or halt != stop:
+            if latency is None:
                 raise ValueError(_INVALID)
-            claim.update(result)
-        elif latency is None and halt:
-            raise ValueError(_INVALID)
+            claim.update(_outcome(reply, self.plan["workers"][arm], self.plan["ceilings"][arm]))
+        elif latency is not None and row["halt_reason"] == "invalid_receipt":
+            claim["halt_reason"] = "invalid_receipt"
         if type(row["attempt"]) is not int or row != claim | {"latency_ms": latency}:
             raise ValueError(_INVALID)
         self.attempts.append(row)
-        self.halted = halt
+        self.halted = row["halt_reason"] is not None
         # Charge the full quoted ceiling for every claim, including crashes and missing cost measurements.
         self.reserved += self.plan["ceilings"][arm] or 0
         if row["status"] == "error" and self.number <= self.plan["workers"][arm]["retries"]:
@@ -148,33 +161,44 @@ class _Run:
             self.index += 1
             self.number = 1
 
+    def _commit(self, directory: int) -> None:
+        count = len(self.attempts)
+        _save(directory, f"attempt-{count}.json", self.plan, self.attempts[-1])
+        _save(directory, "count.json", self.plan, {"count": count, "pending": None})
+
     def execute(self, directory: int, adapter: Adapter) -> None:
         assignments = {item["id"]: item for item in self.plan["assignments"]}
-        comparison = self.plan["id"]
+        if self.pending:
+            self._commit(directory)
         while claim := self.next_claim():
-            count = len(self.attempts) + 1
-            name = f"attempt-{count}.json"
-            # The count commits the claim. A crash before then cannot have started a worker.
-            _save(directory, name, comparison, [claim, False])
-            _save(directory, "count.json", comparison, count)
-            row, halt = _dispatch(adapter, self.plan, assignments[claim["id"]], claim)
-            _save(directory, name, comparison, [row, halt])
-            self.accept(row, halt)
+            # Advancing the counter and claiming a start are one durable operation.
+            _save(directory, "count.json", self.plan, {"count": len(self.attempts) + 1, "pending": claim})
+            self.accept(_dispatch(adapter, self.plan, assignments[claim["id"]], claim))
+            self._commit(directory)
 
 
 def _restore(directory: int, record: Path) -> _Run:
     try:
-        plan = _read(directory, record, "plan.json", "")
+        plan = _read(directory, record, "plan.json")
         check_plan(plan)
+        if UUID(plan["run_id"]).version != 4:
+            raise ValueError
         run = _Run(plan)
-        committed = _read(directory, record, "count.json", plan["id"])
-        # Include even an extra claim saved just before a crash. An older count must never replay a receipt.
-        count = sum(name.startswith("attempt-") and name.endswith(".json") for name in os.listdir(directory))
-        if type(committed) is not int or not 0 <= committed <= count <= plan["max_starts"]:
+        # Count receipts first. A concurrent writer advances count.json before adding a receipt, never after it.
+        files = sum(name.startswith("attempt-") and name.endswith(".json") for name in os.listdir(directory))
+        head = _read(directory, record, "count.json", plan)
+        count, pending = head["count"], head["pending"]
+        if type(count) is not int or not files <= count <= plan["max_starts"] or (count == 0 and pending is not None):
             raise ValueError
         for number in range(1, count + 1):
-            row, halt = _read(directory, record, f"attempt-{number}.json", plan["id"])
-            run.accept(row, halt)
+            if number == count and pending is not None:
+                if pending != run.next_claim():
+                    raise ValueError
+                run.pending = True
+                if files < count:
+                    run.accept(pending)
+                    break
+            run.accept(_read(directory, record, f"attempt-{number}.json", plan))
         return run
     except (AttributeError, IndexError, KeyError, RecursionError, TypeError, ValueError):
         raise ValueError(_INVALID) from None
@@ -203,9 +227,10 @@ def launch(spec: dict[str, Any], adapter: Adapter, record: Path, *, resume: bool
                 if run.plan["id"] != plan["id"]:
                     raise ValueError("Comparison plan changed since launch")
             else:
+                plan["run_id"] = uuid4().hex
                 run = _Run(plan)
-                _save(directory, "plan.json", "", plan)
-                _save(directory, "count.json", plan["id"], 0)
+                _save(directory, "plan.json", plan, plan)
+                _save(directory, "count.json", plan, {"count": 0, "pending": None})
             run.execute(directory, adapter)
             return run.plan, run.attempts
     except (OSError, datadir.UnsafeDataDir):

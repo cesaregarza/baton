@@ -22,6 +22,13 @@ _HARNESSES: dict[tuple[str, str], Callable[[str], str]] = {
 class Scripted:
     revision = "scripted-v1"
 
+    def __init__(self, reference: str | None = None):
+        self.reference = reference
+
+    def preflight(self, task: dict[str, Any]) -> str | None:
+        check_task(task)
+        return self.reference
+
     def resolve(self, settings: dict[str, Any]) -> dict[str, Any]:
         if (
             settings["provider"] != "scripted"
@@ -68,8 +75,8 @@ def check_task(spec: dict[str, Any]) -> None:
             raise ValueError("invalid label pair")
 
 
-def fingerprint(assignments: list[dict[str, Any]]) -> str:
-    return hashlib.sha256(json.dumps(assignments, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+def fingerprint(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def scorer(plan: dict[str, Any], key: dict[str, Any]) -> Callable[[str, Any], str]:
@@ -78,6 +85,7 @@ def scorer(plan: dict[str, Any], key: dict[str, Any]) -> Callable[[str, Any], st
     labels = key.get("labels")
     if (
         plan["adapter"] != Scripted.revision
+        or plan["reference"] != fingerprint(key)
         or key.keys() != {"rubric", "evidence_sha256", "labels"}
         or key["rubric"] != plan["rubric"]
         or key["evidence_sha256"] != fingerprint(plan["assignments"])

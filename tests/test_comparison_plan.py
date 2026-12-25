@@ -11,6 +11,9 @@ from baton.swarm.comparison import prepare, preview
 class Catalog:
     revision = "catalog-1"
 
+    def preflight(self, task):
+        return None
+
     def resolve(self, settings):
         if settings["revision"] != "r1" or settings["model"] not in ("small", "large"):
             raise ValueError("private catalog detail")

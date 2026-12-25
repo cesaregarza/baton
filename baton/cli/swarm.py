@@ -56,10 +56,7 @@ def add_commands(commands: Any) -> None:
             command.add_argument("--spec", action=Once, required=True, help="comparison JSON, scripted clients only")
         if operation != "preview":
             command.add_argument("--record", action=Once, required=True, help="private comparison directory")
-        if operation == "report":
-            command.add_argument(
-                "--reference", action=Once, help="optional private answer key for the scripted example"
-            )
+        command.add_argument("--reference", action=Once, help="optional answer key to pin before the first start")
     status_parser = swarm.add_parser(
         "status", help="show local swarm capacity and waiting seats by workspace, and optionally a saved run's seats"
     )

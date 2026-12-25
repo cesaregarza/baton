@@ -9,7 +9,13 @@ from baton.swarm.comparison import prepare, report
 
 
 def _plan(*ids, mode="paired"):
-    catalog = SimpleNamespace(revision="v1", resolve=lambda worker: worker, ceiling=lambda worker: 10, run=pytest.fail)
+    catalog = SimpleNamespace(
+        revision="v1",
+        preflight=lambda task: None,
+        resolve=lambda worker: worker,
+        ceiling=lambda worker: 10,
+        run=pytest.fail,
+    )
     spec = {
         "role": "checker",
         "mode": mode,
@@ -32,12 +38,14 @@ def _plan(*ids, mode="paired"):
         },
         "b": {"model": "m2"},
     }
-    return prepare(spec, catalog)
+    return prepare(spec, catalog) | {"run_id": "a" * 32}
 
 
 def _attempt(plan, key, arm, choice=None, *, status="completed", number=1):
     return {
         "id": key,
+        "plan_id": plan["id"],
+        "run_id": plan["run_id"],
         "arm": arm,
         "attempt": number,
         "status": status,
@@ -148,3 +156,10 @@ def test_refuse_private_grader_text_or_unverified_success():
         report(plan, [attempt, attempt])
     with pytest.raises(ValueError, match="worker"):
         report(plan, [attempt | {"actual": plan["workers"]["B"]}])
+    for change in ({"run_id": "f" * 32}, {"plan_id": "e" * 64}):
+        with pytest.raises(ValueError, match="another comparison"):
+            report(plan, [attempt | change])
+    stopped = attempt | {"status": "uncertain", "halt_reason": "worker_drift"}
+    assert report(plan, [stopped])["halt_reason"] == "worker_drift"
+    assert report(plan, [stopped])["resumable_seats"] == 0
+    assert report(plan, [stopped | {"halt_reason": None}])["resumable_seats"] == 1

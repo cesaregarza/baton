@@ -5,10 +5,12 @@ import stat
 import tempfile
 from copy import deepcopy
 from threading import Event
+from uuid import UUID
 
 import pytest
 from test_comparison_plan import Catalog, spec
 
+from baton import datadir
 from baton.swarm.comparison import launch, load
 
 
@@ -87,6 +89,7 @@ def test_killed_writer_leaves_a_readable_claim_and_resume_skips_both_previous_st
         plan, rows = load(record)
         assert [row["status"] for row in rows] == ["completed", "uncertain"]
         assert rows[1]["actual"] is None and rows[1]["latency_ms"] is None
+        assert rows[1]["halt_reason"] is None
         with pytest.raises(ValueError):
             launch(data, adapter, record, resume=True)
     finally:
@@ -104,11 +107,35 @@ def test_killed_writer_leaves_a_readable_claim_and_resume_skips_both_previous_st
     before = count.read_bytes()
     resumed, complete = launch(data, adapter, record, resume=True)
     assert resumed == plan and complete[:2] == rows
+    assert all(row["run_id"] == plan["run_id"] and row["plan_id"] == plan["id"] for row in complete)
     assert len(adapter.calls) == 2 and len(complete) == 4
     assert [(row["id"], row["arm"]) for row in complete] == [(seat["id"], seat["arm"]) for seat in plan["order"]]
     count.write_bytes(before)  # Restoring an older, intact counter must never replay newer receipts.
-    assert launch(data, adapter, record, resume=True) == (plan, complete)
+    with pytest.raises(ValueError):
+        load(record)
+    with pytest.raises(ValueError):
+        launch(data, adapter, record, resume=True)
     assert len(adapter.calls) == 2
+
+
+def test_saved_answer_survives_interruption_before_clearing_its_claim(tmp_path, monkeypatch):
+    data, adapter, record = request(), Script(), tmp_path / "record"
+    save = datadir.replace_file
+
+    def interrupt_after_first_receipt(directory, name, content):
+        result = save(directory, name, content)
+        if name == "attempt-1.json":
+            raise InterruptedError
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(datadir, "replace_file", interrupt_after_first_receipt)
+        with pytest.raises(ValueError):
+            launch(data, adapter, record)
+    plan, rows = load(record)
+    assert len(rows) == 1 and rows[0]["status"] == "completed"
+    resumed, complete = launch(data, adapter, record, resume=True)
+    assert resumed == plan and complete[:1] == rows and len(adapter.calls) == 4
 
 
 def test_only_explicit_error_retries_and_invalid_telemetry_stays_unknown(tmp_path):
@@ -123,6 +150,7 @@ def test_only_explicit_error_retries_and_invalid_telemetry_stays_unknown(tmp_pat
     plan, rows = launch(data, adapter, record)
     assert [row["status"] for row in rows] == ["timeout", "uncertain", "uncertain", "error", "completed"]
     assert [row["attempt"] for row in rows] == [1, 1, 1, 1, 2]
+    assert all(row["halt_reason"] is None for row in rows)
     assert rows[-1]["input_tokens"] == 2
     assert all(rows[-1][key] is None for key in ("cached_input_tokens", "output_tokens", "cost_micros"))
     assert not any(b"private client detail" in file.read_bytes() for file in record.iterdir())
@@ -130,14 +158,14 @@ def test_only_explicit_error_retries_and_invalid_telemetry_stays_unknown(tmp_pat
     assert len(adapter.calls) == 5
 
 
-@pytest.mark.parametrize("problem", ["drift", "overspend", "malformed"])
-def test_invalid_worker_receipt_halts_even_after_resume(tmp_path, problem):
+@pytest.mark.parametrize("reason", ["worker_drift", "over_ceiling", "invalid_receipt"])
+def test_invalid_worker_receipt_halts_even_after_resume(tmp_path, reason):
     class Broken(Script):
         def run(self, worker, assignment, workdir):
             reply = super().run(worker, assignment, workdir)
-            if problem == "drift":
+            if reason == "worker_drift":
                 reply["actual"]["revision"] = "different"
-            elif problem == "overspend":
+            elif reason == "over_ceiling":
                 reply.update(cost_micros=6, output_tokens="invalid")
             else:
                 del reply["actual"]
@@ -146,12 +174,34 @@ def test_invalid_worker_receipt_halts_even_after_resume(tmp_path, problem):
     data, adapter, record = request(), Broken(), tmp_path / "record"
     plan, rows = launch(data, adapter, record)
     assert len(rows) == 1 and rows[0]["status"] == "uncertain"
-    if problem == "drift":
+    assert rows[0]["halt_reason"] == reason
+    if reason == "worker_drift":
         assert rows[0]["actual"]["revision"] == "different"
-    if problem == "overspend":
+    if reason == "over_ceiling":
         assert rows[0]["cost_micros"] == 6
-    assert launch(data, adapter, record, resume=True) == (plan, rows)
+    assert load(record) == launch(data, adapter, record, resume=True) == (plan, rows)
     assert len(adapter.calls) == 1
+
+
+def test_identical_plans_get_distinct_runs_and_refuse_transposed_receipts(tmp_path):
+    data, adapter = request(), Script()
+    first, other = tmp_path / "first", tmp_path / "other"
+    plan, rows = launch(data, adapter, first)
+    second, _ = launch(data, adapter, other)
+    assert plan["id"] == second["id"] and plan["run_id"] != second["run_id"]
+    for run in (plan, second):
+        identifier = UUID(run["run_id"])
+        assert identifier.version == 4 and identifier.hex == run["run_id"]
+    for name in ("plan.json", "count.json", "attempt-1.json"):
+        original = (first / name).read_bytes()
+        (first / name).write_bytes((other / name).read_bytes())
+        with pytest.raises(ValueError):
+            load(first)
+        with pytest.raises(ValueError):
+            launch(data, adapter, first, resume=True)
+        (first / name).write_bytes(original)
+    assert launch(data, adapter, first, resume=True) == (plan, rows)
+    assert len(adapter.calls) == 8
 
 
 def test_damaged_record_cannot_be_reused_or_reported(tmp_path):

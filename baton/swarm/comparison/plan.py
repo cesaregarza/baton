@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 from copy import deepcopy
 from typing import Any
 
@@ -106,6 +107,8 @@ def _complete(plan: dict[str, Any]) -> dict[str, Any]:
     """Derive the same schedule, limits and diff for a fresh plan or a saved record."""
     if not all(_label(plan[key]) for key in ("role", "task", "output", "rubric", "adapter")):
         raise ValueError("invalid comparison reference")
+    if plan["reference"] is not None and not re.fullmatch("[0-9a-f]{64}", plan["reference"]):
+        raise ValueError("invalid scoring reference")
     if plan["mode"] not in ("paired", "split") or type(plan["seed"]) is not int:
         raise ValueError("invalid comparison mode or seed")
     for name in ("requested", "workers", "ceilings"):
@@ -139,23 +142,26 @@ def prepare(spec: dict[str, Any], adapter: Adapter) -> dict[str, Any]:
     check_worker(frozen["a"], requested=True)
     requested = {"A": frozen["a"], "B": frozen["a"] | frozen["b"]}
     check_worker(requested["B"], requested=True)
+    plan = {key: frozen[key] for key in SHARED}
     try:
         revision = adapter.revision
+        reference = adapter.preflight(deepcopy(plan))
         workers = {arm: deepcopy(adapter.resolve(deepcopy(requested[arm]))) for arm in ARMS}
         ceilings = {arm: adapter.ceiling(deepcopy(workers[arm])) for arm in ARMS}
     except Exception:
         raise ValueError("comparison worker unavailable") from None
-    plan = {key: frozen[key] for key in SHARED}
-    plan.update(adapter=revision, requested=requested, workers=workers, ceilings=ceilings)
+    plan.update(adapter=revision, reference=reference, requested=requested, workers=workers, ceilings=ceilings)
     return _complete(plan)
 
 
 def check_plan(plan: dict[str, Any]) -> None:
     """Verify the entire persisted plan without contacting a resolver or dispatching work."""
     try:
-        inputs = {k: plan[k] for k in (*SHARED, "adapter", "requested", "workers", "ceilings")}
+        if "run_id" in plan and not re.fullmatch("[0-9a-f]{32}", plan["run_id"]):
+            raise ValueError
+        inputs = {k: plan[k] for k in (*SHARED, "adapter", "reference", "requested", "workers", "ceilings")}
         expected = _complete(inputs)
-        if expected["id"] == plan["id"] == _digest({k: v for k, v in plan.items() if k != "id"}):
+        if expected["id"] == plan["id"] == _digest({k: v for k, v in plan.items() if k not in ("id", "run_id")}):
             return
     except (KeyError, TypeError, ValueError):
         pass
@@ -166,6 +172,7 @@ def preview(plan: dict[str, Any]) -> dict[str, Any]:
     """Only checked references and aggregate allocation details may reach the viewer."""
     check_plan(plan)
     summary = {k: deepcopy(plan[k]) for k in ("id", "role", "mode", "changes", "budget")}
+    summary["reference_pinned"] = plan["reference"] is not None
     summary.update(_estimate(plan, plan["order"]))
     summary["effective_concurrency"] = 1  # The offline runner dispatches one attempt at a time.
     changes = summary["changes"]

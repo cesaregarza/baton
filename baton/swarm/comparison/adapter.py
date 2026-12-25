@@ -16,6 +16,10 @@ class Adapter(Protocol):
         """Resolve defaults and reject unavailable versions and unsupported combinations before any start."""
         ...
 
+    def preflight(self, task: dict[str, Any]) -> str | None:
+        """Validate the fixed task and evidence. Return an optional digest of a preselected scoring key."""
+        ...
+
     def ceiling(self, settings: dict[str, Any]) -> int | None:
         """Maximum charge enforceable by this adapter per attempt in millionths of a currency unit."""
         ...
