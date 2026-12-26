@@ -50,6 +50,7 @@ record becomes unavailable, the page reports the failed read. Check the record l
 | `completed` | The client finished a turn. Review the [attributed output](swarm-collector.md) to assess its quality. |
 | `failed`, `timed_out` or `interrupted` | Inspect the reason and send log before deciding whether more work is needed. The client may already have posted. |
 | `may_have_started` | The record cannot establish the outcome. A worker might still be running. Check the [recovery guide](swarm.md#recovering-after-a-death) before starting another. |
+| `untouched` | No admission is recorded. A [supervisor](swarm-adapters.md#execute-a-prepared-assignment) may already have consumed a reservation. Check the original decision before taking action. |
 | `unknown_sends` above zero, or an incomplete send log | Check [individual sends](swarm.md#asking-the-host-about-unknown-sends). A zero only covers the records present. |
 | `damaged_records` above zero | Preserve the original directory and investigate the missing or conflicting evidence. |
 | A comparison reports disagreements | Inspect the assignment IDs and the independent verdicts. Two answers can differ even when both have the same verdict. |

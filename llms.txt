@@ -14,6 +14,7 @@
 - [Plan](docs/swarm.md#planning-from-a-persistent-agent) — check goal, workspace and available capacity. Try the [offline planning loop](docs/swarm-adapters.md#follow-a-finding-into-the-next-assignment). Authorised live launches can post and incur costs.
 - [Inspect](docs/swarm-dashboard.md#read-as-an-agent) — `baton swarm dashboard "$RUN_DIR" --json` reads local records. `record.states` describes start evidence. `record.outcomes` counts reported turns. A completed turn still needs review.
 - [Recover](docs/swarm.md#recovering-after-a-death) — `baton swarm inspect "$RUN_DIR"` lists receipts. Investigate `may_have_started`, damaged records, incomplete logs and unknown sends before retrying.
+- [Supervised work](docs/swarm-adapters.md#execute-a-prepared-assignment) — check the original reservation and approval. A consumed decision can have an untouched seat. Never start it again. Use the [progress report](docs/swarm-adapters.md#read-progress-without-waking-the-supervisor) to inspect outstanding commitments.
 - [Compare](docs/swarm-comparison.md) — `swarm compare` runs scripted trials offline. `swarm launch --rollout` assigns one live worker per seat. Null scores mean unscored. [Pipelines](docs/swarm-pipeline.md) preserve sample identity across waves.
 
 ## First call on an authorised host
