@@ -1123,13 +1123,17 @@ def _e(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
-class _Handler(BaseHTTPRequestHandler):
+class DashboardHandler(BaseHTTPRequestHandler):
+    """Shared wire behavior for the independently served conversation and swarm dashboards."""
+
     server_version = "baton-dashboard"
     sys_version = ""
 
+    def response(self) -> Response:
+        raise NotImplementedError
+
     def _answer(self) -> None:
-        assert isinstance(self.server, _Server)
-        response = respond(self.server.config, self.command, self.path, self.headers.get("Host", ""))
+        response = self.response()
         self.send_response(response.status)
         for name, value in response.headers.items():
             self.send_header(name, value)
@@ -1141,7 +1145,13 @@ class _Handler(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = do_CONNECT = _answer
 
     def log_message(self, format: str, *args: Any) -> None:
-        """Paths name conversations; keep them out of the host's log."""
+        """Keep private paths out of the host's log."""
+
+
+class _Handler(DashboardHandler):
+    def response(self) -> Response:
+        assert isinstance(self.server, _Server)
+        return respond(self.server.config, self.command, self.path, self.headers.get("Host", ""))
 
 
 class _Server(ThreadingHTTPServer):

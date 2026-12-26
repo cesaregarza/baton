@@ -20,17 +20,25 @@ def _object(path: str, option: str) -> dict[str, Any]:
     return value
 
 
+def read_report(record: str | Path, reference: str | Path | None) -> dict[str, Any]:
+    """Use the same read-only path and pinned scoring key for the CLI and dashboard."""
+    try:
+        key = _object(str(reference), "--reference") if reference is not None else None
+        plan, attempts = comparison.load(Path(record))
+        score = scripted.scorer(plan, key) if key is not None else None
+        view = comparison.report(plan, attempts, score=score)
+        if score is not None:
+            view["normalization_only"] = scripted.baseline(plan, score)
+        return view
+    except (ValueError, OSError, OverflowError, RecursionError):
+        raise InvalidRequest("comparison refused. Check the private record and its pinned reference.") from None
+
+
 def execute(args: argparse.Namespace) -> dict[str, Any]:
+    if args.operation == "report":
+        return read_report(args.record, args.reference)
     try:
         key = _object(args.reference, "--reference") if args.reference is not None else None
-        if args.operation == "report":
-            plan, attempts = comparison.load(Path(args.record))
-            score = scripted.scorer(plan, key) if key is not None else None
-            view = comparison.report(plan, attempts, score=score)
-            if score is not None:
-                view["normalization_only"] = scripted.baseline(plan, score)
-            return view
-
         spec = _object(args.spec, "--spec")
         adapter = scripted.Scripted(scripted.fingerprint(key) if key is not None else None)
         plan = comparison.prepare(spec, adapter)

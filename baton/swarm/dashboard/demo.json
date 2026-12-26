@@ -1,0 +1,195 @@
+{
+  "schema": "swarm-dashboard/v1",
+  "demo": true,
+  "record": {
+    "run": {
+      "id": "ba700001",
+      "workspace": "catalog",
+      "state": "unfinished",
+      "agents": 12,
+      "damaged_records": 0
+    },
+    "states": {
+      "untouched": 1,
+      "admitted": 0,
+      "may_have_started": 1,
+      "returned": 10
+    },
+    "outcomes": {
+      "completed": 8,
+      "failed": 1,
+      "timed_out": 1,
+      "interrupted": 0,
+      "not_started": 0,
+      "refused": 0
+    },
+    "arm_counts": {
+      "A": {
+        "planned": 6,
+        "completed": 3
+      },
+      "B": {
+        "planned": 6,
+        "completed": 5
+      }
+    },
+    "seats": [
+      {
+        "seat": 1,
+        "arm": "B",
+        "state": "returned",
+        "outcome": "completed",
+        "send_log": "complete",
+        "unknown_sends": 0
+      },
+      {
+        "seat": 2,
+        "arm": "B",
+        "state": "returned",
+        "outcome": "completed",
+        "send_log": "complete",
+        "unknown_sends": 0
+      },
+      {
+        "seat": 3,
+        "arm": "A",
+        "state": "returned",
+        "outcome": "completed",
+        "send_log": "complete",
+        "unknown_sends": 0
+      },
+      {
+        "seat": 4,
+        "arm": "B",
+        "state": "returned",
+        "outcome": "failed",
+        "reason": "client_exit_status",
+        "send_log": "complete",
+        "unknown_sends": 0
+      },
+      {
+        "seat": 5,
+        "arm": "A",
+        "state": "returned",
+        "outcome": "completed",
+        "send_log": "complete",
+        "unknown_sends": 0
+      },
+      {
+        "seat": 6,
+        "arm": "A",
+        "state": "returned",
+        "outcome": "completed",
+        "send_log": "complete",
+        "unknown_sends": 0
+      },
+      {
+        "seat": 7,
+        "arm": "B",
+        "state": "returned",
+        "outcome": "completed",
+        "send_log": "complete",
+        "unknown_sends": 0
+      },
+      {
+        "seat": 8,
+        "arm": "B",
+        "state": "returned",
+        "outcome": "completed",
+        "send_log": "complete",
+        "unknown_sends": 0
+      },
+      {
+        "seat": 9,
+        "arm": "A",
+        "state": "returned",
+        "outcome": "timed_out",
+        "send_log": "complete",
+        "unknown_sends": 0
+      },
+      {
+        "seat": 10,
+        "arm": "B",
+        "state": "returned",
+        "outcome": "completed",
+        "send_log": "complete",
+        "unknown_sends": 0
+      },
+      {
+        "seat": 11,
+        "arm": "A",
+        "state": "may_have_started",
+        "outcome": null,
+        "send_log": "incomplete",
+        "unknown_sends": 0
+      },
+      {
+        "seat": 12,
+        "arm": "A",
+        "state": "untouched",
+        "outcome": null,
+        "send_log": null,
+        "unknown_sends": 0
+      }
+    ]
+  },
+  "comparison": {
+    "run_id": null,
+    "mode": "paired",
+    "attribution": "model",
+    "reference_pinned": true,
+    "scored": true,
+    "complete_pairs": 10,
+    "halt_reason": null,
+    "resumable_seats": 0,
+    "arms": {
+      "A": {
+        "assigned": 10,
+        "attempts": 10,
+        "completed": 10,
+        "retries": 0,
+        "errors": 0,
+        "timeouts": 0,
+        "uncertain": 0,
+        "missing": 0,
+        "correct": 6,
+        "false_approval": 3,
+        "miss": 0,
+        "wrong": 0,
+        "no_evidence": 1,
+        "unknown": 0,
+        "cost_micros": 10
+      },
+      "B": {
+        "assigned": 10,
+        "attempts": 10,
+        "completed": 10,
+        "retries": 0,
+        "errors": 0,
+        "timeouts": 0,
+        "uncertain": 0,
+        "missing": 0,
+        "correct": 9,
+        "false_approval": 0,
+        "miss": 0,
+        "wrong": 0,
+        "no_evidence": 1,
+        "unknown": 0,
+        "cost_micros": 30
+      }
+    },
+    "disagreements": [
+      "a1",
+      "a4",
+      "a6"
+    ],
+    "incomplete": [],
+    "normalization_only": {
+      "correct": 9,
+      "false_approval": 0,
+      "miss": 0,
+      "no_evidence": 1,
+      "unknown": 0
+    }
+  }
+}

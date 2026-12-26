@@ -77,7 +77,9 @@ def _require_supported_mode(args: argparse.Namespace) -> None:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="baton", description="A small MCP host for agent messages and jobs.")
+    parser = argparse.ArgumentParser(
+        prog="baton", description="Coordinate agent swarms, compare workers and track conversations and jobs."
+    )
     parser.add_argument(
         "--config", help=f"config file (default: ${config_module.CONFIG_ENV} or {config_module.DEFAULT_CONFIG})"
     )
