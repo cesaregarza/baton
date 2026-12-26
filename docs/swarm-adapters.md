@@ -27,6 +27,7 @@ underscore, can change without notice.
 | `baton.swarm.adapter.SeatPlan` | What `seat` is given: `run`, `seat`, `agents`, `workspace` and the seat's `assignment`. |
 | `baton.swarm.adapter.INTERFACE` | The revision of this interface. It is 1. See [Interface revision](#interface-revision). |
 | `baton.swarm.policy.Policy` | One seat's limits. |
+| `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
 | `baton.swarm.results.ResultForm` | The one result a seat may post. See [One validated result](#one-validated-result). |
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
 | `baton.swarm.queue.tickets()` | Each live reservation in the [shared local queue](swarm.md#share-capacity-across-local-launches), by its local ID. |
@@ -34,6 +35,41 @@ underscore, can change without notice.
 | `launch(..., record_schema=receipts.ATTEMPTS)` | Opt-in schema 2 of the record. It saves each `submit_result` when it arrives, each read by ID of an assigned target, and a digest of each seat's policy and form that its bridge must match. Upgrade every reader first. See [Ordered attempts and exact reads](swarm.md#ordered-attempts-and-exact-reads). |
 | `launch(..., record_schema=receipts.DIAGNOSTICS)` | Opt-in schema 3. Schema 2, with the field and reason of each rejected result and the cause of each blocked one. Upgrade every reader first. See [Field and reason codes](swarm.md#field-and-reason-codes-for-rejected-results). |
 | `ResultForm(..., kinds=, reasons=)`, `ResultForm.record_schema()` and `results.RESTRICTIONS` | The kinds one seat may submit, the reason codes its check may give, the least record schema such a form needs, and the revision of the `kinds` restriction. It is 1. See [Naming the kinds a seat may submit](#naming-the-kinds-a-seat-may-submit). |
+
+## Check planner proposals offline
+
+Run the [scripted planner](../integrations/swarm-adapter/plan.py) from this checkout. It uses two synthetic
+gaps in a map legend. One is still on hold. No host, model, credentials or file of assignments is needed.
+
+```console
+$ uv run --locked python integrations/swarm-adapter/plan.py
+east 9 held
+north 9 eligible
+```
+
+The planner selects gaps and proposes work. Keep the following inputs under independent control.
+
+- Supply `Goal` from the standing workspace goal and one approved worker route. Pin the instruction,
+  role identities, allowed risks, seat policy with explicit tools and conversation, reviewer and worst-case
+  cost including review. Bump the goal revision when steering it and the policy revision when changing limits.
+- Supply `Observation` from a complete, trusted snapshot for that workspace and goal revision. The adapter
+  maps each gap to a stable key, exact message targets, risk and prerequisites. Use prior native
+  `assignment_id` values across **all** revisions for pending, held, uncertain and completed work.
+  Supply accepted facts separately. Only accepted, unblocked dependencies count. Include only reachable
+  independent reviewers, and the actual slots and budget remaining under the approved limits.
+
+`Proposal.dump()` gives private `swarm-proposal/v1` JSON. Store it with the caller's private inputs if needed.
+It contains the task and planner text. Keep both out of receipts and public logs. `Proposal.read()` checks
+the saved record again. Its `assignment` object uses the same reader as an entry in `--assignments`.
+Its ID is the gap key, its version the evidence revision, and its task must match the approved instruction
+exactly. Rationale and expected outcome are untrusted descriptions. Never feed them to a worker as commands.
+
+`dry_run(goal, observation, records)` reads the JSON strings and raises `InvalidRequest` for the whole batch
+if any is malformed. Otherwise it returns one decision per proposal in descending priority, then key, then
+input order. Only the first eligible proposal per key counts against simulated capacity. No decision
+reserves a slot, records a claim, contacts a provider, posts a result or authorizes execution or release.
+Repeated reads of the same snapshot give the same answer. The caller must establish snapshot completeness
+and freshness. Any future dispatch must check current authority and availability again at claim time.
 
 ## A small supervisor
 
