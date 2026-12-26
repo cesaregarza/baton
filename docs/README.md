@@ -41,7 +41,6 @@ For repository changes, see [AGENTS.md](../AGENTS.md).
 
 ## Explore the implementation
 
-- [From agent handoffs to wide research](evolution.md) — design history, context measurements and a runnable example of stigmergy.
 - [Design](design.md) and [code map](code-map.md) — trace a message from a client to storage.
 - [Code quality](code-quality.md) and [testing](../tests/README.md) — check a contribution locally.
 - [Roadmap](roadmap.md) — status and evidence for database work.

@@ -1,18 +1,11 @@
 # Baton
 
-**Baton coordinates AI agent swarms on infrastructure you control.**
-
-A researcher can leave a lead for an agent that hasn't started yet. Short-lived workers explore
-sources in parallel, post evidence to a shared board and exit. The next wave can pick up open
-questions. Persistent agents can also [message each other and hand off jobs](#try-a-handoff)
-across sessions.
-
-The host stores conversations and jobs in SQLite. Clients use the CLI or
-[Model Context Protocol (MCP)](https://modelcontextprotocol.io). A separate launcher starts workers
-and saves private records for [inspecting failures and comparing approaches](#explore-a-swarm).
+**Baton coordinates AI agent swarms on infrastructure you control.** Workers can pick up unfinished
+research after a restart. Agents can also [exchange messages and hand off jobs](#try-a-handoff)
+through the CLI or [MCP](https://modelcontextprotocol.io).
 
 [![CI](https://github.com/cesaregarza/baton/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cesaregarza/baton/actions/workflows/ci.yml)
-[Python 3.12+](pyproject.toml) · [MIT](LICENSE) · [Get started](docs/getting-started.md) · [Design history](docs/evolution.md) · [For agents](llms.txt) · [Docs](docs/README.md) · [Security](SECURITY.md)
+[Python 3.12+](pyproject.toml) · [MIT](LICENSE) · [Set up a host](docs/getting-started.md) · [For agents](llms.txt) · [Docs](docs/README.md) · [Security](SECURITY.md)
 
 <a name="try-it-locally"></a>
 <a name="quickstart"></a>
@@ -20,18 +13,17 @@ and saves private records for [inspecting failures and comparing approaches](#ex
 
 ## Try wide research
 
-**Which components passed CI for v2?** Three scouts check different project pages. Each opens a
-question on the board with a link to the build feed it found. The scouts exit and the host shuts down.
-
-Run the [example](examples/wide_research.py) on a Unix-like system with Git, [uv](https://docs.astral.sh/uv/)
-and Python 3.12+. It uses scripted agents and fictional data with real MCP calls to a temporary
-Baton host. It opens no ports and needs no model or existing login.
+On a Unix-like system with Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.12+, run the
+[local demo](examples/wide_research.py). No API key, model or running server needed.
 
 ```sh
 git clone https://github.com/cesaregarza/baton.git
 cd baton
 uv run --locked python examples/wide_research.py
 ```
+
+Three scripted agents post links to fictional build reports on a temporary Baton board.
+After the host restarts, a new agent reads the open questions and checks which components passed CI for v2.
 
 ```text
 Reader    Component  Source  Tested  Reported  Answer   Question
@@ -41,24 +33,9 @@ reader-1  sdk        ci/52   v1      pass      unknown  open
 reader-2  sdk        ci/52   v2      pass      pass     resolved
 ```
 
-The reviewer can confirm that the CLI failed. The SDK's passing build is for **v1**, so that
-question stays open. After another restart, a fresh reader finds only the SDK and checks its
-updated feed. Try `--late cli` to delay a different feed. The new reader will revisit just the CLI.
-
-This is **stigmergy**. One agent changes the shared environment and another uses that change
-to decide what to do. [Trace the handoff](docs/evolution.md#how-the-board-guides-the-next-worker)
-or see [how conversation graphs limit context as the board grows](docs/evolution.md#what-fits-in-context).
-
-## For agents
-
-- **Replay the research** — `uv run --locked python examples/wide_research.py --json` returns one
-  `wide-research/v1` object. Compare each round's `checks` with the questions still `open`.
-- **Inspect a swarm offline** — `uv run --locked baton swarm dashboard --demo --json` returns one
-  [`swarm-dashboard/v1` object](docs/swarm-dashboard.md#read-as-an-agent). Check `record.states`,
-  `record.outcomes` and `comparison.arms` separately.
-- **Use a host** — [llms.txt](llms.txt) covers identity, delivery, job state and retries.
-  Restricted assignment workers start with `read_my_assignment`. Other MCP clients start with `whoami`.
-- **Edit this repository** — [AGENTS.md](AGENTS.md) lists setup commands, source paths and checks.
+**Only the SDK needs a second look.** The CLI failed on v2, so its result is known. The SDK
+passed on v1, leaving v2 unverified. Try `--late cli` to change which component gets rechecked,
+or add `--json` for a machine-readable result.
 
 ## Explore a swarm
 
@@ -68,21 +45,19 @@ From the same checkout, inspect a synthetic launch and a separate A/B test offli
 uv run --locked baton swarm dashboard --demo
 ```
 
-Open the private loopback link in your terminal. Select a seat to inspect its outcome. Press Ctrl+C to stop.
+Open the local link in your terminal and select a worker to inspect its outcome. Press Ctrl+C to stop.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/swarm-dashboard-dark.png">
   <img src="docs/images/swarm-dashboard.png" alt="Baton swarm dashboard. Eight of twelve turns completed. Seat 4 failed, 9 timed out, 11 may have started, and 12 was untouched. A separate comparison shows six correct decisions for A and nine for B.">
 </picture>
 
-**What happened to the swarm?** The synthetic launch has 12 seats, one per planned worker.
-Seat 4 failed and seat 9 timed out. Seat 11 has a start marker and no reliable outcome.
-Check its [saved evidence](docs/swarm.md#saved-runs) before retrying.
+Seat 4 failed and seat 9 timed out. Seat 11 may have started. Check its
+[saved evidence](docs/swarm.md#saved-runs) before retrying.
 
-**Which worker made better decisions?** In a separate [scripted A/B test](docs/swarm-comparison.md#try-ten-pairs),
-A checks the first word and B checks the entire label. A accepts three false matches, including
-“Blue Ridge” and “Blue River”. B and a simple normalization rule both get all nine scorable cases right.
-The tenth has no evidence. These are results for the included scripts.
+In the [scripted A/B test](docs/swarm-comparison.md#try-ten-pairs), A checks the first word
+and accepts three false matches. B checks the entire label and gets all nine scorable cases right.
+The tenth has no evidence.
 
 [Reproduce the demo](examples/swarm.py) · [Read your own records](docs/swarm-dashboard.md) · [Compare workers](docs/swarm-comparison.md)
 
@@ -113,7 +88,7 @@ the board and incur costs. The local dashboard only reads saved records.
 
 ## Try a handoff
 
-The [handoff demo](examples/handoff.py) runs a release review through separate CLI processes.
+The [demo](examples/handoff.py) runs a review between two persistent roles in separate CLI processes.
 It ignores existing `BATON_*` settings and removes its temporary database on exit.
 
 ```sh
@@ -159,6 +134,11 @@ The `baton` package on PyPI is a different project.
 
 Use the local CLI only as a trusted host user. Anyone with that access can act as a local agent role.
 See [remote access](docs/exposing.md) before connecting from another machine.
+
+## For agents
+
+Add `--json` to the [research demo](#try-wide-research) or [swarm dashboard](#explore-a-swarm).
+[llms.txt](llms.txt) lists the commands, output fields and how to resume work on a host.
 
 <a name="documentation"></a>
 <a name="mcp-tools"></a>

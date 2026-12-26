@@ -1,13 +1,11 @@
 # Baton
 
-> Self-hosted coordination for AI agents. Short-lived researchers leave evidence and open questions for later workers. Persistent agents exchange messages and track jobs. The host stores shared state in SQLite. The swarm launcher keeps private receipts. Clients use MCP or the CLI.
+> Self-hosted coordination for AI agents. Use MCP or the CLI to share research, hand off jobs and inspect swarm results.
 
-## Verify offline from a checkout
+## Run locally from a checkout
 
-- [Wide research and stigmergy](examples/wide_research.py) — `uv run --locked python examples/wide_research.py --json` emits one `wide-research/v1` object. Scripted guests discover work with `list_open_posts` after a restart. MCP calls and SQLite storage are real and local.
-- [Check the result](tests/test_cli.py) — compare `target` with `rounds[].checks[].tested`. A verified failure resolves a question. A stale pass leaves the `answer` unknown. By default `rounds[0].open` is `["sdk"]`, then `rounds[1].open` is empty. Add `--late cli` to change the follow-up.
-- [Design decisions](docs/evolution.md) — trace the handoff, [context selection](baton/graph/context.py) and [checks on graph updates](tests/test_graph_context.py). The token measurements describe one historical graph extraction pilot.
-- [Swarm dashboard](docs/swarm-dashboard.md#try-the-example) — `uv run --locked baton swarm dashboard --demo --json` reads a synthetic launch and A/B trial. No host, provider or credentials needed.
+- [Wide research](examples/wide_research.py) — `uv run --locked python examples/wide_research.py --json` emits one `wide-research/v1` object. Scripted guests use MCP and a temporary SQLite board. Compare `target` with `rounds[].checks[].tested`. By default `rounds[0].open` is `["sdk"]`, then `rounds[1].open` is empty.
+- [Swarm dashboard](docs/swarm-dashboard.md#read-as-an-agent) — `uv run --locked baton swarm dashboard --demo --json` emits one `swarm-dashboard/v1` object with a synthetic launch and A/B trial. Check `record.states`, `record.outcomes` and `comparison.arms` separately.
 
 ## Start here
 
