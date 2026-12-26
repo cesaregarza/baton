@@ -1,0 +1,308 @@
+"""Book one verified private child. There is deliberately no launcher, guest or provider client here."""
+
+from __future__ import annotations
+
+import json
+import secrets
+import threading
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from baton.config import ROLE_NAME
+from baton.database import Connection, Row
+from baton.swarm import dispatch, queue, receipts
+from baton.swarm.adapter import MAX_BRIEF, Seat
+from baton.swarm.dispatch import _occupied, _require, _store, _utc, record_path
+from baton.swarm.feedback import Outcome, Snapshot
+from baton.swarm.observer import HandoffStopped, Observer
+from baton.swarm.pipeline import PrivateOutput
+from baton.swarm.pipeline.lineage import digest
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class Offer:
+    selection: dispatch.Selection
+    parent: PrivateOutput
+    receipt: str  # authenticated digest of receipts.inspect on the producer
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class Request:
+    """The authority checks the original store, entire offer, approved route and pending limits."""
+
+    offer: Offer
+    position: int
+    store: Path
+    store_identity: tuple[int, int]
+    provider: str
+    model: str
+    max_pending: int
+    max_pending_micros: int
+
+
+def _identity(path: Path) -> tuple[int, int]:
+    info = _store(path)
+    return info.st_dev, info.st_ino
+
+
+def _record_digest(path: Path) -> str:
+    """Bind the original private directory and its one pristine plan file to the decision."""
+    log = (path / receipts.RUN_LOG).lstat()
+    return digest([_identity(path), log.st_dev, log.st_ino, receipts._snapshot(path)[1]])
+
+
+def parent_ref(outcome: Outcome) -> str:
+    """An immutable private answer from this exact accepted assignment."""
+    _require(outcome.status == "accepted" and bool(outcome.finding))
+    return "private:" + digest([outcome.proposal.dump(), outcome.finding])
+
+
+def _verified(offer: Offer, snapshot: Snapshot, pin: str) -> Offer:
+    choice = dispatch._validated(offer.selection)
+    parent, item = offer.parent, choice.proposal
+    _require((choice.goal, choice.seen) == (snapshot.goal, snapshot.seen))
+    _require(choice.goal.policy.revision == pin and not item.tools and not item.assignment.targets)
+    _require(choice.brief is None or 0 < len(choice.brief.strip()) <= MAX_BRIEF)
+    _require(item.dependencies == (parent.assignment_id,) and type(parent.version) is int)
+    (source,) = (row for row in snapshot.outcomes if row.proposal.assignment.id == parent.assignment_id)
+    _require(source.proposal.assignment.version == parent.version and parent_ref(source) == parent.ref)
+    _require(source.proposal.reviewer != source.proposal.worker)
+    _require(choice.stage.private_inputs == {choice.key: (parent.ref,)})
+    return replace(offer, selection=choice)
+
+
+def _producer(db: Connection, store: Path, offer: Offer, snapshot: Snapshot) -> None:
+    """Intake with a matching reference, a disputed attempt or a copied receipt cannot supply this parent."""
+    parent = offer.parent
+    workspace = offer.selection.goal.workspace
+    record = receipts.inspect(record_path(store, workspace, parent.assignment_id))
+    data = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    _require(receipts.prompt_digest(data) == offer.receipt)
+    run = record["run"]
+    (seat,) = record["seats"]
+    (source,) = (row.proposal for row in snapshot.outcomes if row.proposal.assignment.id == parent.assignment_id)
+    _require(run["workspace"] == workspace and run["id"] == parent.run and run["state"] == "finished")
+    _require(all(seat.get(key) == value for key, value in source.assignment.identity().items()))
+    _require(seat["policy_revision"] == source.policy_revision)
+    _require(seat["state"] == "returned" and seat["outcome"] == "completed" and seat["send_log"] == "complete")
+    match = db.execute(
+        """SELECT 1 FROM lineage JOIN attempts USING(run,seat) JOIN launches USING(run)
+           WHERE ref=? AND run=? AND seat=1 AND identity=? AND seal=? AND exclusion IS NULL
+             AND state='returned' AND outcome='completed' AND disputed=0""",
+        (parent.ref, parent.run, f"{parent.assignment_id}/{parent.version}", run["pipeline"]),
+    ).fetchone()
+    _require(match is not None)
+
+
+def _capacity(db: Connection, slots: int, budget: int, cost: int) -> str | None:
+    """Approved totals for outstanding reservations in this pipeline, independent of the snapshot's limits."""
+    count, committed = db.execute(
+        """SELECT count(*), coalesce(sum(json_extract(details, '$.reservation.ceiling_micros')), 0)
+           FROM decisions WHERE json_extract(details, '$.reservation') IS NOT NULL"""
+    ).one()
+    if count >= slots:
+        return "queue_full"
+    if committed + cost > budget:
+        return "budget_exhausted"
+    return None
+
+
+@dataclass(frozen=True, repr=False)
+class _Booking:
+    request: Request
+    snapshot: Snapshot
+    path: Path
+    now: Callable[[], datetime]
+    stop: threading.Event
+
+    @property
+    def offer(self) -> Offer:
+        return self.request.offer
+
+    def ready(self) -> bool:
+        _require(_identity(self.request.store) == self.request.store_identity)
+        _require(_utc(self.now()) < self.offer.selection.expires)
+        return not self.stop.is_set()
+
+    def terms(self) -> dict[str, Any]:
+        """Replay the frozen proposal from the pin. Keep the brief, task text and raw findings out of storage."""
+        choice = self.offer.selection
+        stage = choice.stage
+        route = [stage.name, stage.baseline, stage.pipeline.run, self.request.provider, self.request.model]
+        return {
+            "pin": choice.goal.policy.revision,
+            "ceiling_micros": choice.goal.ceiling_micros,
+            "parent": asdict(self.offer.parent),
+            "receipt": self.offer.receipt,
+            "proposal": receipts.prompt_digest(choice.proposal.dump()),
+            "brief": digest(choice.brief),
+            "expires": choice.expires.isoformat(),
+            "route": digest(route),
+            "store": list(self.request.store_identity),
+        }
+
+    def binding(self) -> dict[str, Any]:
+        choice = self.offer.selection
+        seat = Seat(policy=choice.goal.policy, selection="assigned")
+        limits = receipts.limits_digest({"policy": choice.goal.policy.seat_file()})
+        return choice.proposal.assignment.identity() | seat.identity() | {"limits": limits}
+
+    def verify(self, db: Connection) -> dict[str, Any]:
+        """Require both an exact, pristine plan and the single original undisputed pipeline attempt."""
+        choice = self.offer.selection
+        terms = self.terms()
+        names, records, saved = receipts._snapshot(self.path)
+        plan, bound = records
+        _require(names == {receipts.RUN_LOG} and "scope" not in plan and "rollout" not in plan)
+        _require(bound == {"event": "bound", "run": plan["run"], "seat": 1, "at": bound["at"], **self.binding()})
+        run = saved["run"]
+        _require(run["state"] == "unfinished" and run["assignment"] is None and run["agents"] == 1)
+        _require(run["workspace"] == choice.goal.workspace and run["record_schema"] == receipts.EVIDENCE)
+        _require(run["provider"] == self.request.provider and run["model"] == self.request.model)
+        row = db.execute(
+            """SELECT * FROM attempts JOIN launches USING(run) JOIN decisions USING(identity)
+               WHERE identity=? AND seat=1""",
+            (f"{choice.key}/{choice.seen.revision}",),
+        ).one()
+        _require(row["state"] == "planned" and row["outcome"] is None and row["disputed"] == 0)
+        _require(row["run"] == run["id"] and row["seal"] == run["pipeline"])
+        details = json.loads(row["details"])
+        _require(details["record_digest"] == _record_digest(self.path))
+        _require(details["reservation"] == terms and details["parents"] == [self.offer.parent.ref])
+        edge = db.execute("SELECT ref FROM inputs WHERE identity=?", (row["identity"],)).one()
+        _require(edge["ref"] == self.offer.parent.ref)
+        _require((details["stage"], details["baseline"]) == (choice.stage.name, choice.stage.baseline))
+        _require((details["provider"], details["model"]) == (self.request.provider, self.request.model))
+        _require(details["aliases"] == sorted(choice.aliases | {choice.key}))
+        return dict(
+            run=run["id"],
+            pipeline=run["pipeline"],
+            record=self.path.name,
+            plan=terms["pin"],
+            key=choice.key,
+            version=choice.seen.revision,
+            state="planned",
+            starts=0,
+        )
+
+    def save(self, db: Connection, config: Row) -> None:
+        choice = self.offer.selection
+        stage = replace(choice.stage, exclusive_keys=choice.aliases | {choice.key})
+        work = (choice.proposal.assignment,)
+        plan: dict[str, Any] = dict(
+            run=secrets.token_hex(4),
+            workspace=choice.goal.workspace,
+            provider=self.request.provider,
+            model=self.request.model,
+        )
+        _require(config["host"] is not None)
+        stage._pin(db, config["host"], plan | {"host": config["host"]}, choice.goal.objective)
+        terms = self.terms()
+        stage._book(db, plan, work, [digest(terms)], None, config["seed"], False, reservation=terms)
+        # No recovery scope or assigned prompt. A generic launch cannot resume this untouched record.
+        _require(self.ready())
+        receipts.create(self.path, agents=1, schema=receipts.EVIDENCE, work=[self.binding()], **plan).close()
+        db.execute(
+            "UPDATE decisions SET details=json_set(details, '$.record_digest', ?) WHERE identity=?",
+            (_record_digest(self.path), f"{choice.key}/{choice.seen.revision}"),
+        )
+
+    def book(self, db: Connection, config: Row) -> dict[str, Any]:
+        choice = self.offer.selection
+        for name in choice.aliases - {choice.key}:
+            _require(not _occupied(record_path(self.path.parent, choice.goal.workspace, name)))
+        _producer(db, self.path.parent, self.offer, self.snapshot)
+        if not self.ready():
+            return {"status": "stopped", "starts": 0}
+        if _occupied(self.path):
+            replayed = self.verify(db) | {"status": "replayed"}
+            return replayed if self.ready() else {"status": "stopped", "starts": 0}
+        # A different callback cannot turn the same input into a second reservation.
+        used = db.execute(
+            "SELECT 1 FROM decisions WHERE json_extract(details, '$.reservation.pin')=? LIMIT 1",
+            (choice.goal.policy.revision,),
+        ).fetchone()
+        _require(used is None)
+        stage = replace(choice.stage, exclusive_keys=choice.aliases | {choice.key})
+        stage._unused(db, (choice.proposal.assignment,))
+        reason = _capacity(db, self.request.max_pending, self.request.max_pending_micros, choice.goal.ceiling_micros)
+        if not self.ready():
+            return {"status": "stopped", "starts": 0}
+        if reason:
+            return {"status": reason, "starts": 0}
+        self.save(db, config)
+        result = self.verify(db) | {"status": "reserved"}
+        _require(self.ready())
+        return result
+
+
+def one(
+    *,
+    observer: Observer,
+    position: int,
+    pin: str,
+    replay: Callable[[int, str], Snapshot],
+    select: Callable[[Snapshot, Snapshot | None], Offer | None],
+    store: Path,
+    provider: str,
+    model: str,
+    max_pending: int,
+    max_pending_micros: int,
+    authorize: Callable[[Request], bool],
+    stop: threading.Event,
+    now: Callable[[], datetime],
+) -> dict[str, Any]:
+    """Book the current deterministic winner, or recover a lost acknowledgement. Never start a worker."""
+    failure = {"status": "refused", "starts": 0}
+    try:
+        _require(isinstance(stop, threading.Event))
+        with observer.current(position, pin, replay, stop=stop) as pair:
+            if pair is None or stop.is_set():
+                return {"status": "stopped", "starts": 0}
+            _require(bool(ROLE_NAME.fullmatch(provider)) and receipts.FIELDS["model"](model))
+            _require(all(type(n) is int and n >= 0 for n in (max_pending, max_pending_micros)))
+            root = _identity(store)
+            current, previous = pair
+            initial = select(current, previous)
+            if initial is None:
+                return {"status": "stopped" if stop.is_set() else "idle", "starts": 0}
+            offer = _verified(initial, current, pin)
+            choice = offer.selection
+            path = record_path(store, choice.goal.workspace, choice.key)
+            pipeline = choice.stage.pipeline
+            request = Request(
+                offer=offer,
+                position=position,
+                store=store,
+                store_identity=root,
+                provider=provider,
+                model=model,
+                max_pending=max_pending,
+                max_pending_micros=max_pending_micros,
+            )
+            booking = _Booking(request, current, path, now, stop)
+            shared = queue.configured()
+            others = [observer.directory, pipeline.directory]
+            if shared:
+                others.append(shared.path)
+            for other in others:
+                _require(not (store.is_relative_to(other) or other.is_relative_to(store)))
+            with pipeline.transaction() as (db, config):
+                if not booking.ready():
+                    return {"status": "stopped", "starts": 0}
+                _require(authorize(request) is True)
+                checked = select(current, previous)
+                _require(checked is not None and _verified(checked, current, pin) == offer)
+                if not booking.ready():
+                    return {"status": "stopped", "starts": 0}
+                failure = {"status": "held", "starts": 0, "key": choice.key}
+                return booking.book(db, config)
+    except HandoffStopped:
+        # Never obscure a possible partial write, even when the observer did persist the stop.
+        return failure if failure["status"] == "held" else {"status": "stopped", "starts": 0}
+    except Exception:
+        # Storage failures cannot confirm a durable stop. Keep private exception details out of the response.
+        return failure

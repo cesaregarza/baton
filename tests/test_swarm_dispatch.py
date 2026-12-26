@@ -1,11 +1,13 @@
 """One reviewed assignment, using the real pipeline, queue, launcher and recovery records."""
 
 import json
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -14,7 +16,9 @@ import test_swarm
 import test_swarm_adapter
 import test_swarm_rollout
 
-from baton.swarm import dispatch, launcher, planning, queue, receipts
+from baton.errors import InvalidRequest
+from baton.swarm import dispatch, feedback, launcher, planning, queue, receipts, reservation
+from baton.swarm.observer import Observer
 from baton.swarm.pipeline import Pipeline, PrivateOutput, Stage
 from baton.swarm.policy import Policy
 
@@ -365,3 +369,312 @@ def test_dispatch_never_retries_an_interruption_or_infers_success_from_a_return(
     assert offer(job)["status"] == "held" and not queue.tickets()
     assert test_swarm.unchanged(record) == before
     assert len(job["client"].turns) == (0 if failure == "setup" else 1)
+
+
+def test_private_link_rechecks_permission_after_a_competing_writer_and_rolls_back_the_batch(job, host, monkeypatch):
+    choice = job["select"]()
+    pipeline = choice.stage.pipeline
+    run = offer(job)
+    record = job["store"] / run["record"]
+    first = PrivateOutput(run["run"], choice.key, choice.seen.revision, "private:first")
+    second = replace(first, ref="private:second")
+    stopped = threading.Event()
+    waiting = threading.Event()
+    checked = []
+    transaction = Pipeline.transaction
+
+    def contend(self):
+        waiting.set()
+        return transaction(self)
+
+    def guard(item):
+        checked.append(item)
+        return not stopped.is_set()
+
+    with ThreadPoolExecutor(1) as pool:
+        with pipeline.transaction(), monkeypatch.context() as patch:
+            patch.setattr(Pipeline, "transaction", contend)
+            future = pool.submit(pipeline.collect, record, private=[first], guard=guard)
+            assert waiting.wait(timeout=10) and not checked
+            stopped.set()
+        with pytest.raises(InvalidRequest, match="guard denied"):
+            future.result(timeout=10)
+    assert checked == [first] and not pipeline.report()["descendants"]
+
+    def unavailable(item):
+        if item == second:
+            raise OSError
+        return True
+
+    with pytest.raises(OSError):
+        pipeline.collect(record, private=[first, second], guard=unavailable)
+    with pytest.raises(InvalidRequest, match="guard denied"):
+        pipeline.collect(record, private=[first], guard=lambda item: 1)
+    with pytest.raises(InvalidRequest, match="cannot re-enter"):
+        pipeline.collect(record, private=[first], guard=lambda item: bool(pipeline.report()))
+    assert not pipeline.report()["descendants"]
+
+    def batch():
+        yield from (first, first, second)
+        assert not checked
+
+    stopped.clear()
+    checked.clear()
+    assert not pipeline.collect(record, private=batch(), guard=guard)
+    stopped.set()
+    assert not pipeline.collect(record, private=[first, second], guard=guard)
+    assert checked == [first, second] and pipeline.report()["descendants"] == 2
+
+
+@pytest.fixture
+def observed_job(job, host, tmp_path, monkeypatch):
+    """The existing scripted producer returns once. Nothing in the subsequent handoff can launch."""
+    source = job["select"]()
+    pipeline = source.stage.pipeline
+    returned = offer(job)
+    assert returned["status"] == "returned" and host.count("start") == 1
+    store = job["store"]
+    saved = receipts.inspect(store / returned["record"])
+    receipt = receipts.prompt_digest(json.dumps(saved, sort_keys=True, separators=(",", ":")))
+    accepted = feedback.Outcome(source.proposal, "accepted", finding="independently verified date")
+    parent = PrivateOutput(returned["run"], source.key, 1, reservation.parent_ref(accepted))
+    assert not pipeline.collect(store / returned["record"], private=[parent])
+
+    test_swarm.offline(monkeypatch)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("reserving work must not dispatch, launch, get a queue ticket or start a process")
+
+    for owner, name in ((dispatch, "one"), (queue, "reserve"), (launcher, "launch"), (launcher, "run_process")):
+        monkeypatch.setattr(owner, name, forbidden)
+    cursor = tmp_path / "cursor"
+    Observer.create(cursor, pipeline.workspace)
+    archive = {}
+
+    def replay(position, pin):
+        return replace(archive[pin], position=position)
+
+    def wake(position, key="verify", *, revision=2, aliases=frozenset(), outcome=accepted, grant=None):
+        pin = receipts.prompt_digest(f"{key}/{revision}/{outcome.finding}")
+        goal = replace(source.goal, policy=replace(source.goal.policy, revision=pin))
+        gap = planning.Gap(key, (), (source.key,), "read")
+        seen = replace(source.seen, revision=revision, gaps=(gap,), accepted=frozenset({source.key}))
+        snapshot = feedback.Snapshot(position, goal, seen, (outcome,), False)
+        archive[pin] = snapshot
+
+        def preview(at, previous):
+            current = replay(at, pin)
+            return current, feedback.tick(current, DEMO.propose, previous)
+
+        observer = Observer(cursor, pipeline.workspace)
+        result = observer.advance(position, pin, preview, replay, grant=grant)
+        private = replace(parent, ref=reservation.parent_ref(outcome))
+        stage = Stage(pipeline, "verify", "review-v1", {key: (private.ref,)})
+        selection = replace(
+            source,
+            goal=goal,
+            seen=seen,
+            proposal=next(DEMO.propose(goal, seen)),
+            stage=stage,
+            aliases=aliases,
+        )
+        candidate = reservation.Offer(selection=selection, parent=private, receipt=receipt)
+        book = partial(
+            reservation.one,
+            observer=observer,
+            position=position,
+            pin=pin,
+            replay=replay,
+            select=lambda current, previous: candidate if current == snapshot else None,
+            store=store,
+            provider="script",
+            model="old",
+            max_pending=2,
+            max_pending_micros=8,
+            authorize=lambda request: True,
+            stop=threading.Event(),
+            now=job["now"],
+        )
+        return result, candidate, book
+
+    return wake
+
+
+def test_lost_preview_and_lost_reservation_reply_share_one_untouched_assignment(observed_job, job, tmp_path):
+    first, _, delayed = observed_job(1)
+    assert first.report[1][0].reason == "eligible"
+    # Supervisor died between the cursor commit and reservation. Identical evidence arrives again.
+    same, candidate, book = observed_job(2)
+    assert same.status == "unchanged" and same.report is None
+    assert delayed()["status"] == "refused"
+    store = job["store"]
+    pipeline = candidate.selection.stage.pipeline
+    start = threading.Barrier(2, timeout=10)
+
+    def race():
+        start.wait()
+        return book()
+
+    with ThreadPoolExecutor(2) as pool:
+        calls = [pool.submit(race) for _ in range(2)]
+        answers = [call.result(timeout=20) for call in calls]
+    assert sorted(row["status"] for row in answers) == ["replayed", "reserved"]
+    recovered = book()
+    assert recovered["status"] == "replayed"
+    assert all(row | {"status": "replayed"} == recovered for row in answers)
+    assert recovered["starts"] == 0 and not queue.tickets()
+    path = store / recovered["record"]
+    record = receipts.inspect(path)
+    (seat,) = record["seats"]
+    assert record["run"]["pipeline"] == recovered["pipeline"]
+    assert record["run"]["assignment"] is None and seat["state"] == "untouched"
+    assert seat["alias"] is seat["outcome"] is None and seat["policy_revision"] == recovered["plan"]
+    parent, child = pipeline.report()["attempts"]
+    assert parent["state"] == "returned" and child["state"] == "planned"
+    assert child["parents"] == [candidate.parent.ref] and child["run"] == recovered["run"]
+    assert child["reservation"]["parent"]["run"] == parent["run"]
+    assert b"independently verified date" not in test_swarm.saved_bytes(path, pipeline.directory)
+    with pytest.raises(InvalidRequest, match="planned reservation"):
+        pipeline.collect(path)
+    assert book() == recovered
+    # No ordinary or resumed stage can promote this seat.
+    choice = candidate.selection
+    for resume in (False, True):
+        plan = dict(workspace=pipeline.workspace, run=child["run"], provider="script", model="old")
+        with pytest.raises(InvalidRequest, match="planned reservation"):
+            with choice.stage.reserve(plan, (choice.proposal.assignment,), [], "unused", "unused", None, resume):
+                pytest.fail("the reservation was spendable")
+    copy = tmp_path / "copy"
+    shutil.copytree(store, copy)
+    assert book(store=copy)["status"] == "held"
+    path.rename(tmp_path / "missing")
+    assert book()["status"] == "held" and not path.exists()
+    assert len(pipeline.report()["attempts"]) == 2
+
+
+def test_booking_rechecks_authority_parent_and_pending_limits_and_retains_aliases(observed_job, job, monkeypatch):
+    _, candidate, book = observed_job(1, aliases=frozenset({"original"}))
+    store = job["store"]
+    info = store.stat()
+    pipeline = candidate.selection.stage.pipeline
+
+    def reject(request):
+        assert request.store == store and request.store_identity == (info.st_dev, info.st_ino)
+        assert (request.position, request.provider, request.model) == (1, "script", "old")
+        assert (request.max_pending, request.max_pending_micros) == (2, 8) and request.offer == candidate
+        return 1  # Only literal True grants.
+
+    assert book(authorize=reject)["status"] == "refused"
+    assert book(now=lambda: candidate.selection.expires)["status"] == "refused"
+    changes = iter((candidate, None))
+    assert book(select=lambda *_: next(changes))["status"] == "refused"
+    assert book(select=lambda *_: replace(candidate, receipt="0" * 64))["status"] == "held"
+    inspected = receipts.inspect
+    stop = threading.Event()
+
+    def halt(path):
+        stop.set()
+        return inspected(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(receipts, "inspect", halt)
+        assert book(stop=stop, max_pending=0)["status"] == "stopped"
+    assert len(pipeline.report()["attempts"]) == 1
+    stop.clear()
+    assert book(stop=stop)["status"] == "stopped"
+    _, _, book = observed_job(2, aliases=frozenset({"original"}), grant=2)
+    assert book()["status"] == "reserved"
+    _, _, renamed = observed_job(3, "renamed", revision=3, aliases=frozenset({"original"}))
+    assert renamed()["status"] == "held"
+    _, _, next_job = observed_job(4, "another", revision=4)
+    assert next_job(max_pending=1)["status"] == "queue_full"
+    assert next_job(max_pending_micros=7)["status"] == "budget_exhausted"
+    assert next_job()["status"] == "reserved"
+    observer = next_job.keywords["observer"]
+    assert observer.advance(1, "", pytest.fail, pytest.fail, stopped=True).status == "stopped"
+    assert next_job()["status"] == "stopped"
+    assert len(pipeline.report()["attempts"]) == 3
+
+
+def test_stop_during_failed_handoff_requires_a_new_grant(observed_job, tmp_path):
+    _, _, book = observed_job(1)
+    stop = threading.Event()
+    stop.set()
+    path = book.keywords["observer"].directory
+    moved = path.rename(tmp_path / "unavailable")
+    assert book(stop=stop)["status"] == "refused"
+    moved.rename(path)
+    assert book(stop=stop, replay=pytest.fail)["status"] == "stopped"
+    stop.clear()
+    assert book()["status"] == "stopped"
+
+    def interrupt(*args):
+        stop.set()
+        raise OSError
+
+    for position, callback in ((2, "replay"), (3, "authorize")):
+        _, _, book = observed_job(position, grant=position)
+        assert book(stop=stop, **{callback: interrupt})["status"] == "stopped"
+        stop.clear()
+        assert book(stop=stop)["status"] == "stopped"
+
+    def idle(*args):
+        stop.set()
+        return None
+
+    _, _, book = observed_job(4, grant=4)
+    assert book(stop=stop, select=idle)["status"] == "stopped"
+    stop.clear()
+    assert book(stop=stop)["status"] == "stopped"
+
+
+def test_intake_cannot_replace_a_producer(observed_job, job):
+    # A second apparent finding with no producer is just intake, even if everything else matches.
+    original = job["select"]()
+    fabricated = feedback.Outcome(original.proposal, "accepted", finding="only an intake")
+    pipeline = original.stage.pipeline
+    pipeline.intake("listing", reservation.parent_ref(fabricated))
+    _, _, refused = observed_job(1, outcome=fabricated)
+    assert refused()["status"] == "held" and len(pipeline.report()["attempts"]) == 1
+
+
+def test_relabelled_parent_and_missing_lineage_cannot_prove_reservations(observed_job, job):
+    original = job["select"]()
+    claim = replace(original.proposal, policy_revision="other")
+    wrong = feedback.Outcome(claim, "accepted", finding="wrong provenance")
+    pipeline = original.stage.pipeline
+    _, candidate, book = observed_job(1, outcome=wrong)
+    parent = dispatch.record_path(job["store"], pipeline.workspace, original.key)
+    pipeline.collect(parent, private=[candidate.parent])
+    assert book()["status"] == "held"
+
+
+def test_missing_input_edge_blocks_acknowledgement_recovery(observed_job):
+    _, candidate, book = observed_job(1)
+    assert book()["status"] == "reserved"
+    with candidate.selection.stage.pipeline.transaction() as (db, _):
+        db.execute("DELETE FROM inputs WHERE ref=?", (candidate.parent.ref,))
+    assert book()["status"] == "held"
+
+
+def test_commit_failure_after_record_creation_does_not_rebook(observed_job, job, monkeypatch):
+    _, candidate, book = observed_job(1)
+    pipeline = candidate.selection.stage.pipeline
+    create = receipts.create
+    stop = threading.Event()
+
+    def interrupted(*args, **kwargs):
+        create(*args, **kwargs).close()
+        stop.set()
+        raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(receipts, "create", interrupted)
+        assert book(stop=stop)["status"] == "held"
+    stop.clear()
+    assert book(stop=stop)["status"] == "stopped"
+    _, _, book = observed_job(2, grant=2)
+    path = dispatch.record_path(job["store"], pipeline.workspace, candidate.selection.key)
+    before = test_swarm.unchanged(path)
+    assert book()["status"] == "held" and test_swarm.unchanged(path) == before
+    assert len(pipeline.report()["attempts"]) == 1

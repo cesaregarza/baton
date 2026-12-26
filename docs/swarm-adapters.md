@@ -29,6 +29,7 @@ underscore, can change without notice.
 | `baton.swarm.policy.Policy` | One seat's limits. |
 | `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
 | `baton.swarm.observer` | `Observer.create`, `Observer.advance` and `Result` for a [private cursor](#keep-a-private-observer-cursor) over verified `feedback.Snapshot` inputs. |
+| `baton.swarm.reservation` | `one`, `Offer`, `Request` and `parent_ref` for [booking one private child](#reserve-without-starting-a-worker) of the current observation. |
 | `baton.swarm.dispatch` | `one`, `Selection`, `Request` and `record_path` for [one reserved assignment](#dispatch-one-selected-assignment). |
 | `baton.swarm.results.ResultForm` | The one result a seat may post. See [One validated result](#one-validated-result). |
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
@@ -270,6 +271,89 @@ the [native launch records](swarm-resume.md) before deciding what happened. Pres
 archives on failure. Recreating or rolling back the store can lose STOP and duplicate previews.
 The observer makes no claim, retry, start or publication. A separate [dispatch](#dispatch-one-selected-assignment)
 must recheck current authority and STOP independently.
+
+## Reserve without starting a worker
+
+Use `reservation.one` only for an authorized private handoff on one supervisor host. It accepts no guest
+token or client. It makes no host request, queue ticket or worker start. Existing previews remain read-only.
+The trusted supervisor keeps the original pipeline, record store and observer in separate private
+directories. Use the same three directories for every writer and keep the frozen inputs outside them.
+
+1. Advance the observer on the complete verified evidence. Keep the current position and SHA-256 pin,
+   including after a lost preview reply. Use that exact pin as the child policy revision.
+2. Authenticate the completed producer and independent review. From its accepted `Outcome`, derive
+   `ref = reservation.parent_ref(outcome)`. Register the retained answer with
+   `pipeline.collect(parent_record, private=[parent], guard=guard)` where `parent` is a
+   [PrivateOutput](swarm-pipeline.md#private-answers-recovery-and-results) naming the producer run,
+   assignment, version and `ref`. Intake alone cannot prove production. Supply a local `guard(parent)`
+   that rechecks the exact live receipt, current authority, expiry and STOP. It runs under the pipeline
+   write lock immediately before each new private link. Only literal `True` permits the insert. A denial or
+   exception rolls back the collection. A confirmed link needs no second insert or guard call. Never
+   re-enter the pipeline or observer from the guard.
+3. Supply a local, deterministic `select(current, previous)` that rebuilds the winner from the current
+   verified snapshot, even on an identical redelivery. Return `None` for no eligible child. Otherwise
+   return `reservation.Offer(selection=choice, parent=parent, receipt=receipt)`. The receipt is SHA-256 of
+   the separately authenticated `receipts.inspect(parent_record)` encoded as sorted compact UTF-8 JSON
+   with `ensure_ascii=False`. The [selection](#dispatch-one-selected-assignment) must have no tools or
+   board targets, that single parent dependency and `Stage.private_inputs={child_key: (ref,)}`.
+   Include every equivalent ID in `choice.aliases`. Never choose another child on a refusal.
+4. Call the following operation with independently approved limits and an aware clock.
+
+```python
+from baton.swarm import reservation
+
+result = reservation.one(
+    observer=observer,
+    position=position,
+    pin=pin,
+    replay=replay,
+    select=select,
+    store=store,
+    provider=provider,
+    model=model,
+    max_pending=max_pending,
+    max_pending_micros=max_pending_micros,
+    authorize=authorize,
+    stop=stop,
+    now=now,
+)
+```
+
+The operation holds `Observer.current(position, pin, replay, stop=stop)` across the pipeline write transaction.
+That context yields the current and previous snapshots, or `None` on STOP. It verifies the saved digests
+and refuses a superseded position or pin. Both callbacks must be safe to repeat without side effects.
+Never write to the observer or pipeline from a callback.
+
+`authorize(request)` must return literal `True` only after checking the trusted current authority,
+fresh evidence and exact offer against the original producer receipt and approved route. Verify
+`request.position`, `offer`, `provider`, `model`, both limits, the original `store` path and its
+`store_identity` (device and inode). A copied parent can have identical bytes. Historical producer
+receipts alone cannot authenticate their original directory. The supervisor owns that independent check
+on every call. The limits cap all planned reservations in this pipeline by count and sum of approved
+worst-case costs. Each reservation still requires space and budget in the observation itself.
+Execution capacity and spend require a separate decision.
+
+| Status | Meaning |
+|---|---|
+| `reserved` | Created one native decision, planned attempt and private EVIDENCE record with only the plan and seat binding. |
+| `replayed` | Recovered the same intact, untouched reservation after a lost acknowledgement. No new work. |
+| `idle`, `queue_full`, `budget_exhausted` | No selection or insufficient remaining reservation capacity. |
+| `refused`, `stopped` | Current authority, input or STOP rules prevent booking. |
+| `held` | Prior work, a disputed parent, a partial write or inconsistent proof requires reconciliation. |
+
+Every result has `starts=0`. After a crash before booking, repeat the handoff with the latest authenticated
+observation. After receipt creation, only a matching committed pipeline attempt and the exact original
+record can recover the same run and seal. A record left behind by an interrupted transaction blocks reuse.
+Preserve it even if it is empty. Never delete a claim, switch stores or fall back to dispatch.
+
+Collection refuses planned reservations. To stop booking, set the shared stop event and signal the
+observer's independent STOP channel. A STOP seen in the handoff persists even if evidence or authority
+checks fail. Clearing the event still requires a fresh observer grant before booking can resume. Before
+rollback, stop **all** writers and preserve the pipeline, observer, archives and records. Older writers
+may ignore reservations or aliases. A booking has no assigned prompt or recovery scope and cannot be
+resumed by the launcher. A future, separately authorized consumer must verify the original run, pipeline
+seal, binding, proposal, pinned inputs and brief, recheck all live authority, and append fresh scope and
+prompt evidence to that same reservation before admission. No promotion or release operation is provided.
 
 ## A small supervisor
 

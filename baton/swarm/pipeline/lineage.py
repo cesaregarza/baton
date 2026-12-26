@@ -9,9 +9,11 @@ from __future__ import annotations
 import json
 import secrets
 from collections import Counter
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,7 @@ _SCHEMA = (
        FROM outputs LEFT JOIN attempts USING (run, seat)""",
 )
 _DATABASE = "pipeline.db"
+_CHECKING_PRIVATE = ContextVar("checking_private", default=False)
 
 
 def digest(value: Any) -> str:
@@ -107,6 +110,8 @@ class Pipeline:
     @contextmanager
     def transaction(self, *, read_only: bool = False) -> Generator[tuple[Connection, Row]]:
         """Require the original store. A missing or copied file cannot start a new set of draws."""
+        if _CHECKING_PRIVATE.get():
+            raise InvalidRequest("a private output guard cannot re-enter the pipeline")
         path = datadir.canonical(self.directory)
         with datadir.opened(path, create=False) as fd:
             info = datadir.stat_file(fd, _DATABASE, directory=path)
@@ -141,13 +146,24 @@ class Pipeline:
             return protected
 
     def collect(
-        self, record: str | Path, *, reconciled: Iterable[dict[str, Any]] = (), private: Iterable[PrivateOutput] = ()
+        self,
+        record: str | Path,
+        *,
+        reconciled: Iterable[dict[str, Any]] = (),
+        private: Iterable[PrivateOutput] = (),
+        guard: Callable[[PrivateOutput], bool] | None = None,
     ) -> list[int]:
-        """Import proven links idempotently. Return seats quarantined for inconsistent proof."""
+        """Import proven links idempotently. Return seats quarantined for inconsistent proof.
+
+        An optional local guard must approve each new private link under the write lock.
+        """
         view = evidence.view(record, reconciled=reconciled)
         run = view["run"]
         if run["workspace"] != self.workspace or "pipeline" not in run or run["state"] == "damaged":
             raise InvalidRequest("expected an intact pipeline record for this workspace")
+        if guard is not None:
+            # Never resume an input generator between the last approval and commit.
+            private = tuple(private)
         with self.transaction() as (db, _):
             launch = db.execute("SELECT seal FROM launches WHERE run=?", (run["id"],)).fetchone()
             if launch is None or launch["seal"] != run["pipeline"]:
@@ -164,7 +180,8 @@ class Pipeline:
                     raise InvalidRequest("private output has the wrong assignment version")
                 if seat["execution"]["outcome"] != "completed" or seat["coverage"] != "complete":
                     raise InvalidRequest("private output requires a confirmed successful turn")
-                _output(db, seat, details, item.ref)
+                check = partial(guard, item) if guard is not None else None
+                _output(db, seat, details, item.ref, guard=check)
             disputed = db.execute("SELECT seat FROM attempts WHERE run=? AND disputed=1 ORDER BY seat", (run["id"],))
             return [row["seat"] for row in disputed]
 
@@ -204,11 +221,25 @@ class Pipeline:
 
 
 def _link(
-    db: Connection, ref: str, samples: list[str], exclusion: str | None, run: str | None, seat: int | None
+    db: Connection,
+    ref: str,
+    samples: list[str],
+    exclusion: str | None,
+    run: str | None,
+    seat: int | None,
+    *,
+    guard: Callable[[], bool] | None = None,
 ) -> None:
     values = (ref, json.dumps(samples), exclusion, run, seat)
     existing = db.execute("SELECT * FROM outputs WHERE ref=?", (ref,)).fetchone()
     if existing is None:
+        if guard is not None:
+            token = _CHECKING_PRIVATE.set(True)
+            try:
+                if guard() is not True:
+                    raise InvalidRequest("private output guard denied the link")
+            finally:
+                _CHECKING_PRIVATE.reset(token)
         db.execute("INSERT INTO outputs VALUES (?, ?, ?, ?, ?)", values)
     elif (existing["samples"], existing["run"], existing["seat"]) != (values[1], run, seat):
         raise InvalidRequest("an output cannot change its producer or ancestry")
@@ -223,6 +254,8 @@ def _collect_seat(db: Connection, seat: dict[str, Any]) -> dict[str, Any]:
         "SELECT details FROM attempts JOIN decisions USING(identity) WHERE run=? AND seat=?", key
     ).one()
     details = json.loads(decision["details"])
+    if "reservation" in details:
+        raise InvalidRequest("cannot collect a planned reservation")
     if (details["assignment_id"], details["version"]) != (seat["assignment_id"], seat["assignment_version"]):
         raise InvalidRequest("the record has a different assignment")
     execution = seat["execution"]
@@ -286,11 +319,19 @@ def _remember(db: Connection, key: tuple[str, int], post: dict[str, Any]) -> Non
         )
 
 
-def _output(db: Connection, seat: dict[str, Any], details: dict[str, Any], ref: str, *, early: bool = False) -> None:
+def _output(
+    db: Connection,
+    seat: dict[str, Any],
+    details: dict[str, Any],
+    ref: str,
+    *,
+    early: bool = False,
+    guard: Callable[[], bool] | None = None,
+) -> None:
     reason = details["exclusion"]
     reads = [read["message_id"] for read in seat.get("reads", ())]
     if seat["execution"]["outcome"] is None:
         reason = "pending"
     elif not reason and (early or seat["gaps"] or sorted(reads) != sorted(seat["targets"])):
         reason = "unverified_reads"
-    _link(db, ref, details["samples"], reason, seat["run"], seat["seat"])
+    _link(db, ref, details["samples"], reason, seat["run"], seat["seat"], guard=guard)
