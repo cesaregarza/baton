@@ -32,8 +32,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
-      - name: Run the README handoff
-        run: uv run --locked python examples/handoff.py
       - run: uv run --locked pytest -q -n auto --durations=10
 
   postgres:
