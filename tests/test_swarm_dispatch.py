@@ -21,6 +21,7 @@ from baton.swarm import dispatch, feedback, launcher, planning, queue, receipts,
 from baton.swarm.observer import Observer
 from baton.swarm.pipeline import Pipeline, PrivateOutput, Stage
 from baton.swarm.policy import Policy
+from baton.swarm.queue import reserve
 
 workspace = test_swarm.workspace
 shared_queue = test_swarm.shared_queue
@@ -454,11 +455,12 @@ def observed_job(job, host, tmp_path, monkeypatch):
     def replay(position, pin):
         return replace(archive[pin], position=position)
 
-    def wake(position, key="verify", *, revision=2, aliases=frozenset(), outcome=accepted, grant=None):
+    def wake(position, key="verify", *, revision=2, aliases=frozenset(), outcome=accepted, grant=None, **changes):
         pin = receipts.prompt_digest(f"{key}/{revision}/{outcome.finding}")
         goal = replace(source.goal, policy=replace(source.goal.policy, revision=pin))
         gap = planning.Gap(key, (), (source.key,), "read")
         seen = replace(source.seen, revision=revision, gaps=(gap,), accepted=frozenset({source.key}))
+        seen = replace(seen, **changes)
         snapshot = feedback.Snapshot(position, goal, seen, (outcome,), False)
         archive[pin] = snapshot
 
@@ -678,3 +680,159 @@ def test_commit_failure_after_record_creation_does_not_rebook(observed_job, job,
     before = test_swarm.unchanged(path)
     assert book()["status"] == "held" and test_swarm.unchanged(path) == before
     assert len(pipeline.report()["attempts"]) == 1
+
+
+@pytest.fixture
+def planned(observed_job):
+    _, original, book = observed_job(1, aliases=frozenset({"former"}))
+    saved = book()
+    assert saved["status"] == "reserved"
+    path = book.keywords["store"] / saved["record"]
+    claim = reservation.Claim(
+        key=saved["key"],
+        version=saved["version"],
+        run=saved["run"],
+        pipeline=saved["pipeline"],
+        plan=saved["plan"],
+        receipt=reservation.record_digest(path),
+    )
+
+    def select(snapshot, own):
+        seen = snapshot.seen
+        if own is not None:
+            assert own == claim and own.key in seen.pending
+            seen = replace(seen, pending=seen.pending - {own.key})
+        goal = snapshot.goal
+        choice = replace(original.selection, goal=goal, seen=seen, proposal=next(DEMO.propose(goal, seen)))
+        return replace(original, selection=choice)
+
+    options = dict(book.keywords, claim=claim, select=select, host=test_swarm_rollout.HOST, account="approved-pool")
+    return original, path, partial(reservation.prepare, **options)
+
+
+def test_one_preparation_survives_a_lost_reply_and_still_needs_fresh_authority(planned, host, shared_queue):
+    offer, path, prepare = planned
+    claim = prepare.keywords["claim"]
+    pipeline = offer.selection.stage.pipeline
+    before = test_swarm.unchanged(path)
+    start = threading.Barrier(2, timeout=10)
+
+    def compete():
+        start.wait()
+        return prepare(max_pending=1, max_pending_micros=4)
+
+    with ThreadPoolExecutor(2) as pool:
+        calls = [pool.submit(compete) for _ in range(2)]
+        results = [call.result(timeout=20) for call in calls]
+    assert sorted(row.status for row in results) == ["ready", "replayed"]
+    recovered = prepare()
+    assert recovered.status == "replayed" and recovered.starts == 0
+    assert recovered.assignment.claim == claim and recovered.assignment.request.offer == offer
+    assert recovered.assignment.queue.path == shared_queue
+    _, child = pipeline.report()["attempts"]
+    assert child["record_digest"] == claim.receipt and child["state"] == "planned"
+    assert all(r.binding == recovered.binding == child["handoff"] for r in results)
+    assert prepare(account="another").status == "held"
+    assert prepare(authorize=lambda _: False).assignment is None
+    with pytest.raises(InvalidRequest, match="planned reservation"):
+        pipeline.collect(path)
+    assert pipeline.report()["attempts"][-1] == child
+    assert test_swarm.unchanged(path) == before and not queue.tickets() and host.count("start") == 1
+    for secret in ("approved-pool", test_swarm_rollout.HOST, offer.selection.brief, offer.selection.goal.instruction):
+        assert secret.encode() not in test_swarm.saved_bytes(path, pipeline.directory)
+
+
+def test_prepare_the_same_exact_pending_child_after_an_observer_restart(planned, observed_job):
+    offer, _, prepare = planned
+    claim = prepare.keywords["claim"]
+    seen = dict(revision=3, pending=frozenset({claim.key}))
+    decision, _, later = observed_job(2, **seen)
+    assert decision.report == ("idle", ())
+    assert prepare().status == "held"  # the original observer position no longer controls the handoff
+    pin = later.keywords["pin"]
+    select = prepare.keywords["select"]
+
+    def reranked(snapshot, own):
+        winner = select(snapshot, own)
+        if own is None:
+            return winner
+        proposal = replace(winner.selection.proposal, priority=99)
+        return replace(winner, selection=replace(winner.selection, proposal=proposal))
+
+    def grant(candidate):
+        assert candidate.current == decision.snapshot and candidate.current.seen.pending == {claim.key}
+        assert candidate.claim == claim and candidate.request.position == 1
+        assert candidate.request.offer == offer
+        return True
+
+    assert prepare(position=2, pin=pin, select=reranked).status == "held"
+    ready = prepare(position=2, pin=pin, authorize=grant)
+    assert ready.status == "ready" and ready.assignment.request.offer.selection.proposal.assignment.version == 2
+    unchanged, _, _ = observed_job(3, **seen)
+    assert unchanged.status == "unchanged"
+    replayed = prepare(position=3, pin=pin)
+    assert replayed.status == "replayed" and replayed.binding == ready.binding
+    # A newer distinct observation must never be skipped, even if the key still looks pending.
+    _, _, newer = observed_job(4, revision=4, pending=seen["pending"])
+    assert prepare(position=4, pin=newer.keywords["pin"]).status == "held"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"pending": frozenset({"verify", "former"})},
+        {"held": frozenset({"verify"})},
+        {"uncertain": frozenset({"verify"})},
+        {"completed": frozenset({"verify"})},
+        {"free_slots": 0},
+        {"remaining_micros": 3},
+        {"reviewers": frozenset()},
+    ],
+)
+def test_preparation_cannot_discard_other_claims_or_superseding_limits(planned, observed_job, changes):
+    offer, _, prepare = planned
+    _, _, later = observed_job(2, revision=3, **({"pending": frozenset({"verify"})} | changes))
+    result = prepare(position=2, pin=later.keywords["pin"])
+    assert result.assignment is result.binding is None and result.starts == 0
+    assert "handoff" not in offer.selection.stage.pipeline.report()["attempts"][-1]
+
+
+def test_preparation_requires_the_original_route_receipt_and_capacity(planned, shared_queue, tmp_path):
+    offer, path, prepare = planned
+    claim = prepare.keywords["claim"]
+    for change in (dict(run="bad"), dict(version=True), dict(pipeline="0" * 64), dict(receipt="1" * 64)):
+        assert prepare(claim=replace(claim, **change)).status == "held"
+    assert prepare(host="https://other.invalid").status == "held"
+    assert prepare(model="new").status == "held"
+    assert prepare(authorize=lambda _: 1).status == "held"
+    assert prepare(now=lambda: offer.selection.expires).status == "held"
+    assert prepare(max_pending=0).status == "queue_full"
+    assert prepare(max_pending_micros=3).status == "budget_exhausted"
+    (shared_queue / "limit").write_text("1\n")
+    with reserve(queue.configured(), "busy", threading.Event()):
+        assert prepare().status == "queue_full" and len(queue.tickets()) == 1
+    copy = shutil.copytree(path, tmp_path / "copy")
+    assert reservation.record_digest(copy) != claim.receipt
+    path.rename(tmp_path / "missing")
+    assert prepare().status == "held" and not path.exists()
+    assert "handoff" not in offer.selection.stage.pipeline.report()["attempts"][-1]
+
+
+def test_stop_during_preparation_rolls_back_and_latches_across_restart(planned, observed_job, monkeypatch):
+    offer, _, prepare = planned
+    stop = prepare.keywords["stop"]
+    bind = reservation._bind
+
+    def interrupt(*args):
+        bind(*args)
+        stop.set()
+        raise OSError("lost reply")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reservation, "_bind", interrupt)
+        assert prepare().status == "stopped"
+    assert "handoff" not in offer.selection.stage.pipeline.report()["attempts"][-1]
+    stop.clear()
+    assert prepare(replay=pytest.fail).status == "stopped"
+    observed_job(2, grant=2)
+    assert prepare(position=2).status == "ready"
