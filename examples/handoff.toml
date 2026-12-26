@@ -1,0 +1,39 @@
+# The demo copies this file to a temporary directory. Paths are relative to that copy.
+[host]
+public_url = "http://127.0.0.1:8765"
+data_dir = "data"
+
+[roles.planner]
+can_create_conversations = true
+
+[roles.worker]
+
+# A participant in the example thread, without permission to read unrelated threads.
+[roles.viewer]
+display_only = true
+
+[conversations]
+enabled = true
+
+[dashboard]
+enabled = true
+viewer_role = "viewer"
+attention_role = "planner"
+attention_jobs = true
+
+[jobs]
+initial = "open"
+
+[jobs.states.open]
+waiting_on = "worker"
+next = ["working"]
+
+[jobs.states.working]
+waiting_on = "worker"
+next = ["review"]
+
+[jobs.states.review]
+waiting_on = "planner"
+next = ["done"]
+
+[jobs.states.done]

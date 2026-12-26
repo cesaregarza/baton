@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import socket
 import threading
 
 import httpx
@@ -42,6 +44,17 @@ def test_a_running_server_answers_http_and_finishes_shutdown():
     assert observed["shutdown"]
     assert not observed["worker"].is_alive()
     assert not server.servers[0].is_serving()
+
+
+def test_another_worker_cannot_take_the_host_port_during_setup(start_host):
+    def integrations(config):
+        # Exercise the gap after the URL has been advertised but before Uvicorn starts.
+        with socket.socket() as competitor, pytest.raises(OSError) as conflict:
+            competitor.bind(("127.0.0.1", config.listen_port))
+        assert conflict.value.errno == errno.EADDRINUSE
+        return {}
+
+    start_host(integrations=integrations)
 
 
 def test_a_test_body_failure_still_finishes_server_shutdown():

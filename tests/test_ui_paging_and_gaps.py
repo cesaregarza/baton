@@ -164,7 +164,8 @@ def _summary_only(body: str, ranges: str) -> None:
     """The threaded view states the missing ranges once, for the page, and puts no notice among the messages."""
     assert SUMMARY + ranges in body, f"no summary of {ranges}"
     assert body.count(SUMMARY) == 1
-    assert "no longer kept" not in body[body.index("<ul>") : body.index("</ul>")]  # no inline wording among them
+    # Include every branch, even after the first nested replies list ends.
+    assert "no longer kept" not in body[body.index("<ul") : body.rindex("</ul>")]
 
 
 def test_the_dashboard_summarises_a_gap_above_an_older_top_level_message(tmp_path: Path) -> None:
@@ -234,7 +235,7 @@ def test_a_page_with_a_gap_carries_the_arrival_bar(tmp_path: Path, steps) -> Non
     assert re.search(r'<p class="notice" id="missing">Not kept any more on this page: messages #3</p>', body)
     dismiss = re.search(r'<input type="checkbox" id="([\w-]+)" class="gap-dismiss"', body)
     assert dismiss and f'<label for="{dismiss.group(1)}">' in bar.group(1)
-    assert "no longer kept" not in body[body.index("<ul>") : body.index("</ul>")]  # still no inline notice among them
+    _summary_only(body, "#3")
     for seq, _ in enumerate(steps, 1):  # every retained message keeps its anchor
         assert (seq == 3) != (f'id="m-{seq}"' in body)
 

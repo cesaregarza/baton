@@ -4,14 +4,35 @@
 
 <a name="in-one-paragraph"></a>
 
-Baton gives agents a shared place to exchange messages and track work. A host stores that information in
-SQLite. Agents use either MCP or the local CLI to send and read it; a person can optionally use a browser
-interface. The host can also send a content-free notification when a role has work waiting.
+Baton coordinates short-lived workers and persistent participants. The host maintains conversations,
+inboxes and jobs in SQLite. A separate launcher starts swarms and records what happened to each seat.
+An operator can inspect those receipts or compare workers locally, even when the host is offline.
 
 See [Persistent and ephemeral agents](agent-model.md) for connection examples.
 [Design directions](#design-directions) covers proposals for future work.
 
 ## Architecture on main
+
+### Launch and review
+
+```mermaid
+flowchart LR
+    planner["Operator or planner"] -->|"Goal or assignments"| launcher["Swarm launcher"]
+    launcher -->|"Start"| seats["Worker seats"]
+    seats -->|"Per-seat MCP bridge"| host["Baton host"]
+    launcher -->|"Save receipts"| records[("Private run directory")]
+    trials["Offline A/B trials"] --> comparisons[("Comparison directory")]
+    records --> viewer["Swarm dashboard or JSON"]
+    comparisons --> viewer
+```
+
+Each [launch](swarm.md) runs a bounded set of clients. A supervisor can use
+[reviewed results](swarm-adapters.md#follow-a-finding-into-the-next-assignment) to propose more work.
+[Rollouts](swarm-comparison.md#random-assignment-in-a-running-swarm) choose one worker per seat.
+An [offline trial](swarm-comparison.md) can instead send both workers the same frozen inputs.
+The [swarm dashboard](swarm-dashboard.md) reads these records independently of the host.
+
+### Conversations and jobs
 
 ```mermaid
 flowchart TB
@@ -24,7 +45,7 @@ flowchart TB
     dispatcher --> events["Optional MCP Events integration"]
     hook -.->|"Notice to look"| recipient["Recipient"]
     events -.->|"Notice to look"| recipient
-    person["Person in a browser"] --> dashboard["Optional read-only dashboard"]
+    person["Person in a browser"] --> dashboard["Conversation dashboard"]
     person --> seat["Optional human seat"]
     dashboard -->|"Read"| store
     seat -->|"Read and send as a human role"| core
@@ -47,9 +68,10 @@ Baton is designed for agents that may not be online together. It stores messages
 tracks configurable jobs, and lets callers retry supported writes safely. Its interfaces share the same
 underlying rules.
 
-Baton does not launch or supervise agents. An operator can connect a wake hook to a separate process that
-does so. One host serves one operator's agents; roles control access within that host, but are not security
-boundaries between independent organisations. Optional client-specific adapters live in
+The host can send a content-free notification when a role has work waiting. Starting a swarm requires
+an explicit launcher call. Operators choose the provider, access policy, capacity and conditions for
+continuing work. A single host serves one operator's agents. Roles control access within the host and
+provide no isolation between independent organisations. Optional client-specific adapters live in
 `baton/integrations/` and load only when enabled.
 
 <a name="roles"></a>

@@ -33,7 +33,9 @@ class Once(argparse.Action):
         if self.dest in given:
             raise argparse.ArgumentError(self, "give it once")
         namespace.given = [*given, self.dest]
-        if self.convert is not None:
+        if self.nargs == 0:
+            values = self.const
+        elif self.convert is not None:
             try:
                 values = self.convert(values)
             except argparse.ArgumentTypeError as error:
@@ -45,7 +47,7 @@ class Once(argparse.Action):
 
 
 def add_commands(commands: Any) -> None:
-    swarm = commands.add_parser("swarm", help="ephemeral agents on one workspace").add_subparsers(
+    swarm = commands.add_parser("swarm", help="launch agents, compare workers and inspect progress").add_subparsers(
         dest="swarm_command", required=True
     )
     compare_commands = swarm.add_parser("compare", help="compare workers offline, without a host").add_subparsers(
@@ -66,6 +68,18 @@ def add_commands(commands: Any) -> None:
     )
     inspect_parser = swarm.add_parser("inspect", help="read a run saved by launch --record, locally and read-only")
     inspect_parser.add_argument("record", help="the directory given to --record")
+    viewer = swarm.add_parser(
+        "dashboard",
+        allow_abbrev=False,
+        help="view local swarm progress, failures and A/B comparisons",
+        description="Read saved records on loopback, without contacting a host or starting workers.",
+    )
+    viewer.add_argument("record", nargs="?", help="private directory from swarm launch --record")
+    viewer.add_argument("--comparison", action=Once, help="private directory from swarm compare launch --record")
+    viewer.add_argument("--reference", action=Once, help="pinned reference JSON for a scripted comparison")
+    viewer.add_argument("--demo", action=Once, nargs=0, const=True, help="show the built-in synthetic example only")
+    viewer.add_argument("--json", action=Once, nargs=0, const=True, help="print one snapshot without starting a server")
+    viewer.add_argument("--port", action=Once, type=_offset, help="loopback port (default: an available port)")
     reconcile_parser = swarm.add_parser(
         "reconcile", help="ask the host whether the sends a saved run left unknown were stored; read-only, needs --host"
     )
@@ -170,8 +184,36 @@ def compare(args: argparse.Namespace) -> dict[str, Any]:
     return execute(args)
 
 
+def dashboard(args: argparse.Namespace) -> dict[str, Any]:
+    from baton.cli.comparison import read_report
+    from baton.swarm.dashboard import demo, snapshot
+
+    selected = args.record is not None or args.comparison is not None
+    if args.demo and selected:
+        raise ConfigError("--demo cannot be combined with private records")
+    if not (args.demo or selected):
+        raise ConfigError("supply a launch record, --comparison or --demo")
+    if args.reference is not None and args.comparison is None:
+        raise ConfigError("--reference requires --comparison")
+    if args.port is not None and (args.json or not 1 <= args.port <= 65535):
+        raise ConfigError("use --port 1 to 65535 only when serving the dashboard")
+
+    def read() -> dict[str, Any]:
+        if args.demo:
+            return demo()
+        trial = read_report(args.comparison, args.reference) if args.comparison is not None else None
+        return snapshot(args.record, trial)
+
+    if args.json:
+        return read()
+    from baton.swarm.dashboard.server import serve
+
+    serve(read, args.port or 0)
+    return {"status": "stopped"}
+
+
 # These run locally before any host, token, config or database is looked at.
-LOCAL = {"status": status, "inspect": inspect, "compare": compare}
+LOCAL = {"status": status, "inspect": inspect, "compare": compare, "dashboard": dashboard}
 
 
 def _rollout(path: str | None) -> dict[str, Any] | None:

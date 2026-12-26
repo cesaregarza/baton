@@ -32,7 +32,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
-      - run: uv run pytest -q -rs -n auto --durations=10 --junitxml=tests.xml
+      - run: uv run --locked pytest -q -rs -n auto --durations=10 --junitxml=tests.xml
       - name: Confirm dispatch scenarios ran without skips
         run: |
           python3 - <<'EOF'

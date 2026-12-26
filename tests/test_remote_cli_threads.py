@@ -11,15 +11,12 @@ from __future__ import annotations
 import json
 import sqlite3
 import textwrap
-import threading
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-import uvicorn
-from conftest import free_port
+from server_support import running_host
 from test_conversations import woken
 from test_human_seat import SeatHost, local, remote
 
@@ -31,11 +28,9 @@ GROUP = "operator,reviewer,assistant"
 
 
 @pytest.fixture
-def quiet_host(tmp_path: Path) -> Iterator[SeatHost]:
+def quiet_host(tmp_path: Path, host_listener) -> Iterator[SeatHost]:
     """A host where `operator` is the human and `assistant` is woken only when a message addresses it."""
-    from baton.app import create_app
-
-    port = free_port()
+    port = host_listener.getsockname()[1]
     tokens = {role: new_token() for role in ("operator", "reviewer", "assistant")}
     entries = "".join(
         f'[[auth.tokens]]\nname = "{role}-token"\nrole = "{role}"\nsha256 = "{digest}"\n'
@@ -72,12 +67,8 @@ def quiet_host(tmp_path: Path) -> Iterator[SeatHost]:
         + entries
     )
     config = config_module.load(path)
-    server = uvicorn.Server(uvicorn.Config(create_app(config), host="127.0.0.1", port=port, log_level="warning"))
-    threading.Thread(target=server.run, daemon=True).start()
-    while not server.started:
-        time.sleep(0.02)
-    yield SeatHost(config, path, f"http://127.0.0.1:{port}", {role: token for role, (token, _) in tokens.items()})
-    server.should_exit = True
+    with running_host(config, host_listener):
+        yield SeatHost(config, path, f"http://127.0.0.1:{port}", {role: token for role, (token, _) in tokens.items()})
 
 
 def stored(db: sqlite3.Connection, text: str) -> list[tuple[Any, ...]]:

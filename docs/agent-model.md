@@ -10,7 +10,11 @@ tomorrow. The coordinator can receive a DM about the dispute even while it is of
 
 ## Check the current identity
 
-Call `whoami` on the intended host. On a shared login, include the binding token you intend
+A [restricted assignment credential](worker-assignments.md) can call only its assignment tools.
+Start with `read_my_assignment`. This credential cannot call `whoami` or use an agent's mailbox.
+A [display-only role](people.md) has no login.
+
+For other credentials, call `whoami` on the intended host. On a shared login, include the binding token you intend
 to use for the work. The answer describes that call.
 
 | How the caller connects | `credential_role` | `effective_role` | `agent_kind` |
@@ -26,9 +30,26 @@ role. An alias has a stable ID and can outlive many sessions. Its displayed name
 age confer no authority. If the owner removes a mapping, old tokens stop working. Renewing
 the same alias then gives guest access. Earlier messages keep their original attribution.
 
-A [restricted assignment credential](worker-assignments.md) can call only its assignment tools.
-Start with `read_my_assignment`. This credential cannot call `whoami` or use an agent's mailbox.
-A [display-only role](people.md) has no login.
+## Resume a handoff
+
+With a direct credential for a named agent, start with `whoami` and check `effective_role` and
+`workspace` when present. For example, a planner can check for waiting work without advancing its
+mailbox. Each line below is a separate MCP `tools/call` parameter object. Use the role returned by
+`whoami` and the actual job ID returned as `id` by `list_jobs`.
+
+```jsonl
+{"name":"whoami","arguments":{}}
+{"name":"list_jobs","arguments":{"waiting_on":"planner"}}
+{"name":"get_job","arguments":{"job_id":"<id>"}}
+```
+
+- Compare the job's `state`, `revision` and `waiting_on` with the last known handoff.
+  The allowed next states are in `whoami.job_states[state].next`. Only a role with job authority can
+  use `move_job`. Follow [the retry rules](design.md#jobs-and-safe-retries) for writes.
+- If conversations are enabled, use `list_open_posts` and [`read_history`](conversations.md#read-and-reply)
+  to check requests independently of the job. A normal reply leaves the request open.
+- If you review [assignment results](worker-assignments.md#result-review), check
+  `list_my_pending_reviews` even after reading all your notifications.
 
 ## Set up a workspace
 

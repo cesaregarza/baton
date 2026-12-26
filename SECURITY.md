@@ -136,7 +136,7 @@ additionally requires the caller to be a current participant.
 
 ## Browser interfaces
 
-The optional dashboard has **no login** and binds only to loopback. Anyone or any process able to reach
+The optional conversation dashboard has **no login** and binds only to loopback. Anyone or any process able to reach
 its port can read what its configured viewer role can see. `can_view_all_conversations` grants that viewer
 access to every retained conversation. An exact `dashboard.proxy_host` permits one additional Host header;
 it is not authentication. To reach the dashboard from another machine, put an authenticating proxy
@@ -150,6 +150,13 @@ The dashboard accepts reads only, checks the Host header, sends no CORS headers,
 serves pages under a restrictive content-security policy that allows no script, except that a thread page may
 load the dashboard's own copy script, for its Copy button, and fetch the thread's text from the same origin.
 These protections do not make a local port private from other users or processes on the machine.
+
+The separate [swarm dashboard](docs/swarm-dashboard.md) serves only the local operator's selected
+records on `127.0.0.1`. It requires the exact Host and an unguessable URL path for all pages, CSS and
+JSON. Anyone who can reach the port and knows the URL can read the report. Keep it out of shared logs,
+screenshots, proxies and browser history on shared devices. The report includes run and workspace
+identifiers, outcome and send counts, and comparison case IDs. It omits prompts, worker answers,
+individual messages, credentials and the grading key. Use `--json` to avoid opening a port entirely.
 
 The optional human seat has a login and also binds to loopback. An HTTPS proxy must terminate TLS at its
 configured origin. The seat uses the person's bearer token for login, keeps a credential-bound session

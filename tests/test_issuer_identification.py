@@ -12,8 +12,6 @@ import hashlib
 import logging
 import secrets
 import textwrap
-import threading
-import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,9 +20,9 @@ from urllib.parse import parse_qs, urlparse
 import anyio
 import httpx
 import pytest
-import uvicorn
-from conftest import PASSPHRASE, REDIRECT, free_port
+from conftest import PASSPHRASE, REDIRECT
 from mcp.shared.auth import OAuthClientInformationFull
+from server_support import running_host
 
 from baton import auth
 from baton import config as config_module
@@ -44,10 +42,10 @@ class IssuerHost:
         return self.config.public_url
 
 
-def start(tmp_path: Path, path: str = "") -> tuple[IssuerHost, uvicorn.Server]:
-    from baton.app import create_app
-
-    port = free_port()
+@pytest.fixture(params=["", "/baton"], ids=["root", "under-a-path"])
+def issuer_host(tmp_path: Path, request, host_listener) -> Iterator[IssuerHost]:
+    path = request.param
+    port = host_listener.getsockname()[1]
     file = tmp_path / "baton.toml"
     file.write_text(
         textwrap.dedent(f"""
@@ -67,18 +65,8 @@ def start(tmp_path: Path, path: str = "") -> tuple[IssuerHost, uvicorn.Server]:
     """)
     )
     config = config_module.load(file)
-    server = uvicorn.Server(uvicorn.Config(create_app(config), host="127.0.0.1", port=port, log_level="warning"))
-    threading.Thread(target=server.run, daemon=True).start()
-    while not server.started:
-        time.sleep(0.02)
-    return IssuerHost(f"http://127.0.0.1:{port}", config), server
-
-
-@pytest.fixture(params=["", "/baton"], ids=["root", "under-a-path"])
-def issuer_host(tmp_path: Path, request) -> Iterator[IssuerHost]:
-    host, server = start(tmp_path, request.param)
-    yield host
-    server.should_exit = True
+    with running_host(config, host_listener):
+        yield IssuerHost(f"http://127.0.0.1:{port}", config)
 
 
 def register(host: IssuerHost, redirect: str = REDIRECT) -> httpx.Response:

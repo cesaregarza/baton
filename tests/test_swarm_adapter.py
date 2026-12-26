@@ -42,7 +42,7 @@ from test_swarm import (
     stored,
 )
 
-from baton import remote
+from baton import monotonic, remote
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import InvalidRequest
@@ -2058,7 +2058,12 @@ def test_provider_exceptions_on_each_side_of_process_creation_keep_real_executio
     assert (after["state"], after["outcome"], after["reason"]) == ("returned", "failed", "classification_failed")
     assert after["seconds"] >= 0 and after["send_log"] == "complete"
     assert after["evidence"]["spans"] == [{"phase": "session", "seconds": 0.125}]
-    assert {"invoking", "returned"} <= {mark["phase"] for mark in after["evidence"]["marks"]}
+    phases = {mark["phase"] for mark in after["evidence"]["marks"]}
+    if monotonic.now() is not None:
+        assert {"invoking", "returned"} <= phases
+    else:
+        # The launcher cannot record its own steps without a comparable boot clock.
+        assert {"invoking", "returned"}.isdisjoint(phases)
     answers = client.note(after["alias"])["answers"]
     assert answers["error"]["error"] == "forbidden"
     assert [p["message_id"] for p in view(record)["seats"][1]["posts"]] == [answers["post"]["message_id"]]

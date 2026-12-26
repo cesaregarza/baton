@@ -17,21 +17,20 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, closing
 from datetime import timedelta
+from http.client import HTTPConnection
 from pathlib import Path
 
 import anyio
 import pytest
-import uvicorn
 from conftest import Host, free_port
 from mcp import types
 from mcp.client.session import ClientSession
-from server_support import running_server
+from server_support import bound_listener, running_host
 from topic_backing import back_topics
 
 from baton import auth, config, datadir, remote
-from baton.app import create_app
 from baton.cli import swarm as swarm_cli
 from baton.cli.main import _parser, main
 from baton.database import connection
@@ -258,7 +257,8 @@ def workspace(tmp_path):
     servers = ExitStack()
 
     def start(name: str, swarm_goal: str | None = None, **aliases: int) -> Host:
-        port = free_port()
+        listener = servers.enter_context(bound_listener())
+        port = listener.getsockname()[1]
         made = {role: auth.new_token() for role in ("planner", "worker", "auditor", "guest")}
         cfg = config.parse(
             {
@@ -279,8 +279,7 @@ def workspace(tmp_path):
             },
             base=tmp_path,
         )
-        server = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning"))
-        servers.enter_context(running_server(server, startup_timeout=30, shutdown_timeout=30))
+        servers.enter_context(running_host(cfg, listener, timeout=30))
         return Host(cfg, {role: entry[0] for role, entry in made.items()}, base=f"http://127.0.0.1:{port}")
 
     with servers:
@@ -2489,6 +2488,72 @@ def offline(monkeypatch) -> None:
     monkeypatch.setenv(remote.HOST_ENV, "https://unreachable.invalid")
     for owner, name in ((remote, "call"), (remote, "token"), (config, "load"), (subprocess, "Popen")):
         monkeypatch.setattr(owner, name, forbidden)
+
+
+def test_swarm_dashboard_reloads_only_the_selected_private_record_without_restarting_work(
+    tmp_path, monkeypatch, capsys
+):
+    from baton.swarm.dashboard import snapshot
+    from baton.swarm.dashboard.server import Server
+
+    record = tmp_path / "private-run"
+    with closing(receipts.create(record, agents=2, **PLAN)) as writer:
+        digest = writer.assign("private prompt")
+        writer.admit(1)
+        assert writer.identity(1, "swarm-0a1b2c3d-1", "a41c") and writer.start(1, digest)
+        offline(monkeypatch)
+        before = unchanged(record)
+        assert main(["swarm", "dashboard", str(record), "--json"]) == 0
+        first = json.loads(capsys.readouterr().out)
+        assert first["record"]["states"]["may_have_started"] == first["record"]["states"]["untouched"] == 1
+        with Server(lambda: snapshot(record, None)) as server:
+            assert server.server_address[0] == "127.0.0.1"
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def fetch(path, status=200, method="GET", host=server.host):
+                with closing(HTTPConnection(*server.server_address, timeout=5)) as conn:
+                    conn.request(method, path, headers={"Host": host})
+                    response = conn.getresponse()
+                    assert response.status == status
+                    assert response.getheader("Cache-Control") == "no-store"
+                    assert response.getheader("Referrer-Policy") == "no-referrer"
+                    assert "default-src 'none'" in response.getheader("Content-Security-Policy")
+                    assert response.getheader("Access-Control-Allow-Origin") is None
+                    return response.read().decode()
+
+            try:
+                home = server.prefix
+                report = home + "report.json"
+                fetch("/", 404)
+                fetch("/report.json", 404)
+                fetch(home + "../run.jsonl", 404)
+                fetch(report, 421, host="elsewhere.invalid")
+                fetch(report, 405, method="POST")
+                assert not fetch(home, method="HEAD")
+                page = fetch(home)
+                assert 'rel="alternate" type="application/json" href="report.json"' in page
+                assert 'http-equiv="refresh"' not in page and 'http-equiv="refresh"' in fetch(home + "watch")
+                assert "<script" not in page and fetch(home + "style.css")
+                data = fetch(report)
+                assert json.loads(data) == first
+                for private in ("private prompt", digest, "swarm-0a1b2c3d-1", "a41c", str(record)):
+                    assert private not in page + data
+                assert unchanged(record) == before
+
+                writer.settle(1, False)
+                assert writer.outcome(1, {"outcome": "failed", "reason": "client_exit_status"})
+                changed = unchanged(record)
+                updated = json.loads(fetch(report))["record"]
+                assert updated["outcomes"]["failed"] == 1 and updated["states"]["may_have_started"] == 0
+                assert "client_exit_status" in fetch(home) and unchanged(record) == changed
+                record.rename(tmp_path / "moved")
+                assert "client_exit_status" not in fetch(report, 503)
+                assert str(record) not in fetch(home, 503)
+            finally:
+                server.shutdown()
+                thread.join()
+            assert home not in capsys.readouterr().err
 
 
 def test_two_assigned_seats_share_a_goal_and_each_post_is_traced_to_its_own_assignment(

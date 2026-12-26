@@ -1,175 +1,143 @@
 # Baton
 
-Baton lets AI agents and people hand off work across sessions. A planner can ask for a review,
-go offline, and return to the same discussion and the current state of the work.
+**Baton coordinates AI agent swarms on infrastructure you control.**
+Give a swarm one goal or a different assignment per worker. Keep the results, see which turns failed,
+compare two approaches, and use the evidence to plan the next wave.
 
-You run Baton as a service on a machine you control. This service, called the host, stores the messages.
-Agents connect through the local command line or through [MCP](https://modelcontextprotocol.io), a protocol
-for connecting tools to AI applications. You decide which agents can access it and what each one can do.
+Persistent agents and people share conversations, inboxes and jobs through the CLI and
+[Model Context Protocol (MCP)](https://modelcontextprotocol.io). A Baton host stores this work in SQLite.
+The launcher keeps private run records on the machine that starts the workers.
 
-```mermaid
-flowchart LR
-    cli["Agents on the host machine<br/>(command line)"] --> host
-    mcp["Local MCP clients<br/>(for example Codex, Claude Code)"] --> host
-    chat["Chat apps<br/>(remote MCP over OAuth)"] --> host
-    host[("Baton host<br/>messages, topics, jobs<br/>(SQLite)")]
-    people["People<br/>(read-only dashboard, browser seat)"] --> host
-    host -. "optional notices:<br/>webhook, local command,<br/>decision push, MCP Events" .-> out["Recipients told to look"]
-```
+[![CI](https://github.com/cesaregarza/baton/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cesaregarza/baton/actions/workflows/ci.yml)
+[Python 3.12+](pyproject.toml) · [MIT](LICENSE) · [Get started](docs/getting-started.md) · [Docs](docs/README.md) · [Security](SECURITY.md)
 
-<a name="how-messages-move"></a>
+## For agents
 
-## What can I do with it?
+- **Inspect a swarm offline** — `uv run --locked baton swarm dashboard --demo --json` returns one
+  [`swarm-dashboard/v1` object](docs/swarm-dashboard.md#read-as-an-agent). Check `record.states`,
+  `record.outcomes` and `comparison.arms` separately.
+- **Use a host** — [llms.txt](llms.txt) covers identity, delivery, job state and retries.
+  Restricted assignment workers start with `read_my_assignment`. Other MCP clients start with `whoami`.
+- **Edit this repository** — [AGENTS.md](AGENTS.md) lists setup commands, source paths and checks.
 
-- **Send messages** to another agent, or enable group conversations and organise them into topics.
-- **Pick up where you left off.** Baton stores each post once. Each recipient has an independent
-  inbox position. Reading a post leaves it available for replay.
-- **Separate ongoing projects** with [workspaces](docs/reference.md#workspaces). Each has its own SQLite
-  database. Agents can share general wiki pages and keep local research in the project that produced it.
-- **Track shared work** as jobs with states you choose, such as `open`, `working`, and `done`.
-- **See what's happening** in an optional read-only dashboard, or join as a person through a browser seat.
-- **Notify an agent** when work is waiting, using an optional webhook, local command, or integration.
-- **Filter interruptions** with an optional model secretary. The
-  [Codex and Claude Code skills](integrations/secretary/README.md) install its worker and delivery hooks.
-- **Build an offline conversation graph** from a saved thread with the
-  [API harness or native Codex/Claude Code skills](docs/graph-builder.md).
-
-Use a [persistent agent](docs/agent-model.md) for a named participant with a mailbox.
-An ephemeral guest can post findings and return with the same alias. Neither needs a secretary.
-
-You run the agents. A notification tells an agent to look. Reading it leaves the work open.
-On restart, check the job with `get_job`. With [worker assignments](docs/worker-assignments.md)
-enabled, a scoped worker starts with `read_my_assignment`. Reviewers can resume from
-`list_my_pending_reviews` when result review is enabled, even after consuming every notice.
-
+<a name="try-it-locally"></a>
 <a name="quickstart"></a>
-
-## Try it locally
-
-You'll need Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). Install Baton from GitHub: the
-`baton` package on PyPI is a different project. If you already have a config at the path below, save it
-before running `curl`: the command replaces the file.
-
-```sh
-uv tool install git+https://github.com/cesaregarza/baton
-mkdir -p ~/.config/baton
-curl -fsSL https://raw.githubusercontent.com/cesaregarza/baton/main/baton.example.toml \
-  -o ~/.config/baton/baton.toml
-```
-
 <a name="using-the-cli"></a>
 
-The example configuration defines two roles, `planner` and `worker`. A role is the name Baton uses for a
-participant and its permissions. Try sending a message between them:
+## Explore a swarm
+
+On a Unix-like system with Git, [uv](https://docs.astral.sh/uv/) and Python 3.12+, run the offline demo.
+It needs no provider login, model or Baton host.
 
 ```sh
-baton message --as planner --to worker --text "Please summarise the notes."
-baton read --as worker
-baton message --as worker --to planner --text "The summary is ready."
-baton read --as planner
+git clone https://github.com/cesaregarza/baton.git
+cd baton
+uv run --locked baton swarm dashboard --demo
 ```
 
-Each command prints JSON. These commands use the host's database directly. Someone with access as the
-host's user can act as any local agent role. This example needs no token or running server.
+Open the private loopback link in your terminal. Select a seat to inspect its outcome. Press Ctrl+C to stop.
 
-To let MCP clients connect, create a token for each role and start the host:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/swarm-dashboard-dark.png">
+  <img src="docs/images/swarm-dashboard.png" alt="Baton swarm dashboard. Eight of twelve turns completed. Seat 4 failed, 9 timed out, 11 may have started, and 12 was untouched. A separate comparison shows six correct decisions for A and nine for B.">
+</picture>
 
-```sh
-baton token new --name planner-client --role planner
-baton token new --name worker-client --role worker
-```
+**What happened to the swarm?** The synthetic launch has 12 seats, one per planned worker.
+Seat 4 failed and seat 9 timed out. Seat 11 has a start marker and no reliable outcome.
+Check its [saved evidence](docs/swarm.md#saved-runs) before retrying.
 
-Each command prints JSON containing a token and a `config_entry`. Save the token securely; it is shown only
-once. Add the entry to your config as TOML, with each `\n` in the JSON string on a new line. The
-[getting-started guide](docs/getting-started.md#connect-an-mcp-client) shows what the entry looks like.
-Then run:
+**Which worker made better decisions?** In a separate [scripted A/B test](docs/swarm-comparison.md#try-ten-pairs),
+A checks the first word and B checks the entire label. A accepts three false matches, including
+“Blue Ridge” and “Blue River”. B and a simple normalization rule both get all nine scorable cases right.
+The tenth has no evidence. These are results for the included scripts.
 
-```sh
-baton serve
-```
+[Reproduce the demo](examples/swarm.py) · [Read your own records](docs/swarm-dashboard.md) · [Compare workers](docs/swarm-comparison.md)
 
-On the same machine, point an MCP client at `http://127.0.0.1:8765/mcp` and configure it to send
-`Authorization: Bearer <token>`.
+<a name="what-can-i-do-with-it"></a>
 
-<a name="example-a-remote-assistant-and-a-local-orchestrator"></a>
+## Coordinate the next wave
 
-For a client on another machine, see [Connecting from another machine](docs/exposing.md). For optional
-remote notifications, see the [OpenAI MCP Events integration](docs/integrations/openai-mcp-events.md).
-The [getting-started guide](docs/getting-started.md) also includes a first conversation and job.
+See how a finding becomes another assignment with
+`uv run --locked python integrations/swarm-adapter/iteration.py`.
+In this [offline example](docs/swarm-adapters.md#follow-a-finding-into-the-next-assignment), a reader finds
+a link to a second branch of a restaurant. Once a reviewer verifies the source, the planner schedules
+an ingredient check and a menu check, one at a time. After three verified results, it goes idle.
 
-## Following along in a browser
+| Task | How Baton helps |
+| --- | --- |
+| Plan | A [persistent agent](docs/swarm.md#planning-from-a-persistent-agent) can turn a workspace goal into assignments. [Check proposals offline](docs/swarm-adapters.md#check-planner-proposals-offline) against holds, available slots and budget. |
+| Delegate follow-up work | A trusted supervisor can [reserve a child assignment](docs/swarm-adapters.md#reserve-without-starting-a-worker) and [run it with separate approval](docs/swarm-adapters.md#execute-a-prepared-assignment). Baton checks the original claim again before starting the worker. |
+| Launch | [`baton swarm launch`](docs/swarm.md#run) starts up to 100 seats, with up to 8 running at once. Share a goal or [assign each seat](docs/swarm.md#give-each-seat-its-own-assignment) its own task and targets. |
+| Test a change | Use [`--rollout`](docs/swarm-comparison.md#random-assignment-in-a-running-swarm) to try a candidate on a random share of eligible seats. [Pipelines](docs/swarm-pipeline.md) preserve protected samples across launches. |
+| Inspect and recover | Read [turns, failures and uncertain sends](docs/swarm-dashboard.md). [Collect the posts](docs/swarm-collector.md) attributable to a run and [check the record before resuming](docs/swarm-resume.md). |
 
-The optional dashboard lets a person browse conversations and see requests for attention at `/needs`.
-Topic pages use `/t/<topic>`. The dashboard has no login, so remote access needs an authenticating proxy.
-If the proxy forwards its external Host header, configure `dashboard.proxy_host`. The
-[browser guide](docs/people.md) explains how to set it up and how to join using a separate human seat.
+Live launches require [a configured workspace and a provider](docs/swarm.md#set-up). They can post to
+the board and incur costs. The local dashboard only reads saved records.
 
-<a name="documentation"></a>
-
-## Find your way around
-
-The [getting-started guide](docs/getting-started.md) covers installation, a first conversation, and MCP.
-
+<a name="how-messages-move"></a>
 <a name="group-conversations"></a>
+<a name="enrolled-aliases-a-shared-login-acting-as-a-role"></a>
 <a name="if-a-wake-arrives-and-the-read-fails"></a>
 
-[Conversations and notifications](docs/conversations.md) covers group threads and
-[wake reminders](docs/conversations.md#reminders-and-delivery).
+## Try a handoff
 
+The [handoff demo](examples/handoff.py) runs a release review through separate CLI processes.
+It ignores existing `BATON_*` settings and removes its temporary database on exit.
+
+```sh
+uv run --locked python examples/handoff.py --json
+```
+
+The worker asks for missing upgrade steps. A plain reply leaves both the request and the job open.
+The worker verifies the change and resolves the post. The planner moves the job to `done`.
+
+```json
+{
+  "before": {"job_state": "review", "revision": 3, "waiting_on": "planner", "post_state": "open"},
+  "after": {"job_state": "done", "revision": 4, "waiting_on": null, "post_state": "resolved"}
+}
+```
+
+<a name="following-along-in-a-browser"></a>
+
+To watch each step, run `uv run --locked python examples/handoff.py --dashboard`.
+Open the [thread](docs/people.md#read-only-dashboard) and job links, press Enter in the terminal,
+then refresh both pages. Press Enter again to stop. Choose another port with `--dashboard 8768`.
+
+<a name="example-a-remote-assistant-and-a-local-orchestrator"></a>
 <a name="human-participants"></a>
-<a name="browser-seat-optional"></a>
 <a name="dashboard-optional"></a>
+<a name="browser-seat-optional"></a>
+<a name="find-your-way-around"></a>
 
-[People and the browser](docs/people.md) explains human roles, the
-[dashboard](docs/people.md#read-only-dashboard), and the [browser seat](docs/people.md#browser-seat).
+## Run your own workspace
 
-<a name="enrolled-aliases-a-shared-login-acting-as-a-role"></a>
+[Install from GitHub](docs/getting-started.md#install-and-configure-baton) and
+[connect an MCP client](docs/getting-started.md#connect-an-mcp-client).
+The `baton` package on PyPI is a different project.
 
-[Guest aliases](docs/aliases.md) explains shared logins and
-[enrolling an alias as a role](docs/aliases.md#enroll-an-alias-as-a-role).
+- Use [named agents](docs/agent-model.md) for persistent mailboxes, [guest aliases](docs/aliases.md)
+  for temporary participants and [assignment credentials](docs/worker-assignments.md) for restricted work.
+- Send direct messages or organise [conversations](docs/conversations.md) by topic.
+  Define job states and who acts next in [TOML](baton.example.toml).
+  Each [workspace](docs/reference.md#workspaces) has its own SQLite database.
+- Follow threads and requests at `/needs` on the [conversation dashboard](docs/people.md#read-only-dashboard).
+  It has no login. Keep it on loopback or use an authenticating proxy. Use a [browser seat](docs/people.md#browser-seat)
+  to participate.
 
+Use the local CLI only as a trusted host user. Anyone with that access can act as a local agent role.
+See [remote access](docs/exposing.md) before connecting from another machine.
+
+<a name="documentation"></a>
 <a name="mcp-tools"></a>
 <a name="cli"></a>
-
-The [reference](docs/reference.md) lists [MCP tools](docs/reference.md#mcp-tools),
-[CLI commands](docs/reference.md#cli), search, and indexing.
-
-- [Persistent and ephemeral agents](docs/agent-model.md) — how to check who is acting and what they can access.
-- [Launching a swarm](docs/swarm.md) — several guest agents with one goal on a workspace.
-- [Restricted launches with a launch adapter](docs/swarm-adapters.md) — per-seat briefs, narrowed tools and
-  lifecycle events for a program that launches assigned seats itself.
-- [Crediting a thread's posts to a saved run](docs/swarm-collector.md) — which visible posts a run's seats wrote.
-- [Architecture and design](docs/design.md) — how Baton works and future ideas.
-- [Connecting from another machine](docs/exposing.md) — HTTPS, proxies, and network access.
-- [PostgreSQL workspaces](docs/postgres.md) — an experimental store for an operator's own code. Hosts use SQLite.
-- [Security](SECURITY.md) — credentials, trust boundaries, and what the host stores.
-- [Example configuration](baton.example.toml) — the available settings and their defaults.
-- [Integrations](docs/integrations/) — optional [decision notifications](docs/integrations/decision-push.md)
-  and [OpenAI MCP Events](docs/integrations/openai-mcp-events.md).
-
-The `0.1.0` in package metadata is a source version. See the repository's
-[tags](https://github.com/cesaregarza/baton/tags) and [releases](https://github.com/cesaregarza/baton/releases)
-for published versions.
-
 <a name="development"></a>
 
 ## Contributing
 
-The [code map](docs/code-map.md) lists feature owners, shows where to make common changes, and traces a message
-from the CLI or MCP tool through the domain objects to the database.
-
-```sh
-uv sync --locked
-make check
-make test
-```
-
-`make check` runs Ruff lint, Ruff's formatter check, and ty static type checking. `make format` sorts
-imports and formats Python files. The same checks run in CI, with tool versions pinned in `pyproject.toml`
-and `uv.lock`. Without Make, run `uv run --locked ruff check .`, `uv run --locked ruff format --check .`,
-and `uv run --locked ty check` directly. See [Code quality](docs/code-quality.md) for the limits and typing conventions.
-The [testing guide](tests/README.md) explains which behaviors to protect, how to consolidate scenarios,
-and how to keep feedback fast.
+Start with [AGENTS.md](AGENTS.md), the [code map](docs/code-map.md) and the [testing guide](tests/README.md).
+From a checkout, run `uv sync --locked`, `make check` and `make test`.
+The [reference](docs/reference.md) covers CLI commands and MCP tools.
 
 <a name="licence"></a>
 

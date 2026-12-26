@@ -6,25 +6,17 @@ Synthetic and offline, reusing the real-host fixture from test_issuer_identifica
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
 import pytest
 from conftest import PASSPHRASE
-from test_issuer_identification import IssuerHost, authorize_params, query_of, register, start
+from test_issuer_identification import IssuerHost, authorize_params, query_of, register
+from test_issuer_identification import issuer_host as issuer_host
 
 from baton import auth
 from baton.config import ConfigError, parse
-
-
-@pytest.fixture(params=["", "/baton"], ids=["root", "under-a-path"])
-def issuer_host(tmp_path: Path, request) -> Iterator[IssuerHost]:
-    host, server = start(tmp_path, request.param)
-    yield host
-    server.should_exit = True
-
 
 # 1. A callback can't smuggle in a second issuer -----------------------------------------------------------
 

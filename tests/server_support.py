@@ -2,24 +2,54 @@
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 
 import uvicorn
+
+from baton.config import Config
+
+
+@contextmanager
+def bound_listener() -> Iterator[socket.socket]:
+    """Keep the port in the host URL reserved while the app and credentials are prepared."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        yield listener
+
+
+def running_host(
+    config: Config, listener: socket.socket, integrations: dict | None = None, *, timeout: float = 5.0
+) -> AbstractContextManager[uvicorn.Server]:
+    """Start the configured Baton app on its original socket, with bounded startup and teardown."""
+    from baton.app import create_app
+
+    host, port = listener.getsockname()
+    assert port == config.listen_port
+    server = uvicorn.Server(uvicorn.Config(create_app(config, integrations), host=host, port=port, log_level="warning"))
+    return running_server(server, listener=listener, startup_timeout=timeout, shutdown_timeout=timeout)
 
 
 @contextmanager
 def running_server(
-    server: uvicorn.Server, *, startup_timeout: float = 5.0, shutdown_timeout: float = 5.0
+    server: uvicorn.Server,
+    *,
+    listener: socket.socket | None = None,
+    startup_timeout: float = 5.0,
+    shutdown_timeout: float = 5.0,
 ) -> Iterator[uvicorn.Server]:
     """Yield a ready server, then request shutdown and wait for its worker to finish."""
     failures: list[BaseException] = []
 
     def run() -> None:
         try:
-            server.run()
+            if listener is None:
+                server.run()
+            else:
+                server.run(sockets=[listener])
         except BaseException as error:  # Uvicorn reports failed startup with SystemExit.
             failures.append(error)
 

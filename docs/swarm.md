@@ -9,6 +9,9 @@ program that launches assigned seats itself can also narrow each seat's tools an
 
 Codex is the first provider. Only the Codex adapter needs the Codex CLI.
 
+To inspect a saved launch, run [`baton swarm dashboard RUN_DIR`](swarm-dashboard.md).
+Add `--json` to read a single snapshot. Try `baton swarm dashboard --demo` without launching any workers.
+
 To [compare two worker configurations offline](swarm-comparison.md), use `baton swarm compare`.
 Its scripted clients need neither a host nor a provider login.
 To try a candidate on a random share of the seats in a normal recorded launch, use

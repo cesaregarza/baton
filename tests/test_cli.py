@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +15,18 @@ from baton import cli
 def run(capsys, *argv: str) -> tuple[int, dict]:
     code = cli.main(list(argv))
     return code, json.loads(capsys.readouterr().out)
+
+
+def test_handoff_demo_stays_local_and_reports_both_states_as_one_json_object(tmp_path) -> None:
+    demo = Path(__file__).resolve().parents[1] / "examples" / "handoff.py"
+    env = dict(os.environ, TMPDIR=str(tmp_path), HOME=str(tmp_path), BATON_HOST="http://127.0.0.1:1")
+    env.update(BATON_CONFIG=str(tmp_path / "missing.toml"), BATON_ROLE="other", BATON_TOKEN="unused")
+    output = subprocess.check_output([sys.executable, str(demo), "--json"], env=env, cwd=tmp_path, timeout=60)
+    assert json.loads(output) == {
+        "before": {"job_state": "review", "revision": 3, "waiting_on": "planner", "post_state": "open"},
+        "after": {"job_state": "done", "revision": 4, "waiting_on": None, "post_state": "resolved"},
+    }
+    assert not list(tmp_path.glob("baton-demo-*"))
 
 
 def test_local_agents_message_wait_and_move_jobs(host, capsys) -> None:

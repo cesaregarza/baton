@@ -555,21 +555,18 @@ def test_two_decisions_on_the_same_step_leave_exactly_one(db, config) -> None:
     ]
 
 
-def test_a_condition_sent_over_mcp_reaches_the_step_check_as_the_string_it_was(tmp_path) -> None:
+def test_a_condition_sent_over_mcp_reaches_the_step_check_as_the_string_it_was(tmp_path, host_listener) -> None:
     """A real local host. The SDK reads some strings as the JSON they spell, and "null" would then be no condition.
 
     The post is opened, closed and reopened. A close that names anything but the reopening is stale, however
     its string could be read, and stores nothing. JSON null and a missing argument stay unconditional.
     """
-    import uvicorn
-    from conftest import free_port
-    from server_support import running_server
+    from server_support import running_host
 
     from baton import auth, remote
     from baton import config as config_module
-    from baton.app import create_app
 
-    port = free_port()
+    port = host_listener.getsockname()[1]
     made = {role: auth.new_token() for role in ("orchestrator", "reviewer")}
     config = config_module.parse(
         {
@@ -580,7 +577,6 @@ def test_a_condition_sent_over_mcp_reaches_the_step_check_as_the_string_it_was(t
         },
         base=tmp_path,
     )
-    server = uvicorn.Server(uvicorn.Config(create_app(config), host="127.0.0.1", port=port, log_level="warning"))
 
     def call(role: str, tool: str, **arguments: Any) -> Any:
         return remote.call(f"http://127.0.0.1:{port}", made[role][0], tool, arguments)
@@ -592,7 +588,7 @@ def test_a_condition_sent_over_mcp_reaches_the_step_check_as_the_string_it_was(t
         finally:
             own.close()
 
-    with running_server(server, startup_timeout=30, shutdown_timeout=30):
+    with running_host(config, host_listener, timeout=30):
         thread = call("orchestrator", "create_conversation", title="Open?", participants=["orchestrator", "reviewer"])
         here = {"conversation_id": thread["conversation_id"]}
         lead = call("orchestrator", "send_message", text=LEAD, resolution="open", **here)["message_id"]
