@@ -74,6 +74,7 @@ from typing import Any
 from baton import datadir, events, monotonic
 from baton.config import ROLE_NAME, ConfigError
 from baton.messages.content import new_request_id
+from baton.swarm import rollout as allocation
 from baton.swarm.policy import CONVERSATION_ID, REVISION
 
 SCHEMA = 1
@@ -96,7 +97,7 @@ RUN_LOG = "run.jsonl"
 SEND_LOG = re.compile(r"sends-([1-9][0-9]{0,2})\.jsonl")
 MARKER = re.compile(r"intact-([1-9][0-9]{0,2})")
 MAX_LOG = 64 * 1024 * 1024
-MAX_SEATS = 100  # the launcher's own ceiling
+MAX_SEATS = allocation.MAX_SEATS
 OUTCOMES = ("completed", "failed", "timed_out", "interrupted", "not_started", "refused")
 SEND_STATUSES = ("confirmed", "replayed", "refused", "unknown")
 # How far an `unknown` send is known to have come, as its bridge saved it: the host was called and no reply
@@ -247,11 +248,11 @@ SPARE_WAIT = 1.0  # seconds an optional line waits for the log's lock before it 
 # that was cut short is told from a mandatory one by its first byte and is left out like any other optional
 # line that is not whole. JSON reads past it.
 SPARE_LEAD = b" "
-ASSIGNMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-MAX_VERSION = 10**9
+ASSIGNMENT_ID = allocation.ASSIGNMENT_ID
+MAX_VERSION = allocation.MAX_VERSION
 MAX_TARGETS = 20
 _DIGEST = re.compile(r"[a-f0-9]{64}")
-_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")  # the launcher's rule for --model
+_MODEL = allocation.MODEL
 
 
 def _matches(pattern: re.Pattern[str], *, optional: bool = False) -> Any:
@@ -286,6 +287,8 @@ FIELDS: dict[str, Any] = {
     "workspace": _matches(ROLE_NAME, optional=True),
     "provider": _matches(ROLE_NAME, optional=True),
     "model": _matches(_MODEL),
+    "rollout": allocation.valid,
+    "rollout_digest": _matches(_DIGEST),
     "agents": _whole(1, MAX_SEATS),
     "seat": _whole(1, MAX_SEATS),
     "assignment": _matches(_DIGEST),
@@ -342,8 +345,8 @@ FIELDS: dict[str, Any] = {
 # Each event's required fields, then its optional ones. Every line also has `at`, `run` and `event`.
 EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # An assigned run's plan seals each seat's binding, and its `assigned` line holds each seat's prompt digest.
-    "plan": (frozenset({"schema", "workspace", "provider", "model", "agents"}), frozenset({"bindings"})),
-    "assigned": (frozenset({"assignment"}), frozenset({"assignments"})),
+    "plan": (frozenset({"schema", "workspace", "provider", "model", "agents"}), frozenset({"bindings", "rollout"})),
+    "assigned": (frozenset({"assignment"}), frozenset({"assignments", "rollout_digest"})),
     # `limits` is `limits_digest` of the policy and form in the seat's private file, on an `ORDERED` run only.
     "bound": (frozenset({"seat", *WORK}), frozenset({*POLICY, SELECTION, "limits"})),
     "admitted": (frozenset({"seat"}), frozenset()),
@@ -445,6 +448,16 @@ def _evident(record: dict[str, Any]) -> bool:
     return True
 
 
+def _plan(record: dict[str, Any]) -> bool:
+    if len(record.get("bindings", ())) not in (0, record["agents"]):
+        return False
+    return "rollout" not in record or (
+        record["provider"] == record["model"] == "mixed"
+        and record["workspace"] is not None
+        and len(record["rollout"]["arms"]) == record["agents"]
+    )
+
+
 def _coherent(record: dict[str, Any]) -> bool:
     """The fields that depend on the outcome or the status beside them."""
     if record["event"] == "outcome":
@@ -456,7 +469,7 @@ def _coherent(record: dict[str, Any]) -> bool:
             return False
         return ("message_id" in record) == stored and ("refusal" in record) == (record["status"] == "refused")
     if record["event"] == "plan":
-        return len(record.get("bindings", ())) in (0, record["agents"])
+        return _plan(record)
     if record["event"] == "bound":  # a form has a name and a version, and comes only with a policy
         named = record.keys() & set(POLICY)
         return named in (set(), {"policy_revision"}, set(POLICY))
@@ -696,6 +709,7 @@ class Recorder(_Log):
     """The launcher's side of one run's record. Its lock orders every step, so none uses a closed record."""
 
     schema = SCHEMA  # `create` sets the one the launch asked for
+    rollout_digest: str | None = None
 
     def __init__(self, path: Path, run: str) -> None:
         self._markers: dict[int, tuple[int, int]] = {}
@@ -796,7 +810,10 @@ class Recorder(_Log):
         later read against its entry here.
         """
         version = prompt_digest(prompt)
-        if not self.note("assigned", assignment=version, **({"assignments": own} if own else {})):
+        fields: dict[str, Any] = {"assignments": own} if own else {}
+        if self.rollout_digest is not None:
+            fields["rollout_digest"] = self.rollout_digest
+        if not self.note("assigned", assignment=version, **fields):
             raise Unavailable("the run's assignment could not be saved under --record")
         self._planned = monotonic.now() if self.schema == EVIDENCE else None  # where every seat's wait begins
         return version
@@ -961,6 +978,7 @@ def create(
     apart_from: Path | None = None,
     work: list[dict[str, Any]] | None = None,
     schema: int = SCHEMA,
+    rollout: dict[str, Any] | None = None,
 ) -> Recorder:
     """Make the new private directory for this one run and save its plan.
 
@@ -994,7 +1012,7 @@ def create(
         raise Unavailable("--record needs an existing parent directory and a path without symlinks or '..'") from None
     recorder = Recorder(path, run)
     recorder.schema = schema
-    plan = {
+    plan: dict[str, Any] = {
         "schema": schema,
         "workspace": workspace if ROLE_NAME.fullmatch(workspace) else None,
         "provider": provider if ROLE_NAME.fullmatch(provider) else None,
@@ -1004,6 +1022,9 @@ def create(
     bound = [{"seat": seat, **one} for seat, one in enumerate(work or (), 1)]
     if bound:
         plan["bindings"] = [binding_digest(one) for one in bound]
+    if rollout is not None:
+        plan["rollout"] = rollout
+        recorder.rollout_digest = rollout["digest"]
     if not recorder.note("plan", **plan):
         raise Unavailable("the run's plan could not be saved under --record")
     if bound and not recorder._save("bound", bound):
@@ -2073,6 +2094,14 @@ def _bound(plan: dict, records: list[dict]) -> tuple[dict[int, dict], int]:
     return kept, lines + len(seals) - 2 * len(kept)
 
 
+def _assigned(plan: dict, record: dict) -> bool:
+    # Even on a shared goal, B can add a brief. Check the same draw and every seat's full prompt digest.
+    expected = plan["agents"] if "rollout" in plan else len(plan.get("bindings", ()))
+    return len(record.get("assignments", ())) == expected and record.get("rollout_digest") == plan.get(
+        "rollout", {}
+    ).get("digest")
+
+
 def _replay(plan: dict, records: list[dict]) -> tuple[dict[str, dict], dict[int, dict[str, dict]], int]:
     """The launcher's lines that follow from the ones before them, for the run and each seat, and how many do not."""
     run: dict[str, dict] = {}
@@ -2092,8 +2121,8 @@ def _replay(plan: dict, records: list[dict]) -> tuple[dict[str, dict], dict[int,
         )
         if follows and seat is not None:
             follows = "assigned" in run and "outcome" not in seats[seat] and _next(plan, run, seats[seat], record)
-        if follows and event == "assigned":  # an assigned plan, and only one, has a prompt digest for each seat
-            follows = len(record.get("assignments", ())) == len(plan.get("bindings", ()))
+        if follows and event == "assigned":
+            follows = _assigned(plan, record)
         if follows and event == "finished":
             follows = all("outcome" in each for each in seats.values())
         if follows and known is not None:
@@ -2106,8 +2135,8 @@ def _replay(plan: dict, records: list[dict]) -> tuple[dict[str, dict], dict[int,
 def _next(plan: dict, run: dict[str, dict], known: dict[str, dict], record: dict) -> bool:
     """Whether a seat's line is the launcher's next step for it, about this run's own alias and assignment.
 
-    Every seat of an unassigned run starts on the prompt the run saved a digest of. A seat of an assigned run
-    starts on a prompt of its own, and its marker must carry the digest the run saved for that seat beforehand.
+    With assignments or a rollout each seat starts on a prompt of its own. Its marker must carry the digest
+    the run saved for that seat beforehand. Otherwise every seat shares the same prompt and digest.
     """
     event = record["event"]
     own = run["assigned"].get("assignments")
@@ -2172,8 +2201,21 @@ def _ran(known: dict[str, dict]) -> bool:
     return (outcome["outcome"], outcome.get("reason")) not in NEVER_RAN
 
 
+def _allocation(plan: dict, bound: dict[int, dict]) -> dict[str, Any] | None:
+    draw = plan.get("rollout")
+    if draw is None:
+        return None
+    keys = None
+    if "bindings" in plan:
+        keys = [(row["assignment_id"], row["assignment_version"]) for _, row in sorted(bound.items())]
+    if not allocation.matches(draw, plan["workspace"], keys, plan["agents"]):
+        raise Unavailable("the saved rollout does not match the run's seats")
+    return draw
+
+
 def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]) -> dict[str, Any]:
     bound, unbound = _bound(plan, records)
+    draw = _allocation(plan, bound)
     run, seats, broken = _replay(plan, records)
     damaged += unbound
     turned = {number: _rejected(plan["run"], number, log[0]) for number, log in logs.items()}
@@ -2209,6 +2251,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
                 "seat": number,
                 "run": plan["run"],
                 "assignment": marker["assignment"] if marker else None,
+                **(allocation.selected(draw, number) if draw else {}),
                 **{name: bound[number][name] for name in (*WORK, *POLICY, SELECTION) if name in bound.get(number, ())},
                 "state": state,
                 "alias": identity.get("alias"),
@@ -2237,6 +2280,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
             "damaged_records": damaged,
             **({"record_schema": plan["schema"]} if ordered else {}),  # absent for schema 1, which reads as it did
             **{name: plan[name] for name in ("workspace", "provider", "model", "agents")},
+            **({"rollout": draw} if draw else {}),
             "assignment": run["assigned"]["assignment"] if "assigned" in run else None,
             "planned_at": plan["at"],
             "ended_at": run[ended]["at"] if ended in run else None,
@@ -2246,6 +2290,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
             for name in ("untouched", "admitted", "may_have_started", "returned")
         },
         "seats": listed,
+        **({"arm_counts": allocation.counts(listed)} if draw else {}),
     }
 
 
@@ -2262,6 +2307,7 @@ def summary(value: str | Path) -> dict[str, Any]:
     """
     saved = inspect(value)
     shown = ("seat", *WORK[:2], *POLICY, SELECTION, "state", "alias", "code", "outcome", "reason", "send_log")
+    shown += ("arm", "provider", "model")
     seats = []
     for seat in saved["seats"]:
         counted: dict[str, Any] = {"sends": _counts(seat["sends"])}
@@ -2269,4 +2315,5 @@ def summary(value: str | Path) -> dict[str, Any]:
             counted["rejected"] = len(seat["rejected"])
         seats.append({name: seat[name] for name in shown if name in seat} | counted)
     run = {name: saved["run"][name] for name in ("id", "state", "damaged_records", "workspace", "agents")}
-    return {"run": run, "states": saved["states"], "seats": seats}
+    counts = {"arm_counts": saved["arm_counts"]} if "arm_counts" in saved else {}
+    return {"run": run, "states": saved["states"], "seats": seats, **counts}

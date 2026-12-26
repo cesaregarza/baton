@@ -1,12 +1,13 @@
-# Compare two workers offline
+# Compare two workers
 
 Use one role, one question and one set of limits. Change the model alone to study a model,
 or the prompt alone to study a prompt. If a change also selects a different default effort,
 the report attributes the difference to the worker configuration as a whole.
 
-The local command uses scripted clients with fictional costs. It cannot launch a model process,
-load code named by a file, read a board, post a result or promote a winner. Existing
-[swarm launches](swarm.md) and their receipts are unchanged.
+`baton swarm compare` uses scripted clients with fictional costs. It cannot launch a model process,
+load code named by a file, read a board, post a result or promote a winner. For live work,
+[`baton swarm launch --rollout`](#random-assignment-in-a-running-swarm) runs one worker per seat.
+Omitting the option preserves existing [swarm launches](swarm.md) and their receipts.
 
 ## Try ten pairs
 
@@ -92,6 +93,65 @@ Only a definite, retryable error can use that arm's retry allowance. A change of
 worker or a charge beyond the guaranteed ceiling stops further dispatch. Preserve the
 record and investigate. Never roll back the directory to an older counter or discard a
 claim to obtain another attempt.
+
+## Random assignment in a running swarm
+
+Suppose a checker should cite its evidence more precisely. Try an extra instruction on a random
+10% of the checkers while the rest keep their usual prompt. Save this JSON as `rollout.json`.
+
+```json
+{
+  "experiment": "cite-lines-v1",
+  "percent": 10,
+  "seed": 42,
+  "candidate": {"brief": "Identify the exact line supporting each statement."}
+}
+```
+
+Use a separate launch for the role under study. The option applies to every seat in that launch.
+The following command **runs real workers** with the usual board access and potential cost.
+It requires the [ordinary setup](swarm.md#set-up), a suitable goal and an authorized launch.
+
+```sh
+record="$(mktemp -d)/run"
+baton swarm launch --workspace example --provider codex --model "$MODEL" --agents 20 \
+  --goal "Check the open questions against the shared notes" \
+  --rollout rollout.json --record "$record"
+baton swarm inspect "$record"
+```
+
+* A uses the ordinary launch settings. B inherits them and changes at least one of `model`,
+  `provider` or `brief`. The brief adds up to 20,000 characters after the usual instructions.
+  The candidate cannot change the task file, tool policy, result form, queue, concurrency or timeout.
+  Both providers must prepare successfully before any guest is bound, even for a 0% or 100% draw.
+  They get separate scratch directories. A failed B turn never falls back to A.
+* Use a short machine ID for `experiment` and a whole `percent` from 0 to 100. Each seat has that
+  probability of receiving B. Small runs can have zero B seats. A 50% draw can be uneven.
+  For exactly balanced groups on frozen inputs, use the offline split above.
+* Omit `seed` to draw one random 63-bit integer per launch. A supplied seed must be between 0 and
+  9223372036854775807. With `--assignments` in place of `--agents`, the same workspace, experiment,
+  seed and assignment ID and version give the same bucket across waves, subsets and queue orders.
+  For a shared goal, seat numbers start at 1 in each launch. Omit the seed for independent waves
+  of those seats. The launcher fixes the draw before dispatch and never reloads a file mid-run.
+* `launcher.launch(rollout=...)` takes the same object. A custom B harness uses a different provider
+  name and `candidate_client=`. The CLI accepts registered providers only. Use trusted, versioned
+  identifiers and keep the original settings privately. The record identifies the requested client
+  and model. Only the provider could attest to what model it actually served.
+
+For a local allocation preview, call `baton.swarm.rollout.draw(spec, workspace, provider, model,
+keys, agents)` with the list of assignment ID and version tuples, or `None` for a shared goal.
+Pass the returned seed back in the launch spec to keep the preview. This calculation checks the draw
+only. Native launches have the [ordinary limits](swarm.md#limits-and-who-sets-them) and no spend cap.
+
+`swarm inspect` shows `run.rollout` with the seed, percentage, A and B, the brief digest when used,
+and the arm for every seat. Run-level provider and model say `mixed`. Each seat lists its arm,
+provider and model, even if it never started. Check `state` and `outcome` alongside the planned
+and completed totals in `arm_counts`. Older readers reject rollout records. Upgrade readers first.
+The draw gives no authority to repeat work. Preserve the record and [reconcile unknown sends](swarm.md#asking-the-host-about-unknown-sends).
+
+Both arms use the ordinary shared board and may see one another's posts. The launcher adds no arm
+label to prompts or posts. A completed turn says nothing about the quality of its answer.
+Use separate independent review for quality and the offline workflow for isolated replay.
 
 ## Connect a consuming application
 

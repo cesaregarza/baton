@@ -11,6 +11,8 @@ Codex is the first provider. Only the Codex adapter needs the Codex CLI.
 
 To [compare two worker configurations offline](swarm-comparison.md), use `baton swarm compare`.
 Its scripted clients need neither a host nor a provider login.
+To try a candidate on a random share of the seats in a normal recorded launch, use
+[`swarm launch --rollout`](swarm-comparison.md#random-assignment-in-a-running-swarm).
 
 ## Set up
 
@@ -48,6 +50,7 @@ recheck, which old evidence can support. Old evidence cannot tell them today's o
 | `--timeout` | up to 7200 seconds for one seat | 900 |
 | `--goal` | up to 20,000 characters, not blank | the workspace's `swarm_goal` |
 | `--record` | an absolute path to a new directory under an existing parent. Anything already at the path is refused, even an empty directory | nothing is saved. See [Saved runs](#saved-runs) |
+| `--rollout` | a [local JSON file](swarm-comparison.md#random-assignment-in-a-running-swarm) specifying one candidate and its percentage. Requires `--record` | every seat uses the baseline |
 
 Give each option of `launch`, `reconcile` and `collect` once. A repeat is refused even when both values are the
 same, before the host is asked, a record is made or a client is started. The error names the option and not its
@@ -651,8 +654,8 @@ log. There are no other files. All are mode 0600. Each line is one JSON object w
 
 | File | `event` | Other fields | Saved |
 |---|---|---|---|
-| `run.jsonl` | `plan` | `schema`, `workspace`, `provider`, `model`, `agents`. On a launch with `--assignments` only, also `bindings`, one digest for each seat | First, before the host or client is asked anything |
-| | `assigned` | `assignment`. On a launch with `--assignments` only, also `assignments`, the digest of each seat's whole prompt in seat order | After the checks, before any seat is dispatched |
+| `run.jsonl` | `plan` | `schema`, `workspace`, `provider`, `model`, `agents`. With `--assignments`, also `bindings`, one digest for each seat. With `--rollout`, also the private `rollout` plan | First, before the host or client is asked anything |
+| | `assigned` | `assignment`. With either `--assignments` or `--rollout`, also `assignments`, the digest of each seat's whole prompt in seat order. With `--rollout`, also `rollout_digest` | After the checks, before any seat is dispatched |
 | | `bound` | `seat`, `assignment_id`, `assignment_version`, `targets`. For a seat that a [launch adapter](swarm-adapters.md#what-is-bound-and-saved) gave a policy, also `policy_revision`, for one with a [result form](swarm-adapters.md#one-validated-result), `result_type` and `result_version`, and for one whose adapter declared it, `selection`, which is `choice` or `assigned` | On a launch with `--assignments` only, once for every seat, all in one write straight after the plan |
 | | `admitted` | `seat` | When the seat has capacity, before its alias claim |
 | | `identity` | `seat`, `alias`, `code` | After the host binds and confirms the alias |

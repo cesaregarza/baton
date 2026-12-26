@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import signal
 import threading
 from collections.abc import AsyncGenerator, Callable
@@ -109,6 +110,12 @@ def add_commands(commands: Any) -> None:
     launch_parser.add_argument("--workspace", action=Once, required=True, help="the workspace the host must be serving")
     launch_parser.add_argument("--provider", action=Once, required=True, help="the model client to run, such as codex")
     launch_parser.add_argument("--model", action=Once, required=True)
+    launch_parser.add_argument(
+        "--rollout",
+        action=Once,
+        metavar="FILE",
+        help="randomly assign a candidate to a percentage of seats, from a local JSON file (needs --record)",
+    )
     seats = launch_parser.add_mutually_exclusive_group(required=True)
     seats.add_argument("--agents", action=Once, type=int, help="how many seats to run, 1 to 100")
     seats.add_argument(
@@ -167,6 +174,21 @@ def compare(args: argparse.Namespace) -> dict[str, Any]:
 LOCAL = {"status": status, "inspect": inspect, "compare": compare}
 
 
+def _rollout(path: str | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    from baton.swarm.assignments import read_file
+    from baton.swarm.receipts import unique_keys
+
+    try:
+        value = json.loads(read_file(path, "--rollout").decode("utf-8"), object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict):
+        raise InvalidRequest("--rollout must hold one JSON object in UTF-8 with no key given twice")
+    return value
+
+
 def launch(args: argparse.Namespace) -> dict[str, Any]:
     """Run the swarm through `--host` as the guest login in the token; stop its seats on an interrupt."""
     from baton.swarm import launcher  # the MCP client is slow to import for other commands
@@ -174,6 +196,7 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
     if args.assignments is not None and len(args.assignments) != 1:
         raise InvalidRequest("give --assignments once")
     [assignments] = args.assignments or [None]
+    rollout = _rollout(args.rollout)
     stop = threading.Event()
     previous = {number: signal.signal(number, lambda *_: stop.set()) for number in (signal.SIGINT, signal.SIGTERM)}
     try:
@@ -190,6 +213,7 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
             timeout=launcher.DEFAULT_TIMEOUT if args.timeout is None else args.timeout,
             stop=stop,
             record=args.record,
+            rollout=rollout,
         )
     finally:
         for number, handler in previous.items():
