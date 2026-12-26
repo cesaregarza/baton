@@ -22,6 +22,7 @@ from baton.errors import InvalidRequest
 from baton.swarm import launcher, planning, queue, receipts
 from baton.swarm.adapter import LaunchAdapter, Recovery, Seat, SeatPlan
 from baton.swarm.pipeline import Stage
+from baton.swarm.policy import SEND
 from baton.swarm.providers import Provider
 
 
@@ -180,6 +181,12 @@ def _receipt(report: dict[str, Any], guard: _Guard, path: Path, held: dict[str, 
         _require(report["completed"] == 1 and seat["state"] == "returned" and seat["send_log"] == "complete")
         _require(guard.digest is not None and seat["assignment"] == guard.digest)
         _require(report["lifecycle"] == {"delivered": True, "refused": [], "halted": False})
+        # A closed log can contain a saved "no reply". Keep the execution visible but hold the assignment.
+        if seat["sends"] and (
+            not guard.request.selection.goal.policy.offers(SEND)
+            or any(send["status"] == "unknown" for send in seat["sends"])
+        ):
+            return result
         result["status"] = "returned"
     return result
 

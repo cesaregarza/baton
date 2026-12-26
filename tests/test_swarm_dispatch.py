@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 import test_swarm
@@ -291,6 +292,36 @@ def test_dispatch_revocation_after_slow_setup_blocks_the_process_and_keeps_the_r
     job["stop"].clear()
     job["store"].chmod(0o700)
     assert offer(job)["status"] == "held"
+
+
+def test_dispatch_keeps_a_lost_post_receipt_held_even_when_the_process_completed(host, job, monkeypatch):
+    choice = job["select"]()
+    goal = replace(choice.goal, policy=Policy("post-v1", tools=("send_message",), conversation="conv_1"))
+    choice = replace(choice, goal=goal, proposal=next(DEMO.propose(goal, choice.seen)))
+    post_host = test_swarm.RecordedHost()  # The board may have committed the request before losing the reply.
+    process = launcher.run_process
+
+    class Poster(test_swarm_rollout.Client):
+        def turn(self, prepared, model, prompt, mcp_server):
+            self.seat = json.loads(Path(mcp_server[-1]).read_text())
+            return super().turn(prepared, model, prompt, mcp_server)
+
+    client = Poster()
+
+    def run(*args, **kwargs):
+        log = receipts.SendLog(client.seat["record"], {"policy": client.seat["policy"]})
+        try:
+            assert test_swarm.bridge_send(post_host, log).is_error
+        finally:
+            log.close()
+        return process(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "run_process", run)
+    result = offer(job, select=lambda: choice, client=client)
+    assert (result["status"], result["state"], result["outcome"]) == ("held", "returned", "completed")
+    assert offer(job, select=lambda: choice, client=client)["status"] == "held"
+    assert len(post_host.calls) == host.count("start") == 1
+    assert choice.stage.pipeline.report()["descendants"] == 0
 
 
 @pytest.mark.parametrize("failure", ["setup", "lost", "exit"])

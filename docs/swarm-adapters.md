@@ -156,7 +156,8 @@ Keep provider preparation and turn construction free of external effects. A brid
 isolate a client from the filesystem or network.
 
 `idle` means the selector returned no work. `refused` means preflight failed. `held` covers a
-collision, refusal after reservation, failure or missing confirmation. Inspect the original record
+collision, refusal after reservation, failure or missing confirmation. Even a completed turn stays
+held if a send has an unknown outcome or the policy did not offer sends. Inspect the original record
 and reconcile uncertainty. A record name alone does not prove the record exists. `returned` requires
 a completed turn and matching saved evidence. It grants no review credit. Use `Pipeline.collect`
 for separately attested private outputs. Validation, acceptance, new observations and publication
