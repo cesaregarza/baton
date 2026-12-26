@@ -17,16 +17,48 @@ def run(capsys, *argv: str) -> tuple[int, dict]:
     return code, json.loads(capsys.readouterr().out)
 
 
-def test_handoff_demo_stays_local_and_reports_both_states_as_one_json_object(tmp_path) -> None:
-    demo = Path(__file__).resolve().parents[1] / "examples" / "handoff.py"
+def demo_json(tmp_path, script: str, *args: str) -> dict:
+    demo = Path(__file__).resolve().parents[1] / "examples" / script
     env = dict(os.environ, TMPDIR=str(tmp_path), HOME=str(tmp_path), BATON_HOST="http://127.0.0.1:1")
     env.update(BATON_CONFIG=str(tmp_path / "missing.toml"), BATON_ROLE="other", BATON_TOKEN="unused")
-    output = subprocess.check_output([sys.executable, str(demo), "--json"], env=env, cwd=tmp_path, timeout=60)
-    assert json.loads(output) == {
+    output = subprocess.check_output([sys.executable, str(demo), "--json", *args], env=env, cwd=tmp_path, timeout=60)
+    assert not list(tmp_path.glob("baton-*"))
+    return json.loads(output)
+
+
+def test_handoff_demo_stays_local_and_reports_both_states_as_one_json_object(tmp_path) -> None:
+    assert demo_json(tmp_path, "handoff.py") == {
         "before": {"job_state": "review", "revision": 3, "waiting_on": "planner", "post_state": "open"},
         "after": {"job_state": "done", "revision": 4, "waiting_on": None, "post_state": "resolved"},
     }
-    assert not list(tmp_path.glob("baton-demo-*"))
+
+
+def test_wide_research_revisits_only_the_stale_result_after_restart(tmp_path) -> None:
+    report = demo_json(tmp_path, "wide_research.py")
+    assert report["schema"] == "wide-research/v1" and report["demo"] is True
+    first, later = report["rounds"]
+    assert [(r["component"], r["answer"], r["state"]) for r in first["checks"]] == [
+        ("api", "pass", "resolved"),
+        ("cli", "fail", "resolved"),
+        ("sdk", "unknown", "open"),
+    ]
+    assert len({r["scout"] for r in first["checks"]}) == 3
+    stale = first["checks"][-1]
+    assert stale["required_release"] == report["target"]
+    assert stale["reported"] == "pass" and stale["tested"] != report["target"]
+    assert first["open"] == ["sdk"]
+    (updated,) = later["checks"]
+    assert updated["reader"] != stale["reader"]
+    assert updated["component"] == "sdk" and updated["source"] == stale["source"]
+    assert updated["tested"] == report["target"] and updated["answer"] == "pass"
+    assert updated["state"] == "resolved" and later["open"] == []
+
+    # Changing only the feed snapshots should redirect the second reader to a different source.
+    first, later = demo_json(tmp_path, "wide_research.py", "--late", "cli")["rounds"]
+    assert first["open"] == ["cli"]
+    (updated,) = later["checks"]
+    assert (updated["component"], updated["answer"], updated["state"]) == ("cli", "fail", "resolved")
+    assert later["open"] == []
 
 
 def test_local_agents_message_wait_and_move_jobs(host, capsys) -> None:
