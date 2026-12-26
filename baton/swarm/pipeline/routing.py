@@ -46,7 +46,7 @@ def _parents(db: Connection, refs: list[str]) -> tuple[list[str], str | None]:
     samples = set()
     verified = bool(refs)
     for ref in refs:
-        source = db.execute("SELECT samples, exclusion FROM outputs WHERE ref=?", (ref,)).fetchone()
+        source = db.execute("SELECT samples, exclusion FROM lineage WHERE ref=?", (ref,)).fetchone()
         if source is not None:
             samples.update(json.loads(source["samples"]))
         if source is None or source["exclusion"]:
@@ -106,7 +106,10 @@ class Stage:
         if retry:
             if signature != retry["signature"]:
                 raise InvalidRequest("a pipeline retry changed its work, stage or experiment")
-            return identity, signature, json.loads(retry["details"])
+            details = json.loads(retry["details"])
+            if not details["exclusion"] and _parents(db, parents)[1]:
+                raise InvalidRequest("a pipeline retry lost proof of its original inputs")
+            return identity, signature, details
 
         samples, exclusion = _parents(db, parents)
         route = exclusion or _reserve_root(db, samples[0], identity, offer is not None)
@@ -204,6 +207,7 @@ def _save(
         if "arm" not in details:
             details.update(arm=arm, provider=selected["provider"], model=selected["model"])
             db.execute("INSERT INTO decisions VALUES (?, ?, ?)", (identity, signature, json.dumps(details)))
+            db.executemany("INSERT INTO inputs VALUES (?, ?)", [(ref, identity) for ref in details["parents"]])
         elif details["arm"] != arm:
             raise InvalidRequest("a retry cannot change the original draw")
-        db.execute("INSERT INTO attempts VALUES (?, ?, ?, 'planned', NULL)", (run, number, identity))
+        db.execute("INSERT INTO attempts(run,seat,identity,state) VALUES (?, ?, ?, 'planned')", (run, number, identity))

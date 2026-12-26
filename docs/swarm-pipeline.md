@@ -37,9 +37,17 @@ def intake(directory, source_message_id):
 def validate(pipeline, host, guest, client, adapter, tasks, record):
     # Each assignment in tasks targets its actual source post(s) by message ID.
     return launcher.launch(
-        host, guest, workspace="demo", provider="checker", model="normal", client=client,
-        goal="Verify each assigned observation.", assignments=tasks, adapter=adapter,
-        record=str(record), record_schema=receipts.EVIDENCE,
+        host,
+        guest,
+        workspace="demo",
+        provider="checker",
+        model="normal",
+        client=client,
+        goal="Verify each assigned observation.",
+        assignments=tasks,
+        adapter=adapter,
+        record=str(record),
+        record_schema=receipts.EVIDENCE,
         stage=Stage(pipeline, "validate", "checker-v3"),
         rollout={"experiment": "pipeline", "percent": 50, "candidate": {"model": "alternate"}},
     )
@@ -94,8 +102,12 @@ A normal return imports committed posts from [seat evidence](swarm.md) automatic
 After a crash or lost reply, use `pipeline.collect(record, reconciled=[report])` with the
 matching supervisor [reconciliation](swarm.md#asking-the-host-about-unknown-sends).
 An unknown send creates no link. Repeated evidence for one output keeps one link.
-A reference cannot move to a different producer. Investigate conflicting proofs before
-using any affected result.
+A reference cannot move to a different producer. A post seen before the seat's outcome
+stays `pending` until collected with that outcome. A read only counts for a post if the
+receipt precedes its send intent, or its submission for a result form. A later read cannot
+qualify an earlier post. Conflicting host proofs quarantine the affected attempt and its
+descendants, even across separate collections. `collect` returns the disputed seat numbers
+in the supplied launch. Check `disputed` on attempts and `proof_conflict` on outputs.
 
 For [continuation](swarm-resume.md), supply the same stage and rollout on the original
 record with `Recovery.resume` set to the launch ID. The authorization callback receives the

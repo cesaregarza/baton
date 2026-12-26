@@ -29,14 +29,22 @@ _SCHEMA = (
     "CREATE TABLE stages (name TEXT PRIMARY KEY, baseline TEXT, provider TEXT, model TEXT, goal TEXT)",
     "CREATE TABLE roots (sample TEXT PRIMARY KEY, protected INTEGER, enrollment TEXT UNIQUE)",
     "CREATE TABLE decisions (identity TEXT PRIMARY KEY, signature TEXT, details TEXT)",
+    "CREATE TABLE inputs (ref TEXT, identity TEXT, PRIMARY KEY (ref, identity))",
     "CREATE TABLE launches (run TEXT PRIMARY KEY, seal TEXT UNIQUE)",
     """CREATE TABLE attempts (
-          run TEXT, seat INTEGER, identity TEXT, state TEXT, outcome TEXT, PRIMARY KEY (run, seat)
+          run TEXT, seat INTEGER, identity TEXT, state TEXT, outcome TEXT,
+          disputed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run, seat)
        )""",
     """CREATE TABLE outputs (
           ref TEXT PRIMARY KEY, samples TEXT, exclusion TEXT, run TEXT, seat INTEGER
        )""",
-    "CREATE TABLE sends (run TEXT, seat INTEGER, send TEXT, ref TEXT, PRIMARY KEY (run, seat, send))",
+    "CREATE INDEX by_assignment ON attempts(identity)",
+    "CREATE INDEX by_producer ON outputs(run, seat)",
+    "CREATE TABLE sends (run TEXT, seat INTEGER, send TEXT, proof TEXT, PRIMARY KEY (run, seat, send))",
+    """CREATE VIEW lineage AS
+       SELECT ref, samples, run, seat,
+              CASE WHEN disputed=1 THEN 'proof_conflict' ELSE exclusion END AS exclusion
+       FROM outputs LEFT JOIN attempts USING (run, seat)""",
 )
 _DATABASE = "pipeline.db"
 
@@ -118,10 +126,10 @@ class Pipeline:
         if protected is not None and type(protected) is not bool:
             raise InvalidRequest("protected must be a boolean")
         with self.transaction() as (db, config):
+            root = db.execute("SELECT protected FROM roots WHERE sample=?", (sample,)).fetchone()
             if protected is None:
                 bucket = digest(["control/v1", self.workspace, self.run, config["seed"], sample])
-                protected = int(bucket, 16) % 100 < config["share"]
-            root = db.execute("SELECT protected FROM roots WHERE sample=?", (sample,)).fetchone()
+                protected = bool(root["protected"]) if root else int(bucket, 16) % 100 < config["share"]
             if root is None:
                 db.execute("INSERT INTO roots VALUES (?, ?, NULL)", (sample, int(protected)))
             elif root["protected"] != protected:
@@ -131,8 +139,8 @@ class Pipeline:
 
     def collect(
         self, record: str | Path, *, reconciled: Iterable[dict[str, Any]] = (), private: Iterable[PrivateOutput] = ()
-    ) -> None:
-        """Import committed posts, including recovered sends, and supervised private outputs. Safe to repeat."""
+    ) -> list[int]:
+        """Import proven links idempotently. Return seats quarantined for inconsistent proof."""
         view = evidence.view(record, reconciled=reconciled)
         run = view["run"]
         if run["workspace"] != self.workspace or "pipeline" not in run or run["state"] == "damaged":
@@ -154,6 +162,8 @@ class Pipeline:
                 if seat["execution"]["outcome"] != "completed" or seat["coverage"] != "complete":
                     raise InvalidRequest("private output requires a confirmed successful turn")
                 _output(db, seat, details, item.ref)
+            disputed = db.execute("SELECT seat FROM attempts WHERE run=? AND disputed=1 ORDER BY seat", (run["id"],))
+            return [row["seat"] for row in disputed]
 
     def report(self) -> dict[str, Any]:
         """Read one snapshot. The output's producer and its parents provide a path to every intake."""
@@ -167,10 +177,12 @@ class Pipeline:
                     "status": decision["arm"] if decision else status,
                     "enrollment": decision,
                 }
-            attempts = [dict(row) | decisions[row["identity"]] for row in db.execute("SELECT * FROM attempts")]
+            attempts = [
+                dict(row) | decisions[row["identity"]] for row in db.execute("SELECT * FROM attempts ORDER BY rowid")
+            ]
             outputs = {}
             clean = set()
-            for row in db.execute("SELECT * FROM outputs"):
+            for row in db.execute("SELECT * FROM lineage"):
                 samples = json.loads(row["samples"])
                 control = not row["exclusion"] and len(samples) == 1 and roots[samples[0]]["status"] == "protected"
                 if control and row["run"]:
@@ -195,8 +207,11 @@ def _link(
     existing = db.execute("SELECT * FROM outputs WHERE ref=?", (ref,)).fetchone()
     if existing is None:
         db.execute("INSERT INTO outputs VALUES (?, ?, ?, ?, ?)", values)
-    elif tuple(existing) != values:
+    elif (existing["samples"], existing["run"], existing["seat"]) != (values[1], run, seat):
         raise InvalidRequest("an output cannot change its producer or ancestry")
+    elif existing["exclusion"] == "pending" and exclusion != "pending":
+        # A concurrent reader saw the committed post before this turn had a final outcome.
+        db.execute("UPDATE outputs SET exclusion=? WHERE ref=?", (exclusion, ref))
 
 
 def _collect_seat(db: Connection, seat: dict[str, Any]) -> dict[str, Any]:
@@ -212,22 +227,46 @@ def _collect_seat(db: Connection, seat: dict[str, Any]) -> dict[str, Any]:
         "UPDATE attempts SET state=?, outcome=? WHERE run=? AND seat=? AND outcome IS NULL",
         (execution["state"], execution["outcome"], *key),
     )
-    for post in seat["posts"]:
-        ref = post["message_id"]
-        for send in post["sends"]:
-            proof = (*key, send)
-            found = db.execute("SELECT ref FROM sends WHERE run=? AND seat=? AND send=?", proof).fetchone()
-            if found is None:
-                db.execute("INSERT INTO sends VALUES (?, ?, ?, ?)", (*proof, ref))
-            elif found["ref"] != ref:
-                raise InvalidRequest("conflicting proofs for the same send")
-        _output(db, seat, details, ref)
+    if "proof_conflict" in seat["gaps"] or not _consistent(db, seat):
+        # Remember the conflict even if a later collection supplies just one of the two proofs.
+        # Previously linked descendants and in-flight children must also lose clean attribution.
+        db.execute(
+            """WITH RECURSIVE affected(run, seat) AS (
+                   SELECT ?, ?
+                   UNION
+                   SELECT a.run, a.seat FROM affected AS parent
+                   JOIN outputs AS o ON (o.run, o.seat)=(parent.run, parent.seat)
+                   JOIN inputs AS i ON i.ref=o.ref JOIN attempts AS a ON a.identity=i.identity
+               )
+               UPDATE attempts SET disputed=1 WHERE (run, seat) IN (SELECT run, seat FROM affected)""",
+            key,
+        )
+    elif not db.execute("SELECT disputed FROM attempts WHERE run=? AND seat=?", key).one()["disputed"]:
+        for post in seat["posts"]:
+            early = bool(set(post["sends"]).intersection(seat.get("early_sends", ())))
+            _output(db, seat, details, post["message_id"], early=early)
     return details
 
 
-def _output(db: Connection, seat: dict[str, Any], details: dict[str, Any], ref: str) -> None:
+def _consistent(db: Connection, seat: dict[str, Any]) -> bool:
+    """A send cannot prove two different posts or two different places, even across collections."""
+    for post in seat["posts"]:
+        proof = digest([post["message_id"], post["conversation_id"], post["seq"]])
+        for send in post["sends"]:
+            key = (seat["run"], seat["seat"], send)
+            found = db.execute("SELECT proof FROM sends WHERE run=? AND seat=? AND send=?", key).fetchone()
+            if found is None:
+                db.execute("INSERT INTO sends VALUES (?, ?, ?, ?)", (*key, proof))
+            elif found["proof"] != proof:
+                return False
+    return True
+
+
+def _output(db: Connection, seat: dict[str, Any], details: dict[str, Any], ref: str, *, early: bool = False) -> None:
     reason = details["exclusion"]
     reads = [read["message_id"] for read in seat.get("reads", ())]
-    if not reason and (seat["gaps"] or sorted(reads) != sorted(seat["targets"])):
+    if seat["execution"]["outcome"] is None:
+        reason = "pending"
+    elif not reason and (early or seat["gaps"] or sorted(reads) != sorted(seat["targets"])):
         reason = "unverified_reads"
     _link(db, ref, details["samples"], reason, seat["run"], seat["seat"])

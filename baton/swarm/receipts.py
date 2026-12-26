@@ -1839,6 +1839,21 @@ def _exact_reads(run: str, seat: int, records: list[dict]) -> list[dict[str, Any
     return [dict(zip(names, values, strict=True)) for values in kept]
 
 
+def _early_sends(records: list[dict], targets: list[str]) -> list[str]:
+    """Which sends preceded an assigned read. A form is submitted at attempt time, before validation."""
+    missing = set(targets)
+    premature = set()
+    sends = []
+    for line in records:
+        if line["event"] == "read":
+            missing.discard(line["message_id"])
+        elif line["event"] == "attempt" and missing:
+            premature.add(line["attempt"])
+        elif line["event"] == "intent" and (missing or line.get("attempt") in premature):
+            sends.append(line["send"])
+    return sends
+
+
 def _settled(run: str, seat: int, records: list[dict]) -> dict[str, Any] | None:
     """The clock reading the launcher kept as it closed this seat's log, or None when the line holds none."""
     names = ("clock", "ticks")
@@ -2449,6 +2464,10 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
     witnessed = {
         number: _witnessed(plan["run"], number, log[0], seals.get(number)) for number, log in logs.items() if spare
     }
+    if "pipeline" in plan:
+        for number, line in bound.items():
+            if number in logs:
+                witnessed[number]["early_sends"] = _early_sends(logs[number][0], line["targets"])
     ordered = plan["schema"] in ORDERED
     read = {
         number: _sends(

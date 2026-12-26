@@ -359,6 +359,7 @@ def test_protected_menu_never_draws_and_the_shared_board_cannot_supply_another_s
     def process(stage, parent):
         name = stage + "-Y"
         calls = {
+            "before": ("send_message", {"text": "I have not read the target yet"}),
             "read": ("get_message", {"message_id": parent}),
             "stray": ("get_message", {"message_id": other}),
             "list": ("list_open_posts", {"conversation_id": thread}),
@@ -393,7 +394,9 @@ def test_protected_menu_never_draws_and_the_shared_board_cannot_supply_another_s
         assert note["tools"]["get_message"]["properties"]["message_id"]["enum"] == [parent]
         answers = note["answers"]
         assert set(answers["read"]) == {"message_id", "seq", "text"} and answers["read"]["message_id"] == parent
-        assert all("is_error" in answers[key] for key in calls.keys() - {"read", "post"})
+        early = pipeline.report()["outputs"][answers["before"]["message_id"]]
+        assert not early["clean_control"] and early["exclusion"] == "unverified_reads"
+        assert all("is_error" in answers[key] for key in calls.keys() - {"before", "read", "post"})
         assert other not in json.dumps(note)
         return answers["post"]["message_id"]
 
@@ -532,7 +535,8 @@ def test_a_mixed_branch_or_unknown_input_cannot_acquire_a_clean_descendant(host,
     assert pipeline.report()["descendants"] == 2
 
 
-def test_lost_post_acknowledgement_needs_matching_proof_and_cannot_fork_lineage(host, tmp_path):
+@pytest.mark.parametrize("same_collection", [False, True])
+def test_lost_post_acknowledgement_needs_matching_proof_and_cannot_fork_lineage(host, tmp_path, same_collection):
     class Lost(Client):
         def turn(self, prepared, model, prompt, mcp_server):
             seat = json.loads(Path(mcp_server[-1]).read_text())
@@ -554,15 +558,50 @@ def test_lost_post_acknowledgement_needs_matching_proof_and_cannot_fork_lineage(
     found = dict(message_id=test_swarm.NEW, seq=1, conversation_id=test_swarm_evidence.THREAD)
     proof = test_swarm_evidence.reconciled(record, **found)
     conflict = test_swarm_evidence.reconciled(record, **(found | {"message_id": test_swarm.SEEN}))
-    jobs.collect(record, reconciled=[proof, conflict])
-    assert jobs.report()["descendants"] == 0
-    jobs.collect(record, reconciled=[proof, proof])
+    assert jobs.collect(record, reconciled=[proof, proof]) == []
     jobs.collect(record, reconciled=[proof])
     assert jobs.report()["descendants"] == 1
     assert jobs.report()["outputs"][test_swarm.NEW]["samples"] == ["one"]
+
+    # A second stage reads that post and commits a descendant. Another supervisor collects mid-turn.
+    child = tmp_path / "child"
+
+    class ReadAndPost(Client):
+        def turn(self, prepared, model, prompt, mcp_server):
+            seat = json.loads(Path(mcp_server[-1]).read_text())
+            log = receipts.SendLog(seat["record"], {"policy": seat["policy"]})
+            assert log.read_exact({"message_id": test_swarm.NEW, "seq": 1, "content": "0" * 64})
+            reply = test_swarm.RecordedHost(lambda args: test_swarm.stored(args) | {"message_id": test_swarm.ASKED})
+            assert not test_swarm.bridge_send(reply, log).is_error
+            log.close()
+            Pipeline(jobs.directory, "north", "jobs").collect(child)
+            assert jobs.report()["outputs"][test_swarm.ASKED]["exclusion"] == "pending"
+            return super().turn(prepared, model, prompt, mcp_server)
+
+    task = {"id": "check", "version": 1, "task": "Check", "targets": [test_swarm.NEW]}
+    args = dict(
+        workspace="north",
+        provider="first",
+        model="old",
+        goal=GOAL,
+        assignments=assignments_file(tmp_path / "tasks", "north", task),
+        record=str(child),
+        record_schema=receipts.EVIDENCE,
+        client=ReadAndPost(),
+        adapter=test_swarm_adapter.Supervisor({"check": Policy("v1", conversation="conv_1")}),
+        stage=Stage(jobs, "validate", "r1"),
+        rollout=SPEC,
+    )
+    launcher.launch(HOST, LOGIN, **args)
+    assert jobs.report()["outputs"][test_swarm.ASKED]["clean_control"]
+    assert jobs.collect(record, reconciled=[proof, conflict] if same_collection else [conflict]) == [1]
+    assert jobs.collect(record, reconciled=[proof]) == [1]
+    report = jobs.report()
+    assert report["clean_control_roots"] == 0 and report["descendants"] == 2
+    assert all(report["outputs"][ref]["exclusion"] == "proof_conflict" for ref in (test_swarm.NEW, test_swarm.ASKED))
     with pytest.raises(InvalidRequest):
-        jobs.collect(record, reconciled=[conflict])
-    assert test_swarm.SEEN not in jobs.report()["outputs"] and host.count("start") == 1
+        launcher.launch(HOST, LOGIN, **(args | {"record": str(tmp_path / "retry")}))
+    assert test_swarm.SEEN not in report["outputs"] and host.count("start") == 2
 
 
 def test_recovery_reuses_the_original_mixed_draw_after_supervisor_death(workspace, tmp_path):

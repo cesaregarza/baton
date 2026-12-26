@@ -218,6 +218,7 @@ def _seat(run: dict[str, Any], seat: dict[str, Any], assigned: bool, detailed: b
         "attempts": attempts,
         # Each exact assigned read, apart from the inspections. Absent for a record that saves none.
         **({} if tries is None else {"reads": seat["reads"]}),
+        **({"early_sends": seat["early_sends"]} if "early_sends" in seat else {}),
         "rejected": seat.get("rejected"),  # null for a seat with no result form
         "blocked_writes": seat.get("blocked_writes"),  # null when the record holds no such line
         "intents": [
