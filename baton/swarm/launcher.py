@@ -23,7 +23,7 @@ import threading
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +37,7 @@ from baton.swarm import queue, receipts
 from baton.swarm import rollout as allocation
 from baton.swarm.adapter import LaunchAdapter, Recovery, Reporter, Seat, SeatPlan
 from baton.swarm.adapter import seats as adapter_seats
-from baton.swarm.assignments import Assignment, load
+from baton.swarm.assignments import Assignment, load, parse
 from baton.swarm.pipeline.routing import Selection, Stage, restrict
 from baton.swarm.providers import PROVIDERS, Provider
 from baton.swarm.results import bind
@@ -68,7 +68,7 @@ def launch(
     provider: str,
     model: str,
     agents: int | None = None,
-    assignments: str | Path | None = None,
+    assignments: str | Path | Assignment | None = None,
     goal: str | None = None,
     concurrency: int | None = None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -85,7 +85,8 @@ def launch(
     """Refuse a bad request before anything is bound, then run the seats and return one receipt for each.
 
     `agents` seats share one prompt. `assignments` names a file that gives each seat its own work instead,
-    and its list sets the seat count. With `record`, each step is also saved in that new private directory
+    and its list sets the seat count. Python callers can also give one Assignment directly.
+    With `record`, each step is also saved in that new private directory
     before the launcher acts on it.
 
     `adapter` and `client` are for a program that calls this function, and the command line sets neither.
@@ -176,12 +177,16 @@ def launch(
 
 
 def _workload(
-    workspace: str, agents: int | None, assignments: str | Path | None
+    workspace: str, agents: int | None, assignments: str | Path | Assignment | None
 ) -> tuple[int, tuple[Assignment, ...] | None]:
     """Check all assigned work before making a record or contacting the host."""
     if agents is not None and assignments is None:
         return agents, None
     if agents is None and assignments is not None:
+        if isinstance(assignments, Assignment):
+            if not ROLE_NAME.fullmatch(workspace):
+                raise InvalidRequest("an assigned seat needs a workspace name")
+            return 1, (parse(asdict(assignments) | {"targets": list(assignments.targets)}),)
         work = load(assignments, workspace)
         return len(work), work
     raise InvalidRequest("give either --agents or --assignments, and not both")
@@ -199,6 +204,8 @@ def _run_id(
             raise InvalidRequest("recovery needs assigned EVIDENCE seats and a pipeline for any rollout")
         if not receipts.FIELDS["assignment_id"](recovery.account) or not callable(recovery.authorize):
             raise InvalidRequest("recovery needs an account reference and a current authority check")
+        if recovery.before_start is not None and not callable(recovery.before_start):
+            raise InvalidRequest("before_start must be a current authority check")
         if recovery.resume is not None:
             if not receipts.FIELDS["run"](recovery.resume):
                 raise InvalidRequest("resume needs the original run ID")
@@ -276,10 +283,8 @@ def _scope(
     """Seal the host, account reference and execution settings. Credentials never enter the record."""
     if recovery is None:
         return {}
-    capacity = None
-    if shared is not None:
-        capacity = (str(shared.path), shared.identity.st_dev, shared.identity.st_ino, shared.limit, shared.label)
-    settings = (
+    capacity = shared.scope() if shared is not None else None
+    settings: tuple[Any, ...] = (
         remote.mcp_url(host),
         recovery.account,
         capacity,
@@ -288,6 +293,8 @@ def _scope(
         adapter is not None,
         client is not None,
     )
+    if recovery.before_start is not None:
+        settings += ("before_start",)  # Refuse continuation without the final check. Preserve older seals.
     return {"scope": receipts.prompt_digest(json.dumps(settings)), "resume": recovery.resume is not None}
 
 
@@ -501,19 +508,25 @@ class _Dispatch:
             with _capacity(self.shared, workspace, self.stop, self.recorder, reporter, number, own) as descriptors:
                 if descriptors is None:
                     return {**receipt, "outcome": "not_started"}
-                return self.admitted(number, receipt, descriptors)
+                return self.admitted(number, receipt, descriptors, own)
         except (queue.Unavailable, receipts.Unavailable):
             if number not in reporter.refused:
                 reporter.halted.set()
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
 
-    def ready(self, descriptors: tuple[int, ...]) -> bool:
+    def ready(self, descriptors: tuple[int, ...], plan: SeatPlan | None) -> bool:
         """Provider setup may have taken time. Check both reservations again before creating a process."""
+        recovery = self.reporter.recovery
+        if recovery is not None and recovery.before_start is not None:
+            if self.stop.is_set() or plan is None or not self.reporter.authorize(plan, starting=True):
+                return False
         if not queue.held(self.shared, descriptors) or not self.recorder.can_start():
             self.reporter.halted.set()
         return not self.reporter.halted.is_set()
 
-    def admitted(self, number: int, receipt: dict[str, Any], descriptors: tuple[int, ...]) -> dict[str, Any]:
+    def admitted(
+        self, number: int, receipt: dict[str, Any], descriptors: tuple[int, ...], plan: SeatPlan | None
+    ) -> dict[str, Any]:
         recorder, reporter = self.recorder, self.reporter
         recovery = reporter.recovery
         try:
@@ -571,7 +584,7 @@ class _Dispatch:
                 functools.partial(recorder.ran, number),
                 lambda: strict.append(monotonic.now()),
                 reporter.halted if recovery else None,
-                lambda: self.ready(descriptors),
+                lambda: self.ready(descriptors, plan),
             )
         recorder.settle(number, receipt["outcome"] in ("timed_out", "interrupted"), *strict)
         if recorder.shared_refusal:

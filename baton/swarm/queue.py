@@ -47,6 +47,10 @@ class Queue:
     limit: int
     label: str
 
+    def scope(self) -> tuple[str, int, int, int, str]:
+        """Stable across ticket changes, unlike the directory's full stat result."""
+        return str(self.path), self.identity.st_dev, self.identity.st_ino, self.limit, self.label
+
 
 class Group(TypedDict):
     workspace: str

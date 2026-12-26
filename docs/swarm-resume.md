@@ -56,6 +56,14 @@ queue capacity, before admission and alias binding. Only the literal `True` admi
 check free of irreversible side effects. A process can die between the check and the admission.
 The reference alone proves nothing about the provider's active account.
 
+For a second check after `client.turn` builds the command, pass `before_start=check` to `Recovery`.
+The same `SeatPlan`, serialization, literal `True` requirement and refusal rules apply. Baton still
+checks the lease and record after this callback. The start marker already exists, so interruption
+during this check can leave an uncertain seat. A recorded refusal gives `not_started`. Continuation
+must preserve the presence of the check. The supervisor remains responsible for the callback itself.
+The [single-assignment dispatcher](swarm-adapters.md#dispatch-one-selected-assignment) always uses
+both checks and keeps even a pristine reservation held for reconciliation.
+
 * A false or missing grant, an unexpected callback exception, or a shared authority or journal
   failure closes admission. The launcher lets running processes settle. A caller's `stop` also
   interrupts running processes. Baton rechecks the queue identity, limit and active ticket after

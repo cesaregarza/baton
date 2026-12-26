@@ -28,6 +28,7 @@ underscore, can change without notice.
 | `baton.swarm.adapter.INTERFACE` | The revision of this interface. It is 1. See [Interface revision](#interface-revision). |
 | `baton.swarm.policy.Policy` | One seat's limits. |
 | `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
+| `baton.swarm.dispatch` | `one`, `Selection`, `Request` and `record_path` for [one reserved assignment](#dispatch-one-selected-assignment). |
 | `baton.swarm.results.ResultForm` | The one result a seat may post. See [One validated result](#one-validated-result). |
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
 | `baton.swarm.queue.tickets()` | Each live reservation in the [shared local queue](swarm.md#share-capacity-across-local-launches), by its local ID. |
@@ -69,7 +70,103 @@ if any is malformed. Otherwise it returns one decision per proposal in descendin
 input order. Only the first eligible proposal per key counts against simulated capacity. No decision
 reserves a slot, records a claim, contacts a provider, posts a result or authorizes execution or release.
 Repeated reads of the same snapshot give the same answer. The caller must establish snapshot completeness
-and freshness. Any future dispatch must check current authority and availability again at claim time.
+and freshness. Dispatch must check current authority and availability again at claim time.
+
+### Dispatch one selected assignment
+
+Use `dispatch.one` from a trusted Python supervisor. It can contact the host, bind a guest and run
+a process. There is no CLI, schedule or automatic retry. The [fictional scenarios](../tests/test_swarm_dispatch.py)
+use temporary storage, local test hosts and scripted clients. An atlas editor reads one assigned post.
+A vacancy researcher uses a private listing with no board tools. Run them offline with
+`uv run --locked pytest -q tests/test_swarm_dispatch.py`.
+
+```python
+from baton.swarm import dispatch, planning
+
+
+def offer(host, guest, *, read_snapshot, inputs, authorize, store, client, stop, now):
+    def select():
+        # Reopen and authenticate the same reviewed snapshot on each call.
+        goal, seen, records, expires = read_snapshot()
+        for decision in planning.dry_run(goal, seen, records):
+            if decision.reason == "eligible":
+                proposal = decision.proposal
+                stage, aliases, brief = inputs(proposal.assignment.id)
+                return dispatch.Selection(
+                    goal=goal,
+                    seen=seen,
+                    proposal=proposal,
+                    stage=stage,
+                    aliases=frozenset(aliases),
+                    brief=brief,
+                    expires=expires,
+                )
+        return None
+
+    return dispatch.one(
+        host,
+        guest,
+        store=store,
+        account="pool-7",
+        provider="reader",
+        model="baseline",
+        client=client,
+        select=select,
+        authorize=authorize,
+        stop=stop,
+        now=now,
+    )
+```
+
+The application supplies a complete observation and the first eligible proposal. Choose a permanent
+assignment ID for the work and include every equivalent ID in `aliases`. Use a distinct ID for a
+different task, including a second reader. Pin the reviewed inputs in the policy revision. Pass
+only the intended private context as the brief. Keep planner text, secrets and unrelated evidence out.
+The selector must be deterministic and safe to call from both supervisor and launcher threads.
+It can return `None` for an idle snapshot. A changed selection stops this call, even if another
+proposal is eligible. The launcher also accepts a single native `Assignment` directly in Python.
+
+Provide the original [pipeline stage](swarm-pipeline.md) with its pinned baseline. Register sources
+through intake first. Board parents come from assignment targets. Tool-free work needs a registered
+private reference in `Stage.private_inputs`. Missing or disputed ancestry blocks dispatch. The pipeline
+keeps sample control and prior enrollment. This route makes no experimental draw.
+
+Use an absolute, existing owner-only 0700 record store, separate from the pipeline and the
+[shared queue](swarm.md#share-capacity-across-local-launches). All writers must share the same
+original stores, host, queue and identity map. Baton checks every known name, including dangling
+links. Under the pipeline write lock it checks prior decisions across versions and exclusively
+creates the [recovery record](swarm-resume.md) at `record_path(store, workspace, key)`, named
+`workspace.key`. It commits before host login. A crash between creation and commit can leave a
+record without a decision. Keep it held. The lock ends before waiting in the queue.
+
+Return exactly `True` from `authorize(request)` only for a current grant covering the exact
+`request.selection`, host, account, provider, model, store and queue. There are three checks.
+
+| Phase | What the caller can verify |
+|---|---|
+| `reserve` | Before attempting the record. No run or ticket yet. |
+| `admit` | The native run and active queue ticket, before alias binding. |
+| `start` | The same run and active ticket after turn construction, before final lease and record checks. |
+
+At each phase Baton repeats dry admission on the reloaded selection and checks identity, STOP and
+expiry using the supplied aware clock. Use a shared `threading.Event` for STOP. The authority owns
+current credentials, route and review availability, complete cross-writer history and coordinated
+budget including review. A preview cannot reserve spend. Maintain the grant through process creation.
+Keep provider preparation and turn construction free of external effects. A bridge policy cannot
+isolate a client from the filesystem or network.
+
+`idle` means the selector returned no work. `refused` means preflight failed. `held` covers a
+collision, refusal after reservation, failure or missing confirmation. Even a completed turn stays
+held if a send has an unknown outcome or the policy did not offer sends. Inspect the original record
+and reconcile uncertainty. A record name alone does not prove the record exists. `returned` requires
+a completed turn and matching saved evidence. It grants no review credit. Use `Pipeline.collect`
+for separately attested private outputs. Validation, acceptance, new observations and publication
+stay with the caller.
+
+Upgrade readers before opting in. Compare legacy records, aliases and holds against the same
+fictional cases before retiring a wrapper. To roll back, stop new dispatches and preserve all
+records and pipeline history. Never move, prune or replay a reservation. Independent stores,
+omitted aliases, rollback or writers bypassing this contract can defeat duplicate prevention.
 
 ### Follow a finding into the next assignment
 
