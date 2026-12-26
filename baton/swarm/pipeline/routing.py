@@ -42,7 +42,7 @@ def restrict(assignment: Assignment, seat: Seat) -> Seat:
     return replace(seat, policy=narrowed)
 
 
-def _parents(db: Connection, refs: list[str]) -> tuple[list[str], str | None]:
+def _parents(db: Connection, refs: list[str], *, require_verified: bool = False) -> tuple[list[str], str | None]:
     samples = set()
     verified = bool(refs)
     for ref in refs:
@@ -51,6 +51,8 @@ def _parents(db: Connection, refs: list[str]) -> tuple[list[str], str | None]:
             samples.update(json.loads(source["samples"]))
         if source is None or source["exclusion"]:
             verified = False
+    if require_verified and not verified:
+        raise InvalidRequest("exclusive dispatch needs verified inputs")
     reason = "mixed_inputs" if len(samples) > 1 else None if verified else "unverified_inputs"
     return sorted(samples), reason
 
@@ -78,6 +80,27 @@ class Stage:
     name: str
     baseline: str
     private_inputs: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Single-assignment dispatch supplies all equivalent keys. Ordinary stages still allow explicit retries.
+    exclusive_keys: frozenset[str] = frozenset()
+
+    def _unused(self, db: Connection, work: tuple[Assignment, ...]) -> None:
+        """Serialize the cross-version check with the decision and the exclusive launch record create."""
+        if len(work) != 1 or work[0].id not in self.exclusive_keys or not all(map(machine_id, self.exclusive_keys)):
+            raise InvalidRequest("exclusive dispatch needs one assignment and its equivalent IDs")
+        for key in self.exclusive_keys:
+            # Machine IDs contain neither '/' nor glob metacharacters. Use the decisions primary-key index.
+            if db.execute("SELECT 1 FROM decisions WHERE identity GLOB ? LIMIT 1", (key + "/*",)).fetchone():
+                raise InvalidRequest("this assignment already has a reserved attempt")
+
+    def pending(self, run: str, task: Assignment) -> bool:
+        """A delayed conflict can quarantine a reservation while its seat is waiting for capacity."""
+        with self.pipeline.transaction(read_only=True) as (db, _):
+            attempt = db.execute(
+                """SELECT 1 FROM attempts
+                   WHERE run=? AND seat=1 AND identity=? AND disputed=0 AND outcome IS NULL""",
+                (run, f"{task.id}/{task.version}"),
+            ).fetchone()
+            return attempt is not None
 
     def _pin(self, db: Connection, host: str | None, plan: dict[str, Any], goal: str) -> None:
         if not machine_id(self.name) or not machine_id(self.baseline):
@@ -111,7 +134,7 @@ class Stage:
                 raise InvalidRequest("a pipeline retry lost proof of its original inputs")
             return identity, signature, details
 
-        samples, exclusion = _parents(db, parents)
+        samples, exclusion = _parents(db, parents, require_verified=bool(self.exclusive_keys))
         route = exclusion or _reserve_root(db, samples[0], identity, offer is not None)
         return (
             identity,
@@ -144,6 +167,8 @@ class Stage:
         if self.pipeline.workspace != plan["workspace"] or not self.private_inputs.keys() <= {one.id for one in work}:
             raise InvalidRequest("pipeline inputs must match the assigned workspace and seats")
         with self.pipeline.transaction() as (db, config):
+            if self.exclusive_keys:
+                self._unused(db, work)
             self._pin(db, config["host"], plan | {"host": digest(host)}, goal)
             draw = self._book(db, plan, work, bindings, spec, config["seed"], resume)
             yield draw
@@ -179,8 +204,10 @@ class Stage:
         draw = None
         if eligible and settings:
             draw = rollout.allocate(settings | {"eligible": eligible}, plan["workspace"], keys, len(work))
-        seal = digest([self.pipeline.run, plan, self.name, self.baseline, [sig for _, sig, _ in choices], draw])
-        plan["pipeline"] = seal
+        sealed = [self.pipeline.run, plan, self.name, self.baseline, [sig for _, sig, _ in choices], draw]
+        if self.exclusive_keys:
+            sealed.append(sorted(self.exclusive_keys))  # An ordinary stage cannot resume this reservation.
+        plan["pipeline"] = digest(sealed)
         _save(db, plan, choices, draw, resume)
         return (draw, brief) if draw else None
 

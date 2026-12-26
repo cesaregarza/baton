@@ -66,12 +66,14 @@ class Recovery:
     """Opt an assigned launch into recovery. Set `resume` to its run ID only to continue that same record.
 
     `account` is the supervisor's stable, non-secret account reference. `authorize` checks current authority
-    for one seat while it holds queue capacity. Only True grants a start. See docs/swarm-resume.md.
+    for one seat while it holds queue capacity. Optional `before_start` checks again after the provider
+    builds the turn, before process creation. Only True grants either step. See docs/swarm-resume.md.
     """
 
     account: str
     authorize: Callable[[SeatPlan], bool]
     resume: str | None = None
+    before_start: Callable[[SeatPlan], bool] | None = None
 
 
 class SeatRefused(Exception):
@@ -191,14 +193,16 @@ class Reporter:
         self.refused: set[int] = set()
         self._lock = threading.Lock()
 
-    def authorize(self, plan: SeatPlan) -> bool:
+    def authorize(self, plan: SeatPlan, *, starting: bool = False) -> bool:
         """Serialize the supervisor's decision with its events. A missing grant closes admission."""
         with self._lock:
             if self.halted.is_set() or plan.seat in self.refused:
                 return False
             try:
-                if self.recovery is not None and self.recovery.authorize(plan) is True:
-                    return True
+                if self.recovery is not None:
+                    check = self.recovery.before_start if starting else self.recovery.authorize
+                    if check is not None and check(plan) is True:
+                        return True
             except SeatRefused:
                 self.refused.add(plan.seat)
                 return False

@@ -1,0 +1,258 @@
+"""Reserve and launch just the selected assignment. See docs/swarm-adapters.md.
+
+The trusted selector reopens the same reviewed inputs. Neither a planner proposal nor an earlier
+grant is authority. Only the native launch record owns the key, including after an interruption.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Literal
+
+from baton import datadir
+from baton.config import ROLE_NAME
+from baton.errors import InvalidRequest
+from baton.swarm import launcher, planning, queue, receipts
+from baton.swarm.adapter import LaunchAdapter, Recovery, Seat, SeatPlan
+from baton.swarm.pipeline import Stage
+from baton.swarm.providers import Provider
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class Selection:
+    """One currently eligible proposal. Bind the reviewed inputs through the policy revision and stage."""
+
+    goal: planning.Goal
+    seen: planning.Observation
+    proposal: planning.Proposal
+    stage: Stage
+    expires: datetime
+    aliases: frozenset[str] = frozenset()
+    brief: str | None = None
+
+    @property
+    def key(self) -> str:
+        return self.proposal.assignment.id
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class Request:
+    """Private context for the independent authority. Never give it to a worker or write it to a log."""
+
+    selection: Selection
+    host: str
+    account: str
+    provider: str
+    model: str
+    store: Path
+    queue: queue.Queue
+    phase: Literal["reserve", "admit", "start"] = "reserve"
+    run: str | None = None
+    ticket: str | None = None
+
+
+def _require(allowed: bool) -> None:
+    if not allowed:
+        raise InvalidRequest("cannot confirm assignment dispatch")
+
+
+def record_path(store: Path, workspace: str, key: str) -> Path:
+    """A version, new route, stage or pipeline run never gives this key a second record."""
+    _require(store.is_absolute() and bool(ROLE_NAME.fullmatch(workspace)) and receipts.FIELDS["assignment_id"](key))
+    return datadir.canonical(store) / f"{workspace}.{key}"
+
+
+def _store(store: Path) -> os.stat_result:
+    info = store.lstat()
+    _require(store.resolve(strict=True) == store and stat.S_ISDIR(info.st_mode))
+    _require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700)
+    return info
+
+
+def _occupied(path: Path) -> bool:
+    try:
+        path.lstat()  # Even an empty directory or a dangling link holds this key.
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _validated(choice: Selection) -> Selection:
+    goal, seen, stage = choice.goal, choice.seen, choice.stage
+    _require(choice.expires.utcoffset() is not None)
+    (decision,) = planning.dry_run(goal, seen, [choice.proposal.dump()])
+    _require(decision.reason == "eligible" and decision.proposal == choice.proposal)
+    _require(isinstance(choice.aliases, frozenset) and all(map(receipts.FIELDS["assignment_id"], choice.aliases)))
+    _require(not any(seen.blocked(key) or key in seen.accepted or key in seen.completed for key in choice.aliases))
+    _require(goal.workspace == stage.pipeline.workspace and not stage.exclusive_keys)
+    # The supervisor may reuse a mutable dictionary when rebuilding the private input mapping.
+    frozen = replace(stage, private_inputs=MappingProxyType(dict(stage.private_inputs)))
+    return replace(choice, stage=frozen)
+
+
+class _Guard(LaunchAdapter):
+    ticket: str | None = None
+    digest: str | None = None
+
+    def __init__(
+        self,
+        request: Request,
+        select: Callable[[], Selection | None],
+        authorize: Callable[[Request], bool],
+        stop: threading.Event,
+        now: Callable[[], datetime],
+    ) -> None:
+        self.request, self.select, self.authorize = request, select, authorize
+        self.stop, self.now = stop, now
+        self.root = _store(request.store)
+        choice = request.selection
+        self.other = tuple(record_path(request.store, choice.goal.workspace, k) for k in choice.aliases - {choice.key})
+
+    def seat(self, plan: SeatPlan) -> Seat:
+        choice = self.request.selection
+        _require(plan.seat == plan.agents == 1 and plan.workspace == choice.goal.workspace)
+        _require(plan.assignment == choice.proposal.assignment)
+        self.plan = replace(plan, provider=self.request.provider, model=self.request.model)
+        return Seat(brief=choice.brief, policy=choice.goal.policy, selection="assigned")
+
+    def observe(self, event: dict[str, Any]) -> None:
+        _require(event["run"] == self.plan.run and event["seat"] == 1)
+        if event["event"] == "queued":
+            self.ticket = event["ticket"]
+        if event["event"] == "starting":
+            self.digest = event["assignment"]
+
+    def _current(self, request: Request) -> None:
+        choice = request.selection
+        _require(os.path.samestat(self.root, _store(request.store)))
+        shared = queue.configured()
+        _require(shared is not None and shared.scope() == request.queue.scope())
+        if request.run is not None:
+            _require(not any(map(_occupied, self.other)))
+            (ticket,) = (item for item in queue.tickets() if item["id"] == request.ticket)
+            _require(
+                ticket["state"] == "active"
+                and ticket["workspace"] == choice.goal.workspace
+                and ticket["label"] == request.queue.label
+            )
+            _require(choice.stage.pending(request.run, choice.proposal.assignment))
+        _require(self.now() < choice.expires and not self.stop.is_set())
+
+    def check(self, phase: Literal["reserve", "admit", "start"], plan: SeatPlan | None = None) -> bool:
+        request = self.request
+        if phase != "reserve":
+            _require(plan == self.plan and self.ticket is not None)
+            request = replace(request, phase=phase, run=self.plan.run, ticket=self.ticket)
+        self._current(request)
+        _require(self.authorize(request) is True)
+        current = self.select()
+        _require(current is not None and _validated(current) == request.selection)
+        self._current(request)
+        return True
+
+
+def _receipt(report: dict[str, Any], guard: _Guard, path: Path, held: dict[str, Any]) -> dict[str, Any]:
+    """Confirm the same successful execution in both accounts. Neither proves acceptance."""
+    saved = receipts.inspect(path)
+    run = saved["run"]
+    _require(report["record"] == {"saved": True, "path": str(path)} and run["record_schema"] == receipts.EVIDENCE)
+    _require(report["run"] == run["id"] == guard.plan.run and report["pipeline"] == run["pipeline"])
+    _require(
+        report["workspace"] == run["workspace"] == guard.plan.workspace and report["requested"] == run["agents"] == 1
+    )
+    _require(
+        report["provider"] == run["provider"] == guard.plan.provider
+        and report["model"] == run["model"] == guard.plan.model
+    )
+    _require(report["state"] == run["state"] == "finished" and report["seats"] == saved["seats"])
+    (seat,) = saved["seats"]
+    _require(all(seat[k] == v for k, v in guard.plan.assignment.identity().items()))
+    _require(seat["policy_revision"] == held["plan"])
+    result = dict(held, run=run["id"], state=seat["state"], outcome=seat["outcome"])
+    if seat["outcome"] == "completed":
+        _require(report["completed"] == 1 and seat["state"] == "returned" and seat["send_log"] == "complete")
+        _require(guard.digest is not None and seat["assignment"] == guard.digest)
+        _require(report["lifecycle"] == {"delivered": True, "refused": [], "halted": False})
+        result["status"] = "returned"
+    return result
+
+
+def one(
+    host: str,
+    bearer: str,
+    *,
+    store: Path,
+    account: str,
+    provider: str,
+    model: str,
+    client: Provider,
+    select: Callable[[], Selection | None],
+    authorize: Callable[[Request], bool],
+    stop: threading.Event,
+    now: Callable[[], datetime],
+) -> dict[str, Any]:
+    """Offer exactly one assignment. No fallback, retry, continuation, review or publication."""
+    failure: dict[str, Any] = {"status": "refused"}
+    try:
+        _require(isinstance(stop, threading.Event) and not stop.is_set() and callable(authorize))
+        _require(all(type(s) is str and s.strip() for s in (host, bearer, account, provider, model)))
+        _require(all(callable(getattr(client, name, None)) for name in ("prepare", "turn", "failure")))
+        shared = queue.configured()
+        if shared is None:
+            return failure
+        _require(not (store.is_relative_to(shared.path) or shared.path.is_relative_to(store)))
+        initial = select()
+        if initial is None:
+            return {"status": "idle"}
+        choice = _validated(initial)
+        request = Request(
+            selection=choice, host=host, account=account, provider=provider, model=model, store=store, queue=shared
+        )
+        path = record_path(store, choice.goal.workspace, choice.key)
+        guard = _Guard(request, select, authorize, stop, now)
+        held = dict(
+            status="held",
+            state="unknown",
+            reviewed=False,
+            key=choice.key,
+            version=choice.seen.revision,
+            plan=choice.goal.policy.revision,
+            record=path.name,
+        )
+        if _occupied(path) or any(map(_occupied, guard.other)):
+            return held
+
+        guard.check("reserve")
+        if any(map(_occupied, guard.other)):
+            return held
+        failure = held  # From here a lost response may refer to a durable reservation.
+        report = launcher.launch(
+            host,
+            bearer,
+            workspace=choice.goal.workspace,
+            provider=provider,
+            model=model,
+            client=client,
+            goal=choice.goal.objective,
+            assignments=choice.proposal.assignment,
+            concurrency=1,
+            stop=stop,
+            record=str(path),
+            record_schema=receipts.EVIDENCE,
+            adapter=guard,
+            stage=replace(choice.stage, exclusive_keys=choice.aliases | {choice.key}),
+            recovery=Recovery(
+                account, lambda plan: guard.check("admit", plan), before_start=lambda plan: guard.check("start", plan)
+            ),
+        )
+        return _receipt(report, guard, path, held)
+    except Exception:
+        # Never echo exceptions from the selector, authority, filesystem, host or provider.
+        return failure
