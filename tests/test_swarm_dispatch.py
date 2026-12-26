@@ -1798,14 +1798,23 @@ def test_process_clearance_or_incomplete_marker_evidence_prevents_release(produc
         monkeypatch.setattr(launcher, "run_process", failed)
         assert run()["status"] == "held" and receipts.inspect(path)["seats"][0]["reason"] == "client_not_started"
         assert pipeline.report()["attempts"][-1]["clearance"] == 1
-    else:
+    elif fault == "missing":
         assert run(authorize=lambda request: request.phase != "start")["status"] == "held"
-        log = path / "sends-1.jsonl"
-        if fault == "missing":
-            log.unlink()
-        else:
-            with log.open("ab") as stream:
+        (path / "sends-1.jsonl").unlink()
+    else:
+        outcome = receipts.Recorder.outcome
+
+        def damaged(recorder, number, receipt):
+            kept = outcome(recorder, number, receipt)
+            with (path / "sends-1.jsonl").open("ab") as stream:
                 stream.write(b"{}\n")
+            return kept
+
+        monkeypatch.setattr(receipts.Recorder, "outcome", damaged)
+        result = run(authorize=lambda request: request.phase != "start")
+        (seat,) = receipts.inspect(path)["seats"]
+        assert (seat["state"], seat["outcome"]) == ("may_have_started", "not_started")
+        assert result["status"] == "held" and result["starts"] is None
     assert execution.settle_not_started(**proof, authorize=pytest.fail)["status"] == "held"
     assert "not_started" not in pipeline.report()["attempts"][-1]
     assert execution.receipt(**proof)["status"] == run()["status"] == "held"

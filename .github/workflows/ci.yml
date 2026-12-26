@@ -32,7 +32,21 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
-      - run: uv run pytest -q -n auto --durations=10
+      - run: uv run pytest -q -rs -n auto --durations=10 --junitxml=tests.xml
+      - name: Confirm dispatch scenarios ran without skips
+        run: |
+          python3 - <<'EOF'
+          import xml.etree.ElementTree as ElementTree
+
+          cases = [
+              case for case in ElementTree.parse("tests.xml").iter("testcase")
+              if "test_swarm_dispatch" in case.get("classname", "").split(".")
+          ]
+          skipped = [case.get("name") for case in cases if case.find("skipped") is not None]
+          if not cases or skipped:
+              raise SystemExit(f"test_swarm_dispatch.py collected {len(cases)} cases, skipped {skipped}")
+          print(f"tests/test_swarm_dispatch.py ran {len(cases)} cases, none skipped")
+          EOF
 
   postgres:
     runs-on: ubuntu-latest

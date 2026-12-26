@@ -257,7 +257,12 @@ def _run(guard: _Guard, bearer: str, client: Provider, recorder: receipts.Record
     )
     report = launcher._recovered(recorder, reporter, plan, seats)
     (seat,) = report["seats"]
-    guard.starts = 1 if seat["state"] == "returned" else 0 if seat["outcome"] is not None else guard.starts
+    if seat["state"] == "may_have_started":
+        guard.starts = None
+    elif seat["state"] == "returned":
+        guard.starts = 1
+    elif seat["outcome"] is not None:
+        guard.starts = 0
     _require(report["record"]["saved"] and report["completed"] == 1 and report["state"] == "finished")
     result = recover(pipeline=guard.pipeline, store=request.store, claim=claim, binding=guard.binding)
     _require(result["status"] == "replayed")
