@@ -1,0 +1,326 @@
+"""Private, read-only reconciliation for a single-assignment dispatch store. Never a grant."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from baton.database import Connection, Row
+from baton.errors import InvalidRequest
+from baton.swarm import observer as cursor
+from baton.swarm import queue, receipts, reservation
+from baton.swarm.feedback import Snapshot
+from baton.swarm.pipeline import Pipeline
+from baton.swarm.pipeline.lineage import digest, machine_id
+
+type _Summary = dict[str, Any]
+type _Replay = Callable[[int, str], Snapshot]
+type _Producers = dict[str, tuple[str, str]]  # Run to assignment identity and exact receipt digest.
+_METRICS = ("verified_units", "total_units", "human_handoffs", "planner_micros", "worker_micros")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Measured(Snapshot):
+    """Optional owner-attested coverage at this observation and cumulative handoffs and billed costs."""
+
+    verified_units: int | None = None
+    total_units: int | None = None
+    human_handoffs: int | None = None
+    planner_micros: int | None = None
+    worker_micros: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in _METRICS:
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value < 0):
+                raise InvalidRequest("a measured count must be a nonnegative integer or unknown")
+        if self.verified_units is not None and self.total_units is not None and self.verified_units > self.total_units:
+            raise InvalidRequest("verified units exceed the observed population")
+
+
+def _counts(snapshot: Snapshot) -> _Summary:
+    seen = snapshot.seen
+    occupied = seen.occupied()
+    states = Counter(seen.blocked(k) or ("accepted" if k in seen.accepted else "completed") for k in occupied)
+    return {
+        "goal_revision": snapshot.goal.revision,
+        "revision": seen.revision,
+        "occupied": len(occupied),
+        "states": dict(sorted(states.items())),
+        "awaiting_review": sum(row.status == "awaiting_review" for row in snapshot.outcomes),
+        "unoccupied_gaps": len({gap.key for gap in seen.gaps} - occupied),
+        "free_slots": seen.free_slots,
+        "remaining_micros": seen.remaining_micros,
+        "owner_attested": {k: getattr(snapshot, k) if isinstance(snapshot, Measured) else None for k in _METRICS},
+    }
+
+
+def _history(db: Connection, workspace: str, replay: _Replay) -> tuple[list[_Summary], list[str], Snapshot | None]:
+    timeline: list[_Summary] = []
+    pins: list[str] = []
+    latest = None
+    for row in db.execute("SELECT * FROM observations ORDER BY position"):
+        pin, position = row["pin"], row["position"]
+        if not receipts.FIELDS["digest"](pin) or row["applied"] not in (0, 1):
+            raise InvalidRequest("invalid observation record")
+        entry: _Summary = {"position": position, "status": "superseded"}
+        timeline.append(entry)
+        if not row["applied"]:
+            continue
+        if not pins or pins[-1] != pin:
+            pins.append(pin)
+        latest = None
+        try:
+            snapshot = replay(position, pin)
+            if cursor._stopped(snapshot, workspace, position) or cursor._digest(snapshot) != row["digest"]:
+                entry["status"] = "mismatch"
+                continue
+            entry.update(status="replayed", counts=_counts(snapshot))
+            latest = snapshot
+        except Exception:
+            # Archive failures may contain private source data. Never carry a previous reading forward.
+            entry["status"] = "unavailable"
+    return timeline, pins, latest
+
+
+def _pressure() -> _Summary:
+    try:
+        sample = queue.snapshot()
+    except Exception:
+        return {"status": "unavailable"}
+    if sample["limit"] is None:
+        return {"status": "unconfigured"}
+    ages = [g["oldest_wait_seconds"] for g in sample["groups"] if g["oldest_wait_seconds"] is not None]
+    return dict(
+        status="observed",
+        limit=sample["limit"],
+        active=sample["active"],
+        waiting=sample["waiting"],
+        oldest_wait_seconds=max(ages, default=None),
+    )
+
+
+def _assignment(identity: str) -> tuple[str, int]:
+    key, raw = identity.split("/")
+    version = int(raw)
+    if not machine_id(key) or not receipts.FIELDS["assignment_version"](version) or raw != str(version):
+        raise InvalidRequest("invalid assignment identity")
+    return key, version
+
+
+def _binding(details: _Summary) -> str:
+    if "handoff" not in details:
+        return "absent"
+    return "digest" if receipts.FIELDS["digest"](details["handoff"]) else "invalid"
+
+
+def _matches(row: Row, details: _Summary, record: _Summary, workspace: str) -> bool:
+    run = record["run"]
+    (seat,) = record["seats"]
+    assignment = details["assignment_id"], details["version"]
+    return (
+        run["workspace"] == workspace
+        and run["id"] == row["run"]
+        and run["pipeline"] == row["seal"]
+        and run["state"] != "damaged"
+        and row["seat"] == seat["seat"] == 1
+        and receipts.FIELDS["assignment_version"](assignment[1])
+        and assignment == (seat["assignment_id"], seat["assignment_version"])
+        and row["identity"] == f"{assignment[0]}/{assignment[1]}"
+        and all(details[k] == run[k] for k in ("provider", "model"))
+    )
+
+
+def _status(row: Row, record: _Summary) -> str:
+    (seat,) = record["seats"]
+    if row["disputed"]:
+        return "disputed"
+    if seat["state"] == "may_have_started" or any(send["status"] == "unknown" for send in seat["sends"]):
+        return "uncertain"
+    if seat["state"] == "returned" and seat["send_log"] != "complete":
+        return "uncertain"
+    if row["state"] != seat["state"] or row["outcome"] != seat["outcome"]:
+        return "divergent"
+    return "matched"
+
+
+def _parents(db: Connection, row: Row, details: _Summary, records: _Producers) -> list[str] | None:
+    edges = db.execute(
+        """SELECT lineage.ref, lineage.run, lineage.seat, lineage.exclusion
+           FROM inputs LEFT JOIN lineage USING(ref) WHERE identity=?""",
+        (row["identity"],),
+    ).fetchall()
+    if any(edge["ref"] is None or edge["exclusion"] is not None for edge in edges):
+        return None
+    if sorted(details["parents"]) != sorted(edge["ref"] for edge in edges):
+        return None
+    producers = {edge["run"] for edge in edges if edge["run"] is not None}
+    if not producers <= records.keys() or any(edge["seat"] != (1 if edge["run"] else None) for edge in edges):
+        return None
+    if "reservation" in details:
+        terms = details["reservation"]
+        source = terms["parent"]
+        expected = f"{source['assignment_id']}/{source['version']}", terms["receipt"]
+        if details["parents"] != [source["ref"]] or producers != {source["run"]}:
+            return None
+        if records[source["run"]] != expected:
+            return None
+    return sorted(producers)
+
+
+def _planned(pipeline: Pipeline, row: Row, details: _Summary, path: Path) -> bool:
+    run, bound, record = reservation._plan(path)
+    terms = details["reservation"]
+    plan = {k: run[k] for k in ("workspace", "provider", "model")} | {"run": run["id"]}
+    sealed = [pipeline.run, plan, details["stage"], details["baseline"], [row["signature"]], None]
+    return (
+        row["state"] == "planned"
+        and row["outcome"] is None
+        and _binding(details) != "invalid"
+        and row["seal"] == digest([*sealed, details["aliases"], terms])
+        and terms["pin"] == bound["policy_revision"]
+        and details["record_digest"] == record
+        and terms["store"] == list(reservation._identity(path.parent))
+    )
+
+
+def _inspect(
+    db: Connection,
+    pipeline: Pipeline,
+    row: Row,
+    details: _Summary,
+    path: Path,
+    result: _Summary,
+    records: _Producers,
+) -> str:
+    try:
+        record = receipts.inspect(path)
+    except Exception:
+        return "unreadable"
+    try:
+        if not _matches(row, details, record, pipeline.workspace):
+            return "mismatch"
+        (seat,) = record["seats"]
+        result.update(state=seat["state"], outcome=seat["outcome"], coverage=seat["send_log"])
+        parents = _parents(db, row, details, records)
+        if parents is None:
+            return "mismatch"
+        result["parent_runs"] = parents
+        if "reservation" in details:
+            if row["disputed"]:
+                return "disputed"
+            if seat["state"] != "untouched" or not _planned(pipeline, row, details, path):
+                return "mismatch"
+            return "matched"
+        if "record_digest" in details or "handoff" in details:
+            return "unlinked"
+        status = _status(row, record)
+        if status == "matched" and record["run"]["state"] == "finished" and seat["outcome"] == "completed":
+            records[row["run"]] = row["identity"], reservation._fingerprint(record)
+        return status
+    except Exception:
+        return "mismatch"
+
+
+def _claim(identity: str, details: _Summary, pins: list[str], latest: Snapshot | None) -> _Summary:
+    terms = details["reservation"]
+    key, version = _assignment(identity)
+    pin = terms["pin"]
+    origin = "older" if pin in pins else "unknown"
+    if pins and pin == pins[-1]:
+        origin = "current"
+    elif len(pins) > 1 and pin == pins[-2]:
+        origin = "preceding"
+    observed = None
+    if latest is not None:
+        seen = latest.seen
+        settled = "accepted" if key in seen.accepted else "completed" if key in seen.completed else "absent"
+        observed = seen.blocked(key) or settled
+    ceiling = terms["ceiling_micros"]
+    if type(ceiling) is not int or ceiling < 0:
+        raise InvalidRequest("invalid reservation ceiling")
+    return {
+        "key_digest": receipts.prompt_digest(key),
+        "version": version,
+        "origin": origin,
+        "observed": observed,
+        "binding": _binding(details),
+        "ceiling_micros": ceiling,
+    }
+
+
+def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str], latest: Snapshot | None) -> _Summary:
+    reservation._identity(store)
+    prefix = pipeline.workspace + "."
+    paths = {p.name.removeprefix(prefix): p for p in store.iterdir() if p.name.startswith(prefix)}
+    decisions = {
+        row["identity"]: json.loads(row["details"], object_pairs_hook=receipts.unique_keys)
+        for row in db.execute("SELECT * FROM decisions ORDER BY rowid")
+    }
+    claims = [_claim(identity, d, pins, latest) for identity, d in decisions.items() if "reservation" in d]
+    attempts = db.execute(
+        """SELECT a.*, l.seal, d.signature,
+                  (SELECT count(*) FROM lineage
+                   WHERE run=a.run AND seat=a.seat AND exclusion IS NOT NULL) AS excluded_outputs
+           FROM attempts a
+           LEFT JOIN launches l USING(run) LEFT JOIN decisions d USING(identity) ORDER BY a.rowid"""
+    ).fetchall()
+    keys = Counter(_assignment(row["identity"])[0] for row in attempts)
+    records: _Producers = {}
+    rows = []
+    # A private output must have a matched, earlier producer in this same inventory.
+    for row in attempts:
+        key, version = _assignment(row["identity"])
+        details = decisions.get(row["identity"])
+        item: _Summary = dict(
+            key_digest=receipts.prompt_digest(key),
+            version=version,
+            excluded_outputs=row["excluded_outputs"],
+            run=row["run"] if receipts.FIELDS["run"](row["run"]) else None,
+            seat=row["seat"] if type(row["seat"]) is int else None,
+            disputed=bool(row["disputed"]),
+            planned=row["state"] == "planned",
+        )
+        if not details or not row["seal"]:
+            status = "unlinked"
+        elif keys[key] > 1 or any(alias in paths for alias in details.get("aliases", ()) if alias != key):
+            status = "ambiguous"
+        elif key not in paths:
+            status = "missing"
+        else:
+            status = _inspect(db, pipeline, row, details, paths[key], item, records)
+        rows.append(item | {"receipt": status})
+    launches = {row["run"] for row in db.execute("SELECT run FROM launches")}
+    unattached = len(decisions.keys() - {row["identity"] for row in attempts})
+    unused = len(launches - {row["run"] for row in attempts})
+    orphans = sorted(receipts.prompt_digest(k) for k in paths.keys() - keys.keys())
+    return {
+        "attempts": rows,
+        "unattached_decisions": unattached,
+        "unattached_launches": unused,
+        "orphan_records": orphans,
+        "incomplete": bool(unattached or unused or orphans) or any(r["receipt"] != "matched" for r in rows),
+        "reservations": claims,
+        "committed_micros": sum(claim["ceiling_micros"] for claim in claims),
+    }
+
+
+def report(*, observer: cursor.Observer, pipeline: Pipeline, store: Path, replay: _Replay) -> _Summary:
+    """Read existing private records only. The caller supplies a pure, authenticated historical replay."""
+    try:
+        if observer.workspace != pipeline.workspace:
+            raise InvalidRequest("workspace mismatch")
+        with observer._transaction(read_only=True) as (db, state):
+            timeline, pins, latest = _history(db, observer.workspace, replay)
+            with pipeline.transaction(read_only=True) as (lineage, _):
+                native = _inventory(lineage, pipeline, store, pins, latest)
+            stopped = state["stopped_through"]
+            if stopped is not None and type(stopped) is not int:
+                raise InvalidRequest("invalid stop cutoff")
+    except Exception:
+        raise InvalidRequest("progress needs intact private observer, pipeline and record stores") from None
+    return dict(native, observations=timeline, stopped_through=stopped, queue=_pressure())

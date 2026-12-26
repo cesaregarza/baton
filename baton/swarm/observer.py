@@ -194,15 +194,16 @@ class Observer:
         return cls(path, workspace)
 
     @contextmanager
-    def _transaction(self) -> Generator[tuple[Connection, Row]]:
+    def _transaction(self, *, read_only: bool = False) -> Generator[tuple[Connection, Row]]:
         path = datadir.canonical(self.directory)
         with datadir.opened(path, create=False) as fd:
             info = datadir.stat_file(fd, _DATABASE, directory=path)
-            with open_private(path / _DATABASE) as db, db.transaction():
-                row = db.execute("SELECT * FROM supervisor").one()
-                if (row["workspace"], row["device"], row["inode"]) != (self.workspace, info.st_dev, info.st_ino):
-                    raise InvalidRequest("observer store does not match this workspace or file")
-                yield db, row
+            with open_private(path / _DATABASE, read_only=read_only) as db:
+                with db.snapshot() if read_only else db.transaction():
+                    row = db.execute("SELECT * FROM supervisor").one()
+                    if (row["workspace"], row["device"], row["inode"]) != (self.workspace, info.st_dev, info.st_ino):
+                        raise InvalidRequest("observer store does not match this workspace or file")
+                    yield db, row
 
     @contextmanager
     def current(
