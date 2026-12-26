@@ -22,7 +22,7 @@ def _object(path: str, option: str) -> dict[str, Any]:
 
 def execute(args: argparse.Namespace) -> dict[str, Any]:
     try:
-        key = _object(args.reference, "--reference") if args.reference else None
+        key = _object(args.reference, "--reference") if args.reference is not None else None
         if args.operation == "report":
             plan, attempts = comparison.load(Path(args.record))
             score = scripted.scorer(plan, key) if key is not None else None

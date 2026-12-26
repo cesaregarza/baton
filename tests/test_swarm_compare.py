@@ -21,6 +21,21 @@ def _command(capsys, *args, code=0):
     return json.loads(out)
 
 
+def test_blank_reference_is_invalid_before_dispatch(tmp_path, capsys):
+    record = tmp_path / "sample"
+    _command(capsys, "launch", "--spec", SPEC, "--reference", "", "--record", record, code=1)
+    assert not record.exists()
+
+
+def test_grader_keeps_the_pinned_labels():
+    key = json.loads(REFERENCE.read_text())
+    plan = comparison.prepare(json.loads(SPEC.read_text()), scripted.Scripted(scripted.fingerprint(key)))
+    grade = scripted.scorer(plan, key)
+    assert grade("a1", "yes") == "false_approval"
+    key["labels"]["a1"] = "yes"
+    assert grade("a1", "yes") == "false_approval"
+
+
 def test_offline_comparison_is_local_and_grades_only_the_pinned_evidence(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("BATON_HOST", "https://unreachable.invalid")
     monkeypatch.setenv("BATON_TOKEN_COMMAND", "not-a-command")

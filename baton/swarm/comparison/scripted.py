@@ -94,6 +94,7 @@ def scorer(plan: dict[str, Any], key: dict[str, Any]) -> Callable[[str, Any], st
         or any(label not in ("yes", "no", "unknown", None) for label in labels.values())
     ):
         raise ValueError("reference does not cover these inputs")
+    labels = labels.copy()
 
     def grade(identifier: str, answer: Any) -> str:
         expected = labels[identifier]
