@@ -18,7 +18,7 @@ import test_swarm_adapter
 import test_swarm_rollout
 
 from baton.errors import InvalidRequest
-from baton.swarm import dispatch, feedback, launcher, planning, queue, receipts, reservation
+from baton.swarm import dispatch, feedback, launcher, planning, progress, queue, receipts, reservation
 from baton.swarm.observer import Observer
 from baton.swarm.pipeline import Pipeline, PrivateOutput, Stage
 from baton.swarm.policy import Policy
@@ -321,7 +321,7 @@ def test_dispatch_revocation_after_slow_setup_blocks_the_process_and_keeps_the_r
     assert offer(job)["status"] == "held"
 
 
-def test_dispatch_keeps_a_lost_post_receipt_held_even_when_the_process_completed(host, job, monkeypatch):
+def test_dispatch_keeps_a_lost_post_receipt_held_even_when_the_process_completed(host, job, monkeypatch, tmp_path):
     choice = job["select"]()
     goal = replace(choice.goal, policy=Policy("post-v1", tools=("send_message",), conversation="conv_1"))
     choice = replace(choice, goal=goal, proposal=next(DEMO.propose(goal, choice.seen)))
@@ -349,6 +349,15 @@ def test_dispatch_keeps_a_lost_post_receipt_held_even_when_the_process_completed
     assert offer(job, select=lambda: choice, client=client)["status"] == "held"
     assert len(post_host.calls) == host.count("start") == 1
     assert choice.stage.pipeline.report()["descendants"] == 0
+    observed = progress.report(
+        observer=Observer.create(tmp_path / "cursor", "north"),
+        pipeline=choice.stage.pipeline,
+        store=job["store"],
+        replay=pytest.fail,
+    )
+    (attempt,) = observed["attempts"]
+    assert attempt["receipt"] == "uncertain" and attempt["outcome"] == "completed"
+    assert not observed["observations"] and len(post_host.calls) == 1
 
 
 @pytest.mark.parametrize("failure", ["setup", "lost", "exit"])
@@ -758,6 +767,14 @@ def test_handoff_matches_the_prompt_and_recovery_scope_of_scripted_dispatch(job,
     assert prepared.binding == receipts.prompt_digest(json.dumps(expected, sort_keys=True, separators=(",", ":")))
 
 
+def tables(transaction):
+    with transaction as (db, _):
+        saved = {}
+        for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+            saved[name] = [dict(row) for row in db.execute(f'SELECT * FROM "{name}" ORDER BY rowid')]
+        return saved
+
+
 def test_one_preparation_survives_a_lost_reply_and_still_needs_fresh_authority(planned, host, shared_queue):
     offer, path, prepare = planned
     claim = prepare.keywords["claim"]
@@ -765,18 +782,11 @@ def test_one_preparation_survives_a_lost_reply_and_still_needs_fresh_authority(p
     before = test_swarm.unchanged(path)
     start = threading.Barrier(2, timeout=10)
 
-    def tables(transaction):
-        with transaction as (db, _):
-            saved = {}
-            for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
-                saved[name] = [dict(row) for row in db.execute(f'SELECT * FROM "{name}" ORDER BY rowid')]
-            return saved
-
     def snapshot():
         history = tables(pipeline.transaction(read_only=True))
         for row in history["decisions"]:
             row["details"] = json.loads(row["details"], object_pairs_hook=receipts.unique_keys)
-        return history, tables(prepare.keywords["observer"]._transaction())
+        return history, tables(prepare.keywords["observer"]._transaction(read_only=True))
 
     expected = snapshot()
 
@@ -1002,3 +1012,216 @@ def test_stop_after_pipeline_commit_withholds_assignment_until_a_fresh_grant(pla
     recovered = prepare(position=2)
     assert recovered.status == "replayed" and recovered.binding == committed["handoff"]
     assert pipeline.report()["attempts"][-1] == committed and not queue.tickets()
+
+
+def test_progress_reads_all_claims_after_restart_even_while_stopped(planned, observed_job, tmp_path, monkeypatch):
+    original, _, prepare = planned
+    assert prepare().status == "ready"
+    pending = frozenset({"verify"})
+    _, _, second = observed_job(2, "another", revision=3, pending=pending)
+    assert second()["status"] == "reserved"
+    both = pending | {"another"}
+    first, _, third = observed_job(3, "next", revision=4, pending=both)
+    assert first.report[0] == "planned" and third(authorize=lambda _: False)["status"] == "refused"
+    replay = third.keywords["replay"]
+    observer = Observer(tmp_path / "cursor", "north")
+    assert observer.advance(4, third.keywords["pin"], pytest.fail, replay).status == "unchanged"
+    assert observer.advance(5, second.keywords["pin"], pytest.fail, replay).status == "duplicate_event"
+    assert observer.advance(2, "", pytest.fail, pytest.fail, stopped=True).status == "stopped"
+    pipeline = Pipeline(tmp_path / "jobs", "north", "jobs")
+    report = partial(progress.report, observer=observer, pipeline=pipeline, store=tmp_path / "records", replay=replay)
+
+    def snapshot():
+        records = tables(pipeline.transaction(read_only=True))
+        history = tables(observer._transaction(read_only=True))
+        files = {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None) for p in tmp_path.rglob("*")}
+        return records, history, files
+
+    for operation in ("advance", "current"):
+        monkeypatch.setattr(Observer, operation, pytest.fail)
+    for owner, name in ((Pipeline, "collect"), (reservation, "one"), (reservation, "prepare"), (feedback, "tick")):
+        monkeypatch.setattr(owner, name, pytest.fail)
+    with reserve(queue.configured(), "unrelated", threading.Event()):
+        before = snapshot()
+        saved = report()
+        assert saved == report() and snapshot() == before
+        assert saved["stopped_through"] == 5 and saved["committed_micros"] == 8
+        assert saved["queue"] == dict(status="observed", limit=2, active=1, waiting=0, oldest_wait_seconds=None)
+        assert [r["receipt"] for r in saved["attempts"]] == ["matched"] * 3
+        assert [r["state"] for r in saved["attempts"]] == ["returned", "untouched", "untouched"]
+        assert not saved["orphan_records"] and not saved["unattached_decisions"] and not saved["unattached_launches"]
+        older, recent = saved["reservations"]
+        assert (older["origin"], recent["origin"]) == ("older", "preceding")
+        assert older["observed"] == recent["observed"] == "pending"
+        assert older["binding_recorded"] and not recent["binding_recorded"]
+        assert saved["observations"][-1] == {"position": 5, "status": "superseded"}
+        counts = saved["observations"][-2]["counts"]
+        assert counts["states"] == {"accepted": 1, "pending": 2} and counts["occupied"] == 3
+        assert counts["unoccupied_gaps"] == 1 and set(counts["owner_attested"].values()) == {None}
+        private = (original.selection.brief, original.parent.ref, str(tmp_path), "unrelated", "independently verified")
+        assert not any(value in json.dumps(saved) for value in private)
+
+    def missing(position, pin):
+        if position == 4:
+            raise OSError("private input")
+        return replay(position, pin)
+
+    monkeypatch.delenv(queue.DIRECTORY_ENV)
+    partial_history = report(replay=missing)
+    assert partial_history["queue"] == {"status": "unconfigured"}
+    assert partial_history["observations"][-2] == {"position": 4, "status": "unavailable"}
+    assert all(row["observed"] is None for row in partial_history["reservations"])
+    monkeypatch.setenv(queue.DIRECTORY_ENV, str(tmp_path / "missing"))
+    assert report()["queue"] == {"status": "unavailable"}
+    assert not (tmp_path / "missing").exists()
+
+
+def test_progress_retains_incomplete_disputed_and_orphan_claims(planned, tmp_path):
+    original, path, prepare = planned
+    pipeline = original.selection.stage.pipeline
+    report = partial(
+        progress.report,
+        observer=prepare.keywords["observer"],
+        pipeline=pipeline,
+        store=path.parent,
+        replay=prepare.keywords["replay"],
+    )
+    parent = path.parent / "north.north"
+    alias = path.parent / "north.former"
+    path.rename(alias)
+    assert report()["attempts"][-1]["receipt"] == "ambiguous"
+    alias.rename(tmp_path / "orphan")
+    assert report()["attempts"][-1]["receipt"] == "missing"
+    path.mkdir(mode=0o700)
+    assert report()["attempts"][-1]["receipt"] == "unreadable"
+    path.rmdir()
+    shutil.copytree(parent, path)
+    assert report()["attempts"][-1]["receipt"] == "mismatch"
+    shutil.rmtree(path)
+    (tmp_path / "orphan").rename(path)
+    with pipeline.transaction() as (db, _):
+        db.execute("UPDATE attempts SET disputed=1 WHERE run=?", (original.parent.run,))
+    assert [r["receipt"] for r in report()["attempts"]] == ["disputed", "mismatch"]
+    with pipeline.transaction() as (db, _):
+        db.execute("DELETE FROM attempts WHERE state='planned'")
+        db.execute("DELETE FROM decisions WHERE identity='north/1'")
+    held = report()
+    assert held["unattached_decisions"] == held["unattached_launches"] == 1
+    assert held["orphan_records"] == [receipts.prompt_digest("verify")]
+    assert held["attempts"][0]["receipt"] == "unlinked"
+    assert held["committed_micros"] == 4 and len(held["reservations"]) == 1
+    with pytest.raises(InvalidRequest, match="intact private"):
+        report(store=tmp_path / "missing")
+    assert not (tmp_path / "missing").exists()
+
+
+def test_jobs_progress_rebuilds_two_reviewed_vacancies_from_native_returns(job, host, tmp_path, monkeypatch):
+    jobs = test_swarm_adapter.load_example("jobs.py")
+    pipeline = job["select"]().stage.pipeline
+    originals = {"archivist": {"deadline": "Friday", "related": "curator"}, "curator": {"deadline": "Tuesday"}}
+    archive = tmp_path / "archive"
+    archive.mkdir(mode=0o700)
+    cursor = tmp_path / "cursor"
+    Observer.create(cursor, "north")
+
+    def replay(position, pin):
+        raw = (archive / pin).read_text()
+        assert receipts.prompt_digest(raw) == pin
+        return jobs.observation(position, pin, **json.loads(raw))
+
+    def capture(position, history):
+        # Fictional cumulative invoices for the scripted planner and reader. The ceiling is four per job.
+        packet = dict(originals=originals, history=history, planner_micros=len(history), worker_micros=2 * len(history))
+        raw = json.dumps(packet, sort_keys=True)
+        pin = receipts.prompt_digest(raw)
+        (archive / pin).write_text(raw)
+
+        def preview(at, previous):
+            current = replay(at, pin)
+            return current, feedback.tick(current, jobs.propose, previous)
+
+        return Observer(cursor, "north").advance(position, pin, preview, replay)
+
+    class Reader(test_swarm_rollout.Client):
+        def failure(self, returncode, stdout):
+            self.reply = stdout.decode()
+            return super().failure(returncode, stdout)
+
+    process = launcher.run_process
+    reader = Reader()
+
+    def scripted(*args, **kwargs):
+        prompt = reader.turns[-1][-1]
+        notice = next(source for source in originals.values() if json.dumps(source) in prompt)
+        result = json.dumps({"closes": notice["deadline"], "next": notice.get("related")})
+        return replace(process(*args, **kwargs), stdout=result.encode())
+
+    monkeypatch.setattr(launcher, "run_process", scripted)
+    history = []
+    parent = "private:vacancy"
+    step = capture(1, history)
+    while step.report[0] == "planned":
+        (decision,) = step.report[1]
+        assert decision.reason == "eligible" and len(history) < 2
+        item = decision.proposal
+        key = item.assignment.id
+        source = replace(
+            job["select"](),
+            goal=step.snapshot.goal,
+            seen=step.snapshot.seen,
+            proposal=item,
+            stage=Stage(pipeline, "extract", "reader-v1", {key: (parent,)}),
+            brief=json.dumps(originals[key]),
+        )
+        select = partial(lambda choice: choice, source)
+        if history:
+            assert offer(job, select=select, client=reader, authorize=lambda _: False)["status"] == "refused"
+            assert host.count("start") == 1 and len(pipeline.report()["attempts"]) == 1
+        sent = offer(job, select=select, client=reader)
+        assert sent["status"] == "returned"
+        checked = jobs.review(item, reader.reply, originals)
+        parent = reservation.parent_ref(checked)
+        link = PrivateOutput(sent["run"], key, item.assignment.version, parent)
+        assert not pipeline.collect(job["store"] / sent["record"], private=[link])
+        history.append((item.dump(), reader.reply))
+        step = capture(len(history) + 1, history)
+
+    assert step.report == ("idle", ()) and host.count("start") == 2
+    one, two = pipeline.report()["attempts"]
+    assert [one["assignment_id"], two["assignment_id"]] == ["archivist", "curator"]
+    assert pipeline.report()["outputs"][two["parents"][0]]["run"] == one["run"]
+    first_record, _ = history[0]
+    rejected = jobs.observation(
+        2,
+        "untrusted",
+        originals,
+        [(first_record, json.dumps({"closes": "Monday", "next": "curator"}))],
+        planner_micros=1,
+        worker_micros=0,
+    )
+    assert not rejected.seen.gaps and rejected.seen.held == {"archivist"}
+    with pytest.raises(InvalidRequest):
+        replace(step.snapshot, verified_units=3)
+    with pytest.raises(InvalidRequest):
+        replace(step.snapshot, worker_micros=False)
+    test_swarm.offline(monkeypatch)
+    monkeypatch.setattr(jobs, "propose", pytest.fail)
+    report = partial(
+        progress.report,
+        observer=Observer(cursor, "north"),
+        pipeline=Pipeline(tmp_path / "jobs", "north", "jobs"),
+        store=job["store"],
+        replay=replay,
+    )
+    result = report()
+    assert [row["receipt"] for row in result["attempts"]] == ["matched", "matched"]
+    assert not result["reservations"] and result["committed_micros"] == 0
+    cuts = [row["counts"] for row in result["observations"]]
+    assert [row["occupied"] for row in cuts] == [0, 1, 2]
+    assert [row["unoccupied_gaps"] for row in cuts] == [1, 1, 0]
+    assert [row["owner_attested"]["verified_units"] for row in cuts] == [0, 1, 2]
+    assert cuts[-1]["owner_attested"] == dict(
+        verified_units=2, total_units=2, human_handoffs=0, planner_micros=2, worker_micros=4
+    )
+    changed = report(replay=lambda at, pin: replace(replay(at, pin), human_handoffs=1))
+    assert all(row["status"] == "mismatch" and "counts" not in row for row in changed["observations"])
