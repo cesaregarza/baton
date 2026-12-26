@@ -802,22 +802,32 @@ def test_only_independent_acceptance_wakes_the_next_assignment_once_across_resta
 
     posted = demo.read(initial, first, pages)
     approved = demo.review(posted, pages)
+    self_link = {demo.ROOT: {"menu": "Rice", "ingredients": "Pear", "branch": demo.ROOT}}
+    original = demo.review(demo.read(initial, first, self_link), self_link)
+    replay = observe(2, original, original)
+    assert replay.seen.accepted == {"menu"} and replay.seen.gaps == base.gaps
+    assert feedback.tick(replay, unexpected, previous=initial) == ("idle", ())
+
     wrong = {demo.ROOT: {"menu": "Rice", "branch": ASKED}}
-    for record, status in (
-        (replace(posted, result=None, receipt=None), "interrupted"),
-        (replace(posted, result="{}"), "submission_rejected"),
-        (replace(approved, receipt=None), "unknown"),
-        (replace(approved, receipt=json.dumps({"error": "forbidden"})), "refused"),
-        (posted, "awaiting_review"),
-        (demo.review(posted, wrong), "review_rejected"),
-        (replace(approved, review=replace(approved.review, role=goal.worker)), "invalid_review"),
-        (replace(approved, review=replace(approved.review, accepted=False)), "unconfirmed_review"),
+    refused = json.dumps({"error": "forbidden"})
+    for record, status, blocked_by in (
+        (replace(posted, result=None, receipt=None), "interrupted", "uncertain"),
+        (replace(posted, result="{}"), "submission_rejected", "held"),
+        (replace(approved, receipt=None), "unknown", "uncertain"),
+        (replace(approved, receipt=refused), "refused", "held"),
+        (posted, "awaiting_review", "pending"),
+        (demo.review(posted, wrong), "review_rejected", "held"),
+        (replace(approved, review=replace(approved.review, role=goal.worker)), "invalid_review", "held"),
+        (replace(approved, review=replace(approved.review, receipt=refused)), "review_refused", "held"),
+        (replace(approved, review=replace(approved.review, receipt=None)), "unconfirmed_review", "uncertain"),
+        (replace(approved, review=replace(approved.review, receipt="{")), "unconfirmed_review", "uncertain"),
+        (replace(approved, review=replace(approved.review, accepted=False)), "unconfirmed_review", "uncertain"),
     ):
         restart = observe(2, record)
         assert restart.outcomes[0].status == status
         assert restart.seen.gaps == base.gaps and not restart.seen.accepted
         assert feedback.tick(restart, unexpected, previous=initial) == ("idle", ())
-        assert feedback.recheck(restart, first) in {"held", "pending", "uncertain"}
+        assert feedback.recheck(restart, first) == blocked_by
 
     with pytest.raises(InvalidRequest):
         observe(2, approved, demo.review(posted, wrong))

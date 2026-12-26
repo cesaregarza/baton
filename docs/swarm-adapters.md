@@ -89,9 +89,10 @@ verified 3 idle
 ```
 
 The initial observation has one missing menu and an unrelated unresolved reservation. The reader finds a
-branch source on the page. Only independent acceptance exposes that source to `discover`. Each new assignment
-depends on the first key and targets the branch source and the accepted result post. A goal change gives the
-ingredient check the one available slot first. Each verified field costs four simulated units including review.
+branch source on the page. Only independent acceptance exposes that source to `discover`. A link back to
+the same page creates no branch work. Each new assignment depends on the first key and targets the branch
+source and the accepted result post. A goal change gives the ingredient check the one available slot first.
+Each verified field costs four simulated units including review.
 Inspect the returned snapshot's `outcomes` for assignments, result post IDs, review post IDs and statuses.
 
 `baton.swarm.feedback.observe` takes the original root gaps, other occupied keys and remaining limits in
@@ -104,8 +105,9 @@ authenticated those inputs. There is no host lookup, durable verdict or publicat
 
 `tick` compares the event position and snapshot with the last one processed. Supply both again after a
 restart. A duplicate or unchanged wake skips planning. An interrupted attempt or unresolved receipt keeps
-its key uncertain. A returned post awaits review. A refusal or rejection holds the key. `recheck` applies
-STOP, freshness, scope and capacity again just before the scripted read. The observer owns the cursor,
+its key uncertain. A returned post awaits review. A refusal or rejection holds the key, including a refused
+review send (`review_refused`). A missing or malformed review receipt stays uncertain (`unconfirmed_review`).
+`recheck` applies STOP, freshness, scope and capacity again just before the scripted read. The observer owns the cursor,
 completeness of the evidence, revisions and resource accounting. The example stores nothing and cannot
 detect an omitted attempt. Real claims, recovery, receipt reconciliation and live adapters remain separate.
 

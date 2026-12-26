@@ -22,7 +22,7 @@ from baton.swarm.planning import Decision, Gap, Goal, Observation, Proposal, dry
 class Review:
     role: str
     accepted: bool
-    receipt: str
+    receipt: str | None
 
 
 @dataclass(frozen=True)
@@ -106,7 +106,10 @@ def _outcome(attempt: Attempt, form: results.ResultForm) -> Outcome:
     if review.role != item.reviewer or type(review.accepted) is not bool:
         return Outcome(item, "invalid_review", post)
     expected = review_request(item, post, sent["text"], review.accepted)
-    reviewed = _proof(review.receipt, expected).get("message_id")
+    proof = _proof(review.receipt, expected)
+    if proof["status"] == "refused":
+        return Outcome(item, "review_refused", post)
+    reviewed = proof.get("message_id")
     if not reviewed or reviewed == post:
         return Outcome(item, "unconfirmed_review", post)
     if not review.accepted:
@@ -174,7 +177,7 @@ def observe(
         completed=base.completed | accepted,
         pending=base.pending | keys("awaiting_review"),
         uncertain=base.uncertain | keys("interrupted", "unknown", "unconfirmed_review"),
-        held=base.held | keys("refused", "submission_rejected", "review_rejected", "invalid_review"),
+        held=base.held | keys("refused", "submission_rejected", "review_refused", "review_rejected", "invalid_review"),
     )
     dry_run(goal, seen, ())  # Validate even a quiescent observation.
     lineage = {gap.key: (gap.targets, gap.dependencies) for gap in seen.gaps}

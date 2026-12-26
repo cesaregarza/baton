@@ -48,7 +48,7 @@ FORM = ResultForm(
 def discover(outcome):
     if outcome.proposal.assignment.id == "menu":
         source = json.loads(outcome.finding)["fields"]["branch"]
-        if source != "none":
+        if source not in ("none", outcome.proposal.assignment.targets[0]):
             for field in ("menu", "ingredients"):
                 yield Gap(f"{field}.{source}", (source, outcome.post), ("menu",), "read")
 
