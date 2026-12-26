@@ -409,16 +409,31 @@ Never change the observer or remove another pending item.
 
 The same proposal must still win with its original priority, parent, aliases, expiry, stage and brief.
 Only the observation revision and input pin may change in the winning proposal. The original assignment
-version stays reserved. A changed goal, reviewer availability, gaps, outcomes, other claims or intervening
-distinct input triggers a hold. Identical redeliveries are allowed. The latest budget and slots
-must still cover this assignment. The separate pipeline limits count the reservation once.
+version stays reserved. Changes to the goal, reviewers, gaps, outcomes or other claims trigger a hold.
+So does an intervening distinct observation. Identical redeliveries are allowed.
+
+The supervisor supplies two separate limits.
+
+- `free_slots` and `remaining_micros` describe current execution capacity and unspent authority,
+  including the work being prepared. They must cover at least one seat and its full `ceiling_micros`,
+  including review. A planned claim has not yet used a queue ticket or spent that budget.
+- `max_pending` and `max_pending_micros` cap the total number and cost of outstanding reservations.
+  Preparation counts the existing reservation once. Pass the approved totals without subtracting it again.
+
+For example, one pending claim with a ceiling of four micros fits pending limits of one seat and
+four micros. It can be prepared with one free execution slot and four micros still authorized.
+If a separate budget system reports only the balance after withholding commitments, independently
+verify what is still authorized for this exact claim. Never infer an allowance from a pending key.
+Zero free slots or an insufficient current balance blocks preparation even on replay.
 
 Under both locks, `authorize_preparation(candidate)` receives a private `Preparation`. Check its original
 `request`, current snapshot `current`, exact `claim`, `host`, non-secret `account` reference and `queue`.
 Authenticate the original store and producer, current inventory, policy, role, route and remaining
 resources independently on every call. Verify domain evidence that a generic snapshot cannot express.
-Only literal `True` grants preparation. All callbacks must stay local and avoid re-entering either
-transaction. Use the shared STOP event and observer STOP channel as for booking.
+Only literal `True` grants preparation. Baton asks again immediately before saving or returning the
+binding, after reselecting and checking receipts and the queue. Read current authority each time.
+Keep callbacks local, safe to repeat and free of side effects. Do not re-enter either transaction.
+Use the shared STOP event and observer STOP channel as for booking.
 
 On `ready` or `replayed`, the private assignment is `result.assignment.request.offer.selection`.
 Its original task is `selection.proposal.assignment`. Keep the object in trusted memory only.

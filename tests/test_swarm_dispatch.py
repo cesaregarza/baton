@@ -5,7 +5,8 @@ import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -432,8 +433,9 @@ def observed_job(job, host, tmp_path, monkeypatch):
     """The existing scripted producer returns once. Nothing in the subsequent handoff can launch."""
     source = job["select"]()
     pipeline = source.stage.pipeline
+    starts = host.count("start")
     returned = offer(job)
-    assert returned["status"] == "returned" and host.count("start") == 1
+    assert returned["status"] == "returned" and host.count("start") == starts + 1
     store = job["store"]
     saved = receipts.inspect(store / returned["record"])
     receipt = receipts.prompt_digest(json.dumps(saved, sort_keys=True, separators=(",", ":")))
@@ -710,12 +712,73 @@ def planned(observed_job):
     return original, path, partial(reservation.prepare, **options)
 
 
+def test_handoff_matches_the_prompt_and_recovery_scope_of_scripted_dispatch(job, host, tmp_path, monkeypatch, request):
+    # Dispatch the same task in an isolated pipeline before the reservation fixture forbids all launches.
+    store = tmp_path / "reference-records"
+    store.mkdir(mode=0o700)
+    pipeline = Pipeline.create(tmp_path / "reference", "north", "reference")
+    pipeline.intake("listing", "private:answer")
+    source = job["select"]()
+    seen = replace(source.seen, revision=2, gaps=(planning.Gap("verify", (), (), "read"),))
+    choice = replace(
+        source,
+        seen=seen,
+        proposal=next(DEMO.propose(source.goal, seen)),
+        stage=Stage(pipeline, "verify", "review-v1", {"verify": ("private:answer",)}),
+    )
+    scopes = []
+    supervise = receipts.Recorder.supervise
+
+    def capture(recorder, scope):
+        scopes.append(scope)
+        return supervise(recorder, scope)
+
+    client = test_swarm_rollout.Client()
+    with monkeypatch.context() as patch:
+        patch.setattr(receipts.Recorder, "supervise", capture)
+        dispatched = offer(job, store=store, select=lambda: choice, account="approved-pool", client=client)
+    assert dispatched["status"] == "returned" and host.count("start") == 1
+    record = store / dispatched["record"]
+    info = record.stat()
+    plan, *_ = (json.loads(line) for line in (record / receipts.RUN_LOG).read_text().splitlines())
+    (scope,) = scopes
+    assert plan["scope"] == receipts.prompt_digest(f"{scope}/{info.st_dev}/{info.st_ino}")
+    ((_, _, prompt),) = client.turns
+    (seat,) = receipts.inspect(record)["seats"]
+    assert seat["assignment"] == receipts.prompt_digest(prompt)
+
+    original, _, prepare = request.getfixturevalue("planned")
+    assert original.selection.proposal.assignment == choice.proposal.assignment
+    assert original.selection.goal.objective == choice.goal.objective and original.selection.brief == choice.brief
+    prepared = prepare()
+    assert prepared.status == "ready" and prepared.starts == 0
+    claim = asdict(prepare.keywords["claim"])
+    root = prepare.keywords["store"].stat()
+    expected = ["handoff/v1", claim, (root.st_dev, root.st_ino), scope, seat["assignment"]]
+    assert prepared.binding == receipts.prompt_digest(json.dumps(expected, sort_keys=True, separators=(",", ":")))
+
+
 def test_one_preparation_survives_a_lost_reply_and_still_needs_fresh_authority(planned, host, shared_queue):
     offer, path, prepare = planned
     claim = prepare.keywords["claim"]
     pipeline = offer.selection.stage.pipeline
     before = test_swarm.unchanged(path)
     start = threading.Barrier(2, timeout=10)
+
+    def tables(transaction):
+        with transaction as (db, _):
+            saved = {}
+            for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+                saved[name] = [dict(row) for row in db.execute(f'SELECT * FROM "{name}" ORDER BY rowid')]
+            return saved
+
+    def snapshot():
+        history = tables(pipeline.transaction(read_only=True))
+        for row in history["decisions"]:
+            row["details"] = json.loads(row["details"], object_pairs_hook=receipts.unique_keys)
+        return history, tables(prepare.keywords["observer"]._transaction())
+
+    expected = snapshot()
 
     def compete():
         start.wait()
@@ -732,11 +795,15 @@ def test_one_preparation_survives_a_lost_reply_and_still_needs_fresh_authority(p
     _, child = pipeline.report()["attempts"]
     assert child["record_digest"] == claim.receipt and child["state"] == "planned"
     assert all(r.binding == recovered.binding == child["handoff"] for r in results)
+    (decision,) = (row for row in expected[0]["decisions"] if row["identity"] == f"{claim.key}/{claim.version}")
+    assert "handoff" not in decision["details"]
+    decision["details"]["handoff"] = recovered.binding
+    assert snapshot() == expected
     assert prepare(account="another").status == "held"
     assert prepare(authorize=lambda _: False).assignment is None
     with pytest.raises(InvalidRequest, match="planned reservation"):
         pipeline.collect(path)
-    assert pipeline.report()["attempts"][-1] == child
+    assert snapshot() == expected
     assert test_swarm.unchanged(path) == before and not queue.tickets() and host.count("start") == 1
     for secret in ("approved-pool", test_swarm_rollout.HOST, offer.selection.brief, offer.selection.goal.instruction):
         assert secret.encode() not in test_swarm.saved_bytes(path, pipeline.directory)
@@ -745,7 +812,7 @@ def test_one_preparation_survives_a_lost_reply_and_still_needs_fresh_authority(p
 def test_prepare_the_same_exact_pending_child_after_an_observer_restart(planned, observed_job):
     offer, _, prepare = planned
     claim = prepare.keywords["claim"]
-    seen = dict(revision=3, pending=frozenset({claim.key}))
+    seen = dict(revision=3, pending=frozenset({claim.key}), free_slots=1, remaining_micros=4)
     decision, _, later = observed_job(2, **seen)
     assert decision.report == ("idle", ())
     assert prepare().status == "held"  # the original observer position no longer controls the handoff
@@ -766,7 +833,7 @@ def test_prepare_the_same_exact_pending_child_after_an_observer_restart(planned,
         return True
 
     assert prepare(position=2, pin=pin, select=reranked).status == "held"
-    ready = prepare(position=2, pin=pin, authorize=grant)
+    ready = prepare(position=2, pin=pin, authorize=grant, max_pending=1, max_pending_micros=4)
     assert ready.status == "ready" and ready.assignment.request.offer.selection.proposal.assignment.version == 2
     unchanged, _, _ = observed_job(3, **seen)
     assert unchanged.status == "unchanged"
@@ -843,3 +910,95 @@ def test_stop_during_preparation_rolls_back_and_latches_across_restart(planned, 
     assert prepare(replay=pytest.fail).status == "stopped"
     observed_job(2, grant=2)
     assert prepare(position=2).status == "ready"
+
+
+@pytest.mark.parametrize("replay,when", [(False, "selection"), (True, "receipt")])
+def test_preparation_checks_for_revocation_during_the_final_verification(planned, monkeypatch, replay, when):
+    offer, _, prepare = planned
+    pipeline = offer.selection.stage.pipeline
+    if replay:
+        assert prepare().status == "ready"
+    before = pipeline.report()
+    select = prepare.keywords["select"]
+    inspect = receipts.inspect
+    checks = []
+    approved = True
+
+    def authorize(candidate):
+        checks.append(approved)
+        return approved
+
+    def reselect(snapshot, own):
+        nonlocal approved
+        if checks and when == "selection":
+            approved = False
+        return select(snapshot, own)
+
+    def read(path):
+        nonlocal approved
+        if checks and when == "receipt":
+            approved = False
+        return inspect(path)
+
+    monkeypatch.setattr(receipts, "inspect", read)
+    result = prepare(select=reselect, authorize=authorize)
+    assert checks == [True, False]
+    assert result.status == "held" and result.assignment is result.binding is None and result.starts == 0
+    assert pipeline.report() == before and not queue.tickets()
+
+
+@pytest.mark.parametrize("change", ["parent", "alias", "store"])
+def test_preparation_rechecks_native_inputs_after_authorization(planned, tmp_path, change):
+    offer, path, prepare = planned
+    pipeline = offer.selection.stage.pipeline
+    store = path.parent
+    before = test_swarm.unchanged(path)
+    changed = []
+
+    def grant(candidate):
+        if change == "parent":
+            parent = dispatch.record_path(store, pipeline.workspace, offer.parent.assignment_id)
+            with (parent / receipts.RUN_LOG).open("ab") as file:
+                file.write(b"{}\n")
+        elif change == "alias":
+            dispatch.record_path(store, pipeline.workspace, "former").mkdir(mode=0o700)
+        else:
+            # Even the original parent and child directories cannot authorize a new store.
+            previous = store.rename(tmp_path / "previous")
+            store.mkdir(mode=0o700)
+            for record in list(previous.iterdir()):
+                record.rename(store / record.name)
+        changed.append(candidate.claim)
+        return True
+
+    result = prepare(authorize=grant)
+    assert changed == [prepare.keywords["claim"]]
+    assert result.status == "held" and result.assignment is result.binding is None and result.starts == 0
+    assert "handoff" not in pipeline.report()["attempts"][-1]
+    assert test_swarm.unchanged(path) == before and not queue.tickets()
+
+
+def test_stop_after_pipeline_commit_withholds_assignment_until_a_fresh_grant(planned, observed_job, monkeypatch):
+    offer, _, prepare = planned
+    stop = prepare.keywords["stop"]
+    transaction = Pipeline.transaction
+
+    @contextmanager
+    def halt_after_commit(self):
+        with transaction(self) as opened:
+            yield opened
+        stop.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Pipeline, "transaction", halt_after_commit)
+        result = prepare()
+    assert result.status == "held" and result.assignment is result.binding is None and result.starts == 0
+    pipeline = offer.selection.stage.pipeline
+    committed = pipeline.report()["attempts"][-1]
+    assert committed["handoff"] and committed["state"] == "planned"
+    stop.clear()
+    assert prepare(replay=pytest.fail).status == "stopped"
+    observed_job(2, grant=2)
+    recovered = prepare(position=2)
+    assert recovered.status == "replayed" and recovered.binding == committed["handoff"]
+    assert pipeline.report()["attempts"][-1] == committed and not queue.tickets()
