@@ -74,7 +74,7 @@ def _verified(offer: Offer, snapshot: Snapshot, pin: str) -> Offer:
     return replace(offer, selection=choice)
 
 
-def _producer(db: Connection, store: Path, offer: Offer) -> None:
+def _producer(db: Connection, store: Path, offer: Offer, snapshot: Snapshot) -> None:
     """Intake with a matching reference, a disputed attempt or a copied receipt cannot supply this parent."""
     parent = offer.parent
     workspace = offer.selection.goal.workspace
@@ -83,8 +83,10 @@ def _producer(db: Connection, store: Path, offer: Offer) -> None:
     _require(receipts.prompt_digest(data) == offer.receipt)
     run = record["run"]
     (seat,) = record["seats"]
+    (source,) = (row.proposal for row in snapshot.outcomes if row.proposal.assignment.id == parent.assignment_id)
     _require(run["workspace"] == workspace and run["id"] == parent.run and run["state"] == "finished")
-    _require(seat["assignment_id"] == parent.assignment_id and seat["assignment_version"] == parent.version)
+    _require(all(seat.get(key) == value for key, value in source.assignment.identity().items()))
+    _require(seat["policy_revision"] == source.policy_revision)
     _require(seat["state"] == "returned" and seat["outcome"] == "completed" and seat["send_log"] == "complete")
     match = db.execute(
         """SELECT 1 FROM lineage JOIN attempts USING(run,seat) JOIN launches USING(run)
@@ -111,6 +113,7 @@ def _capacity(db: Connection, slots: int, budget: int, cost: int) -> str | None:
 @dataclass(frozen=True, repr=False)
 class _Booking:
     request: Request
+    snapshot: Snapshot
     path: Path
     now: Callable[[], datetime]
     stop: threading.Event
@@ -169,6 +172,10 @@ class _Booking:
         details = json.loads(row["details"])
         _require(details["record_digest"] == _record_digest(self.path))
         _require(details["reservation"] == terms and details["parents"] == [self.offer.parent.ref])
+        edge = db.execute("SELECT ref FROM inputs WHERE identity=?", (row["identity"],)).one()
+        _require(edge["ref"] == self.offer.parent.ref)
+        _require((details["stage"], details["baseline"]) == (choice.stage.name, choice.stage.baseline))
+        _require((details["provider"], details["model"]) == (self.request.provider, self.request.model))
         _require(details["aliases"] == sorted(choice.aliases | {choice.key}))
         return dict(
             run=run["id"],
@@ -207,7 +214,7 @@ class _Booking:
         choice = self.offer.selection
         for name in choice.aliases - {choice.key}:
             _require(not _occupied(record_path(self.path.parent, choice.goal.workspace, name)))
-        _producer(db, self.path.parent, self.offer)
+        _producer(db, self.path.parent, self.offer, self.snapshot)
         if _occupied(self.path):
             replayed = self.verify(db) | {"status": "replayed"}
             return replayed if self.ready() else {"status": "stopped", "starts": 0}
@@ -225,7 +232,9 @@ class _Booking:
         if not self.ready():
             return {"status": "stopped", "starts": 0}
         self.save(db, config)
-        return self.verify(db) | {"status": "reserved"}
+        result = self.verify(db) | {"status": "reserved"}
+        _require(self.ready())
+        return result
 
 
 def one(
@@ -248,12 +257,12 @@ def one(
     failure = {"status": "refused", "starts": 0}
     try:
         _require(isinstance(stop, threading.Event))
-        _require(bool(ROLE_NAME.fullmatch(provider)) and receipts.FIELDS["model"](model))
-        _require(all(type(n) is int and n >= 0 for n in (max_pending, max_pending_micros)))
-        root = _identity(store)
-        with observer.current(position, pin, replay) as pair:
+        with observer.current(position, pin, replay, stop=stop) as pair:
             if pair is None or stop.is_set():
                 return {"status": "stopped", "starts": 0}
+            _require(bool(ROLE_NAME.fullmatch(provider)) and receipts.FIELDS["model"](model))
+            _require(all(type(n) is int and n >= 0 for n in (max_pending, max_pending_micros)))
+            root = _identity(store)
             current, previous = pair
             initial = select(current, previous)
             if initial is None:
@@ -272,7 +281,7 @@ def one(
                 max_pending=max_pending,
                 max_pending_micros=max_pending_micros,
             )
-            booking = _Booking(request, path, now, stop)
+            booking = _Booking(request, current, path, now, stop)
             shared = queue.configured()
             others = [observer.directory, pipeline.directory]
             if shared:
@@ -291,4 +300,6 @@ def one(
                 return booking.book(db, config)
     except Exception:
         # Keep untrusted input, private paths and authority errors out of the response.
+        if isinstance(stop, threading.Event) and stop.is_set():
+            return {"status": "stopped", "starts": 0}
         return failure

@@ -299,13 +299,23 @@ directories. Use the same three directories for every writer and keep the frozen
 from baton.swarm import reservation
 
 result = reservation.one(
-    observer=observer, position=position, pin=pin, replay=replay, select=select,
-    store=store, provider=provider, model=model, max_pending=max_pending,
-    max_pending_micros=max_pending_micros, authorize=authorize, stop=stop, now=now,
+    observer=observer,
+    position=position,
+    pin=pin,
+    replay=replay,
+    select=select,
+    store=store,
+    provider=provider,
+    model=model,
+    max_pending=max_pending,
+    max_pending_micros=max_pending_micros,
+    authorize=authorize,
+    stop=stop,
+    now=now,
 )
 ```
 
-The operation holds `Observer.current(position, pin, replay)` across the pipeline write transaction.
+The operation holds `Observer.current(position, pin, replay, stop=stop)` across the pipeline write transaction.
 That context yields the current and previous snapshots, or `None` on STOP. It verifies the saved digests
 and refuses a superseded position or pin. Both callbacks must be safe to repeat without side effects.
 Never write to the observer or pipeline from a callback.
@@ -332,7 +342,9 @@ observation. After receipt creation, only a matching committed pipeline attempt 
 record can recover the same run and seal. A record left behind by an interrupted transaction blocks reuse.
 Preserve it even if it is empty. Never delete a claim, switch stores or fall back to dispatch.
 
-To stop booking, set the shared stop event and signal the observer's independent STOP channel. Before
+Collection refuses planned reservations. To stop booking, set the shared stop event and signal the
+observer's independent STOP channel. A STOP seen in the handoff persists even if evidence or authority
+checks fail. Clearing the event still requires a fresh observer grant before booking can resume. Before
 rollback, stop **all** writers and preserve the pipeline, observer, archives and records. Older writers
 may ignore reservations or aliases. A booking has no assigned prompt or recovery scope and cannot be
 resumed by the launcher. A future, separately authorized consumer must verify the original run, pipeline

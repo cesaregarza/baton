@@ -223,6 +223,8 @@ def _collect_seat(db: Connection, seat: dict[str, Any]) -> dict[str, Any]:
         "SELECT details FROM attempts JOIN decisions USING(identity) WHERE run=? AND seat=?", key
     ).one()
     details = json.loads(decision["details"])
+    if "reservation" in details:
+        raise InvalidRequest("cannot collect a planned reservation")
     if (details["assignment_id"], details["version"]) != (seat["assignment_id"], seat["assignment_version"]):
         raise InvalidRequest("the record has a different assignment")
     execution = seat["execution"]

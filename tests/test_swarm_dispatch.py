@@ -399,7 +399,7 @@ def observed_job(job, host, tmp_path, monkeypatch):
     def replay(position, pin):
         return replace(archive[pin], position=position)
 
-    def wake(position, key="verify", *, revision=2, aliases=frozenset(), outcome=accepted):
+    def wake(position, key="verify", *, revision=2, aliases=frozenset(), outcome=accepted, grant=None):
         pin = receipts.prompt_digest(f"{key}/{revision}/{outcome.finding}")
         goal = replace(source.goal, policy=replace(source.goal.policy, revision=pin))
         gap = planning.Gap(key, (), (source.key,), "read")
@@ -412,7 +412,7 @@ def observed_job(job, host, tmp_path, monkeypatch):
             return current, feedback.tick(current, DEMO.propose, previous)
 
         observer = Observer(cursor, pipeline.workspace)
-        result = observer.advance(position, pin, preview, replay)
+        result = observer.advance(position, pin, preview, replay, grant=grant)
         private = replace(parent, ref=reservation.parent_ref(outcome))
         stage = Stage(pipeline, "verify", "review-v1", {key: (private.ref,)})
         selection = replace(
@@ -479,6 +479,9 @@ def test_lost_preview_and_lost_reservation_reply_share_one_untouched_assignment(
     assert child["parents"] == [candidate.parent.ref] and child["run"] == recovered["run"]
     assert child["reservation"]["parent"]["run"] == parent["run"]
     assert b"independently verified date" not in test_swarm.saved_bytes(path, pipeline.directory)
+    with pytest.raises(InvalidRequest, match="planned reservation"):
+        pipeline.collect(path)
+    assert book() == recovered
     # No ordinary or resumed stage can promote this seat.
     choice = candidate.selection
     for resume in (False, True):
@@ -522,10 +525,13 @@ def test_booking_rechecks_authority_parent_and_pending_limits_and_retains_aliase
         patch.setattr(receipts, "inspect", halt)
         assert book(stop=stop)["status"] == "stopped"
     assert len(pipeline.report()["attempts"]) == 1
+    stop.clear()
+    assert book(stop=stop)["status"] == "stopped"
+    _, _, book = observed_job(2, aliases=frozenset({"original"}), grant=2)
     assert book()["status"] == "reserved"
-    _, _, renamed = observed_job(2, "renamed", revision=3, aliases=frozenset({"original"}))
+    _, _, renamed = observed_job(3, "renamed", revision=3, aliases=frozenset({"original"}))
     assert renamed()["status"] == "held"
-    _, _, next_job = observed_job(3, "another", revision=4)
+    _, _, next_job = observed_job(4, "another", revision=4)
     assert next_job(max_pending=1)["status"] == "queue_full"
     assert next_job(max_pending_micros=7)["status"] == "budget_exhausted"
     assert next_job()["status"] == "reserved"
@@ -533,6 +539,25 @@ def test_booking_rechecks_authority_parent_and_pending_limits_and_retains_aliase
     assert observer.advance(1, "", pytest.fail, pytest.fail, stopped=True).status == "stopped"
     assert next_job()["status"] == "stopped"
     assert len(pipeline.report()["attempts"]) == 3
+
+
+def test_stop_during_failed_handoff_requires_a_new_grant(observed_job):
+    _, _, book = observed_job(1)
+    stop = threading.Event()
+    stop.set()
+    assert book(stop=stop, replay=pytest.fail)["status"] == "stopped"
+    stop.clear()
+    assert book()["status"] == "stopped"
+
+    def interrupt(*args):
+        stop.set()
+        raise OSError
+
+    for position, callback in ((2, "replay"), (3, "authorize")):
+        _, _, book = observed_job(position, grant=position)
+        assert book(stop=stop, **{callback: interrupt})["status"] == "stopped"
+        stop.clear()
+        assert book(stop=stop)["status"] == "stopped"
 
 
 def test_intake_cannot_replace_a_producer(observed_job, job):
@@ -543,6 +568,25 @@ def test_intake_cannot_replace_a_producer(observed_job, job):
     pipeline.intake("listing", reservation.parent_ref(fabricated))
     _, _, refused = observed_job(1, outcome=fabricated)
     assert refused()["status"] == "held" and len(pipeline.report()["attempts"]) == 1
+
+
+def test_relabelled_parent_and_missing_lineage_cannot_prove_reservations(observed_job, job):
+    original = job["select"]()
+    claim = replace(original.proposal, policy_revision="other")
+    wrong = feedback.Outcome(claim, "accepted", finding="wrong provenance")
+    pipeline = original.stage.pipeline
+    _, candidate, book = observed_job(1, outcome=wrong)
+    parent = dispatch.record_path(job["store"], pipeline.workspace, original.key)
+    pipeline.collect(parent, private=[candidate.parent])
+    assert book()["status"] == "held"
+
+
+def test_missing_input_edge_blocks_acknowledgement_recovery(observed_job):
+    _, candidate, book = observed_job(1)
+    assert book()["status"] == "reserved"
+    with candidate.selection.stage.pipeline.transaction() as (db, _):
+        db.execute("DELETE FROM inputs WHERE ref=?", (candidate.parent.ref,))
+    assert book()["status"] == "held"
 
 
 def test_commit_failure_after_record_creation_does_not_rebook(observed_job, job, monkeypatch):

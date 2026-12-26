@@ -7,6 +7,7 @@ Only the native launch record can say whether work started.
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
@@ -121,6 +122,23 @@ def _latest(db: Connection) -> Row | None:
     return db.execute("SELECT * FROM observations WHERE applied=1 ORDER BY position DESC LIMIT 1").fetchone()
 
 
+def _pair(
+    db: Connection, workspace: str, position: int, pin: str, replay: Callable[[int, str], Snapshot]
+) -> tuple[Snapshot, Snapshot | None] | None:
+    rows = db.execute("SELECT * FROM observations WHERE applied=1 ORDER BY position DESC LIMIT 2").fetchall()
+    if not rows or (position, pin) != (rows[0]["position"], rows[0]["pin"]):
+        raise InvalidRequest("handoff needs the latest committed observation")
+    snapshots = []
+    for row in rows:
+        snapshot = replay(row["position"], row["pin"])
+        if _stopped(snapshot, workspace, row["position"]):
+            return None
+        if _digest(snapshot) != row["digest"]:
+            raise InvalidRequest("saved observation no longer matches its evidence")
+        snapshots.append(snapshot)
+    return snapshots[0], snapshots[1] if len(snapshots) == 2 else None
+
+
 def _pause(db: Connection, position: int) -> None:
     db.execute(
         """UPDATE supervisor SET stops=stops+1, stopped_through=max(
@@ -161,30 +179,35 @@ class Observer:
 
     @contextmanager
     def current(
-        self, position: int, pin: str, replay: Callable[[int, str], Snapshot]
+        self,
+        position: int,
+        pin: str,
+        replay: Callable[[int, str], Snapshot],
+        *,
+        stop: threading.Event | None = None,
     ) -> Generator[tuple[Snapshot, Snapshot | None] | None]:
         """Hold the exact committed observation through a local handoff, yielding None on STOP.
 
         Rebuild even after a lost preview. A newer observation or STOP cannot commit during the handoff.
         """
+        if type(position) is not int or not 0 <= position < 2**63:
+            raise InvalidRequest("handoff needs a nonnegative event position")
+        failure = None
         with self._transaction() as (db, state):
-            if state["stopped_through"] is not None:
-                yield None
-                return
-            rows = db.execute("SELECT * FROM observations WHERE applied=1 ORDER BY position DESC LIMIT 2").fetchall()
-            if type(position) is not int or not rows or (position, pin) != (rows[0]["position"], rows[0]["pin"]):
-                raise InvalidRequest("handoff needs the latest committed observation")
-            snapshots = []
-            for row in rows:
-                snapshot = replay(row["position"], row["pin"])
-                if _stopped(snapshot, self.workspace, row["position"]):
-                    _pause(db, position)
-                    yield None
-                    return
-                if _digest(snapshot) != row["digest"]:
-                    raise InvalidRequest("saved observation no longer matches its evidence")
-                snapshots.append(snapshot)
-            yield snapshots[0], snapshots[1] if len(snapshots) == 2 else None
+            blocked = state["stopped_through"] is not None or (stop is not None and stop.is_set())
+            try:
+                pair = None if blocked else _pair(db, self.workspace, position, pin, replay)
+                blocked = pair is None or (stop is not None and stop.is_set())
+                yield None if blocked else pair
+            except BaseException as exc:
+                if not blocked and (stop is None or not stop.is_set()):
+                    raise
+                failure = exc
+            if blocked or (stop is not None and stop.is_set()):
+                _pause(db, position)
+        # Commit a STOP seen during replay or authorization before propagating the failure.
+        if failure is not None:
+            raise failure
 
     def advance[T](
         self,
