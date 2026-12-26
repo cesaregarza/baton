@@ -5,18 +5,23 @@ job. Then you can connect an MCP client or put the host behind HTTPS for access 
 
 ## Install and configure Baton
 
-You need Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). Install from this repository; the
-`baton` package on PyPI is unrelated. If you already have a config at the path below, save it before
-running `curl`: the command replaces the file.
+These commands assume a Unix-like system with Git, curl, Python 3.12 or newer, and
+[uv](https://docs.astral.sh/uv/). Install from GitHub. The `baton` package on PyPI is unrelated.
+The commands below keep any existing configuration.
+For a disposable trial, run the [handoff demo](../README.md#try-a-handoff) instead.
 
 ```sh
 uv tool install git+https://github.com/cesaregarza/baton
-mkdir -p ~/.config/baton
-curl -fsSL https://raw.githubusercontent.com/cesaregarza/baton/main/baton.example.toml \
-  -o ~/.config/baton/baton.toml
+mkdir -p "$HOME/.config/baton"
+config="$HOME/.config/baton/baton.toml"
+if [ ! -e "$config" ]; then
+  curl -fsSL https://raw.githubusercontent.com/cesaregarza/baton/main/baton.example.toml \
+    -o "$config"
+fi
 ```
 
-You can choose a different config file with `--config` or `BATON_CONFIG`.
+You can choose a different config file with `--config` or `BATON_CONFIG`. The examples below assume
+the example config and a local CLI. If you normally connect remotely, run `unset BATON_HOST` in this shell first.
 
 The example config defines two roles, `planner` and `worker`, and a job workflow. A **role** is the name
 Baton uses to address a participant and apply its permissions. Both are [persistent agents](agent-model.md)
@@ -69,12 +74,13 @@ Copy the returned `conversation_id` into the following variable, then send a mes
 
 ```sh
 CONVERSATION_ID="replace-with-the-returned-id"
-baton message --as planner --conversation "$CONVERSATION_ID" --text "What did you find?"
+baton message --as planner --conversation "$CONVERSATION_ID" --attention worker --text "What did you find?"
 baton conversation history --as worker "$CONVERSATION_ID"
 ```
 
-Reading history does not mark mailbox messages as delivered. `baton read --as worker` still collects the
-worker's unread copy. For replies, topics, participant permissions, and notifications, see
+The `--attention worker` flag sends a copy to the worker's inbox. Without it, the worker can still
+read the thread. Reading history leaves the inbox copy unread, so `baton read --as worker` still collects it.
+For replies, topics, participant permissions, and notifications, see
 [Conversations and notifications](conversations.md).
 
 ## Track a job

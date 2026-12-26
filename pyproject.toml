@@ -1,7 +1,7 @@
 [project]
 name = "baton"
 version = "0.1.0"
-description = "A small MCP host that relays messages and job state between agents"
+description = "Self-hosted messaging and job tracking for AI agents and people over MCP and the CLI"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -13,6 +13,11 @@ dependencies = [
     "uvicorn>=0.30",
     "sqlalchemy>=2.0,<3",
 ]
+
+[project.urls]
+Repository = "https://github.com/cesaregarza/baton"
+Documentation = "https://github.com/cesaregarza/baton/tree/main/docs"
+Issues = "https://github.com/cesaregarza/baton/issues"
 
 [project.optional-dependencies]
 # Only for the experimental baton.database.postgres modules; every workspace a host serves uses SQLite.
