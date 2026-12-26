@@ -27,6 +27,7 @@ underscore, can change without notice.
 | `baton.swarm.adapter.SeatPlan` | What `seat` is given: `run`, `seat`, `agents`, `workspace` and the seat's `assignment`. |
 | `baton.swarm.adapter.INTERFACE` | The revision of this interface. It is 1. See [Interface revision](#interface-revision). |
 | `baton.swarm.policy.Policy` | One seat's limits. |
+| `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
 | `baton.swarm.results.ResultForm` | The one result a seat may post. See [One validated result](#one-validated-result). |
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
 | `baton.swarm.queue.tickets()` | Each live reservation in the [shared local queue](swarm.md#share-capacity-across-local-launches), by its local ID. |
@@ -34,6 +35,81 @@ underscore, can change without notice.
 | `launch(..., record_schema=receipts.ATTEMPTS)` | Opt-in schema 2 of the record. It saves each `submit_result` when it arrives, each read by ID of an assigned target, and a digest of each seat's policy and form that its bridge must match. Upgrade every reader first. See [Ordered attempts and exact reads](swarm.md#ordered-attempts-and-exact-reads). |
 | `launch(..., record_schema=receipts.DIAGNOSTICS)` | Opt-in schema 3. Schema 2, with the field and reason of each rejected result and the cause of each blocked one. Upgrade every reader first. See [Field and reason codes](swarm.md#field-and-reason-codes-for-rejected-results). |
 | `ResultForm(..., kinds=, reasons=)`, `ResultForm.record_schema()` and `results.RESTRICTIONS` | The kinds one seat may submit, the reason codes its check may give, the least record schema such a form needs, and the revision of the `kinds` restriction. It is 1. See [Naming the kinds a seat may submit](#naming-the-kinds-a-seat-may-submit). |
+
+## Check planner proposals offline
+
+Run the [scripted planner](../integrations/swarm-adapter/plan.py) from this checkout. It uses two synthetic
+gaps in a map legend. One is still on hold. No host, model, credentials or file of assignments is needed.
+
+```console
+$ uv run --locked python integrations/swarm-adapter/plan.py
+east 9 held
+north 9 eligible
+```
+
+The planner selects gaps and proposes work. Keep the following inputs under independent control.
+
+- Supply `Goal` from the standing workspace goal and one approved worker route. Pin the instruction,
+  role identities, allowed risks, seat policy with explicit tools and conversation, reviewer and worst-case
+  cost including review. Bump the goal revision when steering it and the policy revision when changing limits.
+- Supply `Observation` from a complete, trusted snapshot for that workspace and goal revision. The adapter
+  maps each gap to a stable key, exact message targets, risk and prerequisites. Use prior native
+  `assignment_id` values across **all** revisions for pending, held, uncertain and completed work.
+  Supply accepted facts separately. Only accepted, unblocked dependencies count. Include only reachable
+  independent reviewers, and the actual slots and budget remaining under the approved limits.
+
+`Proposal.dump()` gives private `swarm-proposal/v1` JSON. Store it with the caller's private inputs if needed.
+It contains the task and planner text. Keep both out of receipts and public logs. `Proposal.read()` checks
+the saved record again. Its `assignment` object uses the same reader as an entry in `--assignments`.
+Its ID is the gap key, its version the evidence revision, and its task must match the approved instruction
+exactly. Rationale and expected outcome are untrusted descriptions. Never feed them to a worker as commands.
+
+`dry_run(goal, observation, records)` reads the JSON strings and raises `InvalidRequest` for the whole batch
+if any is malformed. Otherwise it returns one decision per proposal in descending priority, then key, then
+input order. Only the first eligible proposal per key counts against simulated capacity. No decision
+reserves a slot, records a claim, contacts a provider, posts a result or authorizes execution or release.
+Repeated reads of the same snapshot give the same answer. The caller must establish snapshot completeness
+and freshness. Any future dispatch must check current authority and availability again at claim time.
+
+### Follow a finding into the next assignment
+
+Run the [offline example](../integrations/swarm-adapter/iteration.py) with a scripted planner, reader,
+reviewer and host replies. It reads only the fictional pages passed to the reader and reviewer.
+
+```console
+$ uv run --locked python integrations/swarm-adapter/iteration.py
+verified 0 planned
+menu eligible
+verified 1 planned
+ingredients.msg_fedcba9876543210 eligible
+menu.msg_fedcba9876543210 queue_full
+verified 2 planned
+menu.msg_fedcba9876543210 eligible
+verified 3 idle
+```
+
+The initial observation has one missing menu and an unrelated unresolved reservation. The reader finds a
+branch source on the page. Only independent acceptance exposes that source to `discover`. A link back to
+the same page creates no branch work. Each new assignment depends on the first key and targets the branch
+source and the accepted result post. A goal change gives the ingredient check the one available slot first.
+Each verified field costs four simulated units including review.
+Inspect the returned snapshot's `outcomes` for assignments, result post IDs, review post IDs and statuses.
+
+`baton.swarm.feedback.observe` takes the original root gaps, other occupied keys and remaining limits in
+`base`. Supply a complete, disjoint set of `Attempt` inputs with their original goal, admission snapshot,
+proposal JSON and latest evidence. It rechecks each assignment, applies the native finding form and checks
+both scripted receipts. The review must come from the designated reviewer, name the exact post with a
+review reference and explicitly accept its payload. A link alone grants nothing. The fixture uses
+deterministic, expired request IDs to bind each reply to the proposal, role and send. It assumes the caller
+authenticated those inputs. There is no host lookup, durable verdict or publication.
+
+`tick` compares the event position and snapshot with the last one processed. Supply both again after a
+restart. A duplicate or unchanged wake skips planning. An interrupted attempt or unresolved receipt keeps
+its key uncertain. A returned post awaits review. A refusal or rejection holds the key, including a refused
+review send (`review_refused`). A missing or malformed review receipt stays uncertain (`unconfirmed_review`).
+`recheck` applies STOP, freshness, scope and capacity again just before the scripted read. The observer owns the cursor,
+completeness of the evidence, revisions and resource accounting. The example stores nothing and cannot
+detect an omitted attempt. Real claims, recovery, receipt reconciliation and live adapters remain separate.
 
 ## A small supervisor
 

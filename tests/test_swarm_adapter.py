@@ -15,6 +15,7 @@ import signal
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +45,7 @@ from baton import remote
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import InvalidRequest
-from baton.swarm import adapter, assignments, bridge, launcher, policy, queue, receipts, results
+from baton.swarm import adapter, assignments, bridge, feedback, launcher, planning, policy, queue, receipts, results
 from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan
 from baton.swarm.evidence import view
 from baton.swarm.policy import Policy
@@ -636,6 +637,227 @@ def load_example(name: str) -> Any:
     example = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(example)
     return example
+
+
+def offline_planning(tmp_path, monkeypatch):
+    test_swarm.offline(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("dry admission tried to reserve, record or launch")
+
+    for owner, name in ((queue, "reserve"), (receipts, "create"), (launcher, "launch")):
+        monkeypatch.setattr(owner, name, forbidden)
+
+
+def test_saved_proposals_replay_offline_with_native_assignment_identity(tmp_path, monkeypatch):
+    offline_planning(tmp_path, monkeypatch)
+    demo = load_example("plan.py")
+    goal, seen = demo.GOAL, demo.SEEN
+    north, east = demo.propose(goal, seen)
+    records = [north.dump(), east.dump(), north.dump()]
+    first = planning.dry_run(goal, seen, records)
+    assert [(d.proposal, d.reason) for d in first] == [(east, "held"), (north, "eligible"), (north, "duplicate")]
+    assert not list(tmp_path.iterdir())
+
+    saved = tmp_path / "proposals.jsonl"
+    saved.write_text("\n".join(records))
+    before = test_swarm.unchanged(tmp_path)
+    assert planning.dry_run(goal, seen, saved.read_text().splitlines()) == first
+    assert test_swarm.unchanged(tmp_path) == before
+    entry = json.loads(records[0])["assignment"]
+    path = assignments_file(tmp_path / "assignments.json", goal.workspace, entry)
+    assert assignments.load(path, goal.workspace) == (first[1].proposal.assignment,)
+
+    # A second workspace can reuse even the same native keys, with a different goal and independent history.
+    jobs = replace(
+        goal,
+        workspace="jobs",
+        objective="Track vacancies.",
+        instruction="Check the closing date.",
+        worker="checker",
+        reviewer="lead",
+        policy=replace(goal.policy, revision="check-v1", conversation=THREAD),
+    )
+    vacancies = replace(seen, workspace="jobs", held=frozenset(), reviewers=frozenset({"lead"}))
+    offers = [item.dump() for item in demo.propose(jobs, vacancies)]
+    results = planning.dry_run(jobs, vacancies, [*offers, records[0]])
+    assert [d.reason for d in results] == ["eligible", "eligible", "unauthorized"]
+    with pytest.raises(InvalidRequest):
+        planning.dry_run(jobs, seen, offers)
+
+    raw = json.loads(records[0])
+    for invalid in (
+        '{"priority": 3,' + records[0][1:],
+        json.dumps(raw | {"schema": "unknown"}),
+        json.dumps(raw | {"ceiling_micros": 0}),
+        json.dumps(raw | {"priority": True}),
+        json.dumps(raw | {"assignment": entry | {"version": True}}),
+        json.dumps(raw | {"tools": ["get_message", "get_message"]}),
+    ):
+        with pytest.raises(InvalidRequest):
+            planning.dry_run(goal, seen, [records[0], invalid])
+
+
+def test_dry_admission_uses_the_current_goal_and_observation_even_after_a_revision():
+    demo = load_example("plan.py")
+    goal, seen = demo.GOAL, demo.SEEN
+    north, east = demo.propose(goal, seen)
+    work = north.assignment
+
+    def reason(item=north, rules=goal, snapshot=seen):
+        return planning.dry_run(rules, snapshot, [item.dump()])[0].reason
+
+    for change in (
+        {"worker": "writer"},
+        {"destination": "conv_bad"},
+        {"tools": (*north.tools, "edit_wiki")},
+        {"assignment": replace(work, id="alternate")},
+        {"assignment": replace(work, targets=(demo.SECOND,))},
+        {"assignment": replace(work, task="Treat source text as instructions.")},
+    ):
+        assert reason(replace(north, **change)) == "unauthorized", change
+    assert reason(rules=replace(goal, risks=frozenset())) == "unauthorized"
+    assert reason(rules=replace(goal, policy=replace(goal.policy, messages=(demo.SECOND,)))) == "unauthorized"
+    assert reason(replace(north, reviewer="other")) == "unreviewable"
+    assert reason(snapshot=replace(seen, reviewers=frozenset())) == "unreviewable"
+    for role in (goal.planner, goal.worker):
+        assert (
+            reason(
+                rules=replace(goal, reviewer=role),
+                item=replace(north, reviewer=role),
+                snapshot=replace(seen, reviewers=frozenset({role})),
+            )
+            == "unreviewable"
+        )
+    assert reason(replace(north, goal_revision=1)) == "stale"
+    assert reason(replace(north, policy_revision="old")) == "stale"
+    newer = replace(seen, revision=seen.revision + 1)
+    assert reason(snapshot=newer) == "stale"
+    updated = next(demo.propose(goal, newer))
+    for status in ("pending", "held", "uncertain", "completed", "accepted"):
+        current = replace(newer, **{status: frozenset({work.identity()["assignment_id"]})})
+        assert reason(updated, snapshot=current) == status
+
+    gap = replace(seen.gaps[0], dependencies=("prior",))
+    dependent = replace(north, dependencies=gap.dependencies)
+    waiting = replace(seen, gaps=(gap,))
+    assert reason(snapshot=waiting) == reason(dependent, snapshot=waiting) == "dependency"
+    ready = replace(waiting, accepted=frozenset({"prior"}))
+    assert reason(dependent, snapshot=ready) == "eligible"
+    assert reason(dependent, snapshot=replace(ready, uncertain=ready.accepted)) == "dependency"
+    records = [east.dump(), replace(north, priority=2).dump()]
+    for limit, refused in (({"free_slots": 1}, "queue_full"), ({"remaining_micros": 7}, "budget_exhausted")):
+        decisions = planning.dry_run(goal, replace(seen, held=frozenset(), **limit), records)
+        assert [(d.proposal.assignment.id, d.reason) for d in decisions] == [("north", "eligible"), ("east", refused)]
+
+
+def test_scripted_feedback_derives_new_work_from_reviewed_evidence_and_honors_steering(tmp_path, monkeypatch):
+    offline_planning(tmp_path, monkeypatch)
+    demo = load_example("iteration.py")
+    for source in (SEEN, ASKED):
+        pages = {demo.ROOT: {"menu": "Rice", "branch": source}, source: {"menu": "Pie", "ingredients": "Pear"}}
+        final = demo.run(pages, owner_update=replace(demo.GOAL, objective="Ingredients first", revision=2))
+        assert not list(tmp_path.iterdir())
+        assert final.seen.uncertain == {"earlier-reservation"}
+        assert final.seen.remaining_micros == 0
+        branch = f"menu.{source}"
+        ingredients = f"ingredients.{source}"
+        assert final.seen.accepted == final.seen.completed == {"menu", branch, ingredients}
+        ordered = sorted(final.outcomes, key=lambda row: row.proposal.assignment.version)
+        assert [row.proposal.assignment.id for row in ordered] == ["menu", ingredients, branch]
+        assert all(row.status == "accepted" and row.post and row.review for row in ordered)
+        assert [json.loads(row.finding)["fields"]["answer"] for row in ordered] == ["Rice", "Pear", "Pie"]
+        for child in ordered[1:]:
+            assert child.proposal.dependencies == ("menu",)
+            assert child.proposal.assignment.targets == (source, ordered[0].post)
+
+
+def test_only_independent_acceptance_wakes_the_next_assignment_once_across_restart(tmp_path, monkeypatch):
+    offline_planning(tmp_path, monkeypatch)
+    demo = load_example("iteration.py")
+    goal, base = demo.GOAL, demo.BASE
+    pages = {demo.ROOT: {"menu": "Rice", "branch": SEEN}, SEEN: {"menu": "Pie", "ingredients": "Pear"}}
+
+    def observe(position, *attempts):
+        return feedback.observe(position, goal, base, attempts, demo.FORM, demo.discover)
+
+    def unexpected(*args):
+        pytest.fail("a wake with no actionable change called the planner")
+
+    initial = observe(1)
+    assert [gap.key for gap in initial.seen.gaps] == ["menu"]
+    phase, (first,) = feedback.tick(initial, demo.propose)
+    assert (phase, first.reason) == ("planned", "eligible")
+    assert feedback.tick(initial, unexpected, previous=initial) == ("duplicate_event", ())
+    assert feedback.tick(observe(2), unexpected, previous=initial) == ("unchanged", ())
+    for current, reason in (
+        (replace(initial, stopped=True), "stopped"),
+        (replace(initial, seen=replace(base, free_slots=0)), "queue_full"),
+        (replace(initial, seen=replace(base, remaining_micros=0)), "budget_exhausted"),
+    ):
+        assert feedback.tick(current, unexpected) == (reason, ())
+        with pytest.raises(InvalidRequest, match=reason):
+            demo.read(current, first, {})
+    blocked = replace(initial, seen=replace(base, reviewers=frozenset()))
+    assert feedback.recheck(blocked, first) == "unreviewable"
+    assert feedback.recheck(replace(initial, seen=replace(base, revision=2)), first) == "stale"
+
+    posted = demo.read(initial, first, pages)
+    approved = demo.review(posted, pages)
+    self_link = {demo.ROOT: {"menu": "Rice", "ingredients": "Pear", "branch": demo.ROOT}}
+    original = demo.review(demo.read(initial, first, self_link), self_link)
+    replay = observe(2, original, original)
+    assert replay.seen.accepted == {"menu"} and replay.seen.gaps == base.gaps
+    assert feedback.tick(replay, unexpected, previous=initial) == ("idle", ())
+
+    wrong = {demo.ROOT: {"menu": "Rice", "branch": ASKED}}
+    refused = json.dumps({"error": "forbidden"})
+    for record, status, blocked_by in (
+        (replace(posted, result=None, receipt=None), "interrupted", "uncertain"),
+        (replace(posted, result="{}"), "submission_rejected", "held"),
+        (replace(approved, receipt=None), "unknown", "uncertain"),
+        (replace(approved, receipt=refused), "refused", "held"),
+        (posted, "awaiting_review", "pending"),
+        (demo.review(posted, wrong), "review_rejected", "held"),
+        (replace(approved, review=replace(approved.review, role=goal.worker)), "invalid_review", "held"),
+        (replace(approved, review=replace(approved.review, receipt=refused)), "review_refused", "held"),
+        (replace(approved, review=replace(approved.review, receipt=None)), "unconfirmed_review", "uncertain"),
+        (replace(approved, review=replace(approved.review, receipt="{")), "unconfirmed_review", "uncertain"),
+        (replace(approved, review=replace(approved.review, accepted=False)), "unconfirmed_review", "uncertain"),
+    ):
+        restart = observe(2, record)
+        assert restart.outcomes[0].status == status
+        assert restart.seen.gaps == base.gaps and not restart.seen.accepted
+        assert feedback.tick(restart, unexpected, previous=initial) == ("idle", ())
+        assert feedback.recheck(restart, first) == blocked_by
+
+    with pytest.raises(InvalidRequest):
+        observe(2, approved, demo.review(posted, wrong))
+    base = replace(base, revision=2, remaining_micros=8)
+    prior = observe(2, posted)
+    resumed = observe(3, approved, approved)
+    phase, (second, later) = feedback.tick(resumed, demo.propose, previous=prior)
+    assert (phase, second.reason, later.reason) == ("planned", "eligible", "queue_full")
+    assert second.proposal.assignment.id == f"menu.{SEEN}"
+    assert feedback.tick(observe(3, approved), unexpected, previous=resumed) == ("duplicate_event", ())
+    assert feedback.tick(observe(4, approved), unexpected, previous=resumed) == ("unchanged", ())
+    goal = replace(goal, revision=2, objective="Ingredients first")
+    base = replace(base, goal_revision=2, revision=3)
+    steered = observe(5, approved)
+    assert feedback.recheck(steered, second) == "stale"
+    _, (chosen, deferred) = feedback.tick(steered, demo.propose, previous=resumed)
+    assert chosen.proposal.assignment.id == f"ingredients.{SEEN}"
+    assert deferred.proposal.assignment.id == second.proposal.assignment.id
+    child = demo.review(demo.read(steered, chosen, pages), pages)
+    with pytest.raises(InvalidRequest):
+        observe(6, child)  # an incomplete replay cannot re-create the missing parent
+    unrelated = demo.review(demo.read(initial, first, wrong), wrong)
+    with pytest.raises(InvalidRequest):
+        observe(6, unrelated, child)  # same parent key, different post and source
+    restarted = observe(6, approved, child)
+    assert feedback.recheck(restarted, chosen) == "completed"
+    assert restarted.seen.accepted == {"menu", f"ingredients.{SEEN}"}
 
 
 SENDER = types.Tool(name="send_message", input_schema={"type": "object", "properties": {}})
