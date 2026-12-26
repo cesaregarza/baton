@@ -211,7 +211,7 @@ def _workers(
     if record is None:
         raise InvalidRequest("--rollout needs --record")
     keys = [(one.id, one.version) for one in work] if work else None
-    draw = allocation.draw(spec, plan["workspace"], plan["provider"], plan["model"], keys, agents)
+    draw, brief = allocation.resolve(spec, plan["workspace"], plan["provider"], plan["model"], keys, agents)
     name = draw["B"]["provider"]
     if name == plan["provider"]:
         if candidate is not None:
@@ -221,7 +221,7 @@ def _workers(
         if candidate is None and name not in PROVIDERS:
             raise InvalidRequest("unknown candidate provider")
         other = _client(name, candidate)
-    extra = Seat(brief=spec["candidate"].get("brief")).prompt()
+    extra = Seat(brief=brief).prompt()
     workers["B"] = _Worker(other, draw["B"]["model"], extra)
     plan.update(provider="mixed", model="mixed", rollout=draw)
     return workers
@@ -305,7 +305,7 @@ def _seats(
         # of it is asked for or saved. A turn with no started client has none, and its close reads its own.
         strict: list[tuple[str, int] | None] = []
         # The ninth argument hands the record the client's optional account of the turn, and decides nothing.
-        arm = receipt.get("arm", "A")
+        arm = allocation.worker_arm(receipt.get("arm", "A"))
         worker = workers[arm]
         receipt |= _turn(
             worker.client,
@@ -416,7 +416,7 @@ def _prompts(
             prompt += one.prompt(seat.form is None or seat.form.kinds is None) + seat.prompt()
         if draw is not None:
             picked = allocation.selected(draw, number)
-            prompt += workers[picked["arm"]].extra
+            prompt += workers[allocation.worker_arm(picked["arm"])].extra
             bound = bound | picked
         given[number] = (prompt, receipts.prompt_digest(prompt), bound)
     recorder.assign(shared_goal, [digest for _, digest, _ in given.values()])

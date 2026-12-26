@@ -1,10 +1,12 @@
 """An opt-in rollout on the ordinary launcher. Only host and process I/O are synthetic."""
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
 import test_swarm
+import test_swarm_adapter
 from test_swarm import assigned_to, assignments_file, identities, saved_bytes, stat_modes
 
 from baton import remote
@@ -12,12 +14,14 @@ from baton.cli.main import main
 from baton.config import ConfigError
 from baton.errors import InvalidRequest
 from baton.graph.native import ProcessResult
-from baton.swarm import launcher, receipts
+from baton.swarm import launcher, queue, receipts
 from baton.swarm.adapter import Seat
 from baton.swarm.assignments import Assignment
+from baton.swarm.policy import Policy
 from baton.swarm.providers import PROVIDERS, Turn
 
 isolate_queue = test_swarm.isolate_queue
+shared_queue = test_swarm.shared_queue
 HOST, LOGIN = "https://offline.invalid", "synthetic-guest-login"
 GOAL, BRIEF = "Check the synthetic menus", "Use the latest prices"
 COMMAND = ["--host", HOST, "swarm", "launch", "--workspace", "north", "--provider", "first", "--model", "old"]
@@ -142,6 +146,36 @@ def test_launch_runs_one_worker_per_seat_and_inspect_recovers_the_private_draw(
         receipts.inspect(record)
 
 
+def test_candidate_resolution_cannot_substitute_a_different_brief(host, tmp_path, monkeypatch):
+    original = launcher._client
+    settings = {"provider": "second", "brief": BRIEF}
+
+    def changing(name, client):
+        if name == "second":
+            settings["brief"] = "different instructions"
+        return original(name, client)
+
+    monkeypatch.setattr(launcher, "_client", changing)
+    second = Client()
+    record = tmp_path / "run"
+    launcher.launch(
+        HOST,
+        LOGIN,
+        workspace="north",
+        model="old",
+        provider="first",
+        client=Client(),
+        candidate_client=second,
+        goal=GOAL,
+        record=str(record),
+        agents=1,
+        rollout=SPEC | {"percent": 100, "candidate": settings},
+    )
+    [(_, _, prompt)] = second.turns
+    assert settings["brief"] not in prompt and BRIEF in prompt
+    assert receipts.inspect(record)["run"]["rollout"]["B"]["brief_digest"] == receipts.prompt_digest(BRIEF)
+
+
 def test_an_ordinary_launch_retains_one_client_and_its_original_receipts(host, tmp_path):
     record, client = tmp_path / "record", Client()
     args = dict(
@@ -230,3 +264,69 @@ def test_bad_rollouts_are_refused_before_preparation_and_a_missing_model_before_
     assert saved["run"]["state"] == "aborted"
     assert [seat["arm"] for seat in saved["seats"]] == saved["run"]["rollout"]["arms"]
     assert all(seat["state"] == "untouched" for seat in saved["seats"])
+
+
+@pytest.mark.parametrize("stop_after_first", [False, True])
+def test_only_eligible_assignments_count_even_when_the_queue_stops_after_one_turn(
+    host, tmp_path, shared_queue, stop_after_first
+):
+    names = ["bread", "coffee", "fruit"]
+    work = [{"id": name, "version": 1, "task": f"Check {name}"} for name in names]
+    policies = {name: Policy(f"rules-{name}", tools=["whoami", "report_outcome"]) for name in names}
+    supervisor = test_swarm_adapter.Supervisor(policies)
+    stop, record = threading.Event(), tmp_path / "record"
+
+    class Worker(Client):
+        def turn(self, prepared, model, prompt, mcp_server):
+            credentials = json.loads(Path(mcp_server[-1]).read_text())
+            name = names[supervisor.local.seat - 1]
+            assert Policy.read(credentials["policy"]) == policies[name]
+            return super().turn(prepared, model, prompt, mcp_server)
+
+        def failure(self, returncode, stdout):
+            if stop_after_first:
+                stop.set()
+            return None
+
+    client = Worker()
+    rollout = SPEC | {"percent": 100, "eligible": ["bread", "fruit"], "candidate": {"model": "new", "brief": BRIEF}}
+    report = launcher.launch(
+        HOST,
+        LOGIN,
+        workspace="north",
+        provider="first",
+        client=client,
+        model="old",
+        goal=GOAL,
+        assignments=assignments_file(tmp_path / "tasks.json", "north", *work),
+        adapter=supervisor,
+        concurrency=1,
+        stop=stop,
+        record=str(record),
+        record_schema=receipts.EVIDENCE,
+        rollout=rollout,
+    )
+    saved = receipts.inspect(record)
+    assert saved["run"]["state"] == "finished" and saved["run"]["record_schema"] == receipts.EVIDENCE
+    assert saved["run"]["rollout"] == report["rollout"]
+    assert saved["run"]["rollout"]["eligible"] == ["bread", "fruit"]
+    ran = 1 if stop_after_first else 3
+    assert host.count("start") == host.count("claim_alias") == report["completed"] == ran
+    assert queue.tickets() == []
+    for step in ("queued", "admitted", "starting"):
+        assert [event["seat"] for event in supervisor.events if event["event"] == step] == list(range(1, ran + 1))
+    expected = {"A": {"planned": 0, "completed": 0}, "B": {"planned": 2, "completed": 1 if stop_after_first else 2}}
+    for result in (report, saved):
+        assert result["arm_counts"] == expected
+        seats = result["seats"]
+        assert assigned_to(seats) == identities(work)
+        assert [seat["policy_revision"] for seat in seats] == [policies[name].revision for name in names]
+        assert [seat["arm"] for seat in seats] == ["B", "outside", "B"]
+        assert [seat["model"] for seat in seats] == ["new", "old", "new"]
+        assert [seat["outcome"] for seat in seats] == ["completed"] * ran + ["not_started"] * (3 - ran)
+    assert [number for number, _, _ in client.turns] == list(range(1, ran + 1))
+    for number, model, prompt in client.turns:
+        assert model == ("old" if number == 2 else "new")
+        assert (BRIEF in prompt) == (number != 2)
+        assert test_swarm_adapter.BRIEF + names[number - 1] in prompt
+        assert saved["seats"][number - 1]["assignment"] == receipts.prompt_digest(prompt)

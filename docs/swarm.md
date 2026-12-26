@@ -1722,9 +1722,11 @@ reads that page when it is present and works without it.
 
 A provider is a class in `baton/swarm/providers.py` with three methods, registered by name in `PROVIDERS`.
 
-- `prepare(model, scratch)` runs once per launch, before any seat is bound. It checks that the client can run
-  the model, may write files to the launch's private `scratch` directory, and raises `ConfigError` to refuse
-  the launch. Its return value is passed to every `turn`.
+- `prepare(model, scratch)` runs once on an ordinary launch and once **per arm** on a rollout, before
+  any seat is bound. It checks that the client can run the model, may write files to its own private
+  `scratch` directory, and raises `ConfigError` to refuse the launch. Keep model state in its return value,
+  passed to each corresponding `turn`. A shared provider instance must keep both preparations independent
+  and handle concurrent turns from either arm.
 - `turn(prepared, model, prompt, mcp_server)` returns the command, environment and stdin for one seat.
   `mcp_server` is the stdio MCP command for the seat's bridge. Make it the client's only source of tools.
 - `failure(returncode, stdout)` returns a short fixed category such as `turn_failed` when the run did not

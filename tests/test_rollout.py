@@ -52,6 +52,34 @@ def test_replay_the_generated_seed_with_only_the_brief_digest_saved(monkeypatch)
     assert off["arms"] == ["A"] * 100 and rollout.valid(off)
 
 
+@pytest.mark.parametrize("percent", [0, 100])
+def test_identical_arms_cannot_move_to_another_workspace_or_set_of_tasks(percent):
+    keys = [("one", 1), ("two", 2)]
+    plan = rollout.draw(SPEC | {"percent": percent}, "north", "demo", "old", keys, 2)
+    assert rollout.matches(plan, "north", keys, 2)
+    assert not rollout.matches(plan, "south", keys, 2)
+    assert not rollout.matches(plan, "north", keys[::-1], 2)
+    assert not rollout.matches(plan, "north", [("one", 2), ("two", 2)], 2)
+    assert not rollout.matches(plan, "north", None, 2)
+
+
+def test_a_ten_percent_draw_only_includes_explicitly_eligible_assignments():
+    keys = [(f"check-{n}", 1) for n in range(100)]
+    allowed = [key for key, _ in keys[::2]]
+    spec = SPEC | {"percent": 10, "eligible": allowed}
+    plan = rollout.draw(spec, "north", "demo", "old", keys, 100)
+    assert rollout.matches(plan, "north", keys, 100)
+    reference = rollout.draw(SPEC | {"percent": 10}, "north", "demo", "old", keys[::2], 50)
+    assert plan["arms"][::2] == reference["arms"]
+    assert plan["arms"][1::2] == ["outside"] * 50
+    assert not rollout.valid(plan | {"eligible": [key for key, _ in keys[1::2]]})
+    with pytest.raises(InvalidRequest):
+        rollout.draw(spec, "north", "demo", "old", None, 100)
+    for names in (None, [], [[]], [allowed[0]] * 2, ["absent"], "private"):
+        with pytest.raises(InvalidRequest):
+            rollout.draw(spec | {"eligible": names}, "north", "demo", "old", keys, 100)
+
+
 def test_invalid_rollout_refuses_without_echoing_the_spec_or_brief():
     bad = [
         None,
@@ -95,6 +123,7 @@ def test_record_requires_valid_fields_a_seal_and_the_actual_allocation():
         None,
         {},
         sealed(version=True),
+        sealed(scope="malformed"),
         sealed(percent=False),
         sealed(seed=1.0),
         sealed(experiment="bad id"),

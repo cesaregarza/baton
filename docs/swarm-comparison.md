@@ -108,7 +108,12 @@ Suppose a checker should cite its evidence more precisely. Try an extra instruct
 }
 ```
 
-Use a separate launch for the role under study. The option applies to every seat in that launch.
+By default every seat in the launch is eligible. In a swarm with mixed roles, use `--assignments`
+and add a list such as `"eligible": ["check-2", "check-7"]` to the JSON to limit the experiment.
+Only these assignment IDs have a chance of receiving B. Other seats run their ordinary assignments,
+show `arm: "outside"` and stay out of both groups' totals. All seats share the same capacity.
+An empty list, duplicate IDs, unknown IDs or a list with `--agents` is refused.
+
 The following command **runs real workers** with the usual board access and potential cost.
 It requires the [ordinary setup](swarm.md#set-up), a suitable goal and an authorized launch.
 
@@ -133,8 +138,10 @@ baton swarm inspect "$record"
   seed and assignment ID and version give the same bucket across waves, subsets and queue orders.
   For a shared goal, seat numbers start at 1 in each launch. Omit the seed for independent waves
   of those seats. The launcher fixes the draw before dispatch and never reloads a file mid-run.
-* `launcher.launch(rollout=...)` takes the same object. A custom B harness uses a different provider
-  name and `candidate_client=`. The CLI accepts registered providers only. Use trusted, versioned
+* `launcher.launch(rollout=...)` takes the same object. When both arms use the same provider,
+  its instance must support independent [per-arm preparation](swarm.md#adding-a-second-provider)
+  and concurrent turns. Give a stateful B harness a distinct provider name and its own
+  `candidate_client=`. The CLI accepts registered providers only. Use trusted, versioned
   identifiers and keep the original settings privately. The record identifies the requested client
   and model. Only the provider could attest to what model it actually served.
 
@@ -144,7 +151,8 @@ Pass the returned seed back in the launch spec to keep the preview. This calcula
 only. Native launches have the [ordinary limits](swarm.md#limits-and-who-sets-them) and no spend cap.
 
 `swarm inspect` shows `run.rollout` with the seed, percentage, A and B, the brief digest when used,
-and the arm for every seat. Run-level provider and model say `mixed`. Each seat lists its arm,
+and the arm for every seat. A digest covers the workspace, ordered seat identities and seat count.
+Run-level provider and model say `mixed`. Each seat lists its arm,
 provider and model, even if it never started. Check `state` and `outcome` alongside the planned
 and completed totals in `arm_counts`. Older readers reject rollout records. Upgrade readers first.
 The draw gives no authority to repeat work. Preserve the record and [reconcile unknown sends](swarm.md#asking-the-host-about-unknown-sends).
