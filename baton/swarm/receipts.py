@@ -110,6 +110,7 @@ FAILURES = frozenset(
         "client_exit_status",
         "no_completed_turn",
         "client_not_started",
+        "classification_failed",
         "output_limit",
         "local_setup",
         "withheld",
@@ -289,6 +290,7 @@ FIELDS: dict[str, Any] = {
     "model": _matches(_MODEL),
     "rollout": allocation.valid,
     "rollout_digest": _matches(_DIGEST),
+    "scope": _matches(_DIGEST),
     "agents": _whole(1, MAX_SEATS),
     "seat": _whole(1, MAX_SEATS),
     "assignment": _matches(_DIGEST),
@@ -345,12 +347,15 @@ FIELDS: dict[str, Any] = {
 # Each event's required fields, then its optional ones. Every line also has `at`, `run` and `event`.
 EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # An assigned run's plan seals each seat's binding, and its `assigned` line holds each seat's prompt digest.
-    "plan": (frozenset({"schema", "workspace", "provider", "model", "agents"}), frozenset({"bindings", "rollout"})),
+    "plan": (
+        frozenset({"schema", "workspace", "provider", "model", "agents"}),
+        frozenset({"bindings", "rollout", "scope"}),
+    ),
     "assigned": (frozenset({"assignment"}), frozenset({"assignments", "rollout_digest"})),
     # `limits` is `limits_digest` of the policy and form in the seat's private file, on an `ORDERED` run only.
     "bound": (frozenset({"seat", *WORK}), frozenset({*POLICY, SELECTION, "limits"})),
     "admitted": (frozenset({"seat"}), frozenset()),
-    "identity": (frozenset({"seat", "alias", "code"}), frozenset()),
+    "identity": (frozenset({"seat", "alias", "code"}), frozenset({"inspector"})),
     "starting": (frozenset({"seat", "assignment"}), frozenset()),
     "outcome": (frozenset({"seat", "outcome"}), frozenset({"reason", "seconds"})),
     "finished": (frozenset(), frozenset()),
@@ -451,6 +456,8 @@ def _evident(record: dict[str, Any]) -> bool:
 def _plan(record: dict[str, Any]) -> bool:
     if len(record.get("bindings", ())) not in (0, record["agents"]):
         return False
+    if "scope" in record:
+        return record["schema"] == EVIDENCE and "bindings" in record and "rollout" not in record
     return "rollout" not in record or (
         record["provider"] == record["model"] == "mixed"
         and record["workspace"] is not None
@@ -711,13 +718,40 @@ class Recorder(_Log):
     schema = SCHEMA  # `create` sets the one the launch asked for
     rollout_digest: str | None = None
 
-    def __init__(self, path: Path, run: str) -> None:
+    def __init__(self, path: Path, run: str, *, existing: bool = False) -> None:
+        self.previous: dict[int, dict[str, Any]] = {}
+        self.inspectors: set[str] = set()
+        self._assigned: dict[str, Any] | None = None
         self._markers: dict[int, tuple[int, int]] = {}
         # Readings of `baton.monotonic` kept for each seat until its send log can take them, on an `EVIDENCE` run.
         self._steps: dict[int, list[tuple[str, tuple[str, int]]]] = {}
         self._planned: tuple[str, int] | None = None
         self._lead: list[tuple[str, tuple[str, int]]] = []  # the run's own readings, which every seat's begin with
-        super().__init__(path, RUN_LOG, run, os.O_CREAT | os.O_EXCL)
+        super().__init__(path, RUN_LOG, run, 0 if existing else os.O_CREAT | os.O_EXCL)
+
+    def supervise(self, scope: str) -> str:
+        """Lock the original directory until close. A copy cannot serve as a second writable record."""
+        try:
+            self._checked()
+            if self._directory is not None and _lock(self._directory, fcntl.LOCK_EX, 0):
+                info = os.fstat(self._directory)
+                return prompt_digest(f"{scope}/{info.st_dev}/{info.st_ino}")
+        except OSError:
+            pass
+        self.close()
+        raise Unavailable("the launch record is unavailable or another supervisor holds it")
+
+    def intact(self, seat: int) -> bool:
+        """After provider setup, check that the record and the start's marker are still ours."""
+        with self._lock:
+            try:
+                self._checked()
+                if _marked(self._directory, seat, self._markers[seat]):
+                    return True
+            except OSError:
+                pass
+            self.close()
+            return False
 
     def reading(self) -> tuple[str, int] | None:
         """One reading of `baton.monotonic` for a caller to hand back, or None on a run that keeps none."""
@@ -813,7 +847,10 @@ class Recorder(_Log):
         fields: dict[str, Any] = {"assignments": own} if own else {}
         if self.rollout_digest is not None:
             fields["rollout_digest"] = self.rollout_digest
-        if not self.note("assigned", assignment=version, **fields):
+        if self._assigned is not None:
+            if self._assigned["assignment"] != version or self._assigned["assignments"] != own:
+                raise Unavailable("the shared goal or a seat's prompt changed since launch")
+        elif not self.note("assigned", assignment=version, **fields):
             raise Unavailable("the run's assignment could not be saved under --record")
         self._planned = monotonic.now() if self.schema == EVIDENCE else None  # where every seat's wait begins
         return version
@@ -824,8 +861,9 @@ class Recorder(_Log):
             raise Unavailable("the seat's admission could not be saved under --record")
         self.mark(seat, "admitted")
 
-    def identity(self, seat: int, alias: str, code: str) -> bool:
-        kept = self.note("identity", seat=seat, alias=alias, code=code if FIELDS["code"](code) else None)
+    def identity(self, seat: int, alias: str, code: str, inspector: str | None = None) -> bool:
+        proof = {"inspector": inspector} if inspector is not None else {}
+        kept = self.note("identity", seat=seat, alias=alias, code=code if FIELDS["code"](code) else None, **proof)
         self.mark(seat, "bound")
         return kept
 
@@ -943,7 +981,9 @@ class Unrecorded(Recorder):
     """The launcher's recorder when no record was asked for: every step may go ahead and nothing is written."""
 
     def __init__(self) -> None:
-        pass
+        self.previous = {}
+        self.inspectors = set()
+        self._assigned = None
 
     def note(self, event: str, **fields: Any) -> bool:
         return True
@@ -979,6 +1019,8 @@ def create(
     work: list[dict[str, Any]] | None = None,
     schema: int = SCHEMA,
     rollout: dict[str, Any] | None = None,
+    scope: str | None = None,
+    resume: bool = False,
 ) -> Recorder:
     """Make the new private directory for this one run and save its plan.
 
@@ -994,24 +1036,9 @@ def create(
     `apart_from`, the shared queue's directory, is refused before anything is made. That is judged by the
     directories themselves, so another spelling of the same place is refused too.
     """
-    path = Path(value)
     if not FIELDS["schema"](schema):
         known = ", ".join(map(str, SCHEMAS))
         raise Unavailable(f"this Baton writes and reads a run's record in schema {known} only")
-    if not path.is_absolute():
-        raise Unavailable("--record must name an absolute directory")
-    try:
-        path = datadir.canonical(path)
-        if apart_from is not None and any(_same(place, apart_from) for place in (path, *path.parents)):
-            raise Unavailable("--record must be outside the swarm queue's directory")
-        with datadir.created(path):
-            pass
-    except FileExistsError:
-        raise Unavailable("--record names a directory for this launch to make, and one is already there") from None
-    except (OSError, datadir.UnsafeDataDir):
-        raise Unavailable("--record needs an existing parent directory and a path without symlinks or '..'") from None
-    recorder = Recorder(path, run)
-    recorder.schema = schema
     plan: dict[str, Any] = {
         "schema": schema,
         "workspace": workspace if ROLE_NAME.fullmatch(workspace) else None,
@@ -1024,12 +1051,75 @@ def create(
         plan["bindings"] = [binding_digest(one) for one in bound]
     if rollout is not None:
         plan["rollout"] = rollout
-        recorder.rollout_digest = rollout["digest"]
+    if resume and scope is None:
+        raise Unavailable("resume needs a recoverable launch")
+    path = _record_path(Path(value), apart_from, resume)
+    recorder = Recorder(path, run, existing=resume)
+    recorder.schema = schema
+    recorder.rollout_digest = rollout["digest"] if rollout is not None else None
+    if scope is not None:
+        plan["scope"] = recorder.supervise(scope)
+    if resume:
+        try:
+            _restore(recorder, plan)
+            return recorder
+        except BaseException:
+            recorder.close()
+            raise
     if not recorder.note("plan", **plan):
         raise Unavailable("the run's plan could not be saved under --record")
     if bound and not recorder._save("bound", bound):
         raise Unavailable("the run's assignments could not be saved under --record")
     return recorder
+
+
+def _record_path(path: Path, apart_from: Path | None, resume: bool) -> Path:
+    if not path.is_absolute():
+        raise Unavailable("--record must name an absolute directory")
+    try:
+        path = datadir.canonical(path)
+        if apart_from is not None and any(_same(place, apart_from) for place in (path, *path.parents)):
+            raise Unavailable("--record must be outside the swarm queue's directory")
+        if not resume:
+            with datadir.created(path):
+                pass
+        return path
+    except FileExistsError:
+        raise Unavailable("--record names a directory for this launch to make, and one is already there") from None
+    except (OSError, datadir.UnsafeDataDir):
+        raise Unavailable("--record needs an existing parent directory and a path without symlinks or '..'") from None
+
+
+def _restore(recorder: Recorder, plan: dict[str, Any]) -> None:
+    """Read the same strict evidence as inspect under the supervisor lock. Only a pristine seat can run."""
+    try:
+        names, records, saved = _snapshot(recorder.path)
+        recorder._checked()
+    except OSError:
+        raise Unavailable("cannot verify the saved launch") from None
+    if saved["run"]["state"] not in ("unfinished", "finished"):
+        raise Unavailable("cannot resume an aborted or damaged launch")
+    original, *events = records
+    if original != {"at": original["at"], "run": recorder.run, "event": "plan", **plan}:
+        raise Unavailable("the record does not match this run, scope or assignment plan")
+    recorder._assigned = next((one for one in events if one["event"] == "assigned"), None)
+    if recorder._assigned is None:
+        raise Unavailable("the original launch did not seal its prompts")
+    identities = [one["inspector"] for one in events if one["event"] == "identity"]
+    recorder.inspectors = set(identities)
+    if len(recorder.inspectors) != len(identities):
+        raise Unavailable("two seats share one recorded alias")
+    expected = {RUN_LOG}
+    for seat in saved["seats"]:
+        number = seat["seat"]
+        if seat["assignment"] is not None:
+            expected.update((f"intact-{number}", f"sends-{number}.jsonl"))
+            if seat["send_log"] not in ("complete", "incomplete"):
+                raise Unavailable("one seat has an unsafe send log")
+        if seat["state"] != "untouched" or seat["outcome"] is not None:
+            recorder.previous[number] = seat
+    if names != expected:
+        raise Unavailable("the record has files that do not match its start markers")
 
 
 def binding_digest(bound: dict[str, Any]) -> str:
@@ -1844,11 +1934,15 @@ class SendLog(_Log):
         with the code of the seat's one `identity` line. So another seat's binding, another workspace's and a
         role's login are not this seat, and nothing of the credentials is saved to say so.
         """
-        bound, records = self.bound(), self._run() or ()
-        codes = [one["code"] for one in records if one["event"] == "identity" and one["seat"] == self.seat]
-        if bound is None or not isinstance(me, dict) or len(codes) != 1 or codes[0] is None:
+        bound, records = self.bound(), self._run()
+        if not records:
             return False
-        own = {"alias": f"swarm-{self.run}-{self.seat}", "code": codes[0], "workspace": bound["workspace"]}
+        identities = [one for one in records if one["event"] == "identity" and one["seat"] == self.seat]
+        if bound is None or not isinstance(me, dict) or len(identities) != 1 or identities[0]["code"] is None:
+            return False
+        if "scope" in records[0] and identities[0].get("inspector") != inspector_digest(self.alias_id):
+            return False
+        own = {"alias": f"swarm-{self.run}-{self.seat}", "code": identities[0]["code"], "workspace": bound["workspace"]}
         own |= {"credential_role": "guest", "effective_role": "guest", "agent_kind": "ephemeral"}
         return all(me.get(name) == value for name, value in own.items())
 
@@ -2051,7 +2145,11 @@ def _read(directory: int, name: str, path: Path) -> tuple[list[dict], int]:
 
 def inspect(value: str | Path) -> dict[str, Any]:
     """Read a saved run. A seat counts as untouched or finished only on intact, consistent evidence."""
-    path = Path(value)
+    return _snapshot(Path(value))[2]
+
+
+def _snapshot(path: Path) -> tuple[set[str], list[dict], dict[str, Any]]:
+    """Keep the inventory and the lines behind the report for a supervisor reopening this record."""
     if not path.is_absolute():
         raise Unavailable("name the run's record by its absolute directory")
     try:
@@ -2068,7 +2166,7 @@ def inspect(value: str | Path) -> dict[str, Any]:
             logs = {seat: (*_read(directory, f"sends-{seat}.jsonl", path), _marked(directory, seat)) for seat in seats}
     except (OSError, datadir.UnsafeDataDir):
         raise Unavailable("a run's record is an existing private directory of private files") from None
-    return _report(records[0], records[1:], damaged, logs)
+    return names, records, _report(records[0], records[1:], damaged, logs)
 
 
 def _bound(plan: dict, records: list[dict]) -> tuple[dict[int, dict], int]:
@@ -2143,11 +2241,15 @@ def _next(plan: dict, run: dict[str, dict], known: dict[str, dict], record: dict
     expected = own[record["seat"] - 1] if own else run["assigned"]["assignment"]
     stage = sum(name in known for name in STAGES)
     if event == "outcome":
+        if record["outcome"] == "not_started" and "scope" in plan and stage == 1:
+            return True  # cancelled at admission, before binding
         if record["outcome"] == "failed":
             return stage == 3 if record["reason"] != "local_setup" else stage < 3
         return stage in ENDS[record["outcome"]]
-    if event == "identity" and record["alias"] != f"swarm-{plan['run']}-{record['seat']}":
-        return False
+    if event == "identity":
+        alias = f"swarm-{plan['run']}-{record['seat']}"
+        if record["alias"] != alias or ("inspector" in record) != ("scope" in plan):
+            return False
     if event == "starting" and record["assignment"] != expected:
         return False
     return STAGES[event] == stage + 1

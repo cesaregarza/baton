@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import multiprocessing
 import os
 import re
 import sys
@@ -44,6 +45,7 @@ from baton.database import connection
 from baton.errors import InvalidRequest
 from baton.swarm import adapter, assignments, bridge, launcher, policy, queue, receipts, results
 from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan
+from baton.swarm.evidence import view
 from baton.swarm.policy import Policy
 from baton.swarm.providers import ENVIRONMENT, Turn
 from baton.swarm.results import AssignedForm, ResultForm
@@ -1421,3 +1423,214 @@ def test_a_policy_only_narrows_what_the_bridge_offers_and_lets_through():
     for bad in malformed:
         with pytest.raises(InvalidRequest):
             Policy.read(bad)
+
+
+def _hold_second_seat(host, guest, options, claimed):
+    """Stop between the durable start marker and process creation, with a real provider return behind us."""
+    import tempfile
+
+    root = Path(options["record"]).parent
+    tempfile.tempdir = str(root)
+
+    class Hold(Scripted):
+        def turn(self, prepared, model, prompt, mcp_server):
+            if "part-2" in prompt:
+                claimed.set()
+                threading.Event().wait(120)
+            return super().turn(prepared, model, prompt, mcp_server)
+
+    client = Hold(root / "first", "ok")
+    supervisor = Supervisor({"part-3": Policy("rules", tools=["whoami"])})
+    recovery = adapter.Recovery("pool", lambda _: True)
+    launcher.launch(host, guest, **options, client=client, adapter=supervisor, recovery=recovery)
+
+
+def test_resume_after_process_death_keeps_a_return_and_a_possible_start_and_runs_only_the_untouched_seat(
+    workspace, shared_queue, tmp_path, monkeypatch
+):
+    north, record = workspace("north"), tmp_path / "record"
+    work = [{"id": f"part-{n}", "version": 3, "task": f"synthetic task {n}"} for n in (1, 2, 3)]
+    tasks = assignments_file(tmp_path / "tasks.json", "north", *work)
+    options = dict(
+        workspace="north",
+        provider="script",
+        model="m",
+        assignments=tasks,
+        goal="one shared goal",
+        record=str(record),
+        record_schema=receipts.EVIDENCE,
+        concurrency=1,
+    )
+    guest = north.tokens["guest"]
+    client = Scripted(tmp_path / "after", "ok", "ok")
+    supervisor = Supervisor({"part-3": Policy("rules", tools=["whoami"])})
+    checked = []
+
+    def resume(**changes):
+        settings = dict(adapter=supervisor, client=client, recovery=adapter.Recovery("pool", authorize, run))
+        return launcher.launch(north.base, guest, **(options | settings | changes))
+
+    def authorize(plan):
+        checked.append((plan.run, plan.seat, plan.assignment.id, live(queue.snapshot)["active"]))
+        # A competing supervisor also loses the lock while the new owner checks current authority.
+        with pytest.raises(receipts.Unavailable):
+            resume(recovery=adapter.Recovery("pool", lambda _: pytest.fail("duplicate admission"), run))
+        return True
+
+    context = multiprocessing.get_context("spawn")
+    claimed = context.Event()
+    writer = context.Process(target=_hold_second_seat, args=(north.base, guest, options, claimed))
+    writer.start()
+    try:
+        assert claimed.wait(60)
+        before = receipts.inspect(record)
+        run = before["run"]["id"]
+        assert before["states"] == {"returned": 1, "may_have_started": 1, "admitted": 0, "untouched": 1}
+        assert before["seats"][1]["outcome"] is None and before["seats"][1]["send_log"] == "incomplete"
+        with pytest.raises(receipts.Unavailable):
+            resume()
+    finally:
+        writer.kill()
+        writer.join(10)
+    assert not writer.is_alive() and live(queue.tickets) == []
+    original = saved_bytes(record)
+    changed = assignments_file(tmp_path / "changed.json", "north", *work[:2], work[2] | {"task": "different"})
+    for change in (
+        {"model": "other"},
+        {"recovery": adapter.Recovery("another-pool", authorize, run)},
+        {"adapter": Supervisor({"part-3": Policy("rules", tools=["whoami", "read_history"])})},
+        {"assignments": changed},
+        {"goal": "different goal"},
+    ):
+        with pytest.raises(receipts.Unavailable):
+            resume(**change)
+    with monkeypatch.context() as patch:
+        patch.delenv(queue.DIRECTORY_ENV)
+        with pytest.raises(receipts.Unavailable):
+            resume()
+    marker = record / "intact-2"
+    marker.rename(tmp_path / "missing")
+    with pytest.raises(receipts.Unavailable):
+        resume()
+    (tmp_path / "missing").rename(marker)
+    assert saved_bytes(record) == original and alias_count(north) == 2 and not checked and not supervisor.events
+
+    report = resume()
+    assert (report["run"], report["state"], report["completed"]) == (run, "unfinished", 2)
+    assert report["seats"] == receipts.inspect(record)["seats"]
+    assert report["seats"][:2] == before["seats"][:2]
+    assert report["seats"][2]["outcome"] == "completed" and alias_count(north) == 3
+    assert "synthetic task 3" in (client.directory / "prompt-0").read_text()
+    assert {event["seat"] for event in supervisor.events} == {3}
+    assert supervisor.kinds(3) == ["planned", "queued", "admitted", "bound", "starting", "outcome"]
+    after = test_swarm.unchanged(record)
+    assert resume()["seats"] == report["seats"] and test_swarm.unchanged(record) == after
+    assert checked == [(run, 3, "part-3", 1)] and live(queue.tickets) == [] and not (client.directory / "1").exists()
+
+
+def test_provider_exceptions_on_each_side_of_process_creation_keep_real_execution_and_post_evidence(
+    workspace, tmp_path
+):
+    north, record = workspace("north"), tmp_path / "record"
+    supervisor = Supervisor({})
+    thread = board_thread(north)
+    post = {"conversation_id": thread, "text": "synthetic finding"}
+    calls = {"2": {"post": ("send_message", post), "error": ("send_message", post | {"to": "planner"})}, "3": {}}
+
+    class Faults(Probe):
+        def turn(self, *args):
+            if supervisor.local.seat == 1:
+                raise RuntimeError("private client construction failure")
+            return super().turn(*args)
+
+        def failure(self, returncode, stdout):
+            if supervisor.local.seat == 2:
+                raise RuntimeError("private classification failure")
+            return super().failure(returncode, stdout)
+
+        def timings(self, stdout):
+            return {"session": 0.125} if stdout.strip() == b"ok" else {}
+
+    client = Faults(tmp_path / "notes", calls)
+    work = [{"id": name, "version": 1, "task": name} for name in ("before", "after", "healthy")]
+    options = dict(
+        workspace="north",
+        provider="probe",
+        model="m",
+        assignments=assignments_file(tmp_path / "tasks.json", "north", *work),
+        goal="one synthetic goal",
+        record=str(record),
+        record_schema=receipts.EVIDENCE,
+        concurrency=1,
+        client=client,
+        adapter=supervisor,
+    )
+    recovery = adapter.Recovery("pool", lambda _: True)
+    report = launcher.launch(north.base, north.tokens["guest"], **options, recovery=recovery)
+    assert report["completed"] == 1 and report["state"] == "finished" and report["record"]["saved"]
+    before, after, healthy = report["seats"]
+    assert (before["state"], before["outcome"], before["reason"]) == ("admitted", "failed", "client_not_started")
+    assert "seconds" not in before and not (client.notes / (before["alias"] + ".json")).exists()
+    assert {"invoking", "returned"}.isdisjoint(mark["phase"] for mark in before["evidence"]["marks"])
+    assert (after["state"], after["outcome"], after["reason"]) == ("returned", "failed", "classification_failed")
+    assert after["seconds"] >= 0 and after["send_log"] == "complete"
+    assert after["evidence"]["spans"] == [{"phase": "session", "seconds": 0.125}]
+    assert {"invoking", "returned"} <= {mark["phase"] for mark in after["evidence"]["marks"]}
+    answers = client.note(after["alias"])["answers"]
+    assert "is_error" in answers["error"]
+    assert [p["message_id"] for p in view(record)["seats"][1]["posts"]] == [answers["post"]["message_id"]]
+    assert healthy["outcome"] == "completed" and healthy["state"] == "returned"
+    assert b"private" not in saved_bytes(record) and "private" not in json.dumps(report)
+    same = adapter.Recovery("pool", lambda _: pytest.fail("replayed a failed or completed seat"), report["run"])
+    assert launcher.launch(north.base, north.tokens["guest"], **options, recovery=same)["seats"] == report["seats"]
+    assert alias_count(north) == 3
+
+
+def test_only_an_explicit_seat_refusal_is_local_and_a_stop_during_authorization_starts_nothing(
+    workspace, shared_queue, tmp_path
+):
+    north = workspace("north")
+    work = [{"id": f"task-{n}", "version": 1, "task": f"synthetic task {n}"} for n in (1, 2)]
+    tasks = assignments_file(tmp_path / "tasks.json", "north", *work)
+
+    class Local(Supervisor):
+        def observe(self, event):
+            if event["event"] == "starting" and event["seat"] == 1:
+                raise adapter.SeatRefused
+            super().observe(event)
+
+    def run(name, supervisor, approve, stop=None):
+        return launcher.launch(
+            north.base,
+            north.tokens["guest"],
+            workspace="north",
+            provider="script",
+            model="m",
+            assignments=tasks,
+            goal="synthetic goal",
+            record=str(tmp_path / name),
+            record_schema=receipts.EVIDENCE,
+            concurrency=1,
+            client=Scripted(tmp_path / (name + "-turns"), "ok", "ok"),
+            adapter=supervisor,
+            recovery=adapter.Recovery("pool", approve),
+            stop=stop,
+        )
+
+    local = run("local", Local({}), lambda _: True)
+    assert local["lifecycle"]["refused"] == [1] and local["seats"][1]["outcome"] == "completed"
+    shared = run("shared", Supervisor({}, loses=("starting", 1)), lambda _: True)
+    assert shared["lifecycle"]["halted"] and shared["states"]["returned"] == 0
+    assert shared["seats"][1]["alias"] is None
+    count = alias_count(north)
+    denied = run("denied", Supervisor({}), lambda _: False)
+    assert denied["lifecycle"]["halted"] and denied["states"]["untouched"] == 2
+    stop = threading.Event()
+
+    def cancel(plan):
+        stop.set()
+        return True
+
+    stopped = run("stopped", Supervisor({}), cancel, stop)
+    assert [seat["outcome"] for seat in stopped["seats"]] == ["not_started", "not_started"]
+    assert live(queue.tickets) == [] and alias_count(north) == count

@@ -157,12 +157,17 @@ def _register(queue: Queue, directory: int, workspace: str, lease: ExitStack) ->
 
 
 def _wait(
-    queue: Queue, workspace: str, stop: threading.Event, lease: ExitStack, entered: Callable[[str], None] | None
+    queue: Queue,
+    workspace: str,
+    stop: threading.Event,
+    lease: ExitStack,
+    entered: Callable[[str], None] | None,
+    halted: threading.Event | None,
 ) -> int | None:
     """Wait in line for capacity. `entered` is told the new ticket's ID, outside the lock, before it can turn active."""
     registered = None
     with _directory(queue.path) as directory:
-        while not stop.is_set():
+        while not stop.is_set() and not (halted and halted.is_set()):
             new = False
             if _lock(directory, fcntl.LOCK_EX):
                 try:
@@ -191,18 +196,24 @@ def _wait(
 
 @contextmanager
 def reserve(
-    queue: Queue | None, workspace: str, stop: threading.Event, entered: Callable[[str], None] | None = None
+    queue: Queue | None,
+    workspace: str,
+    stop: threading.Event,
+    entered: Callable[[str], None] | None = None,
+    *,
+    halted: threading.Event | None = None,
 ) -> Generator[tuple[int, ...] | None]:
     """Yield the descriptors to pass to one client, or None if cancelled while waiting.
 
     With a queue, `entered` is called once with the ticket's local ID when the seat starts to wait. If it
-    raises, the ticket is given up and the error is the caller's.
+    raises, the ticket is given up and the error is the caller's. A supervisor can halt admission of
+    waiting seats without cancelling the turns it has already started.
     """
     if queue is None:
         yield ()
         return
     with ExitStack() as lease:
-        fd = _wait(queue, workspace, stop, lease, entered)
+        fd = _wait(queue, workspace, stop, lease, entered, halted)
         yield None if fd is None else (fd,)
 
 
