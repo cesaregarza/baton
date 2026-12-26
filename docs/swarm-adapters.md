@@ -240,8 +240,9 @@ record. Both callbacks must be deterministic, local and free of external effects
 The private SQLite store records positions, pins, snapshot digests and STOP state. A writer checks the
 previous snapshot against its saved digest, including adapter dataclass fields. A missing archive, a
 conflicting position, a backwards revision, a dropped occupied key or a changed confirmed review blocks
-advance. Preserve original assignment proposals and update their evidence as uncertainty clears.
-Advance the goal revision when steering and the assignment version when changing the instruction.
+advance. The first accepted finding stays bound to its assignment by digest even if a later hold hides
+the finding. Preserve original proposals and update their evidence as uncertainty clears. Advance the
+goal revision when steering and the assignment version when changing the instruction.
 
 Inspect `Result.status` and `Result.position`, the last committed observation position or `None`.
 
@@ -249,14 +250,19 @@ Inspect `Result.status` and `Result.position`, the last committed observation po
 |---|---|
 | `advanced` | Committed a material change. Inspect `snapshot` and the adapter's `report`, including any idle or refusal reason. |
 | `unchanged` | Committed a newer position with the same snapshot. No preview or report. |
-| `duplicate_event` | Verified an already recorded position. No cursor change, preview or report. |
+| `duplicate_event` | Redelivery of a recorded position or a superseded pin. Retain the latest snapshot without a preview or report. |
 | `stopped` | Blocked previews and retained the last observation position. No snapshot or report returned. |
 
-Pass `stopped=True` as soon as STOP is known, including on a repeated or older event. This works even
-when evidence is unavailable. A stopped snapshot also blocks the observer. Ordinary events cannot release
-STOP. To resume, supply an explicit owner grant bound to a **new** event by passing its position as
-`grant`. It must exceed the cursor and every position seen while stopped. Only a successful verified
-advance clears the stop. Never infer a grant from an incoming wake.
+Use the independent `stopped=True` argument as soon as STOP is known, including on a repeated or older
+event. It bypasses the input pin and both callbacks, so it works even when the archive is unavailable.
+If the adapter discovers STOP inside `replay`, a correctly routed stopped snapshot takes precedence over
+malformed evidence. If the adapter cannot return a snapshot, the supervisor must signal STOP separately.
+
+To resume, supply an explicit owner grant bound to a **new** event by passing its position as `grant`.
+It must exceed every recorded event position, including deliveries of superseded pins, and every position
+seen while stopped. The observer commits that cutoff before invoking callbacks. A failure or interruption
+requires a newer grant. An old pin cannot restore withdrawn capacity or release STOP. A fresh grant on the
+latest unchanged input can release STOP without producing work. Never infer a grant from an incoming wake.
 
 SQLite serializes previews and commits before returning. A crash before commit leaves the previous
 cursor. A crash after commit can lose the reply, and replay suppresses a second offer. Reconcile against

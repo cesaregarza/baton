@@ -22,9 +22,10 @@ from baton.swarm.feedback import Snapshot
 
 _DATABASE = "observer.db"
 _SCHEMA = (
-    "CREATE TABLE supervisor (workspace TEXT, device INTEGER, inode INTEGER, stopped_through INTEGER)",
-    "CREATE TABLE observations (position INTEGER PRIMARY KEY, pin TEXT NOT NULL, digest TEXT NOT NULL)",
+    "CREATE TABLE supervisor (workspace TEXT, device INTEGER, inode INTEGER, stopped_through INTEGER, stops INTEGER)",
+    "CREATE TABLE observations (position INTEGER PRIMARY KEY, pin TEXT NOT NULL, digest TEXT NOT NULL, applied INTEGER)",
     "CREATE INDEX by_pin ON observations(pin)",
+    "CREATE TABLE findings (assignment TEXT PRIMARY KEY, digest TEXT NOT NULL)",
 )
 
 
@@ -42,17 +43,21 @@ def _digest(snapshot: Snapshot) -> str:
     return receipts.prompt_digest(json.dumps(fields, sort_keys=True, default=sorted, allow_nan=False))
 
 
-def _validate(snapshot: Snapshot, workspace: str, position: int) -> None:
+def _stopped(snapshot: Snapshot, workspace: str, position: int) -> bool:
     if type(snapshot.position) is not int or snapshot.position != position or snapshot.goal.workspace != workspace:
         raise InvalidRequest("observation belongs to another position or workspace")
     if type(snapshot.stopped) is not bool:
         raise InvalidRequest("observation needs an explicit stop state")
+    return snapshot.stopped
+
+
+def _validate(snapshot: Snapshot) -> None:
     planning.dry_run(snapshot.goal, snapshot.seen, ())
     occupied = snapshot.seen.occupied()
     keys = {row.proposal.assignment.id for row in snapshot.outcomes}
     if len(keys) != len(snapshot.outcomes) or not keys <= occupied:
         raise InvalidRequest("observation has conflicting or unaccounted outcomes")
-    if any(row.proposal.workspace != workspace for row in snapshot.outcomes):
+    if any(row.proposal.workspace != snapshot.goal.workspace for row in snapshot.outcomes):
         raise InvalidRequest("outcome belongs to another workspace")
 
 
@@ -75,28 +80,52 @@ def _continues(previous: Snapshot, current: Snapshot) -> None:
             raise InvalidRequest("observation lost or changed a prior assignment")
         if (old.post and old.post != new.post) or (old.review and old != new):
             raise InvalidRequest("observation changed confirmed receipt evidence")
-        if old.finding is not None and new.finding is not None and old.finding != new.finding:
+
+
+def _findings(db: Connection, current: Snapshot) -> list[tuple[str, str]]:
+    """Retain only digests. A temporary hold can hide, but cannot replace, a verified finding."""
+    additions = []
+    for row in current.outcomes:
+        if row.finding is None:
+            continue
+        key = receipts.prompt_digest(row.proposal.assignment.id)
+        digest = receipts.prompt_digest(row.finding)
+        saved = db.execute("SELECT digest FROM findings WHERE assignment=?", (key,)).fetchone()
+        if saved is None:
+            additions.append((key, digest))
+        elif saved["digest"] != digest:
             raise InvalidRequest("observation replaced an accepted finding")
+    return additions
 
 
-def _restore(row: Row, workspace: str, replay: Callable[[int, str], Snapshot]) -> Snapshot:
-    previous = replay(row["position"], row["pin"])
-    _validate(previous, workspace, row["position"])
-    if _digest(previous) != row["digest"]:
-        raise InvalidRequest("saved observation no longer matches its evidence")
-    return previous
-
-
-def _duplicate(db: Connection, position: int, cursor: int | None, pin: str, digest: str) -> bool:
+def _duplicate(db: Connection, position: int, last: Row | None, pin: str, digest: str) -> bool:
     prior = db.execute("SELECT digest FROM observations WHERE pin=? LIMIT 1", (pin,)).fetchone()
     if prior and prior["digest"] != digest:
         raise InvalidRequest("one input digest produced conflicting observations")
-    if cursor is None or position > cursor:
-        return False
-    known = db.execute("SELECT pin FROM observations WHERE position=?", (position,)).fetchone()
-    if not known or known["pin"] != pin:
-        raise InvalidRequest("unknown or conflicting past observation")
-    return True
+    newest = db.execute("SELECT MAX(position) FROM observations").one()[0]
+    if newest is not None and position <= newest:
+        known = db.execute("SELECT pin FROM observations WHERE position=?", (position,)).fetchone()
+        if not known or known["pin"] != pin:
+            raise InvalidRequest("unknown or conflicting past observation")
+        return True
+    if prior and last and pin != last["pin"]:
+        # A later delivery of an old allowance cannot undo an intervening withdrawal.
+        db.execute("INSERT INTO observations VALUES (?, ?, ?, 0)", (position, pin, digest))
+        return True
+    return False
+
+
+def _latest(db: Connection) -> Row | None:
+    return db.execute("SELECT * FROM observations WHERE applied=1 ORDER BY position DESC LIMIT 1").fetchone()
+
+
+def _pause(db: Connection, position: int) -> None:
+    db.execute(
+        """UPDATE supervisor SET stops=stops+1, stopped_through=max(
+               ?, coalesce(stopped_through, 0), coalesce((SELECT MAX(position) FROM observations), 0)
+           )""",
+        (position,),
+    )
 
 
 @dataclass(frozen=True)
@@ -114,11 +143,11 @@ class Observer:
         with datadir.created(path) as fd, open_private(path / _DATABASE) as db, db.transaction():
             info = datadir.stat_file(fd, _DATABASE, directory=path)
             db.create_optional_tables(_SCHEMA)
-            db.execute("INSERT INTO supervisor VALUES (?, ?, ?, NULL)", (workspace, info.st_dev, info.st_ino))
+            db.execute("INSERT INTO supervisor VALUES (?, ?, ?, NULL, 0)", (workspace, info.st_dev, info.st_ino))
         return cls(path, workspace)
 
     @contextmanager
-    def _transaction(self) -> Generator[tuple[Connection, int | None]]:
+    def _transaction(self) -> Generator[tuple[Connection, Row]]:
         path = datadir.canonical(self.directory)
         with datadir.opened(path, create=False) as fd:
             info = datadir.stat_file(fd, _DATABASE, directory=path)
@@ -126,7 +155,7 @@ class Observer:
                 row = db.execute("SELECT * FROM supervisor").one()
                 if (row["workspace"], row["device"], row["inode"]) != (self.workspace, info.st_dev, info.st_ino):
                     raise InvalidRequest("observer store does not match this workspace or file")
-                yield db, row["stopped_through"]
+                yield db, row
 
     def advance[T](
         self,
@@ -146,39 +175,68 @@ class Observer:
         """
         if type(position) is not int or not 0 <= position < 2**63 or type(stopped) is not bool:
             raise InvalidRequest("expected a nonnegative event position and an explicit stop state")
-        with self._transaction() as (db, through):
-            last = db.execute("SELECT * FROM observations ORDER BY position DESC LIMIT 1").fetchone()
-            cursor = last["position"] if last else None
+        with self._transaction() as (db, state):
+            through = state["stopped_through"]
+            if not stopped and through is None:
+                return self._observe(db, position, pin, preview, replay, resuming=False)
+            # Consume even a failed restart position before invoking fallible adapter code.
+            _pause(db, position)
+            if stopped or type(grant) is not int or grant != position or position <= through:
+                last = _latest(db)
+                return Result("stopped", last["position"] if last else None)
+            generation = state["stops"] + 1
 
-            def pause() -> Result[T]:
-                barrier = max(position, cursor or 0, through or 0)
-                db.execute("UPDATE supervisor SET stopped_through=?", (barrier,))
+        with self._transaction() as (db, state):
+            # A concurrent STOP, even at an older position, invalidates this grant.
+            if state["stops"] != generation:
+                last = _latest(db)
+                return Result("stopped", last["position"] if last else None)
+            return self._observe(db, position, pin, preview, replay, resuming=True)
+
+    def _observe[T](
+        self,
+        db: Connection,
+        position: int,
+        pin: str,
+        preview: Callable[[int, Snapshot | None], tuple[Snapshot, T]],
+        replay: Callable[[int, str], Snapshot],
+        *,
+        resuming: bool,
+    ) -> Result[T]:
+        last = _latest(db)
+        cursor = last["position"] if last else None
+        if not receipts.FIELDS["digest"](pin):
+            raise InvalidRequest("observer needs a verified input digest")
+        current = replay(position, pin)
+        if _stopped(current, self.workspace, position):
+            _pause(db, position)
+            return Result("stopped", cursor)
+        _validate(current)
+        digest = _digest(current)
+        if _duplicate(db, position, last, pin, digest):
+            return Result("stopped" if resuming else "duplicate_event", cursor)
+
+        previous = None
+        if last:
+            previous = replay(last["position"], last["pin"])
+            if _stopped(previous, self.workspace, last["position"]):
+                _pause(db, position)
                 return Result("stopped", cursor)
-
-            fresh = type(grant) is int and grant == position
-            if stopped or (through is not None and (not fresh or position <= through)):
-                return pause()
-            if not receipts.FIELDS["digest"](pin):
-                raise InvalidRequest("observer needs a verified input digest")
-            current = replay(position, pin)
-            _validate(current, self.workspace, position)
-            if current.stopped:
-                return pause()
-            digest = _digest(current)
-            if _duplicate(db, position, cursor, pin, digest):
-                return Result("duplicate_event", cursor)
-
-            previous = _restore(last, self.workspace, replay) if last else None
-            if previous is not None:
-                _continues(previous, current)
-            result: Result[T] = Result("unchanged", position, current)
-            if previous is None or replace(previous, position=position) != current:
-                observed, report = preview(position, previous)
-                if observed.stopped:
-                    return pause()
-                if observed != current or _digest(observed) != digest:
-                    raise InvalidRequest("preview does not match the verified observation")
-                result = Result("advanced", position, observed, report)
-            db.execute("INSERT INTO observations VALUES (?, ?, ?)", (position, pin, digest))
-            db.execute("UPDATE supervisor SET stopped_through=NULL")
-            return result
+            if _digest(previous) != last["digest"]:
+                raise InvalidRequest("saved observation no longer matches its evidence")
+            _continues(previous, current)
+        findings = _findings(db, current)
+        result: Result[T] = Result("unchanged", position, current)
+        if previous is None or replace(previous, position=position) != current:
+            observed, report = preview(position, previous)
+            if _stopped(observed, self.workspace, position):
+                _pause(db, position)
+                return Result("stopped", cursor)
+            if observed != current or _digest(observed) != digest:
+                raise InvalidRequest("preview does not match the verified observation")
+            result = Result("advanced", position, observed, report)
+        for finding in findings:
+            db.execute("INSERT INTO findings VALUES (?, ?)", finding)
+        db.execute("INSERT INTO observations VALUES (?, ?, ?, 1)", (position, pin, digest))
+        db.execute("UPDATE supervisor SET stopped_through=NULL")
+        return result

@@ -921,7 +921,7 @@ def test_private_cursor_replays_exact_feedback_and_refuses_incomplete_or_conflic
     with pytest.raises(InvalidRequest, match="conflicting past"):
         wake(2, "posted", pending)
     with pytest.raises(InvalidRequest, match="stale"):
-        wake(6, "posted", pending)
+        wake(6, "older-revision", pending)
     changed = replace(accepted.outcomes[0], review=ASKED)
     with pytest.raises(InvalidRequest, match="receipt"):
         wake(6, "changed-review", replace(accepted, outcomes=(changed,)))
@@ -934,19 +934,70 @@ def test_private_cursor_replays_exact_feedback_and_refuses_incomplete_or_conflic
         Observer(directory, workspace).advance(6, "x", pytest.fail, pytest.fail)
 
 
+def test_redelivery_cannot_restore_capacity_or_replace_evidence_after_a_hold(tmp_path, monkeypatch):
+    offline_planning(tmp_path, monkeypatch)
+    demo = load_example("plan.py")
+    directory = tmp_path / "watch"
+    Observer.create(directory, demo.GOAL.workspace)
+    archive, previews = {}, []
+
+    def replay(at, pin):
+        return replace(archive[pin], position=at)
+
+    def wake(at, label, seen, *outcomes, **controls):
+        pin = receipts.prompt_digest(label)
+        archive[pin] = feedback.Snapshot(at, demo.GOAL, seen, outcomes, False)
+
+        def preview(position, previous):
+            previews.append(position)
+            now = replay(position, pin)
+            return now, feedback.tick(now, demo.propose, previous)
+
+        observer = Observer(directory, demo.GOAL.workspace)
+        return observer.advance(at, pin, preview, replay, **controls)
+
+    free = replace(demo.SEEN, free_slots=1)
+    full = replace(free, free_slots=0)
+    assert wake(1, "free", free).report[0] == "planned"
+    assert wake(2, "full", full).report[0] == "queue_full"
+    repeated = wake(3, "free", free)
+    assert (repeated.status, repeated.position, repeated.report) == ("duplicate_event", 2, None)
+    with pytest.raises(InvalidRequest, match="conflicting past"):
+        wake(3, "other", free)
+    assert wake(1, "free", free, stopped=True).position == 2
+    assert wake(3, "full", full, grant=3).status == "stopped"
+    assert wake(4, "free", free, grant=4).status == "stopped"
+    assert wake(5, "full", full).status == "stopped"
+    assert wake(6, "full", full, grant=6).status == "unchanged"
+
+    item = next(demo.propose(demo.GOAL, free))
+    key = item.assignment.id
+    original = feedback.Outcome(item, "accepted", finding="first evidence")
+    accepted = replace(free, accepted=frozenset({key}))
+    held = replace(free, held=free.held | {key})
+    assert wake(7, "accepted", accepted, original).status == "advanced"
+    assert wake(8, "held", held, feedback.Outcome(item, "held")).status == "advanced"
+    with pytest.raises(InvalidRequest, match="accepted finding"):
+        wake(9, "changed", accepted, replace(original, finding="other evidence"))
+    assert wake(10, "restored", accepted, original).status == "advanced"
+    assert previews == [1, 2, 7, 8, 10]
+
+
 def test_observer_stop_outlives_old_wakes_and_failed_or_stale_grants(tmp_path, monkeypatch):
     offline_planning(tmp_path, monkeypatch)
     demo = load_example("plan.py")
     directory = tmp_path / "watch"
     Observer.create(directory, demo.GOAL.workspace)
 
-    def advance(position, *, grant=None, stopped=False, cut_stop=False, fail=False):
+    def advance(position, *, grant=None, stopped=False, cut_stop=False, fail=None):
         def replay(at, pin):
-            seen = replace(demo.SEEN, revision=at)
+            if fail == "replay":
+                raise FileNotFoundError
+            seen = replace(demo.SEEN, revision=at, free_slots=-1 if cut_stop else 1)
             return feedback.Snapshot(at, demo.GOAL, seen, (), cut_stop)
 
         def preview(at, previous):
-            if fail:
+            if fail == "preview":
                 raise InterruptedError
             now = replay(at, pin)
             return now, feedback.tick(now, demo.propose, previous)
@@ -962,15 +1013,20 @@ def test_observer_stop_outlives_old_wakes_and_failed_or_stale_grants(tmp_path, m
     assert advance(4, grant=4).status == "stopped"
     assert advance(5).status == "stopped"
     assert advance(5, grant=5).status == "stopped"
+    with pytest.raises(FileNotFoundError):
+        advance(10, grant=10, fail="replay")
+    assert advance(8, grant=8).status == "stopped"
     with pytest.raises(InterruptedError):
-        advance(6, grant=6, fail=True)
-    assert advance(7).status == "stopped"
-    assert advance(8, grant=8).status == "advanced"
-    assert advance(3, stopped=True, grant=3).position == 8
-    assert advance(9, grant=8).status == "stopped"
-    assert advance(10, grant=10, cut_stop=True).status == "stopped"
-    assert advance(11).status == "stopped"
-    assert advance(12, grant=12).status == "advanced"
+        advance(13, grant=13, fail="preview")
+    assert advance(12, grant=12).status == "stopped"
+    assert advance(13, grant=13).status == "stopped"
+    assert advance(14, grant=14).status == "advanced"
+    # A routed STOP persists even though this cut's negative free_slots would fail validation.
+    assert advance(15, cut_stop=True).status == "stopped"
+    assert advance(16).status == "stopped"
+    assert advance(17, grant=17).status == "advanced"
+    assert advance(3, stopped=True, grant=3).position == 17
+    assert advance(18, grant=17).status == "stopped"
 
 
 def _observe_atlas(directory, crash=False):
