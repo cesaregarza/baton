@@ -36,6 +36,10 @@ opaque hashes of entire tool descriptions turn harmless edits into test maintena
 - Wait for the durable condition being tested. A request log, subprocess startup delay, or arbitrary sleep
   does not prove that an assessment, receipt, or delivery has finished. Poll state directly; exercise the
   CLI explicitly at the points where its behavior matters.
+- For a real MCP host, use the `start_host` fixture. If the scenario needs its own configuration,
+  get the port from `host_listener.getsockname()[1]` and use `with running_host(config, host_listener)`
+  from [server_support.py](server_support.py). This keeps the port reserved across setup and reports
+  failed startup or shutdown even when several test workers are running.
 
 ## Reuse the board reader cases
 

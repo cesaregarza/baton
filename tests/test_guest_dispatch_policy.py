@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
-import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-import uvicorn
-from conftest import Host, free_port, make_config
+from conftest import Host, make_config
+from server_support import bound_listener, running_host
 from topic_backing import back_topics
 
 from baton import app as app_module
@@ -26,8 +26,17 @@ from baton.integrations import openai_mcp_events
 PROTOCOL = "2026-07-28"
 
 
-def _host(tmp_path, *, events: bool = False, guest_view_all: bool = False) -> tuple[Host, uvicorn.Server]:
-    port = free_port()
+@contextmanager
+def _host(tmp_path, *, events: bool = False, guest_view_all: bool = False) -> Iterator[Host]:
+    with bound_listener() as listener:
+        port = listener.getsockname()[1]
+        host = _configure(tmp_path, port, events=events, guest_view_all=guest_view_all)
+        host.base = f"http://127.0.0.1:{port}"
+        with running_host(host.config, listener, host.integrations):
+            yield host
+
+
+def _configure(tmp_path, port: int, *, events: bool, guest_view_all: bool) -> Host:
     extra = """
         [conversations]
         enabled = true
@@ -57,7 +66,6 @@ def _host(tmp_path, *, events: bool = False, guest_view_all: bool = False) -> tu
     )
     host.config = replace(host.config, roles=roles, tokens=tokens)
     host.tokens.update(guest=guest_token, hilary=hilary_token)
-    integrations = None
     if events:
         integration = openai_mcp_events.McpEvents(
             host.config, openai_mcp_events.parse_settings(host.config.integrations["openai_mcp_events"])
@@ -81,19 +89,9 @@ def _host(tmp_path, *, events: bool = False, guest_view_all: bool = False) -> tu
                 lowlevel.add_request_handler = add_request_handler
 
         integration.register = capture_registrations
-        integrations = {"openai_mcp_events": integration}
-        host.integrations = integrations
+        host.integrations = {"openai_mcp_events": integration}
         host.integration_handlers = registrations
-    server = uvicorn.Server(
-        uvicorn.Config(
-            app_module.create_app(host.config, integrations), host="127.0.0.1", port=port, log_level="warning"
-        )
-    )
-    threading.Thread(target=server.run, daemon=True).start()
-    while not server.started:
-        time.sleep(0.02)
-    host.base = f"http://127.0.0.1:{port}"
-    return host, server
+    return host
 
 
 def _rpc(host: Host, role: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -136,13 +134,8 @@ def _call(host: Host, role: str, name: str, arguments: dict[str, Any]) -> dict[s
     return result.get("structuredContent", result)
 
 
-def _finish(server: uvicorn.Server) -> None:
-    server.should_exit = True
-
-
 def test_guest_policy_enumerates_every_registered_tool_and_allows_only_the_read_slice(tmp_path) -> None:
-    host, server = _host(tmp_path)
-    try:
+    with _host(tmp_path) as host:
         listed = _rpc(host, "guest", "tools/list", {})["result"]["tools"]
         registered = {tool["name"] for tool in listed}
         allowed = {
@@ -215,13 +208,10 @@ def test_guest_policy_enumerates_every_registered_tool_and_allows_only_the_read_
             {"to": "planner", "token": "unverified-nonempty"},
         ):
             assert _call(host, "guest", "send_message", {"text": "hello", **fields})["error"] == "forbidden"
-    finally:
-        _finish(server)
 
 
 def test_raw_identity_fields_are_refused_before_sdk_argument_validation(tmp_path) -> None:
-    host, server = _host(tmp_path)
-    try:
+    with _host(tmp_path) as host:
         for field in ("alias", "alias_id", "identity", "code"):
             response = _rpc(
                 host,
@@ -231,13 +221,10 @@ def test_raw_identity_fields_are_refused_before_sdk_argument_validation(tmp_path
             )["result"]
             assert response["isError"] is True
             assert json.loads(response["content"][0]["text"])["error"] == "forbidden_field"
-    finally:
-        _finish(server)
 
 
 def test_job_authority_false_blocks_before_replay_and_keeps_hilary_other_tools(tmp_path) -> None:
-    host, server = _host(tmp_path)
-    try:
+    with _host(tmp_path) as host:
         created = _call(host, "planner", "create_job", {"title": "synthetic policy check"})
         move_request_id = messages_module.new_request_id()
         create_request_id = messages_module.new_request_id()
@@ -269,13 +256,10 @@ def test_job_authority_false_blocks_before_replay_and_keeps_hilary_other_tools(t
             ).get("error")
             is None
         )
-    finally:
-        _finish(server)
 
 
 def test_guest_job_write_refuses_a_request_created_by_an_allowed_principal_before_replay(tmp_path) -> None:
-    host, server = _host(tmp_path)
-    try:
+    with _host(tmp_path) as host:
         request_id = messages_module.new_request_id()
         created = _call(
             host, "planner", "create_job", {"title": "request created before guest retry", "request_id": request_id}
@@ -287,13 +271,10 @@ def test_guest_job_write_refuses_a_request_created_by_an_allowed_principal_befor
         )
         assert retried["error"] == "forbidden"
         assert len(_call(host, "planner", "list_jobs", {})) == 1
-    finally:
-        _finish(server)
 
 
 def test_guest_integration_mutations_are_refused_at_handler_entry(tmp_path) -> None:
-    host, server = _host(tmp_path, events=True)
-    try:
+    with _host(tmp_path, events=True) as host:
         core_lifecycle_discovery = {"tools/list", "server/discover"}
         for method in core_lifecycle_discovery:
             assert _rpc(host, "guest", method, {})["result"]
@@ -317,13 +298,10 @@ def test_guest_integration_mutations_are_refused_at_handler_entry(tmp_path) -> N
             response = _rpc(host, "guest", method, mutation_params[method])
             assert response["error"]["code"] == -32600, method
         assert not host.config.data_dir.joinpath(openai_mcp_events.STATE_FILE).exists()
-    finally:
-        _finish(server)
 
 
 def test_guest_cannot_be_enrolled_or_directly_messaged(tmp_path) -> None:
-    host, server = _host(tmp_path)
-    try:
+    with _host(tmp_path) as host:
         conversation = _call(
             host, "planner", "create_conversation", {"title": "board", "participants": ["planner", "worker"]}
         )
@@ -353,13 +331,10 @@ def test_guest_cannot_be_enrolled_or_directly_messaged(tmp_path) -> None:
             conn.close()
         assert _call(host, "guest", "get_message", {"message_id": direct["message_id"]})["error"] == "unknown_message"
         assert _call(host, "guest", "search", {"query": "legacy"})["hits"] == []
-    finally:
-        _finish(server)
 
 
 def test_view_all_guest_reads_conversations_but_never_legacy_direct_messages(tmp_path) -> None:
-    host, server = _host(tmp_path, guest_view_all=True)
-    try:
+    with _host(tmp_path, guest_view_all=True) as host:
         conversation = _call(
             host,
             "planner",
@@ -385,8 +360,6 @@ def test_view_all_guest_reads_conversations_but_never_legacy_direct_messages(tmp
             conn.close()
         assert _call(host, "guest", "get_message", {"message_id": direct["message_id"]})["error"] == "unknown_message"
         assert _call(host, "guest", "search", {"query": "private legacy"})["hits"] == []
-    finally:
-        _finish(server)
 
 
 def seed_legacy_guest_copy(config, message_id: str) -> None:
@@ -407,8 +380,7 @@ def seed_legacy_guest_copy(config, message_id: str) -> None:
 
 
 def test_legacy_guest_membership_reads_only_conversation_copies_it_holds(tmp_path) -> None:
-    host, server = _host(tmp_path)
-    try:
+    with _host(tmp_path) as host:
         conversation = _call(
             host,
             "planner",
@@ -444,13 +416,10 @@ def test_legacy_guest_membership_reads_only_conversation_copies_it_holds(tmp_pat
         assert "guest" not in current["seqs"]
         assert _call(host, "guest", "search", {"query": "current fanout needle"})["hits"] == []
         assert _call(host, "guest", "get_message", {"message_id": current["message_id"]})["error"] == "unknown_message"
-    finally:
-        _finish(server)
 
 
 def test_fixed_role_removes_legacy_guest_before_later_conversation_fanout(tmp_path) -> None:
-    host, server = _host(tmp_path)
-    try:
+    with _host(tmp_path) as host:
         conversation = _call(
             host,
             "planner",
@@ -500,8 +469,6 @@ def test_fixed_role_removes_legacy_guest_before_later_conversation_fanout(tmp_pa
             ]
             == "invalid_request"
         )
-    finally:
-        _finish(server)
 
 
 def test_config_job_authority_defaults_true_and_requires_a_boolean(tmp_path) -> None:

@@ -12,8 +12,6 @@ import json
 import secrets
 import sys
 import textwrap
-import threading
-import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,10 +22,10 @@ import anyio
 import httpx
 import httpx2
 import pytest
-import uvicorn
-from conftest import PASSPHRASE, REDIRECT, free_port
+from conftest import PASSPHRASE, REDIRECT
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from server_support import running_host
 from test_integration import payload
 from test_messages import rid
 
@@ -87,19 +85,13 @@ def seat_config(
 
 
 @pytest.fixture
-def seat_host(tmp_path: Path) -> Iterator[SeatHost]:
-    from baton.app import create_app
-
-    port = free_port()
+def seat_host(tmp_path: Path, host_listener) -> Iterator[SeatHost]:
+    port = host_listener.getsockname()[1]
     tokens = {role: new_token() for role in ("operator", "assistant", "reviewer")}
     path = seat_config(tmp_path, port, {role: digest for role, (_, digest) in tokens.items()})
     config = config_module.load(path)
-    server = uvicorn.Server(uvicorn.Config(create_app(config), host="127.0.0.1", port=port, log_level="warning"))
-    threading.Thread(target=server.run, daemon=True).start()
-    while not server.started:
-        time.sleep(0.02)
-    yield SeatHost(config, path, f"http://127.0.0.1:{port}", {role: token for role, (token, _) in tokens.items()})
-    server.should_exit = True
+    with running_host(config, host_listener):
+        yield SeatHost(config, path, f"http://127.0.0.1:{port}", {role: token for role, (token, _) in tokens.items()})
 
 
 def client(host: SeatHost, token: str) -> Client:

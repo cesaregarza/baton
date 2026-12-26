@@ -10,8 +10,6 @@ import hashlib
 import json
 import secrets
 import textwrap
-import threading
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -21,10 +19,10 @@ import anyio
 import httpx
 import httpx2
 import pytest
-import uvicorn
-from conftest import PASSPHRASE, REDIRECT, free_port
+from conftest import PASSPHRASE, REDIRECT
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from server_support import running_host
 from test_cli import run as run_cli
 from test_integration import TOOLS, payload
 
@@ -67,11 +65,9 @@ class GroupHost:
 
 
 @pytest.fixture
-def group_host(tmp_path: Path) -> Iterator[GroupHost]:
+def group_host(tmp_path: Path, host_listener) -> Iterator[GroupHost]:
     """A real host: `reviewer` and `assistant` sign in with OAuth, `orchestrator` is local and uses the CLI."""
-    from baton.app import create_app
-
-    port = free_port()
+    port = host_listener.getsockname()[1]
     token, digest = new_token()
     path = tmp_path / "baton.toml"
     path.write_text(
@@ -109,12 +105,8 @@ def group_host(tmp_path: Path) -> Iterator[GroupHost]:
     """)
     )
     config = config_module.load(path)
-    server = uvicorn.Server(uvicorn.Config(create_app(config), host="127.0.0.1", port=port, log_level="warning"))
-    threading.Thread(target=server.run, daemon=True).start()
-    while not server.started:
-        time.sleep(0.02)
-    yield GroupHost(config, path, f"http://127.0.0.1:{port}", {"outsider": token})
-    server.should_exit = True
+    with running_host(config, host_listener):
+        yield GroupHost(config, path, f"http://127.0.0.1:{port}", {"outsider": token})
 
 
 def grant(host: GroupHost, role: str) -> str:

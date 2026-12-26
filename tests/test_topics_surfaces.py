@@ -8,8 +8,6 @@ loopback port, generic roles (`operator` is the human), throwaway tokens.
 from __future__ import annotations
 
 import textwrap
-import threading
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -17,10 +15,9 @@ from typing import Any
 import anyio
 import httpx2
 import pytest
-import uvicorn
-from conftest import free_port
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from server_support import running_host
 from test_dashboard import get, text, view_config
 from test_human_seat import SeatHost, local, remote
 from test_integration import payload
@@ -36,12 +33,10 @@ GROUP = "operator,orchestrator,reviewer,assistant"
 
 
 @pytest.fixture
-def topic_host(tmp_path: Path) -> Iterator[SeatHost]:
+def topic_host(tmp_path: Path, host_listener) -> Iterator[SeatHost]:
     """`operator` is the human and may manage, `orchestrator` manages locally, `assistant` only opens,
     and `reviewer` may do neither."""
-    from baton.app import create_app
-
-    port = free_port()
+    port = host_listener.getsockname()[1]
     tokens = {role: new_token() for role in ("operator", "reviewer", "assistant")}
     entries = "".join(
         f'[[auth.tokens]]\nname = "{role}-token"\nrole = "{role}"\nsha256 = "{digest}"\n'
@@ -79,15 +74,11 @@ def topic_host(tmp_path: Path) -> Iterator[SeatHost]:
         + entries
     )
     config = config_module.load(path)
-    server = uvicorn.Server(uvicorn.Config(create_app(config), host="127.0.0.1", port=port, log_level="warning"))
-    threading.Thread(target=server.run, daemon=True).start()
-    while not server.started:
-        time.sleep(0.02)
-    # These surfaces are about carrying a topic through the tools, the CLI and the dashboard, so the
-    # paths they use are backed here rather than opened: who may open one is tested elsewhere.
-    back_topics(config.db_path, "project", "project/alpha", "project/renamed", "projectile")
-    yield SeatHost(config, path, f"http://127.0.0.1:{port}", {role: token for role, (token, _) in tokens.items()})
-    server.should_exit = True
+    with running_host(config, host_listener):
+        # These surfaces are about carrying a topic through the tools, the CLI and the dashboard, so the
+        # paths they use are backed here rather than opened: who may open one is tested elsewhere.
+        back_topics(config.db_path, "project", "project/alpha", "project/renamed", "projectile")
+        yield SeatHost(config, path, f"http://127.0.0.1:{port}", {role: token for role, (token, _) in tokens.items()})
 
 
 def client(host: SeatHost, role: str) -> Client:

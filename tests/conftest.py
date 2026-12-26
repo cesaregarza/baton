@@ -12,8 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-import uvicorn
-from server_support import running_server
+from server_support import bound_listener, running_host
 
 from baton import config as config_module
 from baton.auth import hash_passphrase, new_token
@@ -113,30 +112,28 @@ def conn(host: Host) -> Iterator[sqlite3.Connection]:
 
 
 def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
+    with bound_listener() as probe:
         return probe.getsockname()[1]
+
+
+@pytest.fixture
+def host_listener() -> Iterator[socket.socket]:
+    with bound_listener() as listener:
+        yield listener
 
 
 @pytest.fixture
 def start_host(tmp_path: Path) -> Iterator[Callable[..., Host]]:
     """Start a real host on a free port; it stops when the test ends."""
-    from baton.app import create_app
-
     servers = ExitStack()
 
     def start(integrations: Callable[[Config], dict] | None = None, **kwargs: object) -> Host:
         """`integrations`, when given, builds the integrations the app uses from the host's config."""
-        # Keep the chosen port bound while building the app. Other pytest workers start hosts too.
-        listener = servers.enter_context(socket.socket())
-        listener.bind(("127.0.0.1", 0))
+        listener = servers.enter_context(bound_listener())
         port = listener.getsockname()[1]
         host = make_config(tmp_path, port=port, **kwargs)  # type: ignore[arg-type]
         host.integrations = integrations(host.config) if integrations else None
-        server = uvicorn.Server(
-            uvicorn.Config(create_app(host.config, host.integrations), host="127.0.0.1", port=port, log_level="warning")
-        )
-        servers.enter_context(running_server(server, listener=listener))
+        servers.enter_context(running_host(host.config, listener, host.integrations))
         host.base = f"http://127.0.0.1:{port}"
         return host
 

@@ -24,15 +24,13 @@ from pathlib import Path
 
 import anyio
 import pytest
-import uvicorn
 from conftest import Host, free_port
 from mcp import types
 from mcp.client.session import ClientSession
-from server_support import running_server
+from server_support import bound_listener, running_host
 from topic_backing import back_topics
 
 from baton import auth, config, datadir, remote
-from baton.app import create_app
 from baton.cli import swarm as swarm_cli
 from baton.cli.main import _parser, main
 from baton.database import connection
@@ -259,7 +257,8 @@ def workspace(tmp_path):
     servers = ExitStack()
 
     def start(name: str, swarm_goal: str | None = None, **aliases: int) -> Host:
-        port = free_port()
+        listener = servers.enter_context(bound_listener())
+        port = listener.getsockname()[1]
         made = {role: auth.new_token() for role in ("planner", "worker", "auditor", "guest")}
         cfg = config.parse(
             {
@@ -280,8 +279,7 @@ def workspace(tmp_path):
             },
             base=tmp_path,
         )
-        server = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning"))
-        servers.enter_context(running_server(server, startup_timeout=30, shutdown_timeout=30))
+        servers.enter_context(running_host(cfg, listener, timeout=30))
         return Host(cfg, {role: entry[0] for role, entry in made.items()}, base=f"http://127.0.0.1:{port}")
 
     with servers:
