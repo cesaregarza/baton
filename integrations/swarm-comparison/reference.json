@@ -1,0 +1,16 @@
+{
+  "rubric": "identity-v1",
+  "evidence_sha256": "79c4d77fed84df9f8f6cd903bae96409dce20cd7ce8a9b092cca83cdfcb76dbe",
+  "labels": {
+    "a1": "no",
+    "a2": "yes",
+    "a3": "yes",
+    "a4": "no",
+    "a5": "yes",
+    "a6": "no",
+    "a7": "no",
+    "a8": "yes",
+    "a9": null,
+    "a10": "yes"
+  }
+}

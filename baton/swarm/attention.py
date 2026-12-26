@@ -628,7 +628,7 @@ class _Judge:
         run, seat, missing = self.seat(found, one)
         placed: dict[str, Any] = {
             "selection": seat.get(receipts.SELECTION, "unknown") if seat else "unknown",
-            "model": run["model"] if run else None,
+            "model": seat.get("model", run["model"]) if run and seat else None,
             "verified": seat is not None,
             "pass": None,
             "eligible": False,

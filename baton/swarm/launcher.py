@@ -16,7 +16,6 @@ from __future__ import annotations
 import functools
 import json
 import os
-import re
 import secrets
 import sys
 import tempfile
@@ -24,6 +23,7 @@ import threading
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,19 +34,20 @@ from baton.errors import BatonError, Forbidden, InvalidRequest
 from baton.graph.failure import TransportError
 from baton.graph.native import run_process
 from baton.swarm import queue, receipts
+from baton.swarm import rollout as allocation
 from baton.swarm.adapter import LaunchAdapter, Reporter, Seat
 from baton.swarm.adapter import seats as adapter_seats
 from baton.swarm.assignments import Assignment, load
 from baton.swarm.providers import PROVIDERS, Provider
 from baton.swarm.results import bind
 
-MAX_AGENTS = 100
+MAX_AGENTS = allocation.MAX_SEATS
 MAX_CONCURRENCY = 8
 DEFAULT_CONCURRENCY = 4
 DEFAULT_TIMEOUT = 900.0
 MAX_TIMEOUT = 7200.0
 MAX_OUTPUT = 16 * 1024 * 1024
-MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+MODEL = allocation.MODEL
 PROMPT = """\
 You are one of {agents} agents in the Baton workspace "{workspace}". Each of you has its own identity there \
 and the same goal. The baton tools are your access to the workspace.
@@ -73,6 +74,8 @@ def launch(
     adapter: LaunchAdapter | None = None,
     client: Provider | None = None,
     record_schema: int = receipts.SCHEMA,
+    rollout: dict[str, Any] | None = None,
+    candidate_client: Provider | None = None,
 ) -> dict[str, Any]:
     """Refuse a bad request before anything is bound, then run the seats and return one receipt for each.
 
@@ -93,6 +96,10 @@ def launch(
     not read, and one without
     `record`, are refused before anything is made or asked. So is a result form that needs a later schema
     than the one asked for (`ResultForm.record_schema`).
+
+    `rollout` opts a recorded launch into random assignment to two workers. The ordinary worker is A.
+    B may change the model, provider or additional brief, with a separate `candidate_client` only under a
+    distinct provider name. The queue, assignment, policy and result form do not depend on the draw.
     """
     if record_schema not in receipts.SCHEMAS or (record is None and record_schema != receipts.SCHEMA):
         known = ", ".join(map(str, receipts.SCHEMAS))
@@ -107,13 +114,14 @@ def launch(
     assert agents is not None
     concurrency = _require_bounds(workspace, model, agents, goal, concurrency, timeout)
     run = secrets.token_hex(4)
+    plan: dict[str, Any] = {"run": run, "workspace": workspace, "provider": provider, "model": model}
+    workers = _workers(plan, model_client, work, agents, record, rollout, candidate_client)
     own: tuple[Seat, ...] = (Seat(),) * len(work or ())
     if adapter is not None:  # asked here, so its briefs and policies exist before a record, the host or a digest
         if work is None:
             raise InvalidRequest("a launch adapter shapes assigned seats, so give it a launch with --assignments")
         own = adapter_seats(adapter, run, workspace, work, recorded=record is not None, schema=record_schema)
     shared = queue.configured()
-    plan: dict[str, Any] = {"run": run, "workspace": workspace, "provider": provider, "model": model}
     # What every receipt says of each assigned seat. Saved with the plan, so a refused launch keeps it.
     bound = [one.identity() | seat.identity() for one, seat in zip(work or (), own, strict=True)]
     seated = None if work is None else tuple(zip(work, own, bound, strict=True))
@@ -141,7 +149,7 @@ def launch(
             reporter,
             shared,
             plan,
-            model_client,
+            workers,
             agents,
             seated,
             goal,
@@ -152,6 +160,8 @@ def launch(
         recorder.note("finished")
         completed = sum(seat["outcome"] == "completed" for seat in seats)
         report = {**plan, "requested": agents, "completed": completed, "seats": seats}
+        if rollout is not None:
+            report["arm_counts"] = allocation.counts(seats)
         return {**report, **recorder.report(), **reporter.report()}
     except BaseException:
         recorder.note("aborted")
@@ -176,6 +186,56 @@ def _client(provider: str, client: Provider | None) -> Provider:
     return client
 
 
+@dataclass(frozen=True)
+class _Worker:
+    client: Provider
+    model: str
+    extra: str = ""
+
+
+def _workers(
+    plan: dict[str, Any],
+    client: Provider,
+    work: tuple[Assignment, ...] | None,
+    agents: int,
+    record: str | None,
+    spec: dict[str, Any] | None,
+    candidate: Provider | None,
+) -> dict[str, _Worker]:
+    """Resolve the two workers without granting either any new capability. Seal only references in the plan."""
+    workers = {"A": _Worker(client, plan["model"])}
+    if spec is None:
+        if candidate is not None:
+            raise InvalidRequest("a candidate client needs a rollout")
+        return workers
+    if record is None:
+        raise InvalidRequest("--rollout needs --record")
+    keys = [(one.id, one.version) for one in work] if work else None
+    draw, brief = allocation.resolve(spec, plan["workspace"], plan["provider"], plan["model"], keys, agents)
+    name = draw["B"]["provider"]
+    if name == plan["provider"]:
+        if candidate is not None:
+            raise InvalidRequest("a different client needs a distinct provider name")
+        other = client
+    else:
+        if candidate is None and name not in PROVIDERS:
+            raise InvalidRequest("unknown candidate provider")
+        other = _client(name, candidate)
+    extra = Seat(brief=brief).prompt()
+    workers["B"] = _Worker(other, draw["B"]["model"], extra)
+    plan.update(provider="mixed", model="mixed", rollout=draw)
+    return workers
+
+
+def _prepare(workers: dict[str, _Worker], directory: Path) -> dict[str, Any]:
+    prepared = {}
+    for arm, worker in workers.items():
+        # Provider catalogues can use the same fixed filename. Never let B overwrite A's.
+        scratch = directory if len(workers) == 1 else Path(tempfile.mkdtemp(dir=directory))
+        prepared[arm] = worker.client.prepare(worker.model, scratch)
+    return prepared
+
+
 def _seats(
     host: str,
     bearer: str,
@@ -183,7 +243,7 @@ def _seats(
     reporter: Reporter,
     shared: queue.Queue | None,
     plan: dict[str, Any],
-    client: Provider,
+    workers: dict[str, _Worker],
     agents: int,
     work: tuple[tuple[Assignment, Seat, dict[str, Any]], ...] | None,
     goal: str | None,
@@ -196,7 +256,7 @@ def _seats(
     Neither is a step before a start that the launch adapter did not keep. What it is told after a start is
     told once, and a failure then changes nothing that happened.
     """
-    run, workspace, model = plan["run"], plan["workspace"], plan["model"]
+    run, workspace = plan["run"], plan["workspace"]
     seen: set[str] = set()
     lock = threading.Lock()
 
@@ -245,16 +305,18 @@ def _seats(
         # of it is asked for or saved. A turn with no started client has none, and its close reads its own.
         strict: list[tuple[str, int] | None] = []
         # The ninth argument hands the record the client's optional account of the turn, and decides nothing.
+        arm = allocation.worker_arm(receipt.get("arm", "A"))
+        worker = workers[arm]
         receipt |= _turn(
-            client,
-            prepared,
-            model,
+            worker.client,
+            prepared[arm],
+            worker.model,
             prompt,
             credentials,
             timeout,
             stop,
             descriptors,
-            functools.partial(_witness, recorder, client, number),
+            functools.partial(_witness, recorder, worker.client, number),
             recorder.reading,
             functools.partial(recorder.ran, number),
             lambda: strict.append(monotonic.now()),
@@ -267,10 +329,10 @@ def _seats(
     with tempfile.TemporaryDirectory(prefix="baton-swarm-") as made:
         directory = Path(made)
         began = recorder.reading()  # the provider's own preparation is the run's, before any seat is planned
-        prepared = client.prepare(model, directory)
+        prepared = _prepare(workers, directory)
         recorder.prepare(began, recorder.reading())
         shared_goal = PROMPT.format(agents=agents, workspace=workspace, goal=_preflight(host, bearer, workspace, goal))
-        given = _prompts(recorder, shared_goal, agents, work)
+        given = _prompts(recorder, shared_goal, agents, work, plan.get("rollout"), workers)
         with ThreadPoolExecutor(concurrency) as pool:
             futures = [pool.submit(seat, number) for number in range(1, agents + 1)]
             return [future.result() for future in futures]
@@ -334,6 +396,8 @@ def _prompts(
     shared_goal: str,
     agents: int,
     work: tuple[tuple[Assignment, Seat, dict[str, Any]], ...] | None,
+    draw: dict[str, Any] | None,
+    workers: dict[str, _Worker],
 ) -> dict[int, tuple[str, str, dict[str, Any]]]:
     """Each seat's prompt, the digest of that prompt and what its receipts say of its assignment.
 
@@ -342,17 +406,21 @@ def _prompts(
     The digest of each such whole prompt is saved with the run's, before any seat is dispatched, and a seat's
     start marker repeats its own.
     """
-    if work is None:
+    if work is None and draw is None:
         return dict.fromkeys(range(1, agents + 1), (shared_goal, recorder.assign(shared_goal), {}))
-    # Only a form that names its kinds changes the assignment's words, so every other seat's digest is unchanged.
-    sends = [seat.form is None or seat.form.kinds is None for _, seat, _ in work]
-    prompts = [shared_goal + one.prompt(raw) + seat.prompt() for (one, seat, _), raw in zip(work, sends, strict=True)]
-    digests = [receipts.prompt_digest(own) for own in prompts]
-    recorder.assign(shared_goal, digests)
-    return {
-        number: (own, digest, bound)
-        for number, (own, digest, (_, _, bound)) in enumerate(zip(prompts, digests, work, strict=True), 1)
-    }
+    given = {}
+    for number in range(1, agents + 1):
+        prompt, bound = shared_goal, {}
+        if work is not None:
+            one, seat, bound = work[number - 1]
+            prompt += one.prompt(seat.form is None or seat.form.kinds is None) + seat.prompt()
+        if draw is not None:
+            picked = allocation.selected(draw, number)
+            prompt += workers[allocation.worker_arm(picked["arm"])].extra
+            bound = bound | picked
+        given[number] = (prompt, receipts.prompt_digest(prompt), bound)
+    recorder.assign(shared_goal, [digest for _, digest, _ in given.values()])
+    return given
 
 
 def _require_bounds(

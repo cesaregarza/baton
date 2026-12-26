@@ -54,10 +54,12 @@ class Turn:
 
 class Provider(Protocol):
     def prepare(self, model: str, scratch: Path) -> Any:
-        """Check that the client can run `model` here, once per launch and before any seat is bound.
+        """Check that the client can run `model` before any seat is bound. A rollout prepares each arm once.
 
-        `scratch` is the launch's private directory, removed when the launch ends. Whatever this returns is
-        handed to every `turn` of the launch. Raise `ConfigError` to refuse the launch.
+        An ordinary launch calls this once. Each call has its own private `scratch` directory, removed when
+        the launch ends. Keep prepared state in the return value, handed to each corresponding `turn`.
+        A shared instance must support both preparations and concurrent turns without overwriting state.
+        Give a stateful candidate a separate client under a distinct provider name. Raise `ConfigError` to refuse.
         """
         ...
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import signal
 import threading
 from collections.abc import AsyncGenerator, Callable
@@ -47,6 +48,16 @@ def add_commands(commands: Any) -> None:
     swarm = commands.add_parser("swarm", help="ephemeral agents on one workspace").add_subparsers(
         dest="swarm_command", required=True
     )
+    compare_commands = swarm.add_parser("compare", help="compare workers offline, without a host").add_subparsers(
+        dest="operation", required=True
+    )
+    for operation in ("preview", "launch", "resume", "report"):
+        command = compare_commands.add_parser(operation, allow_abbrev=False)
+        if operation != "report":
+            command.add_argument("--spec", action=Once, required=True, help="comparison JSON, scripted clients only")
+        if operation != "preview":
+            command.add_argument("--record", action=Once, required=True, help="private comparison directory")
+        command.add_argument("--reference", action=Once, help="optional answer key to pin before the first start")
     status_parser = swarm.add_parser(
         "status", help="show local swarm capacity and waiting seats by workspace, and optionally a saved run's seats"
     )
@@ -99,6 +110,12 @@ def add_commands(commands: Any) -> None:
     launch_parser.add_argument("--workspace", action=Once, required=True, help="the workspace the host must be serving")
     launch_parser.add_argument("--provider", action=Once, required=True, help="the model client to run, such as codex")
     launch_parser.add_argument("--model", action=Once, required=True)
+    launch_parser.add_argument(
+        "--rollout",
+        action=Once,
+        metavar="FILE",
+        help="randomly assign a candidate to a percentage of seats, from a local JSON file (needs --record)",
+    )
     seats = launch_parser.add_mutually_exclusive_group(required=True)
     seats.add_argument("--agents", action=Once, type=int, help="how many seats to run, 1 to 100")
     seats.add_argument(
@@ -147,8 +164,29 @@ def inspect(args: argparse.Namespace) -> Any:
     return inspect(args.record)
 
 
-# Commands that read this machine only. They run before any host, token, config or database is looked at.
-LOCAL = {"status": status, "inspect": inspect}
+def compare(args: argparse.Namespace) -> dict[str, Any]:
+    from baton.cli.comparison import execute
+
+    return execute(args)
+
+
+# These run locally before any host, token, config or database is looked at.
+LOCAL = {"status": status, "inspect": inspect, "compare": compare}
+
+
+def _rollout(path: str | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    from baton.swarm.assignments import read_file
+    from baton.swarm.receipts import unique_keys
+
+    try:
+        value = json.loads(read_file(path, "--rollout").decode("utf-8"), object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict):
+        raise InvalidRequest("--rollout must hold one JSON object in UTF-8 with no key given twice")
+    return value
 
 
 def launch(args: argparse.Namespace) -> dict[str, Any]:
@@ -158,6 +196,7 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
     if args.assignments is not None and len(args.assignments) != 1:
         raise InvalidRequest("give --assignments once")
     [assignments] = args.assignments or [None]
+    rollout = _rollout(args.rollout)
     stop = threading.Event()
     previous = {number: signal.signal(number, lambda *_: stop.set()) for number in (signal.SIGINT, signal.SIGTERM)}
     try:
@@ -174,6 +213,7 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
             timeout=launcher.DEFAULT_TIMEOUT if args.timeout is None else args.timeout,
             stop=stop,
             record=args.record,
+            rollout=rollout,
         )
     finally:
         for number, handler in previous.items():

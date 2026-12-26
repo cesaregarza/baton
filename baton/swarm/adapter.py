@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from baton.errors import InvalidRequest
+from baton.swarm import rollout
 from baton.swarm.assignments import Assignment
 from baton.swarm.bridge import TOOLS
 from baton.swarm.policy import OUTCOME, Policy
@@ -36,7 +37,7 @@ from baton.swarm.results import TOOL, ResultForm, bind
 
 # Raised when `seat`, `observe`, an event or a `Policy` field changes meaning. An adapter names the one it knows.
 INTERFACE = 1
-MAX_BRIEF = 20_000  # characters of one seat's brief
+MAX_BRIEF = rollout.MAX_BRIEF
 BRIEF = "\nYour brief:\n{brief}\n"
 # What a seat with a form is told. These are the exact words every form has had, and a prompt's digest seals
 # them. Only a form that names its kinds adds `ResultForm.terms` after them: its kinds and its corrections.
