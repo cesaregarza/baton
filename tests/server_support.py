@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
 from collections.abc import Iterator
@@ -12,14 +13,21 @@ import uvicorn
 
 @contextmanager
 def running_server(
-    server: uvicorn.Server, *, startup_timeout: float = 5.0, shutdown_timeout: float = 5.0
+    server: uvicorn.Server,
+    *,
+    listener: socket.socket | None = None,
+    startup_timeout: float = 5.0,
+    shutdown_timeout: float = 5.0,
 ) -> Iterator[uvicorn.Server]:
     """Yield a ready server, then request shutdown and wait for its worker to finish."""
     failures: list[BaseException] = []
 
     def run() -> None:
         try:
-            server.run()
+            if listener is None:
+                server.run()
+            else:
+                server.run(sockets=[listener])
         except BaseException as error:  # Uvicorn reports failed startup with SystemExit.
             failures.append(error)
 

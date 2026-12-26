@@ -127,13 +127,16 @@ def start_host(tmp_path: Path) -> Iterator[Callable[..., Host]]:
 
     def start(integrations: Callable[[Config], dict] | None = None, **kwargs: object) -> Host:
         """`integrations`, when given, builds the integrations the app uses from the host's config."""
-        port = free_port()
+        # Keep the chosen port bound while building the app. Other pytest workers start hosts too.
+        listener = servers.enter_context(socket.socket())
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
         host = make_config(tmp_path, port=port, **kwargs)  # type: ignore[arg-type]
         host.integrations = integrations(host.config) if integrations else None
         server = uvicorn.Server(
             uvicorn.Config(create_app(host.config, host.integrations), host="127.0.0.1", port=port, log_level="warning")
         )
-        servers.enter_context(running_server(server))
+        servers.enter_context(running_server(server, listener=listener))
         host.base = f"http://127.0.0.1:{port}"
         return host
 
