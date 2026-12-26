@@ -127,20 +127,43 @@ def _latest(db: Connection) -> Row | None:
 
 
 def _pair(
-    db: Connection, workspace: str, position: int, pin: str, replay: Callable[[int, str], Snapshot]
+    db: Connection,
+    workspace: str,
+    position: int,
+    pin: str,
+    replay: Callable[[int, str], Snapshot],
+    origin: str | None,
 ) -> tuple[Snapshot, Snapshot | None] | None:
     rows = db.execute("SELECT * FROM observations WHERE applied=1 ORDER BY position DESC LIMIT 2").fetchall()
     if not rows or (position, pin) != (rows[0]["position"], rows[0]["pin"]):
         raise InvalidRequest("handoff needs the latest committed observation")
-    snapshots = []
-    for row in rows:
+
+    def checked(row: Row) -> Snapshot | None:
         snapshot = replay(row["position"], row["pin"])
         if _stopped(snapshot, workspace, row["position"]):
             return None
         if _digest(snapshot) != row["digest"]:
             raise InvalidRequest("saved observation no longer matches its evidence")
-        snapshots.append(snapshot)
-    return snapshots[0], snapshots[1] if len(snapshots) == 2 else None
+        return snapshot
+
+    current = checked(rows[0])
+    if current is None:
+        return None
+    if origin is not None:
+        # Permit duplicate deliveries, never skip an intervening hold or superseding observation.
+        if origin == pin:
+            return current, current
+        prior = db.execute(
+            "SELECT * FROM observations WHERE applied=1 AND pin<>? ORDER BY position DESC LIMIT 1", (pin,)
+        ).fetchone()
+        if prior is None or prior["pin"] != origin:
+            raise InvalidRequest("reservation does not directly precede this observation")
+    elif len(rows) == 2:
+        prior = rows[1]
+    else:
+        return current, None
+    previous = checked(prior)
+    return None if previous is None else (current, previous)
 
 
 def _pause(db: Connection, position: int) -> None:
@@ -189,10 +212,12 @@ class Observer:
         replay: Callable[[int, str], Snapshot],
         *,
         stop: threading.Event | None = None,
+        origin: str | None = None,
     ) -> Generator[tuple[Snapshot, Snapshot | None] | None]:
         """Hold the exact committed observation through a local handoff, yielding None on STOP.
 
         Rebuild even after a lost preview. A newer observation or STOP cannot commit during the handoff.
+        With origin, the second snapshot must be that current or immediately preceding distinct input.
         """
         if type(position) is not int or not 0 <= position < 2**63:
             raise InvalidRequest("handoff needs a nonnegative event position")
@@ -200,7 +225,7 @@ class Observer:
         with self._transaction() as (db, state):
             blocked = state["stopped_through"] is not None or (stop is not None and stop.is_set())
             try:
-                pair = None if blocked else _pair(db, self.workspace, position, pin, replay)
+                pair = None if blocked else _pair(db, self.workspace, position, pin, replay, origin)
                 blocked = pair is None or (stop is not None and stop.is_set())
                 yield None if blocked else pair
             except BaseException as exc:
