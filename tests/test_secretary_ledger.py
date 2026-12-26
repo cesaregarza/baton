@@ -7,10 +7,10 @@ import sqlite3
 
 import pytest
 
-from baton.agents.secretary.attention.backlog import Backlog, Page
-from baton.agents.secretary.attention.state import AttentionLog
 from baton.config import ConfigError
 from baton.errors import InvalidRequest
+from baton.experiments.secretary.attention.backlog import Backlog, Page
+from baton.experiments.secretary.attention.state import AttentionLog
 
 
 def _log(tmp_path, principal: str = "planner") -> AttentionLog:

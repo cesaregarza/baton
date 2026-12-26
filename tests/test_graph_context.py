@@ -9,15 +9,15 @@ from contextlib import contextmanager
 import pytest
 from test_graph_builder import edge, proposal, save, snapshot, statement, strand
 
-import baton.graph.cli as graph_cli
-import baton.graph.context as context_module
-import baton.graph.entries as entries_module
-from baton.graph.context import Context, queries, shown_ids
-from baton.graph.contract import GraphError
-from baton.graph.operations import apply, prepare
-from baton.graph.source import canonical, load_json, load_source
-from baton.graph.storage import load_state
-from baton.graph.validation import build_patch
+import baton.experiments.graph.cli as graph_cli
+import baton.experiments.graph.context as context_module
+import baton.experiments.graph.entries as entries_module
+from baton.experiments.graph.context import Context, queries, shown_ids
+from baton.experiments.graph.contract import GraphError
+from baton.experiments.graph.operations import apply, prepare
+from baton.experiments.graph.source import canonical, load_json, load_source
+from baton.experiments.graph.storage import load_state
+from baton.experiments.graph.validation import build_patch
 
 
 def extracted(tmp_path):

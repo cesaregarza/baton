@@ -9,8 +9,8 @@ from secretary_support import archived_summary_count, conversation, make_world, 
 from test_secretary_recovery import _backlog, _worker
 
 from baton import conversations
-from baton.agents.secretary.attention.decide import SecretaryUnavailable
-from baton.agents.secretary.connections.model import SecretaryModel
+from baton.experiments.secretary.attention.decide import SecretaryUnavailable
+from baton.experiments.secretary.connections.model import SecretaryModel
 
 
 def _retry_state(world) -> dict:
@@ -27,7 +27,7 @@ def test_visibility_changes_after_model_answers_preserve_exponential_backoff(tmp
         policy(world, max_attempts=1, retry_initial_seconds=5, retry_max_seconds=20)
         secretary = worker.instance.secretary
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         for room in rooms:
             say(world, room, "worker", "A room whose access will change during inference", attention=["planner"])

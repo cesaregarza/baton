@@ -34,13 +34,13 @@ from test_wakes import Recorder
 from baton import aliases, app, auth, changes, conversations, derived, jobs, messages, wakes
 from baton import config as config_module
 from baton.agents import Agent
-from baton.agents.secretary.attention import archive
 from baton.app import guard
 from baton.config import Role
 from baton.database import Connection, store
 from baton.database.postgres_schema import TABLES
 from baton.database.postgres_workspace import WorkspaceRuntime, install_workspace, open_workspace
 from baton.errors import BatonError
+from baton.experiments.secretary.attention import archive
 from baton.jobs import Job
 from baton.swarm import launcher, receipts
 from baton.swarm.policy import Policy

@@ -124,7 +124,7 @@ _ADDED_TABLES = {
     19: ("alias_rekeys", "events_rotations", "events_occurrences", "events_outcomes", "events_receipts"),
     # Deliverable secretary summaries outlive each private secretary's working state.
     21: ("secretary_summaries",),
-    # A summary version's optional canonical graph snapshot (`baton.graph.snapshot`). Existing rows have none.
+    # Optional summary graph snapshot (`baton.experiments.graph.snapshot`). Existing rows have none.
     23: ("graph_snapshots",),
     # The shared wiki's pages and every revision of them (`baton.wiki`). Its keyword index is not listed, for the same
     # reason as the messages'.

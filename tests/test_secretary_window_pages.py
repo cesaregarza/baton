@@ -10,10 +10,10 @@ import pytest
 from secretary_support import conversation, make_world, say
 
 from baton import messages
-from baton.agents.secretary.inbox.references import ReferenceWindow
-from baton.agents.secretary.inbox.window import InboxTooLarge, InboxWindow
 from baton.config.secretary import load_policy
 from baton.database import Connection
+from baton.experiments.secretary.inbox.references import ReferenceWindow
+from baton.experiments.secretary.inbox.window import InboxTooLarge, InboxWindow
 
 
 def _send(world, text: str):

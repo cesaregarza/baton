@@ -1,4 +1,4 @@
-"""Agents compose permissions, mailbox access, thread access and optional secretary work."""
+"""Agents compose permissions, mailbox access, and thread access."""
 
 from .agent import Agent
 from .permissions import Capability, Permissions

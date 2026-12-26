@@ -11,11 +11,11 @@ Use this skill when setting up or operating a Baton secretary instance that pres
 
 1. Check the installed Claude Code version and official hook docs for `SessionStart`, `Stop`, background hooks, and `FileChanged`. Confirm the generated `FileChanged` hook's `asyncRewake` setting is supported by the installed version before applying hooks. If not, stop and report the version limitation.
 2. Copy this skill folder into the project at `.claude/skills/baton-secretary-claude-code/` so it is available to that project's Claude Code sessions.
-3. Choose an absolute, private, empty destination directory for the instance. Use a complete v3 secretary policy, Baton config, and project paths. Start from the [policy example](../../../baton/agents/secretary/README.md#policy); do not omit explicit model or decision-engine settings.
+3. Choose an absolute, private, empty destination directory for the instance. Use a complete v3 secretary policy, Baton config, and project paths. Start from the [policy example](../../../baton/experiments/secretary/GUIDE.md#policy); do not omit explicit model or decision-engine settings.
 4. Generate the integration artifacts with the repository's current CLI:
 
    ```sh
-   python -m baton.integrations.secretary install \
+   python -m baton.experiments.secretary.integration install \
      --product claude-code \
      --destination /absolute/private/secretary-instance \
      --project /absolute/path/to/project \
@@ -39,7 +39,7 @@ Use this skill when setting up or operating a Baton secretary instance that pres
    journalctl --user -u secretary-XXXXXXXX.service -f
    ```
 
-   Use the exact generated unit name. `enable` configures the user manager; survival across logout or reboot depends on the host's user-service/linger setup. Alternatively, run the generated `python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json run` under a suitable supervisor. The singleton lock prevents two workers for one instance.
+   Use the exact generated unit name. `enable` configures the user manager; survival across logout or reboot depends on the host's user-service/linger setup. Alternatively, run the generated `python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json run` under a suitable supervisor. The singleton lock prevents two workers for one instance.
 
 ## Delivery and acknowledgement
 
@@ -64,10 +64,10 @@ Restart the worker after changing policy.
 Use the generated instance path for runtime commands:
 
 ```sh
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json status
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json receive
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json acknowledge DECISION_ID
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json bind SESSION_ID
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json status
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json receive
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json acknowledge DECISION_ID
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json bind SESSION_ID
 baton --host https://baton.example secretary summaries --after 0 --limit 50
 ```
 
@@ -82,4 +82,4 @@ Verify with a synthetic config and inspect `status`, hook visibility, and delive
 
 - [Claude Code hooks](https://code.claude.com/docs/en/hooks#filechanged)
 - [Background hooks](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background)
-- [Secretary harness and policy](../../../baton/agents/secretary/README.md)
+- [Secretary harness and policy](../../../baton/experiments/secretary/GUIDE.md)

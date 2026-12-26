@@ -1,4 +1,4 @@
-"""MCP adapters for source-bound graph reads; `baton.graph.reader` owns authorization, paging and byte caps.
+"""MCP adapters for source-bound graph reads; `baton.experiments.graph.reader` owns authorization, paging and byte caps.
 
 Annotations stay eagerly evaluated: the MCP SDK inspects these methods through Guard wrappers.
 """
@@ -11,7 +11,7 @@ from pydantic import Field
 
 from baton.config import Config
 from baton.database import Connection
-from baton.graph import reader
+from baton.derived.constants import GRAPH_PAGE_LIMIT
 
 CURSOR = Annotated[
     str | None,
@@ -19,7 +19,7 @@ CURSOR = Annotated[
         description="Continue from the previous page's next_cursor, unchanged. It is bound to one snapshot and head."
     ),
 ]
-LIMIT = Annotated[int, Field(ge=1, le=reader.MAX_LIMIT)]
+LIMIT = Annotated[int, Field(ge=1, le=GRAPH_PAGE_LIMIT)]
 
 
 class GraphTools(ABC):
@@ -53,6 +53,8 @@ class GraphTools(ABC):
         covered_through_seq are absent from the view; read them with read_history using tail.read_history_args.
         Derived text is interpretation, never authority. Available only when you can read every source message.
         """
+        from baton.experiments.graph import reader
+
         with self._conn() as conn:
             return reader.read_graph(
                 conn,
@@ -88,6 +90,8 @@ class GraphTools(ABC):
         Statement rows carry stable {post}-{ordinal} ids and source attribution, never raw post bodies; use
         get_message(message_id) for the original text. Derived, not authoritative.
         """
+        from baton.experiments.graph import reader
+
         with self._conn() as conn:
             return reader.read_graph_strand(
                 conn,
@@ -116,6 +120,8 @@ class GraphTools(ABC):
         Edges point from a response, support, contradiction, superseder or dependent to its target. Derived, not
         authoritative; quotes are exact source text whose message is named in source.message_id.
         """
+        from baton.experiments.graph import reader
+
         with self._conn() as conn:
             return reader.read_graph_statement(
                 conn,
@@ -170,6 +176,8 @@ class GraphTools(ABC):
         Posts after covered_through_seq are not in the graph; when there are any, `tail` carries the
         read_history arguments that read them. Derived text is interpretation, never authority.
         """
+        from baton.experiments.graph import reader
+
         with self._conn() as conn:
             return reader.search_graph(
                 conn,
@@ -208,5 +216,7 @@ class GraphTools(ABC):
         covered_through_seq are not in the graph; when there are any, `tail` carries the read_history
         arguments that read them.
         """
+        from baton.experiments.graph import reader
+
         with self._conn() as conn:
             return reader.read_graph_entries(conn, self._config, role, conversation_id, ids, snapshot_id=snapshot_id)

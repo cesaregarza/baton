@@ -20,8 +20,8 @@ from test_index_writer import say
 from baton.agents import Agent
 from baton.database.store import connect
 from baton.errors import BatonError
-from baton.graph import reader
-from baton.graph.source import canonical
+from baton.experiments.graph import reader
+from baton.experiments.graph.source import canonical
 
 
 @pytest.fixture

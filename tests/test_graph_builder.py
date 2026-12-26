@@ -9,13 +9,13 @@ import sys
 import httpx
 import pytest
 
-import baton.graph.cli as graph_cli
-from baton.graph.contract import GraphError
-from baton.graph.operations import apply, preflight, prepare, raw, read, select_evidence
-from baton.graph.provider import ProviderOptions, run
-from baton.graph.source import load_json, load_source
-from baton.graph.storage import initial_state, load_state
-from baton.graph.validation import assign_statement_ids
+import baton.experiments.graph.cli as graph_cli
+from baton.experiments.graph.contract import GraphError
+from baton.experiments.graph.operations import apply, preflight, prepare, raw, read, select_evidence
+from baton.experiments.graph.provider import ProviderOptions, run
+from baton.experiments.graph.source import load_json, load_source
+from baton.experiments.graph.storage import initial_state, load_state
+from baton.experiments.graph.validation import assign_statement_ids
 
 
 def save(path, value):
@@ -197,7 +197,7 @@ def test_incremental_native_publication_live_tail_and_history(tmp_path):
     assert set(read(source, state, strands=["S2"])["decisions"]) == {"D1"}
     assert set(read(source, state, strands=["S1"], history=True)["decisions"]) == {"D1", "D2"}
     assert read(source, state, strands=["S1"])["decisions"]["D1"]["status"] == "active"
-    # Installed and module command surfaces share the same parser without host config.
+    # Existing scripts can still read the published state through the original module command.
     result = subprocess.run(
         [sys.executable, "-m", "baton.graph", "read", "--source", str(source), "--state", str(state)],
         capture_output=True,
@@ -208,6 +208,8 @@ def test_incremental_native_publication_live_tail_and_history(tmp_path):
 
 
 def test_rejections_leave_state_bytes_unchanged_and_allow_correction(tmp_path):
+    from baton.graph.contract import GraphError as LegacyGraphError
+
     source, state, request_path, proposal_path = paths(tmp_path)
     save(source, snapshot())
     request = prepare(source, state, request_path, batch_size=2)
@@ -217,7 +219,7 @@ def test_rejections_leave_state_bytes_unchanged_and_allow_correction(tmp_path):
     apply(source, state, request_path, proposal_path)
     committed = state.read_bytes()
     save(tmp_path / "stale-proposal.json", {**proposal(stale), "binding": stale["binding"]})
-    with pytest.raises(GraphError, match="stale"):
+    with pytest.raises(LegacyGraphError, match="stale"):
         apply(source, state, tmp_path / "stale.json", tmp_path / "stale-proposal.json")
     changed = copy.deepcopy(first)
     changed["statements"][0]["text"] = "Different replay"
@@ -474,7 +476,7 @@ def test_command_line_prepares_a_request_and_forwards_run_limits(tmp_path, monke
         [
             sys.executable,
             "-m",
-            "baton.graph",
+            "baton.experiments.graph",
             "prepare",
             "--source",
             str(source),

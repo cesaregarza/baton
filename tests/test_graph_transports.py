@@ -20,11 +20,11 @@ import httpx
 import pytest
 
 from baton.config import GraphWorker
-from baton.graph import compact, native
-from baton.graph.contract import SCHEMA
-from baton.graph.failure import TransportError
-from baton.graph.source import canonical
-from baton.graph.transport import HttpTransport, Limits, for_config
+from baton.experiments.graph import compact, native
+from baton.experiments.graph.contract import SCHEMA
+from baton.experiments.graph.failure import TransportError
+from baton.experiments.graph.source import canonical
+from baton.experiments.graph.transport import HttpTransport, Limits, for_config
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FAKE_VERSION = "9.8.7"  # what the fake clients report unless their dump names another version
@@ -329,7 +329,7 @@ def test_a_launch_whose_request_offers_a_tool_is_refused_before_any_call(tmp_pat
     # The catalog's own entry adds tools whatever the switches say; a launch that kept its fields is refused too.
     (dump / "mode").write_text("ok")
     with monkeypatch.context() as patch:
-        patch.setattr(native, "CODEX_CATALOG_CLEARED", {})
+        patch.setattr("baton.clients.native.CODEX_CATALOG_CLEARED", {})
         assert refusal(transport, REQUEST, LIMITS) == "unverified_client" and not (dump / "call.json").exists()
     for mode, detail in (("probe_credential", "a request carrying a credential"), ("no_model_entry", "no entry")):
         (dump / "mode").write_text(mode)

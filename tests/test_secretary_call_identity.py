@@ -35,15 +35,15 @@ from test_secretary_retained_bounds import (
 )
 
 from baton import conversations
-from baton.agents.secretary.attention import decide as decide_module
-from baton.agents.secretary.attention.backlog import Backlog
-from baton.agents.secretary.attention.decide import SecretaryUnavailable
-from baton.agents.secretary.attention.queue import AttentionQueue
-from baton.agents.secretary.attention.runtime import DatabaseWorker
-from baton.agents.secretary.attention.state import AttentionLog
-from baton.agents.secretary.inbox.window import InboxWindow
-from baton.agents.secretary.service import Secretary
 from baton.errors import BatonError
+from baton.experiments.secretary.attention import decide as decide_module
+from baton.experiments.secretary.attention.backlog import Backlog
+from baton.experiments.secretary.attention.decide import SecretaryUnavailable
+from baton.experiments.secretary.attention.queue import AttentionQueue
+from baton.experiments.secretary.attention.runtime import DatabaseWorker
+from baton.experiments.secretary.attention.state import AttentionLog
+from baton.experiments.secretary.inbox.window import InboxWindow
+from baton.experiments.secretary.service import Secretary
 
 KINDS = ("untriggered", "catch_up", "on_page")
 
@@ -95,7 +95,7 @@ class _Recovery:
             policy(self.world, **CANDIDATE_BOUNDS, **{**BACKOFF, "max_attempts": 1})
         self.secretary = self.worker.instance.secretary
         self.now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: self.now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: self.now[0])
         asyncio.run(self.secretary.activate())
         room = conversation(self.world)
         if kind == "summary":
@@ -196,7 +196,7 @@ class _DigestRecovery:
         policy(self.world, **{**BACKOFF, "max_attempts": 1 if saver == "digest" else 2}, digest_seconds=60)
         self.secretary = self.worker.instance.secretary
         self.now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: self.now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: self.now[0])
         asyncio.run(self.secretary.activate())
         room = conversation(self.world)
         # The callbacks' trigger is the held message itself, so the digest page holds it.
@@ -288,7 +288,7 @@ def test_a_trigger_at_the_end_of_a_page_is_that_pages_and_the_next_page_is_catch
         # One refusal exhausts an oversized page of one message, so its first call builds the notice.
         policy(world, **CANDIDATE_BOUNDS, **{**BACKOFF, "max_attempts": 1})
         secretary = worker.instance.secretary
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: 1000.0)
         asyncio.run(secretary.activate())
         # With no other participant, the planner's copy of each message is the newest event, so a page ends at it.
         room = conversation(world, ["planner", "worker"])
@@ -320,7 +320,7 @@ def test_an_engine_notice_for_one_trigger_is_never_the_result_of_a_call_for_anot
         model.set_plan(HOLD)
         model.set_engine_plan({"decision": "wake", "wake_probability": 0.9})
         secretary = worker.instance.secretary
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: 1000.0)
         _, floor = asyncio.run(secretary.activate())
         room = conversation(world)
         sent = [say(world, room, "worker", f"Engine update {number}", attention=["planner"]) for number in range(3)]
@@ -345,7 +345,7 @@ def _held(tmp_path, monkeypatch):
     policy(world, **BACKOFF, digest_seconds=60)
     secretary = worker.instance.secretary
     now = [1000.0]
-    monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+    monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
     asyncio.run(secretary.activate())
     room = conversation(world)
     sent = [say(world, room, "worker", f"Held update {number}", attention=["planner"]) for number in range(2)]
@@ -522,7 +522,7 @@ def test_a_stalled_empty_read_never_discards_a_page_another_callback_finished_si
         policy(world, **BACKOFF)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
         sent = [say(world, room, "worker", f"Retried update {number}", attention=["planner"]) for number in range(2)]
@@ -590,7 +590,7 @@ def test_an_exhausted_page_whose_events_stop_being_visible_is_discarded_as_the_f
         # One refusal exhausts an oversized page of one message.
         policy(world, **CANDIDATE_BOUNDS, **{**BACKOFF, "max_attempts": 1})
         secretary = worker.instance.secretary
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: 1000.0)
         asyncio.run(secretary.activate())
         room = conversation(world)
         say(world, room, "worker", "x" * (CANDIDATE_BOUNDS["context_bytes"] + 1024), attention=["planner"])

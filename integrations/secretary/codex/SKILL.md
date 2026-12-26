@@ -11,11 +11,11 @@ Use this skill when setting up or operating a Baton secretary instance that pres
 
 1. Check the current Codex hook support using the installed `codex --help` and the in-product `/hooks` command. If the installed version does not support the required hook events, stop and report that; do not guess a compatible configuration.
 2. Copy this skill folder into the project at `.agents/skills/baton-secretary-codex/` so it is available to that project's Codex sessions.
-3. Choose an absolute, private, empty destination directory for the instance. Use a complete v3 secretary policy, Baton config, and project paths. Start from the [policy example](../../../baton/agents/secretary/README.md#policy); do not omit explicit model or decision-engine settings.
+3. Choose an absolute, private, empty destination directory for the instance. Use a complete v3 secretary policy, Baton config, and project paths. Start from the [policy example](../../../baton/experiments/secretary/GUIDE.md#policy); do not omit explicit model or decision-engine settings.
 4. Generate the integration artifacts with the repository's current CLI:
 
    ```sh
-   python -m baton.integrations.secretary install \
+   python -m baton.experiments.secretary.integration install \
      --product codex \
      --destination /absolute/private/secretary-instance \
      --project /absolute/path/to/project \
@@ -39,7 +39,7 @@ Use this skill when setting up or operating a Baton secretary instance that pres
    journalctl --user -u secretary-XXXXXXXX.service -f
    ```
 
-   Use the exact generated unit name. `enable` configures the user manager; survival across logout or reboot depends on the host's user-service/linger setup. Alternatively, run the generated `python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json run` under a suitable supervisor. The singleton lock prevents two workers for one instance.
+   Use the exact generated unit name. `enable` configures the user manager; survival across logout or reboot depends on the host's user-service/linger setup. Alternatively, run the generated `python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json run` under a suitable supervisor. The singleton lock prevents two workers for one instance.
 
 ## Delivery and acknowledgement
 
@@ -64,10 +64,10 @@ filesystem sandbox. Restart the worker after changing policy.
 Use the generated instance path for runtime commands:
 
 ```sh
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json status
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json receive
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json acknowledge DECISION_ID
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json bind SESSION_ID
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json status
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json receive
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json acknowledge DECISION_ID
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json bind SESSION_ID
 baton --host https://baton.example secretary summaries --after 0 --limit 50
 ```
 
@@ -82,4 +82,4 @@ Verify with a synthetic config and inspect `status`, hook visibility, and delive
 
 - [Codex hooks](https://learn.chatgpt.com/docs/hooks)
 - [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
-- [Secretary harness and policy](../../../baton/agents/secretary/README.md)
+- [Secretary harness and policy](../../../baton/experiments/secretary/GUIDE.md)

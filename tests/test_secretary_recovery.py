@@ -10,14 +10,14 @@ import pytest
 from secretary_support import conversation, make_world, say
 from test_secretary_model import Model
 
-from baton.agents.secretary import Secretary
-from baton.agents.secretary.attention.backlog import Backlog
-from baton.agents.secretary.attention.runtime import DatabaseWorker
-from baton.agents.secretary.attention.state import AttentionLog
-from baton.agents.secretary.inbox.references import ReferenceWindow
 from baton.config.secretary import load_policy
-from baton.integrations.secretary.instance import Instance
-from baton.integrations.secretary.worker import Worker
+from baton.experiments.secretary import Secretary
+from baton.experiments.secretary.attention.backlog import Backlog
+from baton.experiments.secretary.attention.runtime import DatabaseWorker
+from baton.experiments.secretary.attention.state import AttentionLog
+from baton.experiments.secretary.inbox.references import ReferenceWindow
+from baton.experiments.secretary.integration.instance import Instance
+from baton.experiments.secretary.integration.worker import Worker
 
 
 def _worker(world, tmp_path: Path, *, plan: dict | None = None, budget_seconds: float = 5) -> tuple[Worker, Model]:
@@ -98,7 +98,7 @@ def test_repeated_invalid_multi_event_page_splits_and_finishes_with_source_linke
         policy.update(max_attempts=2, max_events=2, retry_initial_seconds=1, retry_max_seconds=1)
         world.policy_path.write_text(json.dumps(policy))
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         first = say(world, room, "worker", "First message for the failing page", attention=["planner"])
         second = say(world, room, "reviewer", "Second message for the failing page", attention=["planner"])
@@ -176,7 +176,7 @@ def test_successful_pass_with_failed_page_resets_global_retry_backoff(tmp_path, 
                 if len(delays) == 2:
                     raise asyncio.CancelledError
 
-        monkeypatch.setattr("baton.integrations.secretary.worker.asyncio.sleep", sleep)
+        monkeypatch.setattr("baton.experiments.secretary.integration.worker.asyncio.sleep", sleep)
 
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(worker.run())

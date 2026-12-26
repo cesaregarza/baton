@@ -28,15 +28,15 @@ from secretary_support import conversation, make_world, policy, say
 from test_secretary_recovery import _worker
 
 from baton import conversations, jobs
-from baton.agents.secretary.attention.backlog import Backlog
-from baton.agents.secretary.attention.decide import DecisionRun, SecretaryUnavailable
-from baton.agents.secretary.attention.queue import AttentionQueue
-from baton.agents.secretary.attention.runtime import DatabaseWorker
-from baton.agents.secretary.attention.state import AttentionLog
-from baton.agents.secretary.connections.model import SecretaryModel
-from baton.agents.secretary.inbox.window import InboxTooLarge, InboxWindow
-from baton.agents.secretary.service import Secretary
 from baton.errors import BatonError, InvalidRequest
+from baton.experiments.secretary.attention.backlog import Backlog
+from baton.experiments.secretary.attention.decide import DecisionRun, SecretaryUnavailable
+from baton.experiments.secretary.attention.queue import AttentionQueue
+from baton.experiments.secretary.attention.runtime import DatabaseWorker
+from baton.experiments.secretary.attention.state import AttentionLog
+from baton.experiments.secretary.connections.model import SecretaryModel
+from baton.experiments.secretary.inbox.window import InboxTooLarge, InboxWindow
+from baton.experiments.secretary.service import Secretary
 
 # The bounds the retained range was scanned under, and the narrower pair under evaluation.
 OLD_BOUNDS = {"max_events": 50, "context_bytes": 256 * 1024}
@@ -175,7 +175,7 @@ def _retained(tmp_path, monkeypatch, *, earlier_count: int = 3) -> Retained:
     policy(world, **OLD_BOUNDS, **BACKOFF)
     secretary = worker.instance.secretary
     now = [1000.0]
-    monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+    monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
     asyncio.run(secretary.activate())
     # Four rooms keep every room under its hourly message limit.
     rooms = [conversation(world) for _ in range(4)]
@@ -473,8 +473,8 @@ def _crash_before_split(world, now: float, trigger: str) -> None:
 import asyncio, os, sys, time
 from pathlib import Path
 from baton.config import load
-from baton.agents.secretary import Secretary
-from baton.agents.secretary.attention.backlog import Backlog
+from baton.experiments.secretary import Secretary
+from baton.experiments.secretary.attention.backlog import Backlog
 config_path, state_path, policy_path, now, trigger = sys.argv[1:]
 time.time = lambda: float(now)
 def crash(*args, **kwargs):
@@ -580,7 +580,7 @@ def test_the_scheduled_lane_alternates_a_due_digest_and_a_due_retry_when_new_eve
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF, digest_seconds=60)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(3)]
 
@@ -669,7 +669,7 @@ def test_an_idle_scan_lane_leaves_a_lone_due_retry_to_the_scheduled_lane(tmp_pat
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF, digest_seconds=60)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
         model.set_plan({"steps": [{"exit": 1}]})
@@ -699,7 +699,7 @@ def test_each_callback_behind_a_scan_backlog_assesses_the_earliest_page_as_catch
         worker, model = _worker(world, tmp_path)
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF)
         secretary = worker.instance.secretary
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: 1000.0)
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(2)]
         # Twenty-four events arrived while no callback ran, so the scan cursor is more than two pages behind.
@@ -753,7 +753,7 @@ def test_a_callback_that_resumes_a_due_retry_for_a_later_trigger_assesses_it_as_
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
         failed = [
@@ -793,7 +793,7 @@ def test_an_alert_decide_with_nothing_new_to_scan_never_takes_a_due_digest(tmp_p
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF, digest_seconds=60)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
         held = [say(world, room, "worker", f"A routine update {number}", attention=["planner"]) for number in range(3)]
@@ -822,7 +822,7 @@ def test_a_trigger_that_is_not_a_visible_event_is_still_refused_by_every_caller(
         worker, model = _worker(world, tmp_path)
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF)
         secretary = worker.instance.secretary
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: 1000.0)
         _, floor = asyncio.run(secretary.activate())
         room = conversation(world)
         sent = [say(world, room, "worker", f"Backlog update {number}", attention=["planner"]) for number in range(12)]
@@ -865,7 +865,7 @@ def test_a_job_trigger_beyond_its_page_makes_that_page_catch_up_and_stays_pendin
         worker, model = _worker(world, tmp_path)
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF)
         secretary = worker.instance.secretary
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: 1000.0)
         asyncio.run(secretary.activate())
         room = conversation(world)
         sent = [say(world, room, "worker", f"Backlog update {number}", attention=["planner"]) for number in range(12)]
@@ -906,7 +906,7 @@ def test_a_range_that_fits_is_never_split_early_by_a_timeout_or_an_invalid_respo
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
         sent = [
@@ -940,7 +940,7 @@ def test_a_short_reply_whose_parent_outweighs_the_byte_bound_gets_a_cited_notice
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
         limit = CANDIDATE_BOUNDS["context_bytes"]
@@ -1020,7 +1020,7 @@ def test_an_event_larger_than_the_byte_bound_gets_a_cited_failure_notice_never_a
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
         before = say(world, room, "worker", "An ordinary message before the large one", attention=["planner"])
@@ -1076,7 +1076,7 @@ def test_a_digest_range_over_narrowed_bounds_splits_into_digest_parts(tmp_path, 
         policy(world, **OLD_BOUNDS, **BACKOFF, digest_seconds=60)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(3)]
         held = []
@@ -1132,7 +1132,7 @@ def test_a_callback_stalled_inside_its_split_never_puts_back_a_part_another_call
         policy(world, **OLD_BOUNDS, **BACKOFF)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(4)]
         sent = [
@@ -1213,7 +1213,7 @@ def test_a_catch_up_call_and_an_untriggered_call_on_one_page_each_keep_their_own
             model.set_plan(HOLD)
             model.set_engine_plan({"decision": "wake", "wake_probability": 0.9})
         secretary = worker.instance.secretary
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: 1000.0)
         _, floor = asyncio.run(secretary.activate())
         room = conversation(world)
         sent = [say(world, room, "worker", f"Backlog update {number}", attention=["planner"]) for number in range(12)]
@@ -1256,7 +1256,7 @@ def test_a_stalled_split_never_deletes_a_page_another_callback_finished_since(tm
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
         sent = [
@@ -1325,7 +1325,7 @@ def test_a_store_written_before_the_passed_over_mark_digests_first_after_the_upg
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF, digest_seconds=60)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(2)]
         held = [
@@ -1369,7 +1369,7 @@ def test_split_parts_start_unmarked_so_a_due_digest_goes_first(tmp_path, monkeyp
         policy(world, **OLD_BOUNDS, **BACKOFF, digest_seconds=60)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(2)]
         held = [
@@ -1406,7 +1406,7 @@ def test_a_refusal_after_the_model_answered_keeps_the_counted_path_and_never_spl
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
         sent = [
@@ -1455,7 +1455,7 @@ def test_a_callback_that_resumes_a_due_digest_retry_labels_it_catch_up(tmp_path,
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF, digest_seconds=60)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
         held = [say(world, room, "worker", f"Routine update {number}", attention=["planner"]) for number in range(3)]
@@ -1492,7 +1492,7 @@ def test_a_retry_lane_cut_off_before_its_attempt_records_anything_never_holds_la
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF, digest_seconds=60)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(3)]
         held = [
@@ -1552,7 +1552,7 @@ def test_a_reassessed_page_starts_unmarked_after_a_digest_change(tmp_path, monke
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF, digest_seconds=60)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(3)]
 
@@ -1606,7 +1606,7 @@ def test_a_callback_whose_retry_fails_again_clears_the_mark_so_the_next_lane_dig
         policy(world, **CANDIDATE_BOUNDS, **BACKOFF, digest_seconds=60)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         rooms = [conversation(world) for _ in range(3)]
         held = [

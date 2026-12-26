@@ -1,1 +1,6 @@
-"""Authorized message reads and the pending window supplied to the secretary."""
+"""Compatibility for baton.experiments.secretary.inbox."""
+
+from baton._compat import aliases
+from baton.experiments.secretary import inbox
+
+aliases(__name__, inbox, ("references", "sources", "window"))

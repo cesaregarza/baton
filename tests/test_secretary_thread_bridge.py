@@ -24,8 +24,8 @@ from pathlib import Path
 import pytest
 import secretary_thread_fixtures as fixtures
 
-from baton.agents.secretary.harness.prompt import RESPONSE_SCHEMA, PromptLayers
 from baton.config import ROLE_NAME, ConfigError, Conversations, parse
+from baton.experiments.secretary.harness.prompt import RESPONSE_SCHEMA, PromptLayers
 
 TESTS = Path(__file__).resolve().parent
 THREAD = TESTS.parent / "integrations" / "secretary" / "thread"

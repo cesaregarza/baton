@@ -2077,7 +2077,7 @@ def test_provider_exceptions_on_each_side_of_process_creation_keep_real_executio
 def test_only_an_explicit_seat_refusal_is_local_and_a_stop_during_authorization_starts_nothing(
     workspace, shared_queue, tmp_path, monkeypatch
 ):
-    from baton.graph.failure import Category, TransportError
+    from baton.clients.failure import Category, TransportError
 
     north = workspace("north")
     work = [{"id": f"task-{n}", "version": 1, "task": f"synthetic task {n}"} for n in (1, 2)]

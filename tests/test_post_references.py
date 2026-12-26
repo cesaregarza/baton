@@ -19,9 +19,9 @@ from test_messages import rid
 
 from baton import conversations, events, messages, search
 from baton.agents import Agent
-from baton.agents.secretary.inbox import read as secretary_read
 from baton.config import Config, Role
 from baton.database.store import connect
+from baton.experiments.secretary.inbox import read as secretary_read
 
 TABLES = ("posts", "post_references", "post_resolutions", "message_requests", "events", "deliveries")
 

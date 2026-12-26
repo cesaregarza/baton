@@ -376,7 +376,7 @@ def test_a_late_joiner_learns_nothing_of_a_tracked_post_from_before_it_joined(db
     The same holds for the copies in the assistant's mailbox after it is removed, and after it is added back.
     """
     from baton.agents import Agent
-    from baton.agents.secretary.inbox import read as secretary_read
+    from baton.experiments.secretary.inbox import read as secretary_read
 
     conversation_id = start(db, config, ["orchestrator", "reviewer"])
     lead = say(db, config, "orchestrator", conversation_id, LEAD, resolution="open")

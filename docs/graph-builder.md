@@ -1,20 +1,22 @@
 # Manual conversation graphs
 
-The graph builder turns a saved Baton thread into a local, incremental graph. Use an
+The experimental graph builder turns a saved Baton thread into a local, incremental graph. Use an
 OpenAI-compatible API for generation or let Codex/Claude Code produce the proposal directly.
 Both modes consume the same versioned instructions and proposal schema, and commit through
 the same validator. They produce the same state format; model interpretations can still differ.
-The graph stays local. Host-local export and publication commands connect its completed frontier to
-Baton’s existing derived summaries; generation never runs inside the host or an open derived batch.
+In this manual workflow, generation runs outside the host. The graph stays local until you publish a
+summary or snapshot. For automatic generation under `baton serve`, enable the separate
+[background worker](#background-worker-and-graph-readers).
 
 Run from this checkout with Python 3.12 or newer and Baton's dependencies available:
 
 ```sh
-python -m baton.graph --help
-python -m baton.graph schema
+python -m baton.experiments.graph --help
+python -m baton.experiments.graph schema
 ```
 
-An installation of this Baton revision also provides `baton-graph` with identical arguments.
+The installed `baton-graph` command accepts the same arguments. Existing scripts can keep using
+`python -m baton.graph` with the same saved source, requests and state files.
 No host configuration or running server is required. The examples below run from the repository
 root and keep generated files in a separate local directory:
 
@@ -55,7 +57,7 @@ The native agent runs the following prepare command, reads the complete emitted 
 authors the proposal itself before applying it. No separate model API call is involved:
 
 ```sh
-python -m baton.graph prepare \
+python -m baton.experiments.graph prepare \
   --source /tmp/baton-graph-demo/thread.json \
   --state /tmp/baton-graph-demo/native-state.json \
   --request /tmp/baton-graph-demo/native-request.json \
@@ -63,13 +65,13 @@ python -m baton.graph prepare \
 
 # Native agent reads native-request.json and writes native-proposal.json here.
 
-python -m baton.graph apply \
+python -m baton.experiments.graph apply \
   --source /tmp/baton-graph-demo/thread.json \
   --state /tmp/baton-graph-demo/native-state.json \
   --request /tmp/baton-graph-demo/native-request.json \
   --proposal /tmp/baton-graph-demo/native-proposal.json
 
-python -m baton.graph read \
+python -m baton.experiments.graph read \
   --source /tmp/baton-graph-demo/thread.json \
   --state /tmp/baton-graph-demo/native-state.json
 ```
@@ -90,7 +92,7 @@ the named environment variable using your normal secret mechanism. Do not put it
 This example makes one nonstreaming paid/provider call when executed:
 
 ```sh
-python -m baton.graph run \
+python -m baton.experiments.graph run \
   --source /tmp/baton-graph-demo/thread.json \
   --state /tmp/baton-graph-demo/api-state.json \
   --request /tmp/baton-graph-demo/api-request.json \
@@ -123,10 +125,10 @@ Apply stops at the first problem, so a bad quote can hide a structural defect th
 It takes loaded values, writes no file, calls no model and changes none of its arguments:
 
 ```python
-from baton.graph.operations import preflight, restore_copies, select_evidence
-from baton.graph.source import load_json, load_source
-from baton.graph.storage import load_state
-from baton.graph.validation import assign_statement_ids
+from baton.experiments.graph.operations import preflight, restore_copies, select_evidence
+from baton.experiments.graph.source import load_json, load_source
+from baton.experiments.graph.storage import load_state
+from baton.experiments.graph.validation import assign_statement_ids
 
 request = load_json(request_path)
 source = load_source(source_path)
@@ -176,7 +178,7 @@ Pin Baton to a full commit SHA that has this interface. The package version does
 Check both interface versions at startup, and refuse to run when either differs from the one you tested:
 
 ```python
-from baton.graph.contract import PREFLIGHT_VERSION, VERSION
+from baton.experiments.graph.contract import PREFLIGHT_VERSION, VERSION
 
 if (PREFLIGHT_VERSION, VERSION) != (1, 2):
     raise RuntimeError("untested Baton graph contract")
@@ -190,13 +192,13 @@ because a request written under different producer instructions is refused.
 ## Read, update and retain artifacts
 
 ```sh
-python -m baton.graph read --source /tmp/baton-graph-demo/thread.json \
+python -m baton.experiments.graph read --source /tmp/baton-graph-demo/thread.json \
   --state /tmp/baton-graph-demo/native-state.json --strand S1
-python -m baton.graph read --source /tmp/baton-graph-demo/thread.json \
+python -m baton.experiments.graph read --source /tmp/baton-graph-demo/thread.json \
   --state /tmp/baton-graph-demo/native-state.json --statements
-python -m baton.graph read --source /tmp/baton-graph-demo/thread.json \
+python -m baton.experiments.graph read --source /tmp/baton-graph-demo/thread.json \
   --state /tmp/baton-graph-demo/native-state.json --history
-python -m baton.graph raw --source /tmp/baton-graph-demo/thread.json --seq 2 --seq 5
+python -m baton.experiments.graph raw --source /tmp/baton-graph-demo/thread.json --seq 2 --seq 5
 ```
 
 Default reads center active strand summaries, open work and applicable shared decisions, deduplicated
@@ -337,11 +339,11 @@ baton --config /path/to/baton.toml index graph-export \
 
 # Generate outside the host: use the native skill above, or the existing API run command.
 # Repeat prepare/apply with fresh request/proposal paths to process more posts.
-python -m baton.graph prepare --source /private/graphs/source.json \
+python -m baton.experiments.graph prepare --source /private/graphs/source.json \
   --state /private/graphs/graph.json --request /private/graphs/request-1.json \
   --batch-size 20 --max-input-bytes 100000
 # Native agent reads request-1.json and writes proposal-1.json.
-python -m baton.graph apply --source /private/graphs/source.json \
+python -m baton.experiments.graph apply --source /private/graphs/source.json \
   --state /private/graphs/graph.json --request /private/graphs/request-1.json \
   --proposal /private/graphs/proposal-1.json
 

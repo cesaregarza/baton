@@ -9,10 +9,10 @@ from test_graph_worker import DAY, USAGE, Clock, ScriptedTransport, kinds, publi
 from test_index_writer import converse, say
 
 from baton.database.store import connect
-from baton.graph import ledger
-from baton.graph.contract import GraphError
-from baton.graph.source import load_json
-from baton.graph.worker import Worker, reset, status
+from baton.experiments.graph import ledger
+from baton.experiments.graph.contract import GraphError
+from baton.experiments.graph.source import load_json
+from baton.experiments.graph.worker import Worker, reset, status
 
 REFUSALS = ("authentication", "rate_limited", "provider_unavailable", "provider_refused", "unverified_client")
 

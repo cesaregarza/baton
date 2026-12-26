@@ -1,5 +1,9 @@
 # Baton secretary integrations
 
+The experimental worker ships with Baton. Inspect its commands with
+`python -m baton.experiments.secretary.integration --help`. Hooks and services installed with
+`python -m baton.integrations.secretary` still run. Existing instances need no reinstallation.
+
 These project skills explain how a local secretary instance can deliver decision briefs into Codex or Claude Code. Choose one product skill and install that folder into the project using the path specified in its `SKILL.md`.
 
 - [Codex skill](codex/SKILL.md)
@@ -45,12 +49,12 @@ delivery ranges merge only when contiguous, so acknowledging a later wake cannot
 
 From the repository environment where `baton` is importable, use absolute paths:
 
-Create the version 3 policy using the complete [policy example](../../baton/agents/secretary/README.md#policy).
+Create the version 3 policy using the complete [policy example](../../baton/experiments/secretary/GUIDE.md#policy).
 Set `principal` to the actual Baton role and choose stable `secretary_id` and explicit provider settings. The
 policy is the same whether the principal runs in Codex or Claude Code.
 
 ```sh
-python -m baton.integrations.secretary install \
+python -m baton.experiments.secretary.integration install \
   --product codex \
   --destination /absolute/private/secretary-instance \
   --project /absolute/path/to/project \
@@ -65,7 +69,7 @@ python -m baton.integrations.secretary install \
 Use `--product claude-code` for Claude Code; `--codex` applies only to Codex. `--apply-hooks` merges the integration hooks into the project's `.codex/hooks.json` or `.claude/settings.local.json`, creates a backup, and is idempotent. It does not edit global settings. The installer writes a private `integration.json`, `hooks.json` fragment, and systemd user-unit file; it does not enable or start the service.
 
 The destination must be empty. To reapply hooks for an existing instance, use
-`python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json apply-hooks`.
+`python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json apply-hooks`.
 Policy guidance remains static configuration; principal feedback is [planned](../../docs/roadmap.md).
 
 ## Start and inspect
@@ -90,17 +94,17 @@ journalctl --user -u secretary-XXXXXXXX.service -f
 Or run this command under a host supervisor:
 
 ```sh
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json run
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json run
 ```
 
 Runtime operations:
 
 ```sh
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json status
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json receive
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json receive --text
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json acknowledge DECISION_ID
-python -m baton.integrations.secretary --instance /absolute/private/secretary-instance/integration.json bind SESSION_ID
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json status
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json receive
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json receive --text
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json acknowledge DECISION_ID
+python -m baton.experiments.secretary.integration --instance /absolute/private/secretary-instance/integration.json bind SESSION_ID
 baton secretary --policy /absolute/path/to/secretary-policy-v3.json summaries --after 0 --limit 50
 ```
 
@@ -223,11 +227,11 @@ previous version, with the other step 7 checks, before enabling gate and mode.
 ## Where the behavior lives
 
 The skills in this directory guide installation. The installed Python runtime is
-[`baton/integrations/secretary`](../../baton/integrations/secretary): `install.py` creates artifacts,
+[`baton/experiments/secretary/integration`](../../baton/experiments/secretary/integration). `install.py` creates artifacts,
 `instance.py` owns configuration and session receipts, `worker.py` watches the inbox and requests notifications,
 and `hooks.py` delivers checked summaries to the bound session. `__main__.py` exposes these operations.
 Assessment prompting, the bounded model/tool harness, independent typed decision engine, and model transports live in
-[`baton/agents/secretary`](../../baton/agents/secretary/README.md). Both Codex and Claude Code integrations use
+[`baton/experiments/secretary`](../../baton/experiments/secretary/README.md). Both Codex and Claude Code integrations use
 that same assessment path, split across `attention`, `inbox`, `harness`, and `connections` packages. Policy and
 installed-instance configuration code is centralized in `baton/config/secretary.py`. The Baton host TOML
 format is unchanged. Secretary policy version 3 is required. Private secretary state version 1 is refused and

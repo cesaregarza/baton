@@ -584,8 +584,12 @@ def test_the_core_never_imports_the_integration_unless_enabled(tmp_path: Path) -
         f"config = parse({{'host': {{'public_url': 'http://127.0.0.1:1', 'data_dir': {str(tmp_path / 'd')!r}}},"
         " 'roles': {'worker': {}}})\n"
         "create_app(config)\n"
-        "import baton.cli, baton.wakes\n"
-        "print(sorted(m for m in sys.modules if m.startswith('baton.integrations.')))\n"
+        "import baton.cli, baton.wakes, baton.swarm.launcher\n"
+        "from contextlib import redirect_stdout\n"
+        "from io import StringIO\n"
+        "with redirect_stdout(StringIO()):\n"
+        "    assert baton.cli.main(['swarm', 'dashboard', '--demo', '--json']) == 0\n"
+        "print(sorted(m for m in sys.modules if m.startswith(('baton.integrations.', 'baton.experiments'))))\n"
     )
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True).stdout
     assert out.strip() == "[]"

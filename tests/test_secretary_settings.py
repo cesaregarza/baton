@@ -68,7 +68,7 @@ def test_decision_engine_timeout_below_assessment_budget_is_valid(tmp_path) -> N
 
 
 def test_install_rejects_engine_timeout_not_shorter_than_budget(tmp_path, monkeypatch) -> None:
-    install_module = importlib.import_module("baton.integrations.secretary.install")
+    install_module = importlib.import_module("baton.experiments.secretary.integration.install")
     project = tmp_path / "project"
     project.mkdir()
     config_path = tmp_path / "baton.toml"
@@ -103,7 +103,7 @@ def test_install_rejects_engine_timeout_not_shorter_than_budget(tmp_path, monkey
 
 
 def test_install_accepts_shorter_engine_timeout_and_writes_delivery_setting(tmp_path, monkeypatch) -> None:
-    install_module = importlib.import_module("baton.integrations.secretary.install")
+    install_module = importlib.import_module("baton.experiments.secretary.integration.install")
     project = tmp_path / "project"
     project.mkdir()
     config_path = tmp_path / "baton.toml"
@@ -135,7 +135,7 @@ def test_install_accepts_shorter_engine_timeout_and_writes_delivery_setting(tmp_
 
 
 def test_instance_load_rejects_engine_timeout_before_secretary_startup(tmp_path, monkeypatch) -> None:
-    instance_module = importlib.import_module("baton.integrations.secretary.instance")
+    instance_module = importlib.import_module("baton.experiments.secretary.integration.instance")
     policy_path = _policy_file(tmp_path / "policy.json")
     integration = IntegrationConfig.from_dict(_integration(policy=str(policy_path), budget_seconds=3))
     secretary_constructed = False
@@ -157,8 +157,8 @@ def test_instance_load_rejects_engine_timeout_before_secretary_startup(tmp_path,
 
 
 def test_standalone_decide_rejects_budget_before_activation_or_model(tmp_path, monkeypatch) -> None:
-    service_module = importlib.import_module("baton.agents.secretary.service")
-    queue_module = importlib.import_module("baton.agents.secretary.attention.queue")
+    service_module = importlib.import_module("baton.experiments.secretary.service")
+    queue_module = importlib.import_module("baton.experiments.secretary.attention.queue")
     policy_path = _policy_file(tmp_path / "policy.json")
     calls = []
 

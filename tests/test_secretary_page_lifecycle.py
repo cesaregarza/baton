@@ -33,13 +33,13 @@ from test_secretary_retained_bounds import (
     _trigger,
 )
 
-from baton.agents.secretary.attention import decide as decide_module
-from baton.agents.secretary.attention.backlog import Backlog
-from baton.agents.secretary.attention.decide import SecretaryUnavailable
-from baton.agents.secretary.attention.health import ModelHealth
-from baton.agents.secretary.attention.state import AttentionLog
-from baton.agents.secretary.service import Secretary
 from baton.errors import InvalidRequest
+from baton.experiments.secretary.attention import decide as decide_module
+from baton.experiments.secretary.attention.backlog import Backlog
+from baton.experiments.secretary.attention.decide import SecretaryUnavailable
+from baton.experiments.secretary.attention.health import ModelHealth
+from baton.experiments.secretary.attention.state import AttentionLog
+from baton.experiments.secretary.service import Secretary
 
 
 class _Stalled:
@@ -82,7 +82,7 @@ def _retried(tmp_path, monkeypatch, steps: list[dict]):
     policy(world, **BACKOFF)
     secretary = worker.instance.secretary
     now = [1000.0]
-    monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+    monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
     asyncio.run(secretary.activate())
     room = conversation(world)
     sent = [say(world, room, "worker", f"Retried update {number}", attention=["planner"]) for number in range(2)]
@@ -172,7 +172,7 @@ def test_a_stalled_restore_never_finishes_a_page_that_was_finished_and_invalidat
         policy(world, **BACKOFF)
         secretary = worker.instance.secretary
         now = [1000.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         room = conversation(world)
         sent = [say(world, room, "worker", f"Saved update {number}", attention=["planner"]) for number in range(2)]
@@ -298,7 +298,7 @@ def test_a_stalled_scan_never_stores_a_page_beside_the_one_another_scan_stored_s
         worker, model = _worker(world, tmp_path)
         policy(world, **BACKOFF)
         secretary = worker.instance.secretary
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: 1000.0)
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: 1000.0)
         asyncio.run(secretary.activate())
         room = conversation(world)
         sent = [say(world, room, "worker", f"Scanned update {number}", attention=["planner"]) for number in range(2)]

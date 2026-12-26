@@ -10,8 +10,8 @@ from threading import Barrier
 
 import pytest
 
-from baton.agents.secretary.attention.state import AttentionLog
 from baton.config import ConfigError
+from baton.experiments.secretary.attention.state import AttentionLog
 
 
 def _private_log(path: Path, data_dir: Path) -> AttentionLog:

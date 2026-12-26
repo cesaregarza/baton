@@ -218,7 +218,7 @@ class Indexer:
 
 @dataclass(frozen=True)
 class GraphWorker:
-    """The off-by-default background graph producer (`baton.graph.worker`); `config/graph_worker.py` validates it.
+    """Settings for `baton.experiments.graph.worker`, validated by `config/graph_worker.py`.
 
     Disabled unless `enabled = true`; every other value is then required or bounded as that module's `parse` says."""
 

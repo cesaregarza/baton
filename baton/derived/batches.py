@@ -313,9 +313,9 @@ def _validate_artifact_inputs(
 
 def _validate_graph_snapshot(conn: Connection, manifest: dict, snapshot: dict) -> None:
     """The attachment is checked against the canonical native posts, never against the producer's own files."""
-    from baton.graph import snapshot as graph_snapshot  # the graph package publishes through this module
-    from baton.graph.contract import GraphError
-    from baton.graph.export import native_prefix
+    from baton.experiments.graph import snapshot as graph_snapshot  # the graph package publishes through this module
+    from baton.experiments.graph.contract import GraphError
+    from baton.experiments.graph.export import native_prefix
 
     try:
         if snapshot.get("conversation_id") != manifest["conversation_id"]:

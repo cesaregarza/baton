@@ -184,7 +184,7 @@ def serve(config: Config) -> None:
             threading.Thread(target=loop, args=(stop,), daemon=True, name=name).start()
     graph_worker = None
     if config.graph_worker.enabled:  # the background graph producer; foreground tools never wait on it
-        from baton.graph.worker import serve as serve_graph_worker
+        from baton.experiments.graph.worker import serve as serve_graph_worker
 
         graph_worker = threading.Thread(
             target=serve_graph_worker, args=(config, stop), daemon=True, name="graph-worker"

@@ -15,8 +15,8 @@ import pytest
 from secretary_support import archived_summary_count, conversation, explicit_policy, make_world, say, table_hashes
 
 from baton import conversations, messages
-from baton.agents.secretary import Secretary, show
-from baton.agents.secretary.attention.decide import SecretaryUnavailable
+from baton.experiments.secretary import Secretary, show
+from baton.experiments.secretary.attention.decide import SecretaryUnavailable
 
 FAKE = Path(__file__).parent / "fixtures" / "secretary_fake_model.py"
 # A model timeout for scenarios that kill the fake model. It logs its request only after the interpreter starts
@@ -114,7 +114,7 @@ def _decide(world, **options) -> dict:
 
 def _positions(world) -> tuple[int, int]:
     # The state starts with acknowledged positions at zero; this test reads them from the private state store.
-    from baton.agents.secretary.attention.state import AttentionLog
+    from baton.experiments.secretary.attention.state import AttentionLog
 
     log = AttentionLog(world.state_path, world.config.data_dir, "planner")
     return log.positions()

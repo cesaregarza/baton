@@ -35,8 +35,18 @@ For repository changes, see [AGENTS.md](../AGENTS.md).
 
 - [Decision notifications](integrations/decision-push.md) and [OpenAI MCP Events](integrations/openai-mcp-events.md)
   — tell a participant when to look.
+
+## Experiments
+
+Both experiments ship in `baton.experiments` with the standard install. Neither worker starts by default.
+You can send messages, run swarms and compare workers without configuring either one.
+
 - [Secretary integrations](../integrations/secretary/README.md) — filter interruptions with Codex or Claude Code.
 - [Conversation graphs](graph-builder.md) — analyse a saved thread offline.
+
+Try the scripted examples for [grouping updates into a digest](../baton/experiments/secretary/README.md)
+and [tracing a revised decision](../baton/experiments/graph/README.md) without model credentials.
+For Python imports and compatibility paths, see the [package map](code-map.md#package-map).
 
 ## Explore the implementation
 

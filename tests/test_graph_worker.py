@@ -24,12 +24,12 @@ from test_index_writer import converse, index_config, say
 from baton import config as config_module
 from baton.config import ConfigError
 from baton.database.store import connect
-from baton.graph import ledger
-from baton.graph import snapshot as snapshot_module
-from baton.graph.contract import GraphError, current
-from baton.graph.failure import TransportError
-from baton.graph.source import load_json
-from baton.graph.worker import Worker, reset, status
+from baton.experiments.graph import ledger
+from baton.experiments.graph import snapshot as snapshot_module
+from baton.experiments.graph.contract import GraphError, current
+from baton.experiments.graph.failure import TransportError
+from baton.experiments.graph.source import load_json
+from baton.experiments.graph.worker import Worker, reset, status
 
 DAY = 86_400.0
 USAGE = {"input_tokens": 11, "cached_input_tokens": 3, "output_tokens": 5}
@@ -301,8 +301,8 @@ def test_the_worker_never_runs_from_the_operators_client_home(
 def test_a_relative_client_home_is_the_absolute_home_the_launch_runs_from(tmp_path, monkeypatch) -> None:
     from test_graph_transports import LIMITS, REQUEST, fake, recorded
 
-    from baton.graph.contract import SCHEMA
-    from baton.graph.transport import for_config
+    from baton.experiments.graph.contract import SCHEMA
+    from baton.experiments.graph.transport import for_config
 
     config = index_config(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -481,7 +481,7 @@ def extract_once(config, cid, slip, caplog):
     """One extraction cycle answered with `slip`: the record, and the proposal the worker saved for it."""
     transport = ScriptedTransport([slip])
     worker = Worker(config, transport=transport, clock=Clock())
-    with caplog.at_level(logging.INFO, logger="baton.graph.worker"):
+    with caplog.at_level(logging.INFO, logger="baton.experiments.graph.worker"):
         record = worker.cycle()["records"][cid]
     assert len(transport.calls) == 1
     request = transport.calls[0]["request"]
@@ -556,7 +556,7 @@ def test_compact_retries_alone_and_publication_recovers_with_zero_calls(tmp_path
     view = load_json(worker.paths(cid).compact_view(snapshot_digest))
     assert view["body"].startswith("Release: review the notes")
 
-    from baton.graph import worker as worker_module
+    from baton.experiments.graph import worker as worker_module
 
     original = worker_module.publish_graph
     interruptions = {"left": 2}
@@ -594,7 +594,7 @@ def test_publication_exhaustion_blocks_and_input_overflow_blocks_before_any_call
     worker = Worker(config, transport=ScriptedTransport(), clock=clock)
     worker.cycle()
     worker.cycle()
-    from baton.graph import worker as worker_module
+    from baton.experiments.graph import worker as worker_module
 
     monkeypatch.setattr(worker_module, "publish_graph", lambda *a, **k: (_ for _ in ()).throw(OSError("down")))
     blocked = worker.cycle()
@@ -611,7 +611,7 @@ def test_publication_exhaustion_blocks_and_input_overflow_blocks_before_any_call
     assert overflow["records"][other]["phase"] == "blocked"
     assert overflow["records"][other]["error_category"] == "input_limit" and transport.calls == []
     # The prepare failure's type decides the block, never its wording.
-    from baton.graph.operations import InputOverflow
+    from baton.experiments.graph.operations import InputOverflow
 
     for raised, category in ((InputOverflow("recall"), "input_limit"), (GraphError("exceeds"), "unsafe_source")):
         root = tmp_path / category
@@ -723,7 +723,7 @@ def test_restart_between_apply_and_bookkeeping_publishes_the_accepted_batch_firs
         cid, _ = converse(db, config, 2)
     config = worker_config(tmp_path, conversations=[cid])
     clock = Clock()
-    from baton.graph import worker as worker_module
+    from baton.experiments.graph import worker as worker_module
 
     original = worker_module.Worker._after_apply
     crashes = {"left": 1}
@@ -785,8 +785,8 @@ def wait_for(predicate, seconds=10.0):
 def test_service_owns_its_directory_for_life_and_stop_cancels_the_native_call(tmp_path) -> None:
     from test_graph_transports import alive, fake, wait_gone, worker_home
 
-    from baton.graph import native
-    from baton.graph.worker import serve
+    from baton.experiments.graph import native
+    from baton.experiments.graph.worker import serve
 
     config = worker_config(tmp_path, conversations=["placeholder"])
     with connect(config.db_path) as db:

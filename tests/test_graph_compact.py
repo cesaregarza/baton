@@ -5,8 +5,8 @@ import json
 import pytest
 from test_graph_worker import compact_candidate
 
-from baton.graph import compact
-from baton.graph import snapshot as snapshot_module
+from baton.experiments.graph import compact
+from baton.experiments.graph import snapshot as snapshot_module
 
 
 def test_compact_contract_rejects_coverage_gaps_and_stale_digests() -> None:

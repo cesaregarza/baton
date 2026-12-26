@@ -905,7 +905,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         limit: Annotated[int, Field(ge=1, le=100)] = 50,
     ) -> dict[str, Any]:
         """Page your own archived secretary summaries, oldest first; continue with `next` as `after`."""
-        from baton.agents.secretary.attention.archive import SummaryArchive
+        from baton.experiments.secretary.attention.archive import SummaryArchive
 
         with self._conn() as conn:
             return SummaryArchive(self._config).page_for(Agent(conn, self._config, role), after=after, limit=limit)

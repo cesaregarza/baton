@@ -11,9 +11,9 @@ from secretary_support import archived_summary_count, conversation, make_world, 
 from test_secretary_recovery import _backlog, _worker
 
 from baton import conversations
-from baton.agents.secretary.attention.decide import SecretaryUnavailable
-from baton.agents.secretary.connections.model import SecretaryModel
-from baton.agents.secretary.connections.transport import ModelUnavailable
+from baton.experiments.secretary.attention.decide import SecretaryUnavailable
+from baton.experiments.secretary.connections.model import SecretaryModel
+from baton.experiments.secretary.connections.transport import ModelUnavailable
 
 
 def _crash_callback(world, boundary: str) -> None:
@@ -21,9 +21,9 @@ def _crash_callback(world, boundary: str) -> None:
 import asyncio, os, sys
 from pathlib import Path
 from baton.config import load
-from baton.agents.secretary import Secretary
-from baton.agents.secretary.attention import decide
-from baton.agents.secretary.attention.health import ModelHealth
+from baton.experiments.secretary import Secretary
+from baton.experiments.secretary.attention import decide
+from baton.experiments.secretary.attention.health import ModelHealth
 config_path, state_path, policy_path, boundary = sys.argv[1:]
 if boundary == 'answer':
     original = ModelHealth.succeeded
@@ -84,7 +84,7 @@ def test_hourly_digest_is_not_blocked_by_alert_retry_before_or_after_backoff(tmp
         policy(world, retry_initial_seconds=10, retry_max_seconds=10, digest_seconds=1)
         secretary = worker.instance.secretary
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         for attempt, elapsed in enumerate((2, 20)):
             model.set_plan({"decision": "hold", "summary": "", "sources": []})
@@ -116,7 +116,7 @@ def test_overlapping_callbacks_ignore_late_failure_after_success(tmp_path, monke
         policy(world, max_attempts=1, retry_initial_seconds=1, retry_max_seconds=1)
         secretary = worker.instance.secretary
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         say(world, room, "worker", "Both callbacks attempt this same page", attention=["planner"])
         with pytest.raises(SecretaryUnavailable):
@@ -175,7 +175,7 @@ def test_page_own_answer_before_process_exit_is_not_evidence_for_splitting(tmp_p
         policy(world, max_attempts=1, retry_initial_seconds=1, retry_max_seconds=1)
         secretary = worker.instance.secretary
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(secretary.activate())
         say(world, room, "worker", "One page must not supply its own health evidence", attention=["planner"])
         with pytest.raises(SecretaryUnavailable):

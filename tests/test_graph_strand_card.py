@@ -17,8 +17,8 @@ from test_index_writer import say
 
 from baton import conversations
 from baton.database.store import connect
-from baton.graph import reader
-from baton.graph.source import canonical
+from baton.experiments.graph import reader
+from baton.experiments.graph.source import canonical
 
 CAP = reader.MAX_RESPONSE_BYTES
 IDENTITY = {"id", "title", "state", "summary_through"}

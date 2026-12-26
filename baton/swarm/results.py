@@ -29,9 +29,9 @@ from typing import Any
 
 from mcp import types
 
+from baton.clients.failure import TransportError
+from baton.clients.native import child_environment, run_process
 from baton.errors import InvalidRequest
-from baton.graph.failure import TransportError
-from baton.graph.native import child_environment, run_process
 from baton.messages.content import MAX_MESSAGE_BYTES, wire_bytes
 from baton.swarm import receipts
 from baton.swarm.policy import NAME, REVISION, SEND, Policy

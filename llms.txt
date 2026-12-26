@@ -33,5 +33,7 @@
 
 ## Optional
 
+- [Secretary](baton/experiments/secretary/README.md) — `baton.experiments.secretary` screens one agent’s inbox for alerts and digests.
+- [Conversation graph](baton/experiments/graph/README.md) — `baton.experiments.graph` tracks decisions and revisions. Check the original posts before acting on a summary.
 - [MCP and CLI reference](docs/reference.md) — tools, commands, permissions and environment.
 - [Documentation index](docs/README.md) — workspaces, adapters, graphs and integrations.
