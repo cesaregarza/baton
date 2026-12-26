@@ -351,9 +351,8 @@ observer's independent STOP channel. A STOP seen in the handoff persists even if
 checks fail. Clearing the event still requires a fresh observer grant before booking can resume. Before
 rollback, stop **all** writers and preserve the pipeline, observer, archives and records. Older writers
 may ignore reservations or aliases. A booking has no assigned prompt or recovery scope and cannot be
-resumed by the launcher. A future, separately authorized consumer must verify the original run, pipeline
-seal, binding, proposal, pinned inputs and brief, recheck all live authority, and append fresh scope and
-prompt evidence to that same reservation before admission. No promotion or release operation is provided.
+resumed by the launcher. [Preparation](#prepare-a-reserved-assignment) and
+[execution](#execute-a-prepared-assignment) require separate grants for that same reservation.
 
 ## Prepare a reserved assignment
 
@@ -439,8 +438,8 @@ On `ready` or `replayed`, the private assignment is `result.assignment.request.o
 Its original task is `selection.proposal.assignment`. Keep the object in trusted memory only.
 `result.binding` matches `handoff` on the same attempt in `pipeline.report()`. It binds the original
 claim, store, prompt and execution settings, including the queue identity and final start check.
-The binding grants no right to start. A later consumer must call `prepare` again, compare the binding,
-then obtain independent admission and start authority. Ordinary dispatch and resume remain blocked.
+The binding grants no right to start. A later consumer must compare the binding and obtain independent
+execution, admission and start authority. Ordinary dispatch and resume remain blocked.
 
 Every result has `starts=0`. On `held`, `stopped`, `queue_full` or `budget_exhausted` there is no assignment.
 Preserve both native records and reconcile before trying again. A crash before commit leaves the original
@@ -448,6 +447,114 @@ reservation intact. A lost reply after commit can recover only the same binding 
 Until a separate, authorized outcome settles a reservation, it continues to count against both pending
 limits indefinitely. Expiry, STOP and preparation never free space or spend budget. There is no automatic
 release or retry.
+
+## Execute a prepared assignment
+
+This is an opt-in trusted Python API. No scheduler, command or service enables it. For offline checks
+use a scripted host and process boundary, as in `tests/test_swarm_dispatch.py`. Any actual host or
+client use requires separate approval. Keep the original claim and binding, verified inputs and
+review path available through recovery.
+
+```python
+from baton.swarm import execution
+
+answer = execution.one(
+    claim=claim,
+    binding=result.binding,
+    observer=observer,
+    position=current_position,
+    pin=current_pin,
+    replay=replay,
+    select=select,
+    store=store,
+    host=host,
+    bearer=bearer,
+    account=account,
+    provider=provider,
+    model=model,
+    client=client,
+    max_pending=max_pending,
+    max_pending_micros=max_pending_micros,
+    authorize=authorize_execution,
+    stop=stop,
+    now=now,
+)
+```
+
+**The supervisor authenticates the login and client.** Baton binds the account reference and route,
+but the authorization callback receives neither the bearer nor the client object. Authenticate both
+against the approved account before calling. Verify their current authority on each callback.
+Use preparation's callbacks and bounds with a separate `authorize_execution(request)`. Match
+`request.assignment` to the full private `Preparation`, and check `request.binding` on each call.
+Reopen the complete evidence and check current authority, review availability, STOP, worker capacity
+and the remaining budget including review. Return literal `True` only for the requested phase.
+Callbacks run under supervisor locks and can repeat. Keep them local and free of side effects.
+
+1. At `reserve` the ticket is absent. Baton reranks and rechecks the original plan, route, prompt,
+   grant, parent, aliases and limits. Under the original record's supervisor lock, it commits
+   `consumed`, the execution scope and prompt digests, and zero process clearance to the existing
+   decision before asking a client or host anything. It holds that lock through execution.
+2. At `admit` the shared queue holds `request.ticket`. Baton checks again before claiming the alias.
+   At `start` the same ticket must remain active. This check runs after building the turn and before
+   creating a process. The original run, seat, version and journal remain in use. There is no generic
+   resume scope. `reservation.origin_digest(path)` reads the original plan proof after appends.
+3. A `returned` execution has a complete native receipt and an undisputed successful attempt.
+   `receipt` is the fingerprint of `receipts.inspect(path)`. `output` is SHA-256 of the exact
+   stdout bytes seen by the client's `failure` method. The supervisor retains those bytes privately
+   for independent checking. Require the review to attest this exact output digest before linking
+   a private answer. Both digests are private. No raw output enters the pipeline or report.
+   `reviewed` stays false. Independently verify the answer before linking a private output or
+   counting progress. Settlement never grants publication.
+
+After loss of a response call
+`execution.recover(pipeline=pipeline, store=store, claim=claim, binding=binding)`. It can commit a
+fully proven terminal result after interruption. Use `execution.receipt` with the same arguments for
+a read-only check of an already committed result. Prefer that read after the observer advances.
+Repeating a booking or execution request against an older position can return `held`. Both recovery
+operations work without a client, queue or wake, even
+during STOP. A `replayed` result has `starts=0`. Never charge it again. A missing, partial, changed,
+disputed or otherwise ambiguous receipt returns `held` and keeps the commitment. The initial call's
+`starts` can be null when process creation is uncertain. Even an apparently untouched seat with a
+`consumed` decision cannot be launched again. Reconcile it separately. Other assignments remain
+eligible within the outstanding limits. Before consumption, `stopped`, `queue_full` or
+`budget_exhausted` blocks this action without spending its grant.
+
+An observer advance, **even an unchanged wake**, invalidates the position required at admission
+and before start. A busy queue lock can also close admission. Prefer a quiet observation window
+while the ticket waits. Never suppress STOP. When the supervisor no longer holds the record and
+the journal proves the worker never ran, the owner may separately authorize releasing its pending
+commitment. Use the same operation after a setup failure, bind refusal or abandoned supervisor.
+
+```python
+closed = execution.settle_not_started(
+    pipeline=pipeline, store=store, claim=claim, binding=binding, authorize=authorize_cancellation
+)
+```
+
+Authenticate every field of the private `Cancellation` against the independent inventory, including
+the original pipeline, store, claim, binding, receipt fingerprint, seat state and outcome. Return literal
+`True` only to close that exact non-start. Keep the callback local, without re-entering the pipeline.
+Baton takes the original record's exclusive supervisor lock before the pipeline transaction. A live
+supervisor blocks settlement. Process clearance must still be zero and the intact journal must
+independently rule out a start. An untouched plan after a failed login or preparation is checked
+against the prompt digest saved at consumption. A refusal, local setup failure or abandonment
+before a start marker must have no send log or marker files. A marker can precede a denied final
+check. Once recorded, it requires an intact marker, a complete send log with no effects and an
+explicit non-start outcome. A missing or damaged log at that stage, uncertain start, disputed
+attempt, output, send, or final process grant leaves the commitment held.
+
+The result `status="not_started"` frees only pending capacity, never the key or aliases. The
+original journal and native `outcome` remain unchanged, including a refusal, failure or null for
+abandoned setup. This bookkeeping decision does not undo a host alias or prove that a host never
+received a bind request. It cannot be collected or retried. Subsequent
+`receipt` or `recover` calls can read this decision without granting it. Keep accounting for any
+actual costs separately, including unreviewed work. A released commitment never restores spend budget.
+
+To suspend dispatch, stop submitting work, set the shared event and latch the observer's STOP.
+Let active processes drain or record their interruption. Preserve every decision, native receipt,
+unresolved reservation, observation archive and private answer. For rollback, use readers that
+understand consumed decisions and settlements. Keep older writers disabled. Never recreate a
+store, clear a marker or change the key to escape a hold.
 
 ## Read progress without waking the supervisor
 
@@ -489,9 +596,11 @@ saved = progress.report(observer=observer, pipeline=pipeline, store=store, repla
   the native inventory. Treat recorded commitments as partial whenever set. Inspect observation and
   queue statuses separately. Unreadable private stores raise `InvalidRequest`. No reading here proves
   eligibility, a review or permission to publish.
-- Every saved reservation still occupies one pending slot. `committed_micros` adds the corresponding
+- Every outstanding reservation occupies one pending slot. `committed_micros` adds the corresponding
   ceilings once per decision, including missing receipts and previous preparations. Keep these commitments
-  separate from observed occupancy. `origin` locates the booking against distinct applied pins. An older
+  separate from observed occupancy. A verified execution or authorized non-start removes its commitment while
+  preserving the attempt and lineage. If that proof is lost the reservation counts again. The
+  supervisor supplies actual costs separately. `origin` locates the booking against distinct applied pins. An older
   pin lies outside preparation's immediate predecessor window. `binding` is `absent`, `digest` or
   `invalid`. A digest has the expected shape only. Preparation must recheck its contents and current
   permission. A malformed or null handoff flags an incomplete inventory and retains the commitment.

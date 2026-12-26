@@ -754,13 +754,14 @@ class Recorder(_Log):
         self._lead: list[tuple[str, tuple[str, int]]] = []  # the run's own readings, which every seat's begin with
         super().__init__(path, RUN_LOG, run, 0 if existing else os.O_CREAT | os.O_EXCL)
 
-    def supervise(self, scope: str) -> str:
+    def supervise(self, scope: str, *, recoverable: bool = True) -> str:
         """Lock the original directory until close. A copy cannot serve as a second writable record."""
         try:
             self._checked()
             if self._directory is not None and _lock(self._directory, fcntl.LOCK_EX, 0):
                 info = os.fstat(self._directory)
-                self.recoverable = True
+                # A one-shot reservation takes the same lock but has no resume scope in its original plan.
+                self.recoverable = recoverable
                 return prompt_digest(f"{scope}/{info.st_dev}/{info.st_ino}")
         except OSError:
             pass
@@ -2266,6 +2267,12 @@ def inspect(value: str | Path) -> dict[str, Any]:
     return _snapshot(Path(value))[2]
 
 
+def fingerprint(record: dict[str, Any]) -> str:
+    """The complete inspected receipt, including optional evidence."""
+    data = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return prompt_digest(data)
+
+
 def _snapshot(path: Path) -> tuple[set[str], list[dict], dict[str, Any]]:
     """Keep the inventory and the lines behind the report for a supervisor reopening this record."""
     if not path.is_absolute():
@@ -2361,7 +2368,10 @@ def _next(plan: dict, run: dict[str, dict], known: dict[str, dict], record: dict
     if event == "outcome":
         if record.get("reason") == "insufficient_scope" and "scope" not in plan:
             return False
-        if record["outcome"] == "not_started" and "scope" in plan and stage == 1:
+        # The one-shot private pipeline uses the same admission guard without a generic resume scope.
+        private = "pipeline" in plan and plan["schema"] == EVIDENCE and "rollout" not in plan
+        one_shot = private and plan["agents"] == 1
+        if record["outcome"] == "not_started" and stage == 1 and ("scope" in plan or one_shot):
             return True  # cancelled at admission, before binding
         if record["outcome"] == "failed":
             return stage == 3 if record["reason"] != "local_setup" else stage < 3

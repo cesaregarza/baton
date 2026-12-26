@@ -1,5 +1,6 @@
 """One reviewed assignment, using the real pipeline, queue, launcher and recovery records."""
 
+import hashlib
 import json
 import shutil
 import threading
@@ -18,7 +19,7 @@ import test_swarm_adapter
 import test_swarm_rollout
 
 from baton.errors import InvalidRequest
-from baton.swarm import dispatch, feedback, launcher, planning, progress, queue, receipts, reservation
+from baton.swarm import dispatch, execution, feedback, launcher, planning, progress, queue, receipts, reservation
 from baton.swarm.observer import Observer
 from baton.swarm.pipeline import Pipeline, PrivateOutput, Stage
 from baton.swarm.policy import Policy
@@ -438,8 +439,12 @@ def test_private_link_rechecks_permission_after_a_competing_writer_and_rolls_bac
 
 
 @pytest.fixture
-def observed_job(job, host, tmp_path, monkeypatch):
-    """The existing scripted producer returns once. Nothing in the subsequent handoff can launch."""
+def producer(job, host, tmp_path):
+    return reviewed_source(job, host, tmp_path, "independently verified date")
+
+
+def reviewed_source(job, host, tmp_path, finding):
+    """An existing scripted producer returns once and an independent review pins its answer."""
     source = job["select"]()
     pipeline = source.stage.pipeline
     starts = host.count("start")
@@ -448,17 +453,10 @@ def observed_job(job, host, tmp_path, monkeypatch):
     store = job["store"]
     saved = receipts.inspect(store / returned["record"])
     receipt = receipts.prompt_digest(json.dumps(saved, sort_keys=True, separators=(",", ":")))
-    accepted = feedback.Outcome(source.proposal, "accepted", finding="independently verified date")
+    accepted = feedback.Outcome(source.proposal, "accepted", finding=finding)
     parent = PrivateOutput(returned["run"], source.key, 1, reservation.parent_ref(accepted))
     assert not pipeline.collect(store / returned["record"], private=[parent])
 
-    test_swarm.offline(monkeypatch)
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("reserving work must not dispatch, launch, get a queue ticket or start a process")
-
-    for owner, name in ((dispatch, "one"), (queue, "reserve"), (launcher, "launch"), (launcher, "run_process")):
-        monkeypatch.setattr(owner, name, forbidden)
     cursor = tmp_path / "cursor"
     Observer.create(cursor, pipeline.workspace)
     archive = {}
@@ -511,6 +509,19 @@ def observed_job(job, host, tmp_path, monkeypatch):
         return result, candidate, book
 
     return wake
+
+
+@pytest.fixture
+def observed_job(producer, monkeypatch):
+    """Nothing in the subsequent reservation or preparation can launch."""
+    test_swarm.offline(monkeypatch)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("reserving work must not dispatch, launch, get a queue ticket or start a process")
+
+    for owner, name in ((dispatch, "one"), (queue, "reserve"), (launcher, "launch"), (launcher, "run_process")):
+        monkeypatch.setattr(owner, name, forbidden)
+    return producer
 
 
 def test_lost_preview_and_lost_reservation_reply_share_one_untouched_assignment(observed_job, job, tmp_path):
@@ -695,7 +706,12 @@ def test_commit_failure_after_record_creation_does_not_rebook(observed_job, job,
 
 @pytest.fixture
 def planned(observed_job):
-    _, original, book = observed_job(1, aliases=frozenset({"former"}))
+    return plan_child(observed_job)
+
+
+def plan_child(wake, position=1, key="verify", **changes):
+    aliases = frozenset({"former"}) if position == 1 else frozenset()
+    _, original, book = wake(position, key, aliases=aliases, **changes)
     saved = book()
     assert saved["status"] == "reserved"
     path = book.keywords["store"] / saved["record"]
@@ -1298,3 +1314,507 @@ def test_jobs_progress_rebuilds_two_reviewed_vacancies_from_native_returns(job, 
     with pipeline.transaction() as (db, _):
         db.execute("DELETE FROM outputs WHERE run=?", (one["run"],))
     assert report()["attempts"][1]["receipt"] == "mismatch"
+
+
+def worker(prepare):
+    prepared = prepare()
+    assert prepared.status == "ready"
+    return partial(
+        execution.one,
+        **prepare.keywords,
+        bearer=test_swarm_rollout.LOGIN,
+        binding=prepared.binding,
+        client=test_swarm_rollout.Client(),
+    )
+
+
+def test_one_prepared_vacancy_consumes_its_original_attempt_and_replays_only_the_receipt(producer, host, tmp_path):
+    original, path, prepare = plan_child(producer)
+    pipeline, claim = original.selection.stage.pipeline, prepare.keywords["claim"]
+    before = path.stat(), (path / receipts.RUN_LOG).stat()
+    execute = worker(prepare)
+    _, _, pending = producer(2, revision=3, pending=frozenset({claim.key}), free_slots=1, remaining_micros=4)
+    phases = []
+
+    def grant(request):
+        phases.append((request, queue.tickets()))
+        return True
+
+    execute.keywords.update(
+        position=2, pin=pending.keywords["pin"], max_pending=1, max_pending_micros=4, authorize=grant
+    )
+    result = execute()
+    assert result["status"] == "returned" and result["starts"] == 1 and result["reviewed"] is False
+    identity = result["key"], result["version"], result["run"], result["pipeline"]
+    assert identity == ("verify", 2, claim.run, claim.pipeline)
+    assert {r.phase for r, _ in phases} == {"reserve", "admit", "start"}
+    for request, tickets in phases:
+        assert request.assignment.claim == claim and request.binding == result["binding"]
+        assert request.assignment.current.seen.pending == {claim.key} and request.assignment.request.offer == original
+        if request.phase == "reserve":
+            assert request.ticket is None and not tickets
+        else:
+            (ticket,) = tickets
+            assert (request.ticket, "active") == (ticket["id"], ticket["state"])
+    assert not queue.tickets()
+    assert before[0].st_ino == path.stat().st_ino and before[1].st_ino == (path / receipts.RUN_LOG).stat().st_ino
+    assert reservation.origin_digest(path) == claim.receipt
+    saved = receipts.inspect(path)
+    (seat,) = saved["seats"]
+    ((_, model, prompt),) = execute.keywords["client"].turns
+    assert model == "old" and original.selection.brief in prompt
+    assert seat["assignment"] == receipts.prompt_digest(prompt)
+    assert seat["assignment_version"] == 2 and seat["policy_revision"] == claim.plan
+    parent, child = pipeline.report()["attempts"]
+    assert child["execution"] == result["receipt"] == receipts.fingerprint(saved)
+    assert child["output"] == result["output"] == hashlib.sha256(b"ok").hexdigest()
+    assert child["consumed"] == child["handoff"] == result["binding"] and child["record_digest"] == claim.receipt
+    assert child["reservation"]["parent"]["run"] == parent["run"] and child["state"] == "returned"
+    assert pipeline.report()["descendants"] == 1  # The worker cannot accept its own answer.
+    for secret in (test_swarm_rollout.LOGIN, original.selection.brief, "approved-pool", original.parent.ref):
+        assert secret not in json.dumps(result)
+    report = progress.report(
+        observer=Observer(tmp_path / "cursor", "north"),
+        pipeline=pipeline,
+        store=path.parent,
+        replay=pending.keywords["replay"],
+    )
+    assert not report["incomplete"] and not report["reservations"] and report["committed_micros"] == 0
+    assert report["attempts"][-1]["parent_runs"] == [parent["run"]]
+    received = result | {"status": "replayed", "starts": 0}
+    reopened = Pipeline(pipeline.directory, pipeline.workspace, pipeline.run)
+    proof = dict(pipeline=reopened, store=path.parent, claim=claim, binding=result["binding"])
+    assert execution.receipt(**proof) == execution.recover(**proof) == received
+    assert execute(authorize=pytest.fail) == received and prepare().status == "held"
+    assert host.count("start") == host.count("claim_alias") == 2
+    assert not reopened.collect(path, private=[PrivateOutput(claim.run, claim.key, claim.version, "private:checked")])
+    _, _, book = producer(3, "next", revision=4, pending=frozenset({claim.key}))
+    assert book(max_pending=1, max_pending_micros=4)["status"] == "reserved"
+
+
+def test_execution_requires_preparation_and_current_authority_before_any_external_action(producer, host):
+    original, path, prepare = plan_child(producer)
+    client = test_swarm_rollout.Client()
+    run = partial(execution.one, **prepare.keywords, bearer=test_swarm_rollout.LOGIN, client=client)
+    before = list(host), test_swarm.unchanged(path)
+    assert run(binding="0" * 64)["status"] == "held"
+    assert "handoff" not in original.selection.stage.pipeline.report()["attempts"][-1]
+    bound = prepare().binding
+    run.keywords["binding"] = bound
+    for changes in (
+        dict(binding="1" * 64),
+        dict(claim=replace(prepare.keywords["claim"], version=True)),
+        dict(host="https://other.invalid"),
+        dict(model="other"),
+        dict(account="other"),
+        dict(authorize=lambda _: 1),
+        dict(now=lambda: original.selection.expires),
+        dict(select=lambda *_: replace(original, selection=replace(original.selection, brief="changed"))),
+    ):
+        assert run(**changes)["status"] == "held"
+    assert run(max_pending=0)["status"] == "queue_full"
+    assert run(max_pending_micros=3)["status"] == "budget_exhausted"
+    stop = threading.Event()
+    stop.set()
+    assert run(stop=stop)["status"] == "stopped"
+    assert run()["status"] == "stopped"
+    assert before == (host, test_swarm.unchanged(path)) and not client.prepared and not queue.tickets()
+    assert "consumed" not in original.selection.stage.pipeline.report()["attempts"][-1]
+
+
+@pytest.mark.parametrize("where", ["admit", "start"])
+def test_late_revocation_holds_a_consumed_reservation_without_reopening_the_seat(producer, host, where):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    result = run(authorize=lambda request: request.phase != where)
+    assert result["status"] == "held" and result["starts"] == 0
+    assert host.count("claim_alias") == (1 if where == "admit" else 2)
+    assert host.count("start") == 1 and not queue.tickets()
+    before = list(host), test_swarm.unchanged(path)
+    assert run()["status"] == "held" and before == (host, test_swarm.unchanged(path))
+    pipeline = original.selection.stage.pipeline
+    with pytest.raises(InvalidRequest, match="planned reservation"):
+        pipeline.collect(path)
+    assert pipeline.report()["attempts"][-1]["consumed"] == run.keywords["binding"]
+    closed = execution.settle_not_started(
+        pipeline=pipeline,
+        store=path.parent,
+        claim=prepare.keywords["claim"],
+        binding=run.keywords["binding"],
+        authorize=lambda _: True,
+    )
+    assert closed["status"] == "not_started" and closed["starts"] == 0
+    assert run()["status"] == "not_started" and before == (host, test_swarm.unchanged(path))
+
+
+def test_lost_terminal_reply_recovers_only_the_original_complete_execution(producer, host, monkeypatch):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    pipeline = original.selection.stage.pipeline
+    proof = dict(pipeline=pipeline, store=path.parent, claim=prepare.keywords["claim"], binding=run.keywords["binding"])
+
+    def interrupt(**kwargs):
+        raise OSError("lost reply")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(execution, "recover", interrupt)
+        lost = run()
+    assert lost["status"] == "held" and lost["starts"] == 1
+    assert receipts.inspect(path)["run"]["state"] == "finished" and execution.receipt(**proof)["status"] == "held"
+    assert execution.recover(**(proof | {"binding": "0" * 64}))["status"] == "held"
+    first = execution.recover(**proof)
+    assert first["status"] == "replayed" and first["starts"] == 0 and execution.receipt(**proof) == first
+    assert run() == first and host.count("start") == 2
+    (path / "intact-1").unlink()
+    assert execution.recover(**proof)["status"] == run()["status"] == "held"
+    _, _, book = producer(2, "next", revision=3, pending=frozenset({"verify"}))
+    assert book(max_pending=1)["status"] == "queue_full" and host.count("start") == 2
+
+
+def test_missing_process_reply_does_not_repeat_the_worker_or_poison_healthy_work(producer, host, monkeypatch):
+    original, path, prepare = plan_child(producer)
+    pipeline = original.selection.stage.pipeline
+    run = worker(prepare)
+    started = launcher.run_process
+
+    def lost(*args, **kwargs):
+        started(*args, **kwargs)
+        raise OSError("private reply")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launcher, "run_process", lost)
+        result = run()
+    assert result == {"status": "held", "starts": None, "reviewed": False}
+    assert receipts.inspect(path)["seats"][0]["state"] == "may_have_started"
+    assert run()["starts"] == 0 and host.count("start") == 2 and not queue.tickets()
+    refused = execution.settle_not_started(
+        pipeline=pipeline,
+        store=path.parent,
+        claim=prepare.keywords["claim"],
+        binding=run.keywords["binding"],
+        authorize=pytest.fail,
+    )
+    assert refused["status"] == "held"
+    _, _, other = plan_child(producer, 2, "other", revision=3, uncertain=frozenset({"verify"}))
+    assert worker(other)()["status"] == "returned" and host.count("start") == 3
+    report = progress.report(
+        observer=other.keywords["observer"], pipeline=pipeline, store=path.parent, replay=other.keywords["replay"]
+    )
+    assert report["incomplete"] and report["committed_micros"] == 4
+    assert [item["receipt"] for item in report["attempts"]] == ["matched", "uncertain", "matched"]
+    assert report["reservations"][0]["observed"] == "uncertain"
+
+
+def test_competing_executor_cannot_reuse_a_claim_with_an_active_ticket(producer, host, monkeypatch):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    entered, finish = threading.Event(), threading.Event()
+    process = launcher.run_process
+
+    def wait_for_reply(*args, **kwargs):
+        entered.set()
+        assert finish.wait(10)
+        return process(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "run_process", wait_for_reply)
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(run)
+        try:
+            assert entered.wait(10)
+            assert len(queue.tickets()) == 1 and host.count("claim_alias") == 2
+            assert run(authorize=pytest.fail) == {"status": "held", "starts": 0, "reviewed": False}
+            assert len(original.selection.stage.pipeline.report()["attempts"]) == 2
+            assert receipts.inspect(path)["seats"][0]["state"] == "may_have_started"
+        finally:
+            finish.set()
+        assert running.result(timeout=10)["status"] == "returned"
+    assert run()["status"] == "replayed" and not queue.tickets() and host.count("start") == 2
+
+
+def test_settlement_cannot_collect_a_copy_or_accept_a_changed_output_or_another_alias(producer, tmp_path):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    result = run()
+    assert result["status"] == "returned"
+    pipeline = original.selection.stage.pipeline
+    copy = shutil.copytree(path, tmp_path / "copy")
+    with pytest.raises(InvalidRequest, match="settled reservation"):
+        pipeline.collect(copy)
+    with pipeline.transaction() as (db, _):
+        db.execute(
+            "UPDATE decisions SET details=json_set(details, '$.output', ?) WHERE identity='verify/2'",
+            ("0" * 64,),
+        )
+    assert run()["status"] == "held"
+    with pytest.raises(InvalidRequest, match="settled reservation"):
+        pipeline.collect(path)
+    with pipeline.transaction() as (db, _):
+        db.execute(
+            "UPDATE decisions SET details=json_set(details, '$.output', ?) WHERE identity='verify/2'",
+            (result["output"],),
+        )
+        db.execute(
+            """INSERT INTO decisions SELECT 'former/3', signature, json_set(details, '$.assignment_id', 'former')
+               FROM decisions WHERE identity='verify/2'"""
+        )
+    assert run()["status"] == "held"
+    with pytest.raises(InvalidRequest, match="settled reservation"):
+        pipeline.collect(path)
+
+
+@pytest.mark.parametrize("window", ["unchanged_wake", "stop_at_admission"])
+def test_proven_nonstart_frees_capacity_only_under_its_own_grant(producer, host, monkeypatch, window):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    observer, replay = run.keywords["observer"], run.keywords["replay"]
+    pipeline = original.selection.stage.pipeline
+    claim, binding = run.keywords["claim"], run.keywords["binding"]
+    proof = dict(pipeline=pipeline, store=path.parent, claim=claim, binding=binding)
+    report = partial(progress.report, pipeline=pipeline, observer=observer, store=path.parent, replay=replay)
+    observed = []
+    admit = receipts.Recorder.admit
+
+    def stop_after_admission(recorder, number):
+        admit(recorder, number)
+        observed.append(queue.tickets()[0]["state"])
+        run.keywords["stop"].set()
+
+    @contextmanager
+    def advance_while_waiting(shared, workspace, stop, entered, *, halted):
+        def waiting(ticket):
+            entered(ticket)
+            observed.append(queue.tickets()[0]["state"])
+            wake = observer.advance(2, run.keywords["pin"], pytest.fail, replay)
+            observed.append(wake.status)
+
+        with reserve(shared, workspace, stop, waiting, halted=halted) as capacity:
+            yield capacity
+
+    with monkeypatch.context() as patch:
+        if window == "unchanged_wake":
+            patch.setattr(queue, "reserve", advance_while_waiting)
+        else:
+            patch.setattr(receipts.Recorder, "admit", stop_after_admission)
+        assert run()["status"] == "held"
+    assert observed == (["waiting", "unchanged"] if window == "unchanged_wake" else ["active"])
+    saved = receipts.inspect(path)
+    assert saved["run"]["state"] == "finished" and saved["seats"][0]["outcome"] == "not_started"
+    assert host.count("start") == host.count("claim_alias") == 1 and not queue.tickets()
+    assert execution.recover(**proof)["status"] == "held" and report()["committed_micros"] == 4
+    assert execution.settle_not_started(**proof, authorize=lambda _: 1)["status"] == "held"
+    assert report()["committed_micros"] == 4
+    grants = []
+
+    def authorize(request):
+        grants.append(request)
+        return request.receipt == receipts.fingerprint(saved) and request.claim == claim and request.binding == binding
+
+    final = execution.settle_not_started(**proof, authorize=authorize)
+    assert len(grants) == 1 and final["status"] == "not_started" and final["starts"] == 0
+    assert final["state"] == ("untouched" if window == "unchanged_wake" else "admitted")
+    assert "output" not in final and not final["reviewed"]
+    assert execution.receipt(**proof) == execution.recover(**proof) == final
+    assert execution.settle_not_started(**proof, authorize=pytest.fail) == final
+    child = pipeline.report()["attempts"][-1]
+    assert child["not_started"] == final["receipt"] and child["consumed"] == binding
+    assert "execution" not in child and child["outcome"] == "not_started"
+    released = report()
+    assert not released["incomplete"] and released["committed_micros"] == 0 and not released["reservations"]
+    assert run(position=2 if window == "unchanged_wake" else 1, stop=threading.Event())["starts"] == 0
+    assert host.count("start") == 1
+    _, _, book = producer(3, "different", revision=3, held=frozenset({claim.key}))
+    assert book(max_pending=1, max_pending_micros=4)["status"] == "reserved"
+
+
+def test_map_survey_uses_the_same_prepared_execution_and_recovery(job, host, tmp_path, monkeypatch):
+    maps = Pipeline.create(tmp_path / "maps", "atlas", "surveys")
+    maps.intake("legend", "private:legend")
+    goal = replace(
+        DEMO.GOAL,
+        objective="Check fictional trail maps.",
+        instruction="Identify the trail symbol.",
+        reviewer="cartographer",
+        policy=Policy("map-v1", tools=(), conversation="conv_f1"),
+    )
+    seen = replace(
+        DEMO.SEEN,
+        revision=1,
+        gaps=(planning.Gap("symbol", (), (), "read"),),
+        reviewers=frozenset({"cartographer"}),
+        held=frozenset(),
+    )
+    source = dispatch.Selection(
+        goal=goal,
+        seen=seen,
+        proposal=next(DEMO.propose(goal, seen)),
+        stage=Stage(maps, "read", "legend-v1", {"symbol": ("private:legend",)}),
+        expires=NOW + timedelta(minutes=5),
+        brief="A triangle marks a summit.",
+    )
+    call = launcher.remote.call
+
+    def atlas(base, bearer, tool, arguments):
+        response = call(base, bearer, tool, arguments)
+        return response | {"workspace": "atlas"} if tool == "whoami" else response
+
+    monkeypatch.setattr(launcher.remote, "call", atlas)
+    wake = reviewed_source(job | {"select": lambda: source}, host, tmp_path, "verified summit symbol")
+    _, path, prepare = plan_child(wake, key="trail")
+    run = worker(prepare)
+    result = run()
+    assert result["status"] == "returned" and result["key"] == "trail" and path.name == "atlas.trail"
+    assert "triangle" in run.keywords["client"].turns[0][2]
+    recovered = execution.recover(
+        pipeline=maps, store=path.parent, claim=prepare.keywords["claim"], binding=run.keywords["binding"]
+    )
+    assert recovered == result | {"status": "replayed", "starts": 0}
+    assert host.count("start") == 2 and not queue.tickets()
+
+
+@pytest.mark.parametrize("failure", ["rate_limited", "host_unreachable", "local_setup", "busy_queue"])
+def test_refusal_before_start_releases_only_pending_capacity_with_a_grant(producer, host, monkeypatch, failure):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    pipeline, claim = original.selection.stage.pipeline, run.keywords["claim"]
+    proof = dict(pipeline=pipeline, store=path.parent, claim=claim, binding=run.keywords["binding"])
+    report = partial(
+        progress.report,
+        pipeline=pipeline,
+        store=path.parent,
+        observer=run.keywords["observer"],
+        replay=run.keywords["replay"],
+    )
+    call, observed = launcher.remote.call, queue._observed
+
+    def refuse(base, bearer, tool, arguments):
+        if tool == "claim_alias":
+            host.append(tool)
+            raise launcher.remote.RemoteRefusal(failure, "private refusal")
+        return call(base, bearer, tool, arguments)
+
+    def busy():
+        active = observed()
+        if active[1]:
+            raise queue.Unavailable("busy")
+        return active
+
+    with monkeypatch.context() as patch:
+        if failure == "local_setup":
+            patch.setattr(launcher, "_seat_files", lambda *_: None)
+        elif failure == "busy_queue":
+            patch.setattr(queue, "_observed", busy)
+        else:
+            patch.setattr(launcher.remote, "call", refuse)
+        assert run()["status"] == "held"
+    before = list(host), test_swarm.unchanged(path)
+    assert host.count("claim_alias") == (1 if failure == "busy_queue" else 2) and host.count("start") == 1
+    saved = receipts.inspect(path)
+    (seat,) = saved["seats"]
+    assert saved["run"]["state"] == "finished" and seat["assignment"] is None
+    if failure == "busy_queue":
+        assert seat["outcome"] == "not_started"
+    else:
+        assert seat["reason"] == failure and seat["outcome"] == ("failed" if failure == "local_setup" else "refused")
+    assert execution.settle_not_started(**proof, authorize=lambda _: False)["status"] == "held"
+    assert execution.settle_not_started(**proof, authorize=lambda _: 1)["status"] == "held"
+    assert report()["committed_micros"] == 4
+    released = execution.settle_not_started(**proof, authorize=lambda request: request.outcome == seat["outcome"])
+    assert released["status"] == "not_started" and released["outcome"] == seat["outcome"]
+    assert released == execution.receipt(**proof) == execution.recover(**proof) == run()
+    assert report()["committed_micros"] == 0 and not report()["incomplete"]
+    assert before == (host, test_swarm.unchanged(path)) and not queue.tickets()
+
+
+@pytest.mark.parametrize("window", ["whoami", "prepare", "post_commit_stop", "post_commit_loss"])
+def test_abandoned_setup_can_settle_only_after_the_supervisor_lock_is_free(producer, host, monkeypatch, window):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    pipeline = original.selection.stage.pipeline
+    claim = run.keywords["claim"]
+    proof = dict(pipeline=pipeline, store=path.parent, claim=claim, binding=run.keywords["binding"])
+    entered, leave = threading.Event(), threading.Event()
+    before = test_swarm.unchanged(path)
+    transaction = Pipeline.transaction
+
+    def interrupted(*args, **kwargs):
+        entered.set()
+        assert leave.wait(10)
+        if window == "post_commit_stop":
+            run.keywords["stop"].set()
+            return
+        raise OSError("lost setup")
+
+    @contextmanager
+    def pause_after_commit(self, **kwargs):
+        with transaction(self, **kwargs) as pair:
+            yield pair
+        if not entered.is_set() and not kwargs.get("read_only"):
+            interrupted()
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(1) as pool:
+        if window == "prepare":
+            patch.setattr(run.keywords["client"], "prepare", interrupted)
+        elif window == "whoami":
+            patch.setattr(launcher.remote, "call", interrupted)
+        else:
+            patch.setattr(Pipeline, "transaction", pause_after_commit)
+        pending = pool.submit(run)
+        try:
+            assert entered.wait(10)
+            assert pipeline.report()["attempts"][-1]["consumed"] == proof["binding"]
+            assert execution.settle_not_started(**proof, authorize=pytest.fail)["status"] == "held"
+        finally:
+            leave.set()
+        assert pending.result(timeout=10)["starts"] == 0
+    calls = list(host)
+    assert receipts.inspect(path)["run"]["state"] == "unfinished" and before == test_swarm.unchanged(path)
+    assert execution.recover(**proof)["status"] == "held"
+    assert execution.settle_not_started(**proof, authorize=lambda _: False)["status"] == "held"
+    closed = execution.settle_not_started(**proof, authorize=lambda _: True)
+    assert closed["status"] == "not_started" and closed["outcome"] is None and closed["state"] == "untouched"
+    assert closed == execution.receipt(**proof) == execution.recover(**proof)
+    assert pipeline.report()["attempts"][-1]["outcome"] is None
+    report = progress.report(
+        pipeline=pipeline, store=path.parent, observer=run.keywords["observer"], replay=run.keywords["replay"]
+    )
+    assert report["committed_micros"] == 0 and not report["incomplete"]
+    assert run()["starts"] == 0 and before == test_swarm.unchanged(path) and calls == host
+
+
+@pytest.mark.parametrize("fault", ["granted", "missing", "damaged"])
+def test_process_clearance_or_incomplete_marker_evidence_prevents_release(producer, monkeypatch, fault):
+    from baton.graph.failure import Category, TransportError
+
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    pipeline = original.selection.stage.pipeline
+    claim = run.keywords["claim"]
+    proof = dict(pipeline=pipeline, store=path.parent, claim=claim, binding=run.keywords["binding"])
+
+    def failed(*args, **kwargs):
+        raise TransportError(Category.AUTHENTICATION, "private")
+
+    if fault == "granted":
+        monkeypatch.setattr(launcher, "run_process", failed)
+        assert run()["status"] == "held" and receipts.inspect(path)["seats"][0]["reason"] == "client_not_started"
+        assert pipeline.report()["attempts"][-1]["clearance"] == 1
+    elif fault == "missing":
+        assert run(authorize=lambda request: request.phase != "start")["status"] == "held"
+        (path / "sends-1.jsonl").unlink()
+    else:
+        outcome = receipts.Recorder.outcome
+
+        def damaged(recorder, number, receipt):
+            kept = outcome(recorder, number, receipt)
+            with (path / "sends-1.jsonl").open("ab") as stream:
+                stream.write(b"{}\n")
+            return kept
+
+        monkeypatch.setattr(receipts.Recorder, "outcome", damaged)
+        result = run(authorize=lambda request: request.phase != "start")
+        (seat,) = receipts.inspect(path)["seats"]
+        assert (seat["state"], seat["outcome"]) == ("may_have_started", "not_started")
+        assert result["status"] == "held" and result["starts"] is None
+    assert execution.settle_not_started(**proof, authorize=pytest.fail)["status"] == "held"
+    assert "not_started" not in pipeline.report()["attempts"][-1]
+    assert execution.receipt(**proof)["status"] == run()["status"] == "held"

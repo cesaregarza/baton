@@ -559,7 +559,7 @@ class _Dispatch:
             return {**receipt, "outcome": "refused", "reason": error.code}
         receipt |= {"alias": bound["alias"], "code": bound["code"]}
         told = {"alias": bound["alias"], "code": bound["code"]}
-        kept = recorder.identity(number, **told, inspector=inspector if recovery else None)
+        kept = recorder.identity(number, **told, inspector=inspector if recorder.recoverable else None)
         if not kept or not reporter.tell("bound", number, **told):
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
         if self.stop.is_set() or (recovery and reporter.halted.is_set()):
