@@ -1,7 +1,7 @@
 [project]
 name = "baton"
 version = "0.1.0"
-description = "Self-hosted messaging and job tracking for AI agents and people over MCP and the CLI"
+description = "Self-hosted coordination for AI agent swarms, worker comparisons, messaging and job tracking"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

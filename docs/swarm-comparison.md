@@ -49,6 +49,10 @@ before dispatch. Only the key digest enters the plan, and workers receive neithe
 Use the same key for resume and scoring. A report without a key leaves quality unscored.
 Omit the key at launch to run without scoring. That record cannot add a scripted key later.
 
+To inspect the same scores in a browser, run
+`baton swarm dashboard --comparison "$record" --reference "$inputs/reference.json"`.
+Add `--json` to read the [compact snapshot](swarm-dashboard.md#read-as-an-agent) without opening a port.
+
 ## Change one thing
 
 Edit a copy of the spec, keeping the task, output, rubric, evidence, seed and budget fixed.

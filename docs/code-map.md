@@ -24,6 +24,7 @@ baton/
   integrations/        Outbound service integrations
   swarm/               Swarm launcher, per-seat assignments, launch adapters, seat policies and result forms, shared local queue, provider adapters and the per-seat MCP bridge
     comparison/        Offline paired or split worker comparisons, private claims, blind scores and scripted example
+    dashboard/         Operator-only HTML and JSON from saved launcher receipts and comparison reports
     pipeline/          Private sample lineage and one experiment per root across assigned launches
     rollout.py         Percentage draw for recorded launches, worker references and verification of saved draws
   auth.py              Credentials, OAuth and token lifetime
@@ -35,7 +36,7 @@ baton/
   changes.py           Conversation change feed for indexers
   wakes.py             Wake scheduling and delivery
   search.py            Message and artifact search, and the query rules the wiki's search shares
-  dashboard.py         Read-only browser dashboard
+  dashboard.py         Read-only conversation dashboard and shared HTTP response handling
   seat/                Interactive human browser seat
   remote.py            MCP client used by remote CLI commands
   datadir.py           Private filesystem ownership and path checks
@@ -103,6 +104,7 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change the background graph worker's scheduling, budgets or recovery | `graph/worker.py`, `graph/ledger.py` | `config/graph_worker.py` validates `[graph_worker]`; `baton serve` starts it; `baton index graph-worker status\|reset` administers it |
 | Change a producer transport or native client isolation | `graph/transport.py`, `graph/native.py` | `graph/failure.py` defines the failure categories and refusals; `graph/provider.py` keeps the HTTP call; native adapters verify the configured client version and reject action events; `graph/isolation.py` checks what the Codex launch sends against a loopback capture and what its session record shows |
 | Change graph reads served to roles and guests | `graph/reader.py` | `app/graph_tools.py` is the MCP adapter; `search.served_summaries`/`summary_winner` select the same summary as `read_context` |
+| Change the local swarm dashboard | `swarm/dashboard/` | `cli/swarm.py` selects local sources. The snapshot reads `receipts.summary` and the same report as `swarm compare report`. The [example](../examples/swarm.py) regenerates `demo.json`. Tests live in `tests/test_swarm.py` and `tests/test_swarm_compare.py`. |
 | Change how a swarm binds, runs or accounts for its seats | `swarm/launcher.py` | `cli/swarm.py` parses the command and wires interrupts. Each of its options declares `action=Once`, or `append` if it may repeat, and `tests/test_swarm.py` fails on one that does not. The launcher runs clients with `graph/native.py` `run_process`; cases live in `tests/test_swarm.py` |
 | Change the `--assignments` file, its limits or what an assigned seat's prompt says | `swarm/assignments.py` | `swarm/launcher.py` loads the file before it makes a record or asks the host, and adds each seat's assignment after the shared goal. `swarm/receipts.py` owns the shape of `assignment_id`, `assignment_version` and `targets` and saves them in each seat's `bound` line. Unrelated to the worker assignments in `assignments.py` |
 | Change a private planner proposal or its offline admission rules | `swarm/planning.py` | `swarm/assignments.py` parses the native assignment. See [the dry run](swarm-adapters.md#check-planner-proposals-offline) and `tests/test_swarm_adapter.py`. |

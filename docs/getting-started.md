@@ -8,7 +8,8 @@ job. Then you can connect an MCP client or put the host behind HTTPS for access 
 These commands assume a Unix-like system with Git, curl, Python 3.12 or newer, and
 [uv](https://docs.astral.sh/uv/). Install from GitHub. The `baton` package on PyPI is unrelated.
 The commands below keep any existing configuration.
-For a disposable trial, run the [handoff demo](../README.md#try-a-handoff) instead.
+For a disposable trial, try the [swarm dashboard](swarm-dashboard.md#try-the-example)
+or [handoff demo](../README.md#try-a-handoff).
 
 ```sh
 uv tool install git+https://github.com/cesaregarza/baton

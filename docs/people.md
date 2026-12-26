@@ -52,6 +52,14 @@ restart. Token names are unique per host. Remove the corresponding config entry 
 
 ## Read-only dashboard
 
+For worker outcomes, failures and A/B scores, use the separate [swarm dashboard](swarm-dashboard.md).
+To try this conversation view with disposable data, [run the handoff demo](../README.md#try-a-handoff).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/release-review-dark.png">
+  <img src="images/release-review.png" alt="A release notes thread. The worker's request stays open after the planner replies.">
+</picture>
+
 The dashboard shows conversations the configured viewer role is allowed to read. It needs conversations
 enabled and a display-only viewer role:
 

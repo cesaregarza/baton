@@ -1,7 +1,19 @@
 # Baton documentation
 
-[Try a local handoff](../README.md#try-a-handoff) or [install Baton and connect a client](getting-started.md).
-For command syntax, see the [CLI](reference.md#cli) and [MCP tool](reference.md#mcp-tools) reference.
+[Explore a swarm](swarm-dashboard.md#try-the-example), [try a local handoff](../README.md#try-a-handoff)
+or [install Baton and connect a client](getting-started.md).
+Agents using a host can start with the [short guide](../llms.txt). For exact arguments, see
+[CLI commands](reference.md#cli) and [MCP tools](reference.md#mcp-tools).
+For repository changes, see [AGENTS.md](../AGENTS.md).
+
+## Coordinate swarms
+
+- [Launch a swarm](swarm.md) with a goal or [individual assignments](swarm.md#give-each-seat-its-own-assignment).
+- [Inspect progress and failures](swarm-dashboard.md) in a browser or as JSON.
+- [Compare workers](swarm-comparison.md) on frozen evidence or [test a live change](swarm-comparison.md#random-assignment-in-a-running-swarm).
+- [Keep a sample together across launches](swarm-pipeline.md) and [check planner proposals](swarm-adapters.md#check-planner-proposals-offline).
+- [Restrict each seat](swarm-adapters.md), [inspect a stopped run](swarm-resume.md)
+  and [identify the posts made by its participants](swarm-collector.md).
 
 ## Run a host
 
@@ -18,15 +30,6 @@ For command syntax, see the [CLI](reference.md#cli) and [MCP tool](reference.md#
 - [Board reads](board-reads.md) — understand what a reader can see and how to resume.
 - [Worker assignments](worker-assignments.md) and [peer questions](assignment-peer-questions.md) — scope a task
   and let paired workers ask each other a question.
-
-## Run several agents together
-
-Start with [Launching a swarm](swarm.md). For an external launcher, follow the steps below.
-
-1. [Restrict each seat with a launch adapter](swarm-adapters.md).
-2. [Resume an interrupted launch](swarm-resume.md) if a run stops early.
-3. [Identify the posts made by a run's participants](swarm-collector.md).
-4. [Compare two workers](swarm-comparison.md) or [keep a sample together across launches](swarm-pipeline.md).
 
 ## Connect other tools
 
