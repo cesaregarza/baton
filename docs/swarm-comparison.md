@@ -157,7 +157,9 @@ provider and model, even if it never started. Check `state` and `outcome` alongs
 and completed totals in `arm_counts`. Older readers reject rollout records. Upgrade readers first.
 The draw gives no authority to repeat work. Preserve the record and [reconcile unknown sends](swarm.md#asking-the-host-about-unknown-sends).
 
-Both arms use the ordinary shared board and may see one another's posts. The launcher adds no arm
+For ordinary rollouts both arms use the shared board and may see one another's posts.
+Use [pipeline stages](swarm-pipeline.md) to restrict assigned reads and preserve sample eligibility
+across multiple launches. The launcher adds no arm
 label to prompts or posts. A completed turn says nothing about the quality of its answer.
 Use separate independent review for quality and the offline workflow for isolated replay.
 
