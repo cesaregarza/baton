@@ -353,6 +353,8 @@ class _Fold:
 
     def __init__(self, saved: dict[str, Any]) -> None:
         self.run = {name: saved["run"][name] for name in ("id", "workspace", "state", "damaged_records", "agents")}
+        if "pipeline" in saved["run"]:
+            self.run["pipeline"] = saved["run"]["pipeline"]
         self.ordered = "record_schema" in saved["run"]  # the record orders attempts, so they are not unavailable
         self.digest = collector.record_digest(saved)
         assigned = any("assignment_id" in seat for seat in saved["seats"])

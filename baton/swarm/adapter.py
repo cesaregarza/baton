@@ -56,6 +56,9 @@ class SeatPlan:
     agents: int
     workspace: str
     assignment: Assignment
+    # Present for the trusted admission check on a pipeline, after routing and before a start.
+    provider: str | None = None
+    model: str | None = None
 
 
 @dataclass(frozen=True)

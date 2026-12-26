@@ -1,12 +1,15 @@
 """An opt-in rollout on the ordinary launcher. Only host and process I/O are synthetic."""
 
 import json
+import multiprocessing
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 import test_swarm
 import test_swarm_adapter
+import test_swarm_evidence
 from test_swarm import assigned_to, assignments_file, identities, saved_bytes, stat_modes
 
 from baton import remote
@@ -14,12 +17,14 @@ from baton.cli.main import main
 from baton.config import ConfigError
 from baton.errors import InvalidRequest
 from baton.graph.native import ProcessResult
-from baton.swarm import launcher, queue, receipts
-from baton.swarm.adapter import Seat
+from baton.swarm import launcher, queue, receipts, rollout
+from baton.swarm.adapter import Recovery, Seat
 from baton.swarm.assignments import Assignment
+from baton.swarm.pipeline import Pipeline, PrivateOutput, Stage
 from baton.swarm.policy import Policy
 from baton.swarm.providers import PROVIDERS, Turn
 
+workspace = test_swarm.workspace
 isolate_queue = test_swarm.isolate_queue
 shared_queue = test_swarm.shared_queue
 HOST, LOGIN = "https://offline.invalid", "synthetic-guest-login"
@@ -330,3 +335,284 @@ def test_only_eligible_assignments_count_even_when_the_queue_stops_after_one_tur
         assert (BRIEF in prompt) == (number != 2)
         assert test_swarm_adapter.BRIEF + names[number - 1] in prompt
         assert saved["seats"][number - 1]["assignment"] == receipts.prompt_digest(prompt)
+
+
+def test_protected_menu_never_draws_and_the_shared_board_cannot_supply_another_sample(workspace, tmp_path):
+    demo = workspace("demo")
+    thread = test_swarm.board_thread(demo)
+
+    def post(text, **extra):
+        return test_swarm.as_role(demo, "planner", "send_message", conversation_id=thread, text=text, **extra)[
+            "message_id"
+        ]
+
+    # Even an allowed exact read would ordinarily include the unrelated reply parent and incoming review.
+    other = post("Another sample's answer")
+    source = post("Fictional Valley Table menu Y", reply_to=other)
+    post("See the other answer", references=[{"kind": "review", "message_id": source}])
+    pipeline = Pipeline.create(tmp_path / "history", "demo", "menus", seed=7)
+    pipeline.intake("Y", source, protected=True)
+    pipeline.intake("Z", other)
+    spec = {"experiment": "pipeline", "seed": 7, "percent": 50, "candidate": {"model": "alternate"}}
+    assert rollout.draw(spec, "demo", "probe", "normal", [("validate-Y", 1)], 1)["arms"] == ["B"]
+
+    def process(stage, parent):
+        name = stage + "-Y"
+        calls = {
+            "read": ("get_message", {"message_id": parent}),
+            "stray": ("get_message", {"message_id": other}),
+            "list": ("list_open_posts", {"conversation_id": thread}),
+            "links": ("list_references", {"message_id": parent}),
+            "by_place": ("get_message", {"conversation_id": thread, "seq": 1}),
+            "history": ("read_history", {"conversation_id": thread}),
+            "post": ("send_message", {"text": f"Fictional {stage} result"}),
+        }
+        probe = test_swarm_adapter.Probe(tmp_path / (name + "-notes"), {"1": calls})
+        task = {"id": name, "version": 1, "task": "Check this menu", "targets": [parent]}
+        supervisor = test_swarm_adapter.Supervisor({name: Policy("readers", conversation=thread)})
+        result = launcher.launch(
+            demo.base,
+            demo.tokens["guest"],
+            workspace="demo",
+            provider="probe",
+            model=stage + "-baseline",
+            goal=GOAL,
+            client=probe,
+            record=str(tmp_path / name),
+            record_schema=receipts.EVIDENCE,
+            assignments=assignments_file(tmp_path / "work", "demo", task),
+            adapter=supervisor,
+            rollout=spec,
+            stage=Stage(pipeline, stage, "rev-2"),
+        )
+        assert result["completed"] == 1 and "rollout" not in result and "arm_counts" not in result
+        assert "rollout" not in receipts.inspect(tmp_path / name)["run"]
+        note = probe.note(result["seats"][0]["alias"])
+        assert "protected" not in note["prompt"] and "pipeline" not in note["prompt"]
+        assert set(note["tools"]) == {"whoami", "get_message", "send_message"}
+        assert note["tools"]["get_message"]["properties"]["message_id"]["enum"] == [parent]
+        answers = note["answers"]
+        assert set(answers["read"]) == {"message_id", "seq", "text"} and answers["read"]["message_id"] == parent
+        assert all("is_error" in answers[key] for key in calls.keys() - {"read", "post"})
+        assert other not in json.dumps(note)
+        return answers["post"]["message_id"]
+
+    extracted = process("extract", source)
+    validated = process("validate", extracted)
+    report = pipeline.report()
+    assert report["outputs"][validated]["samples"] == ["Y"]
+    assert report["outputs"][validated]["clean_control"] and report["clean_control_roots"] == 1
+    assert [one["parents"] for one in report["attempts"]] == [[source], [extracted]]
+    assert all(one["model"] == one["stage"] + "-baseline" for one in report["attempts"])
+
+
+def private_launch(path, stage, inputs, *, spec=None, client=None, **extra):
+    tasks = [{"id": name, "version": 1, "task": "Read one synthetic job listing"} for name in inputs]
+    options = dict(
+        workspace="north",
+        provider="first",
+        model=stage.name + "-model",
+        goal="Check the synthetic jobs",
+        client=client or Client(),
+        record=str(path),
+        record_schema=receipts.EVIDENCE,
+        assignments=assignments_file(path.with_suffix(".json"), "north", *tasks),
+        rollout=spec,
+        stage=Stage(stage.pipeline, stage.name, stage.baseline, inputs),
+    )
+    return launcher.launch(HOST, LOGIN, **(options | extra))
+
+
+@pytest.mark.parametrize("percent,arm", [(0, "A"), (100, "B")])
+def test_four_stages_keep_both_measured_arms_separate_from_protected_and_excluded_roots(host, tmp_path, percent, arm):
+    root = tmp_path / "pipeline"
+    jobs = Pipeline.create(root, "north", "jobs", control_percent=100)
+    assert jobs.intake("one", "private:job-1") and not jobs.intake("two", "private:job-2", protected=False)
+    with pytest.raises(InvalidRequest):
+        jobs.intake("one", "private:job-1", protected=False)
+    spec = SPEC | {"percent": percent}
+
+    # Two private extracts. The unprotected one does ordinary work, then branches to two readers.
+    def wave(name, inputs, spec=None):
+        stage = Stage(jobs, name, name + "-v1")
+        result = private_launch(tmp_path / name, stage, inputs, spec=spec)
+        private = [PrivateOutput(result["run"], key, 1, "private:" + key) for key in inputs]
+        for _ in range(2):
+            jobs.collect(tmp_path / name, private=private)
+        return result
+
+    assert "rollout" not in wave("extract", {"a": ("private:job-1",), "b": ("private:job-2",)})
+    jobs = Pipeline(root, "north", "jobs")  # a new supervisor after a restart
+    readers = {"c": ("private:a",), "left": ("private:b",), "right": ("private:b",)}
+    assert "rollout" not in wave("read", readers, spec | {"eligible": ["c"]})
+    assert jobs.report()["cohorts"] == {"protected": 1, "eligible": 1}
+
+    joined = {"d": ("private:c",), "both": ("private:left", "private:right")}
+    measured = wave("check", joined, spec)
+    assert measured["rollout"]["arms"] == ["outside", arm]
+    assert measured["rollout"]["eligible"] == ["both"]
+    assert measured["seats"][1]["model"] == ("new" if arm == "B" else "check-model")
+    retry = private_launch(tmp_path / "retry", Stage(jobs, "check", "check-v1"), {"both": joined["both"]}, spec=spec)
+    assert retry["rollout"]["arms"] == [arm]
+    with pytest.raises(InvalidRequest):
+        private_launch(
+            tmp_path / "drift", Stage(jobs, "check", "check-v1"), joined, spec=spec | {"percent": 100 - percent}
+        )
+    with pytest.raises(InvalidRequest):
+        private_launch(tmp_path / "revision", Stage(jobs, "check", "check-v2"), joined, spec=spec)
+
+    final = wave("finish", {"control": ("private:d",), "measured": ("private:both",)}, SPEC)
+    assert "rollout" not in final and [s["outcome"] for s in final["seats"]] == ["completed"] * 2
+    report = jobs.report()
+    assert report["cohorts"] == {"protected": 1, arm: 1} and report["clean_control_roots"] == 1
+    assert len(report["attempts"]) == 10 and report["descendants"] == 9
+    assert report["outputs"]["private:control"]["samples"] == ["one"]
+    assert report["outputs"]["private:measured"]["samples"] == ["two"]
+    chosen = report["roots"]["two"]["enrollment"]
+    assert (chosen["stage"], chosen["experiment"], chosen["arm"]) == ("check", "demo", arm)
+    assert chosen["parents"] == ["private:left", "private:right"]
+    assert report["attempts"][-1]["route"] == "already_enrolled"
+    assert report["attempts"][-1]["model"] == "finish-model"
+    assert stat_modes(root) == {0o700, 0o600}
+    for text in (LOGIN, "synthetic jobs", "synthetic job listing", HOST):
+        assert text.encode() not in saved_bytes(root)
+
+
+def test_competing_supervisors_only_enroll_one_branch_and_refused_plans_do_not_spend_a_draw(host, tmp_path):
+    root = tmp_path / "history"
+    pipeline = Pipeline.create(root, "north", "jobs")
+    pipeline.intake("listing", "private:listing")
+    inputs = {"failed": ("private:listing",)}
+    (tmp_path / "occupied").mkdir()
+    with pytest.raises(receipts.Unavailable):
+        private_launch(tmp_path / "occupied", Stage(pipeline, "read", "r1"), inputs, spec=SPEC)
+    assert pipeline.report()["attempts"] == [] and not host
+    ready = threading.Barrier(2)
+
+    def branch(name):
+        stage = Stage(Pipeline(root, "north", "jobs"), name, "r1")
+        ready.wait(timeout=10)
+        return private_launch(tmp_path / name, stage, {name: ("private:listing",)}, spec=SPEC | {"experiment": name})
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(branch, ("match", "qualify")))
+    [winner] = [result["rollout"] for result in results if "rollout" in result]
+    report = pipeline.report()
+    assert report["roots"]["listing"]["enrollment"]["experiment"] == winner["experiment"]
+    assert sorted(one["route"] for one in report["attempts"]) == ["already_enrolled", "enrolled"]
+    assert host.count("start") == 2
+    for workspace, run in (("south", "jobs"), ("north", "other")):
+        with pytest.raises(InvalidRequest):
+            Pipeline(root, workspace, run).report()
+
+
+def test_a_mixed_branch_or_unknown_input_cannot_acquire_a_clean_descendant(host, tmp_path):
+    pipeline = Pipeline.create(tmp_path / "history", "north", "jobs")
+    pipeline.intake("one", "private:listing", protected=True)
+    pipeline.intake("two", "private:agency")
+    inputs = {"mixed": ("private:listing", "private:agency"), "missing": ("private:listing", "private:unknown")}
+    client = Client()
+    result = private_launch(tmp_path / "merge", Stage(pipeline, "merge", "r1"), inputs, spec=SPEC, client=client)
+    assert "rollout" not in result and len(client.prepared) == 1
+    assert all(model == "merge-model" and "private:" not in prompt for _, model, prompt in client.turns)
+    pipeline.collect(
+        tmp_path / "merge", private=[PrivateOutput(result["run"], key, 1, "private:" + key) for key in inputs]
+    )
+    refs = {"end": ("private:mixed",), "review": ("private:missing",)}
+    final = private_launch(tmp_path / "end", Stage(pipeline, "end", "r1"), refs, spec=SPEC)
+    assert "rollout" not in final and pipeline.report()["clean_control_roots"] == 0
+    assert [one["exclusion"] for one in pipeline.report()["attempts"]] == ["mixed_inputs", "unverified_inputs"] * 2
+    for item in (
+        PrivateOutput(final["run"], "mixed", 1, "private:forged"),
+        PrivateOutput(result["run"], "mixed", 2, "private:forged"),
+        PrivateOutput(result["run"], "mixed", 1, "private:agency"),
+    ):
+        with pytest.raises(InvalidRequest):
+            pipeline.collect(tmp_path / "merge", private=[item])
+    assert pipeline.report()["descendants"] == 2
+
+
+def test_lost_post_acknowledgement_needs_matching_proof_and_cannot_fork_lineage(host, tmp_path):
+    class Lost(Client):
+        def turn(self, prepared, model, prompt, mcp_server):
+            seat = json.loads(Path(mcp_server[-1]).read_text())
+            log = receipts.SendLog(seat["record"], {"policy": seat["policy"]})
+            assert test_swarm.bridge_send(
+                test_swarm.RecordedHost(), log, test_swarm.POST | {"conversation_id": test_swarm_evidence.THREAD}
+            ).is_error
+            log.close()
+            return super().turn(prepared, model, prompt, mcp_server)
+
+    jobs = Pipeline.create(tmp_path / "history", "north", "jobs")
+    jobs.intake("one", "private:original", protected=True)
+    record = tmp_path / "post"
+    supervisor = test_swarm_adapter.Supervisor({"answer": Policy("v1", conversation=test_swarm_evidence.THREAD)})
+    private_launch(
+        record, Stage(jobs, "post", "v1"), {"answer": ("private:original",)}, client=Lost(), adapter=supervisor
+    )
+    assert jobs.report()["descendants"] == 0
+    found = dict(message_id=test_swarm.NEW, seq=1, conversation_id=test_swarm_evidence.THREAD)
+    proof = test_swarm_evidence.reconciled(record, **found)
+    conflict = test_swarm_evidence.reconciled(record, **(found | {"message_id": test_swarm.SEEN}))
+    jobs.collect(record, reconciled=[proof, conflict])
+    assert jobs.report()["descendants"] == 0
+    jobs.collect(record, reconciled=[proof, proof])
+    jobs.collect(record, reconciled=[proof])
+    assert jobs.report()["descendants"] == 1
+    assert jobs.report()["outputs"][test_swarm.NEW]["samples"] == ["one"]
+    with pytest.raises(InvalidRequest):
+        jobs.collect(record, reconciled=[conflict])
+    assert test_swarm.SEEN not in jobs.report()["outputs"] and host.count("start") == 1
+
+
+def test_recovery_reuses_the_original_mixed_draw_after_supervisor_death(workspace, tmp_path):
+    north, record = workspace("north"), tmp_path / "record"
+    pipeline = Pipeline.create(tmp_path / "pipeline", "north", "recovery")
+    inputs = {}
+    for n in (1, 2, 3):
+        pipeline.intake(f"job-{n}", f"private:job-{n}", protected=n == 1)
+        inputs[f"part-{n}"] = (f"private:job-{n}",)
+    tasks = [{"id": name, "version": 1, "task": "Check this job"} for name in inputs]
+    options = dict(
+        workspace="north",
+        provider="script",
+        model="old",
+        concurrency=1,
+        goal="Check the listings",
+        assignments=assignments_file(tmp_path / "tasks", "north", *tasks),
+        record=str(record),
+        record_schema=receipts.EVIDENCE,
+        stage=Stage(pipeline, "check", "v1", inputs),
+        rollout={"experiment": "titles", "percent": 100, "candidate": {"model": "new", "brief": BRIEF}},
+    )
+    guests = (north.base, north.tokens["guest"])
+    context = multiprocessing.get_context("spawn")
+    claimed = context.Event()
+    writer = context.Process(target=test_swarm_adapter._hold_second_seat, args=(*guests, options, claimed))
+    writer.start()
+    try:
+        assert claimed.wait(60)
+        before = receipts.inspect(record)
+        assert before["run"]["rollout"]["arms"] == ["outside", "B", "B"]
+    finally:
+        writer.kill()
+        writer.join(10)
+
+    checked = []
+
+    def authorize(plan):
+        checked.append((plan.seat, plan.provider, plan.model))
+        return True
+
+    supervisor = test_swarm_adapter.Supervisor({"part-3": Policy("rules", tools=["whoami"])})
+    client = test_swarm.Scripted(tmp_path / "resumed", "ok")
+    options.update(adapter=supervisor, client=client, recovery=Recovery("pool", authorize, before["run"]["id"]))
+    with pytest.raises(InvalidRequest):
+        launcher.launch(*guests, **(options | {"rollout": SPEC}))
+    report = launcher.launch(*guests, **options)
+    assert report["rollout"] == before["run"]["rollout"] and report["completed"] == 2
+    assert report["seats"][:2] == before["seats"][:2] and report["seats"][2]["model"] == "new"
+    assert BRIEF in (client.directory / "prompt-0").read_text()
+    assert launcher.launch(*guests, **options)["seats"] == report["seats"]
+    assert checked == [(3, "script", "new")]
+    assert len(pipeline.report()["attempts"]) == 3 and pipeline.report()["cohorts"] == {"protected": 1, "B": 2}

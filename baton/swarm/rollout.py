@@ -121,6 +121,12 @@ def resolve(
     spec: dict[str, Any], workspace: str, provider: str, model: str, keys: list[tuple[str, int]] | None, agents: int
 ) -> tuple[dict[str, Any], str | None]:
     """Keep the exact brief that was validated and hashed, independent of later edits to the caller's spec."""
+    plan, brief = settings(spec, provider, model)
+    return allocate(plan, workspace, keys, agents), brief
+
+
+def settings(spec: dict[str, Any], provider: str, model: str) -> tuple[dict[str, Any], str | None]:
+    """Validate the proposed workers and share without enrolling even one assignment."""
     required = {"experiment", "percent", "candidate"}
     if not isinstance(spec, dict) or not required <= spec.keys() <= required | {"seed", "eligible"}:
         raise InvalidRequest("a rollout needs experiment, percent, candidate and optionally seed and eligible")
@@ -148,11 +154,19 @@ def resolve(
         if not _eligible(names):
             raise InvalidRequest("eligible must be a nonempty list of distinct assignment IDs")
         plan["eligible"] = sorted(names)
+    return plan, brief
+
+
+def allocate(
+    settings: dict[str, Any], workspace: str, keys: list[tuple[str, int]] | None, agents: int
+) -> dict[str, Any]:
+    """Seal the validated settings once the supervisor has resolved the eligible set."""
+    plan = dict(settings)
     plan["arms"] = _allocate(plan, workspace, keys, agents)
     # Matching arm letters alone cannot prove identity, especially when B receives 0% or 100%.
     plan["scope"] = _digest([workspace, keys, agents])
     plan["digest"] = _digest(plan)
-    return plan, brief
+    return plan
 
 
 def valid(value: Any) -> bool:
