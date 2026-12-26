@@ -440,6 +440,10 @@ def test_private_link_rechecks_permission_after_a_competing_writer_and_rolls_bac
 
 @pytest.fixture
 def producer(job, host, tmp_path):
+    return reviewed_source(job, host, tmp_path, "independently verified date")
+
+
+def reviewed_source(job, host, tmp_path, finding):
     """An existing scripted producer returns once and an independent review pins its answer."""
     source = job["select"]()
     pipeline = source.stage.pipeline
@@ -449,7 +453,7 @@ def producer(job, host, tmp_path):
     store = job["store"]
     saved = receipts.inspect(store / returned["record"])
     receipt = receipts.prompt_digest(json.dumps(saved, sort_keys=True, separators=(",", ":")))
-    accepted = feedback.Outcome(source.proposal, "accepted", finding="independently verified date")
+    accepted = feedback.Outcome(source.proposal, "accepted", finding=finding)
     parent = PrivateOutput(returned["run"], source.key, 1, reservation.parent_ref(accepted))
     assert not pipeline.collect(store / returned["record"], private=[parent])
 
@@ -1432,6 +1436,15 @@ def test_late_revocation_holds_a_consumed_reservation_without_reopening_the_seat
     with pytest.raises(InvalidRequest, match="planned reservation"):
         pipeline.collect(path)
     assert pipeline.report()["attempts"][-1]["consumed"] == run.keywords["binding"]
+    closed = execution.settle_not_started(
+        pipeline=pipeline,
+        store=path.parent,
+        claim=prepare.keywords["claim"],
+        binding=run.keywords["binding"],
+        authorize=lambda _: True,
+    )
+    assert closed["status"] == "not_started" and closed["starts"] == 0
+    assert run()["status"] == "not_started" and before == (host, test_swarm.unchanged(path))
 
 
 def test_lost_terminal_reply_recovers_only_the_original_complete_execution(producer, host, monkeypatch):
@@ -1474,6 +1487,14 @@ def test_missing_process_reply_does_not_repeat_the_worker_or_poison_healthy_work
     assert result == {"status": "held", "starts": None, "reviewed": False}
     assert receipts.inspect(path)["seats"][0]["state"] == "may_have_started"
     assert run()["starts"] == 0 and host.count("start") == 2 and not queue.tickets()
+    refused = execution.settle_not_started(
+        pipeline=pipeline,
+        store=path.parent,
+        claim=prepare.keywords["claim"],
+        binding=run.keywords["binding"],
+        authorize=pytest.fail,
+    )
+    assert refused["status"] == "held"
     _, _, other = plan_child(producer, 2, "other", revision=3, uncertain=frozenset({"verify"}))
     assert worker(other)()["status"] == "returned" and host.count("start") == 3
     report = progress.report(
@@ -1539,3 +1560,112 @@ def test_settlement_cannot_collect_a_copy_or_accept_a_changed_output_or_another_
     assert run()["status"] == "held"
     with pytest.raises(InvalidRequest, match="settled reservation"):
         pipeline.collect(path)
+
+
+@pytest.mark.parametrize("window", ["unchanged_wake", "stop_at_admission"])
+def test_proven_nonstart_frees_capacity_only_under_its_own_grant(producer, host, monkeypatch, window):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    observer, replay = run.keywords["observer"], run.keywords["replay"]
+    pipeline = original.selection.stage.pipeline
+    claim, binding = run.keywords["claim"], run.keywords["binding"]
+    proof = dict(pipeline=pipeline, store=path.parent, claim=claim, binding=binding)
+    report = partial(progress.report, pipeline=pipeline, observer=observer, store=path.parent, replay=replay)
+    observed = []
+    admit = receipts.Recorder.admit
+
+    def stop_after_admission(recorder, number):
+        admit(recorder, number)
+        observed.append(queue.tickets()[0]["state"])
+        run.keywords["stop"].set()
+
+    @contextmanager
+    def advance_while_waiting(shared, workspace, stop, entered, *, halted):
+        def waiting(ticket):
+            entered(ticket)
+            observed.append(queue.tickets()[0]["state"])
+            wake = observer.advance(2, run.keywords["pin"], pytest.fail, replay)
+            observed.append(wake.status)
+
+        with reserve(shared, workspace, stop, waiting, halted=halted) as capacity:
+            yield capacity
+
+    with monkeypatch.context() as patch:
+        if window == "unchanged_wake":
+            patch.setattr(queue, "reserve", advance_while_waiting)
+        else:
+            patch.setattr(receipts.Recorder, "admit", stop_after_admission)
+        assert run()["status"] == "held"
+    assert observed == (["waiting", "unchanged"] if window == "unchanged_wake" else ["active"])
+    saved = receipts.inspect(path)
+    assert saved["run"]["state"] == "finished" and saved["seats"][0]["outcome"] == "not_started"
+    assert host.count("start") == host.count("claim_alias") == 1 and not queue.tickets()
+    assert execution.recover(**proof)["status"] == "held" and report()["committed_micros"] == 4
+    assert execution.settle_not_started(**proof, authorize=lambda _: 1)["status"] == "held"
+    assert report()["committed_micros"] == 4
+    grants = []
+
+    def authorize(request):
+        grants.append(request)
+        return request.receipt == receipts.fingerprint(saved) and request.claim == claim and request.binding == binding
+
+    final = execution.settle_not_started(**proof, authorize=authorize)
+    assert len(grants) == 1 and final["status"] == "not_started" and final["starts"] == 0
+    assert final["state"] == ("untouched" if window == "unchanged_wake" else "admitted")
+    assert "output" not in final and not final["reviewed"]
+    assert execution.receipt(**proof) == execution.recover(**proof) == final
+    assert execution.settle_not_started(**proof, authorize=pytest.fail) == final
+    child = pipeline.report()["attempts"][-1]
+    assert child["not_started"] == final["receipt"] and child["consumed"] == binding
+    assert "execution" not in child and child["outcome"] == "not_started"
+    released = report()
+    assert not released["incomplete"] and released["committed_micros"] == 0 and not released["reservations"]
+    assert run(position=2 if window == "unchanged_wake" else 1, stop=threading.Event())["starts"] == 0
+    assert host.count("start") == 1
+    _, _, book = producer(3, "different", revision=3, held=frozenset({claim.key}))
+    assert book(max_pending=1, max_pending_micros=4)["status"] == "reserved"
+
+
+def test_map_survey_uses_the_same_prepared_execution_and_recovery(job, host, tmp_path, monkeypatch):
+    maps = Pipeline.create(tmp_path / "maps", "atlas", "surveys")
+    maps.intake("legend", "private:legend")
+    goal = replace(
+        DEMO.GOAL,
+        objective="Check fictional trail maps.",
+        instruction="Identify the trail symbol.",
+        reviewer="cartographer",
+        policy=Policy("map-v1", tools=(), conversation="conv_f1"),
+    )
+    seen = replace(
+        DEMO.SEEN,
+        revision=1,
+        gaps=(planning.Gap("symbol", (), (), "read"),),
+        reviewers=frozenset({"cartographer"}),
+        held=frozenset(),
+    )
+    source = dispatch.Selection(
+        goal=goal,
+        seen=seen,
+        proposal=next(DEMO.propose(goal, seen)),
+        stage=Stage(maps, "read", "legend-v1", {"symbol": ("private:legend",)}),
+        expires=NOW + timedelta(minutes=5),
+        brief="A triangle marks a summit.",
+    )
+    call = launcher.remote.call
+
+    def atlas(base, bearer, tool, arguments):
+        response = call(base, bearer, tool, arguments)
+        return response | {"workspace": "atlas"} if tool == "whoami" else response
+
+    monkeypatch.setattr(launcher.remote, "call", atlas)
+    wake = reviewed_source(job | {"select": lambda: source}, host, tmp_path, "verified summit symbol")
+    _, path, prepare = plan_child(wake, key="trail")
+    run = worker(prepare)
+    result = run()
+    assert result["status"] == "returned" and result["key"] == "trail" and path.name == "atlas.trail"
+    assert "triangle" in run.keywords["client"].turns[0][2]
+    recovered = execution.recover(
+        pipeline=maps, store=path.parent, claim=prepare.keywords["claim"], binding=run.keywords["binding"]
+    )
+    assert recovered == result | {"status": "replayed", "starts": 0}
+    assert host.count("start") == 2 and not queue.tickets()

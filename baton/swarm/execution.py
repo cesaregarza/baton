@@ -21,6 +21,7 @@ from baton.swarm.pipeline import Pipeline
 from baton.swarm.pipeline.lineage import digest
 from baton.swarm.providers import Provider, Turn
 from baton.swarm.reservation import Claim, Preparation
+from baton.swarm.settlement import Cancellation as Cancellation
 
 type _Phase = Literal["reserve", "admit", "start"]
 
@@ -53,6 +54,22 @@ def recover(*, pipeline: Pipeline, store: Path, claim: Claim, binding: str) -> d
     try:
         with pipeline.transaction() as (db, _):
             return settlement.verify(db, pipeline, store, claim, binding, reconcile=True)
+    except Exception:
+        return _held()
+
+
+def settle_not_started(
+    *,
+    pipeline: Pipeline,
+    store: Path,
+    claim: Claim,
+    binding: str,
+    authorize: Callable[[Cancellation], bool],
+) -> dict[str, Any]:
+    """Release only pending capacity after a separately authorized, provably unstarted terminal attempt."""
+    try:
+        with pipeline.transaction() as (db, _):
+            return settlement.cancel(db, pipeline, store, claim, binding, authorize)
     except Exception:
         return _held()
 
@@ -128,10 +145,19 @@ class _Guard(LaunchAdapter):
         if phase == "reserve":
             # Commit the single use before touching the provider, host or queue. Even an empty tail is held.
             updated = db.execute(
-                """UPDATE decisions SET details=json_insert(details, '$.consumed', ?, '$.scope', ?)
+                """UPDATE decisions SET details=json_insert(details, '$.consumed', ?, '$.scope', ?, '$.clearance', 0)
                    WHERE identity=? AND json_type(details, '$.consumed') IS NULL
-                     AND json_type(details, '$.scope') IS NULL""",
+                     AND json_type(details, '$.scope') IS NULL AND json_type(details, '$.clearance') IS NULL""",
                 (self.binding, scope, claim.identity),
+            )
+            _require(updated.rowcount == 1)
+        elif phase == "start":
+            # The launcher writes its starting marker before the final check. Preserve the distinction
+            # between a denied marker and a possible process start, even if its supervisor dies here.
+            updated = db.execute(
+                """UPDATE decisions SET details=json_set(details, '$.clearance', 1)
+                   WHERE identity=? AND json_extract(details, '$.clearance')=0""",
+                (claim.identity,),
             )
             _require(updated.rowcount == 1)
         return None

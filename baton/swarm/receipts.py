@@ -2368,7 +2368,10 @@ def _next(plan: dict, run: dict[str, dict], known: dict[str, dict], record: dict
     if event == "outcome":
         if record.get("reason") == "insufficient_scope" and "scope" not in plan:
             return False
-        if record["outcome"] == "not_started" and "scope" in plan and stage == 1:
+        # The one-shot private pipeline uses the same admission guard without a generic resume scope.
+        private = "pipeline" in plan and plan["schema"] == EVIDENCE and "rollout" not in plan
+        one_shot = private and plan["agents"] == 1
+        if record["outcome"] == "not_started" and stage == 1 and ("scope" in plan or one_shot):
             return True  # cancelled at admission, before binding
         if record["outcome"] == "failed":
             return stage == 3 if record["reason"] != "local_setup" else stage < 3

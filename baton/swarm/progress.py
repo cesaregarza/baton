@@ -218,7 +218,8 @@ def _inspect(
                 return "matched" if planned else "mismatch"
             if not settlement.confirmed(db, pipeline, path.parent, row["identity"], details):
                 return "uncertain" if "execution" not in details else "mismatch"
-            records[row["run"]] = row["identity"], details["execution"]
+            if "execution" in details:
+                records[row["run"]] = row["identity"], details["execution"]
             return "matched"
         if "record_digest" in details or "handoff" in details:
             return "unlinked"
