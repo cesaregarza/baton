@@ -101,3 +101,7 @@ They drop only what they made, but use a throwaway service anyway. All other tes
 
 All scenarios use temporary state and synthetic model/host commands. No paid inference or deployed hooks
 are needed. See [code quality](../docs/code-quality.md) for Ruff, formatting, and static type checks.
+
+For prepared assignments, `tests/test_swarm_dispatch.py` uses a fictional vacancy, a scripted host
+and a scripted process boundary. The observer, pipeline, record, queue, admission and final start
+checks are real. Keep the no-launch guard on booking and preparation when extending those cases.

@@ -1358,7 +1358,8 @@ def test_one_prepared_vacancy_consumes_its_original_attempt_and_replays_only_the
     saved = receipts.inspect(path)
     (seat,) = saved["seats"]
     ((_, model, prompt),) = execute.keywords["client"].turns
-    assert model == "old" and original.selection.brief in prompt and seat["assignment"] == receipts.prompt_digest(prompt)
+    assert model == "old" and original.selection.brief in prompt
+    assert seat["assignment"] == receipts.prompt_digest(prompt)
     assert seat["assignment_version"] == 2 and seat["policy_revision"] == claim.plan
     parent, child = pipeline.report()["attempts"]
     assert child["execution"] == result["receipt"] == receipts.fingerprint(saved)
