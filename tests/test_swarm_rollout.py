@@ -351,7 +351,7 @@ def test_protected_menu_never_draws_and_the_shared_board_cannot_supply_another_s
 
     # Even an allowed exact read would ordinarily include the unrelated reply parent and incoming review.
     other = post("Another sample's answer")
-    source = post("Fictional Valley Table menu Y", reply_to=other)
+    source = post("Sample menu Y", reply_to=other)
     post("See the other answer", references=[{"kind": "review", "message_id": source}])
     pipeline = Pipeline.create(tmp_path / "history", "demo", "menus", seed=7)
     pipeline.intake("Y", source, protected=True)
