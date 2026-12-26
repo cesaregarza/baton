@@ -13,6 +13,8 @@ To [compare two worker configurations offline](swarm-comparison.md), use `baton 
 Its scripted clients need neither a host nor a provider login.
 To try a candidate on a random share of the seats in a normal recorded launch, use
 [`swarm launch --rollout`](swarm-comparison.md#random-assignment-in-a-running-swarm).
+To preserve protected controls and one enrollment across launches, use the Python
+[pipeline API](swarm-pipeline.md).
 
 ## Set up
 

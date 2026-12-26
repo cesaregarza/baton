@@ -346,17 +346,29 @@ async def assigned_read(
 ) -> types.CallToolResult:
     """Forward one `get_message` on a run that orders attempts, and save what came back for an assigned target.
 
-    The answer is passed on as `relay` gives it. When the call named one post by its ID, the answer is that
+    When the call named one post by its ID, the answer is that
     post and no error, and the run's record names the post among this seat's targets, the log keeps its ID,
     its place and a digest of its text, and nothing else. A post a policy pins outside the assignment, an
-    answer that is anything else and a read by conversation and place leave no line. A line that cannot be
-    saved still passes the answer on. This is a read and never an inspection.
+    answer that is anything else and a read by conversation and place leave no line. Ordinary launches pass
+    the answer through even without a saved line. Pipeline seats receive only the target's ID, sequence and
+    text after a saved line. This is a read and never an inspection.
     """
     result = await relay(host, "get_message", arguments, secrets)
-    receipt = receipts.exact_read(receipts.answer_of(result), bool(result.is_error), arguments)
-    if receipt is not None and log.read_exact(receipt):
+    answer = receipts.answer_of(result)
+    receipt = receipts.exact_read(answer, bool(result.is_error), arguments)
+    saved = receipt is not None and log.read_exact(receipt)
+    if saved:
         log.mark("first_read")  # optional, and only where the run's record keeps such readings
-    return result
+    if not getattr(log, "pipeline", False):
+        return result
+    # A post on a shared board can carry unrelated incoming links, replies and resolution steps.
+    # Rebuild both MCP representations from the same exact read, never the surrounding board.
+    if not saved:
+        return _refusal("the assigned post could not be verified")
+    post = {key: answer[key] for key in ("message_id", "seq", "text")}
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=json.dumps(post))], structured_content=post
+    )
 
 
 async def recorded_send(

@@ -6,11 +6,13 @@ Choose it on the first launch. After a crash, inspect the private record and exp
 original run ID to continue. Baton can start only seats that have **never been admitted** and have
 no outcome or send evidence. There is no automatic retry, including for a known failure.
 
-Use a single provider, an [assignments file](swarm.md#give-each-seat-its-own-assignment), an absolute
+Use an [assignments file](swarm.md#give-each-seat-its-own-assignment), an absolute
 record path, and `record_schema=receipts.EVIDENCE`. Upgrade the launcher, bridges and every reader
 together. Older binaries reject a recovery plan's additional `scope` field, even if they know schema 4.
 Ordinary launches keep their existing format and behavior. Their records remain readable and cannot
-be reopened for execution. Rollouts and the CLI do not opt in.
+be reopened for execution. The CLI does not opt in. Use a single worker unless the launch uses
+[a pipeline stage](swarm-pipeline.md), which also seals the original sample decisions and
+allows recovery with its pinned rollout.
 
 ## Example supervisor
 

@@ -295,6 +295,7 @@ FIELDS: dict[str, Any] = {
     "rollout": allocation.valid,
     "rollout_digest": _matches(_DIGEST),
     "scope": _matches(_DIGEST),
+    "pipeline": _matches(_DIGEST),
     "marker": _matches(_DIGEST),
     "agents": _whole(1, MAX_SEATS),
     "seat": _whole(1, MAX_SEATS),
@@ -355,7 +356,7 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # An assigned run's plan seals each seat's binding, and its `assigned` line holds each seat's prompt digest.
     "plan": (
         frozenset({"schema", "workspace", "provider", "model", "agents"}),
-        frozenset({"bindings", "rollout", "scope"}),
+        frozenset({"bindings", "rollout", "scope", "pipeline"}),
     ),
     "assigned": (frozenset({"assignment"}), frozenset({"assignments", "rollout_digest"})),
     # `limits` is `limits_digest` of the policy and form in the seat's private file, on an `ORDERED` run only.
@@ -463,8 +464,11 @@ def _evident(record: dict[str, Any]) -> bool:
 def _plan(record: dict[str, Any]) -> bool:
     if len(record.get("bindings", ())) not in (0, record["agents"]):
         return False
-    if "scope" in record:
-        return record["schema"] == EVIDENCE and "bindings" in record and "rollout" not in record
+    if "scope" in record or "pipeline" in record:
+        if record["schema"] != EVIDENCE or "bindings" not in record:
+            return False
+        if "rollout" in record and "pipeline" not in record:
+            return False
     return "rollout" not in record or (
         record["provider"] == record["model"] == "mixed"
         and record["workspace"] is not None
@@ -1101,6 +1105,7 @@ def create(
     rollout: dict[str, Any] | None = None,
     scope: str | None = None,
     resume: bool = False,
+    pipeline: str | None = None,
 ) -> Recorder:
     """Make the new private directory for this one run and save its plan.
 
@@ -1131,6 +1136,8 @@ def create(
         plan["bindings"] = [binding_digest(one) for one in bound]
     if rollout is not None:
         plan["rollout"] = rollout
+    if pipeline is not None:
+        plan["pipeline"] = pipeline
     if resume and scope is None:
         raise Unavailable("resume needs a recoverable launch")
     path = _record_path(Path(value), apart_from, resume)
@@ -1832,6 +1839,21 @@ def _exact_reads(run: str, seat: int, records: list[dict]) -> list[dict[str, Any
     return [dict(zip(names, values, strict=True)) for values in kept]
 
 
+def _early_sends(records: list[dict], targets: list[str]) -> list[str]:
+    """Which sends preceded an assigned read. A form is submitted at attempt time, before validation."""
+    missing = set(targets)
+    premature = set()
+    sends = []
+    for line in records:
+        if line["event"] == "read":
+            missing.discard(line["message_id"])
+        elif line["event"] == "attempt" and missing:
+            premature.add(line["attempt"])
+        elif line["event"] == "intent" and (missing or line.get("attempt") in premature):
+            sends.append(line["send"])
+    return sends
+
+
 def _settled(run: str, seat: int, records: list[dict]) -> dict[str, Any] | None:
     """The clock reading the launcher kept as it closed this seat's log, or None when the line holds none."""
     names = ("clock", "ticks")
@@ -1846,6 +1868,8 @@ def inspector_digest(alias_id: str) -> str:
 
 class SendLog(_Log):
     """The bridge's side: one seat's `send_message` calls, each saved before it is forwarded."""
+
+    pipeline = False  # set from the ordered plan when the bridge verifies its limits
 
     def __init__(self, record: dict[str, Any], limits: dict[str, Any] | None = None) -> None:
         self.seat, self.alias_id = int(record["seat"]), str(record["alias_id"])
@@ -1997,6 +2021,7 @@ class SendLog(_Log):
         kept = _bound(plan, records[1:])[0].get(self.seat, None if "bindings" in plan else {})
         if kept is None or kept.get("limits", limits_digest({})) != limits_digest(self.limits):
             return None
+        self.pipeline = "pipeline" in plan
         found = {**kept, "workspace": plan["workspace"]}
         self._first_bound = self._first_bound or found
         return found if found == self._first_bound else None
@@ -2439,6 +2464,10 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
     witnessed = {
         number: _witnessed(plan["run"], number, log[0], seals.get(number)) for number, log in logs.items() if spare
     }
+    if "pipeline" in plan:
+        for number, line in bound.items():
+            if number in logs:
+                witnessed[number]["early_sends"] = _early_sends(logs[number][0], line["targets"])
     ordered = plan["schema"] in ORDERED
     read = {
         number: _sends(
@@ -2501,6 +2530,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
             **({"record_schema": plan["schema"]} if ordered else {}),  # absent for schema 1, which reads as it did
             **{name: plan[name] for name in ("workspace", "provider", "model", "agents")},
             **({"rollout": draw} if draw else {}),
+            **({"pipeline": plan["pipeline"]} if "pipeline" in plan else {}),
             "assignment": run["assigned"]["assignment"] if "assigned" in run else None,
             "planned_at": plan["at"],
             "ended_at": run[ended]["at"] if ended in run else None,

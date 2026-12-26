@@ -218,6 +218,7 @@ def _seat(run: dict[str, Any], seat: dict[str, Any], assigned: bool, detailed: b
         "attempts": attempts,
         # Each exact assigned read, apart from the inspections. Absent for a record that saves none.
         **({} if tries is None else {"reads": seat["reads"]}),
+        **({"early_sends": seat["early_sends"]} if "early_sends" in seat else {}),
         "rejected": seat.get("rejected"),  # null for a seat with no result form
         "blocked_writes": seat.get("blocked_writes"),  # null when the record holds no such line
         "intents": [
@@ -353,6 +354,8 @@ class _Fold:
 
     def __init__(self, saved: dict[str, Any]) -> None:
         self.run = {name: saved["run"][name] for name in ("id", "workspace", "state", "damaged_records", "agents")}
+        if "pipeline" in saved["run"]:
+            self.run["pipeline"] = saved["run"]["pipeline"]
         self.ordered = "record_schema" in saved["run"]  # the record orders attempts, so they are not unavailable
         self.digest = collector.record_digest(saved)
         assigned = any("assignment_id" in seat for seat in saved["seats"])
