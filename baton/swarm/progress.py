@@ -12,7 +12,7 @@ from typing import Any
 from baton.database import Connection, Row
 from baton.errors import InvalidRequest
 from baton.swarm import observer as cursor
-from baton.swarm import queue, receipts, reservation
+from baton.swarm import queue, receipts, reservation, settlement
 from baton.swarm.feedback import Snapshot
 from baton.swarm.pipeline import Pipeline
 from baton.swarm.pipeline.lineage import digest, machine_id
@@ -213,8 +213,12 @@ def _inspect(
         if "reservation" in details:
             if row["disputed"]:
                 return "disputed"
-            if seat["state"] != "untouched" or not _planned(pipeline, row, details, path):
-                return "mismatch"
+            if "consumed" not in details:
+                planned = seat["state"] == "untouched" and _planned(pipeline, row, details, path)
+                return "matched" if planned else "mismatch"
+            if not settlement.confirmed(db, pipeline, path.parent, row["identity"], details):
+                return "uncertain" if "execution" not in details else "mismatch"
+            records[row["run"]] = row["identity"], details["execution"]
             return "matched"
         if "record_digest" in details or "handoff" in details:
             return "unlinked"
@@ -261,7 +265,11 @@ def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str],
         row["identity"]: json.loads(row["details"], object_pairs_hook=receipts.unique_keys)
         for row in db.execute("SELECT * FROM decisions ORDER BY rowid")
     }
-    claims = [_claim(identity, d, pins, latest) for identity, d in decisions.items() if "reservation" in d]
+    claims = [
+        _claim(identity, details, pins, latest)
+        for identity, details in decisions.items()
+        if "reservation" in details and not settlement.confirmed(db, pipeline, store, identity, details)
+    ]
     attempts = db.execute(
         """SELECT a.*, l.seal, d.signature,
                   (SELECT count(*) FROM lineage

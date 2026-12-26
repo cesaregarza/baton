@@ -170,7 +170,7 @@ class Pipeline:
                 raise InvalidRequest("the record does not belong to this pipeline")
             producers = {}
             for seat in view["seats"]:
-                details = _collect_seat(db, seat)
+                details = _collect_seat(db, seat, record)
                 producers[seat["assignment_id"]] = (seat, details)
             for item in private:
                 if item.run != run["id"] or item.assignment_id not in producers or not private_ref(item.ref):
@@ -248,14 +248,17 @@ def _link(
         db.execute("UPDATE outputs SET exclusion=? WHERE ref=?", (exclusion, ref))
 
 
-def _collect_seat(db: Connection, seat: dict[str, Any]) -> dict[str, Any]:
+def _collect_seat(db: Connection, seat: dict[str, Any], record: str | Path) -> dict[str, Any]:
     key = (seat["run"], seat["seat"])
     decision = db.execute(
         "SELECT details FROM attempts JOIN decisions USING(identity) WHERE run=? AND seat=?", key
     ).one()
     details = json.loads(decision["details"])
     if "reservation" in details:
-        raise InvalidRequest("cannot collect a planned reservation")
+        if "execution" not in details:
+            raise InvalidRequest("cannot collect a planned reservation")
+        if details["execution"] != receipts.fingerprint(receipts.inspect(record)):
+            raise InvalidRequest("the settled reservation does not match the record")
     if (details["assignment_id"], details["version"]) != (seat["assignment_id"], seat["assignment_version"]):
         raise InvalidRequest("the record has a different assignment")
     execution = seat["execution"]

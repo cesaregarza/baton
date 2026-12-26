@@ -754,13 +754,14 @@ class Recorder(_Log):
         self._lead: list[tuple[str, tuple[str, int]]] = []  # the run's own readings, which every seat's begin with
         super().__init__(path, RUN_LOG, run, 0 if existing else os.O_CREAT | os.O_EXCL)
 
-    def supervise(self, scope: str) -> str:
+    def supervise(self, scope: str, *, recoverable: bool = True) -> str:
         """Lock the original directory until close. A copy cannot serve as a second writable record."""
         try:
             self._checked()
             if self._directory is not None and _lock(self._directory, fcntl.LOCK_EX, 0):
                 info = os.fstat(self._directory)
-                self.recoverable = True
+                # A one-shot reservation takes the same lock but has no resume scope in its original plan.
+                self.recoverable = recoverable
                 return prompt_digest(f"{scope}/{info.st_dev}/{info.st_ino}")
         except OSError:
             pass
@@ -2264,6 +2265,12 @@ def _read(directory: int, name: str, path: Path, *, strict: bool = False) -> tup
 def inspect(value: str | Path) -> dict[str, Any]:
     """Read a saved run. A seat counts as untouched or finished only on intact, consistent evidence."""
     return _snapshot(Path(value))[2]
+
+
+def fingerprint(record: dict[str, Any]) -> str:
+    """The complete inspected receipt, including optional evidence."""
+    data = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return prompt_digest(data)
 
 
 def _snapshot(path: Path) -> tuple[set[str], list[dict], dict[str, Any]]:

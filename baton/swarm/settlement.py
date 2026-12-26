@@ -1,0 +1,161 @@
+"""Join one consumed decision to its native record. A successful execution grants no review or publication."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from baton.database import Connection, Row
+from baton.swarm import receipts
+from baton.swarm.dispatch import _occupied, _require, _store, record_path
+from baton.swarm.pipeline import Pipeline
+from baton.swarm.pipeline.lineage import digest
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class Claim:
+    """The original reservation and intact child receipt authenticated in the current inventory."""
+
+    key: str
+    version: int
+    run: str
+    pipeline: str
+    plan: str
+    receipt: str
+
+    @property
+    def identity(self) -> str:
+        return f"{self.key}/{self.version}"
+
+    def binding(self, store: tuple[int, int], scope: str, prompt: str) -> str:
+        return digest(["handoff/v1", asdict(self), store, scope, prompt])
+
+
+def origin(path: Path, lines: list[dict]) -> str:
+    """The initial plan and binding retain both filesystem identities across later journal appends."""
+    directory, log = _store(path), (path / receipts.RUN_LOG).lstat()
+    plan, bound = lines[:2]
+    _require(plan["event"] == "plan" and "pipeline" in plan and bound["event"] == "bound")
+    _require("scope" not in plan and "rollout" not in plan)
+    _require(plan["agents"] == 1 and plan["schema"] == receipts.EVIDENCE)
+    return digest([(directory.st_dev, directory.st_ino), log.st_dev, log.st_ino, [plan, bound]])
+
+
+def decision(db: Connection, identity: str) -> tuple[Row, dict[str, Any]]:
+    row = db.execute(
+        """SELECT a.*, l.seal, d.signature, d.details FROM attempts a
+           JOIN launches l USING(run) JOIN decisions d USING(identity) WHERE identity=?""",
+        (identity,),
+    ).one()
+    _require(row["seat"] == 1 and not row["disputed"])
+    return row, json.loads(row["details"], object_pairs_hook=receipts.unique_keys)
+
+
+def _parent(db: Connection, identity: str, path: Path, workspace: str, terms: dict[str, Any]) -> None:
+    source = terms["parent"]
+    edge = db.execute(
+        """SELECT ref, run, seat, exclusion FROM inputs JOIN lineage USING(ref) WHERE identity=?""", (identity,)
+    ).one()
+    _require(tuple(edge) == (source["ref"], source["run"], 1, None))
+    parent = record_path(path.parent, workspace, source["assignment_id"])
+    _, lines, saved = receipts._snapshot(parent)
+    _require(receipts.fingerprint(saved) == terms["receipt"])
+    row, details = decision(db, f"{source['assignment_id']}/{source['version']}")
+    _require(row["run"] == source["run"] == saved["run"]["id"] and row["seal"] == saved["run"]["pipeline"])
+    _require(row["state"] == "returned" and row["outcome"] == "completed")
+    if "reservation" in details:
+        _require(details["execution"] == terms["receipt"] and details["record_digest"] == origin(parent, lines))
+
+
+def _seal(pipeline: Pipeline, row: Row, details: dict[str, Any], run: dict[str, Any]) -> None:
+    plan = {k: run[k] for k in ("workspace", "provider", "model")} | {"run": run["id"]}
+    _require(plan["workspace"] == pipeline.workspace and plan["run"] == row["run"])
+    _require(all(plan[k] == details[k] for k in ("provider", "model")))
+    sealed = [pipeline.run, plan, details["stage"], details["baseline"], [row["signature"]], None]
+    _require(row["seal"] == run["pipeline"] == digest([*sealed, details["aliases"], details["reservation"]]))
+
+
+def _completed(path: Path, claim: Claim, binding: str, details: dict[str, Any]) -> dict[str, Any]:
+    names, lines, record = receipts._snapshot(path)
+    _require(names == {receipts.RUN_LOG, "intact-1", "sends-1.jsonl"} and record["run"]["state"] == "finished")
+    _require(origin(path, lines) == details["record_digest"] == claim.receipt)
+    (seat,) = record["seats"]
+    identity = (seat["assignment_id"], seat["assignment_version"], seat["policy_revision"])
+    _require(identity == (claim.key, claim.version, claim.plan))
+    _require(seat["state"] == "returned" and seat["outcome"] == "completed" and seat["send_log"] == "complete")
+    _require(not (seat["sends"] or seat["targets"] or seat["attempts"] or seat["reads"] or seat.get("blocked_writes")))
+    root = _store(path.parent)
+    store = (root.st_dev, root.st_ino)
+    _require(details["reservation"]["store"] == list(store))
+    _require(receipts.FIELDS["digest"](details["scope"]) and receipts.FIELDS["digest"](details["output"]))
+    _require(claim.binding(store, details["scope"], seat["assignment"]) == binding)
+    _require(details["consumed"] == details["handoff"] == binding)
+    _require(details["output_proof"] == digest([binding, details["output"]]))
+    return record
+
+
+def verify(
+    db: Connection, pipeline: Pipeline, store: Path, claim: Claim, binding: str, *, reconcile: bool = False
+) -> dict[str, Any]:
+    """Confirm exactly one intact success. Only reconcile may finish the interrupted native transaction."""
+    _require(type(claim) is Claim and type(claim.version) is int)
+    row, details = decision(db, claim.identity)
+    terms = details["reservation"]
+    _require((row["run"], row["seal"], terms["pin"]) == (claim.run, claim.pipeline, claim.plan))
+    _require((details["assignment_id"], details["version"]) == (claim.key, claim.version))
+    _require(details["parents"] == [terms["parent"]["ref"]] and details["exclusion"] is None)
+    path = record_path(store, pipeline.workspace, claim.key)
+    for alias in details["aliases"]:
+        _require(alias == claim.key or not _occupied(record_path(store, pipeline.workspace, alias)))
+    _parent(db, claim.identity, path, pipeline.workspace, terms)
+    record = _completed(path, claim, binding, details)
+    _seal(pipeline, row, details, record["run"])
+    fingerprint = receipts.fingerprint(record)
+    if reconcile and "execution" not in details:
+        _require(row["state"] == "planned" and row["outcome"] is None)
+        db.execute("UPDATE attempts SET state='returned', outcome='completed' WHERE identity=?", (claim.identity,))
+        db.execute(
+            "UPDATE decisions SET details=json_insert(details, '$.execution', ?) WHERE identity=?",
+            (fingerprint, claim.identity),
+        )
+    else:
+        _require(row["state"] == "returned" and row["outcome"] == "completed" and details["execution"] == fingerprint)
+    return dict(
+        status="replayed",
+        starts=0,
+        reviewed=False,
+        key=claim.key,
+        version=claim.version,
+        run=claim.run,
+        pipeline=claim.pipeline,
+        plan=claim.plan,
+        record=path.name,
+        state="returned",
+        outcome="completed",
+        binding=binding,
+        output=details["output"],
+        receipt=fingerprint,
+    )
+
+
+def confirmed(db: Connection, pipeline: Pipeline, store: Path, identity: str, details: dict[str, Any]) -> bool:
+    """Unmatched commitments stay outstanding, including an unreadable sibling's."""
+    if "execution" not in details:
+        return False
+    try:
+        row, _ = decision(db, identity)
+        claim = Claim(
+            key=details["assignment_id"],
+            version=details["version"],
+            run=row["run"],
+            pipeline=row["seal"],
+            plan=details["reservation"]["pin"],
+            receipt=details["record_digest"],
+        )
+        _require(claim.identity == identity)
+        verify(db, pipeline, store, claim, details["handoff"])
+        return True
+    except Exception:
+        return False
