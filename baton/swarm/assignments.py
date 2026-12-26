@@ -86,13 +86,20 @@ def load(value: str | Path, workspace: str) -> tuple[Assignment, ...]:
         raise InvalidRequest(f"`assignments` must be a list of 1 to {receipts.MAX_SEATS} assignments")
     made: list[Assignment] = []
     for position, entry in enumerate(listed, 1):
-        problem = _problem(entry)
-        if problem is None and any(entry["id"] == earlier.id for earlier in made):
-            problem = "repeats the `id` of an earlier assignment"
-        if problem is not None:
-            raise InvalidRequest(f"assignment {position} in the file {problem}")
-        made.append(Assignment(entry["id"], entry["version"], entry["task"], tuple(entry.get("targets", ()))))
+        where = f"assignment {position} in the file"
+        assignment = parse(entry, where)
+        if any(assignment.id == earlier.id for earlier in made):
+            raise InvalidRequest(f"{where} repeats the `id` of an earlier assignment")
+        made.append(assignment)
     return tuple(made)
+
+
+def parse(entry: Any, where: str = "assignment") -> Assignment:
+    """Read one assignment from an assignments file or a private planner proposal."""
+    problem = _problem(entry)
+    if problem is not None:
+        raise InvalidRequest(f"{where} {problem}")
+    return Assignment(entry["id"], entry["version"], entry["task"], tuple(entry.get("targets", ())))
 
 
 def read_file(value: str | Path, option: str) -> bytes:

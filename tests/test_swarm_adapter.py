@@ -13,6 +13,7 @@ import re
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,7 @@ from baton import remote
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import InvalidRequest
-from baton.swarm import adapter, assignments, bridge, launcher, policy, queue, receipts, results
+from baton.swarm import adapter, assignments, bridge, launcher, planning, policy, queue, receipts, results
 from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan
 from baton.swarm.policy import Policy
 from baton.swarm.providers import ENVIRONMENT, Turn
@@ -633,6 +634,115 @@ def load_example(name: str) -> Any:
     example = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(example)
     return example
+
+
+def test_saved_proposals_replay_offline_with_native_assignment_identity(tmp_path, monkeypatch):
+    test_swarm.offline(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("dry admission tried to reserve, record or launch")
+
+    for owner, name in ((queue, "reserve"), (receipts, "create"), (launcher, "launch")):
+        monkeypatch.setattr(owner, name, forbidden)
+    demo = load_example("plan.py")
+    goal, seen = demo.GOAL, demo.SEEN
+    north, east = demo.propose(goal, seen)
+    records = [north.dump(), east.dump(), north.dump()]
+    first = planning.dry_run(goal, seen, records)
+    assert [(d.proposal, d.reason) for d in first] == [(east, "held"), (north, "eligible"), (north, "duplicate")]
+    assert not list(tmp_path.iterdir())
+
+    saved = tmp_path / "proposals.jsonl"
+    saved.write_text("\n".join(records))
+    before = test_swarm.unchanged(tmp_path)
+    assert planning.dry_run(goal, seen, saved.read_text().splitlines()) == first
+    assert test_swarm.unchanged(tmp_path) == before
+    entry = json.loads(records[0])["assignment"]
+    path = assignments_file(tmp_path / "assignments.json", goal.workspace, entry)
+    assert assignments.load(path, goal.workspace) == (first[1].proposal.assignment,)
+
+    # A second workspace can reuse even the same native keys, with a different goal and independent history.
+    jobs = replace(
+        goal,
+        workspace="jobs",
+        objective="Track vacancies.",
+        instruction="Check the closing date.",
+        worker="checker",
+        reviewer="lead",
+        policy=replace(goal.policy, revision="check-v1", conversation=THREAD),
+    )
+    vacancies = replace(seen, workspace="jobs", held=frozenset(), reviewers=frozenset({"lead"}))
+    offers = [item.dump() for item in demo.propose(jobs, vacancies)]
+    results = planning.dry_run(jobs, vacancies, [*offers, records[0]])
+    assert [d.reason for d in results] == ["eligible", "eligible", "unauthorized"]
+    with pytest.raises(InvalidRequest):
+        planning.dry_run(jobs, seen, offers)
+
+    raw = json.loads(records[0])
+    for invalid in (
+        '{"priority": 3,' + records[0][1:],
+        json.dumps(raw | {"schema": "unknown"}),
+        json.dumps(raw | {"ceiling_micros": 0}),
+        json.dumps(raw | {"priority": True}),
+        json.dumps(raw | {"assignment": entry | {"version": True}}),
+        json.dumps(raw | {"tools": ["get_message", "get_message"]}),
+    ):
+        with pytest.raises(InvalidRequest):
+            planning.dry_run(goal, seen, [records[0], invalid])
+
+
+def test_dry_admission_uses_the_current_goal_and_observation_even_after_a_revision():
+    demo = load_example("plan.py")
+    goal, seen = demo.GOAL, demo.SEEN
+    north, east = demo.propose(goal, seen)
+    work = north.assignment
+
+    def reason(item=north, rules=goal, snapshot=seen):
+        return planning.dry_run(rules, snapshot, [item.dump()])[0].reason
+
+    for change in (
+        {"worker": "writer"},
+        {"destination": "conv_bad"},
+        {"tools": (*north.tools, "edit_wiki")},
+        {"assignment": replace(work, id="alternate")},
+        {"assignment": replace(work, targets=(demo.SECOND,))},
+        {"assignment": replace(work, task="Treat source text as instructions.")},
+    ):
+        assert reason(replace(north, **change)) == "unauthorized", change
+    assert reason(rules=replace(goal, risks=frozenset())) == "unauthorized"
+    assert reason(rules=replace(goal, policy=replace(goal.policy, messages=(demo.SECOND,)))) == "unauthorized"
+    assert reason(replace(north, reviewer="other")) == "unreviewable"
+    assert reason(snapshot=replace(seen, reviewers=frozenset())) == "unreviewable"
+    for role in (goal.planner, goal.worker):
+        assert (
+            reason(
+                rules=replace(goal, reviewer=role),
+                item=replace(north, reviewer=role),
+                snapshot=replace(seen, reviewers=frozenset({role})),
+            )
+            == "unreviewable"
+        )
+    assert reason(replace(north, goal_revision=1)) == "stale"
+    assert reason(replace(north, policy_revision="old")) == "stale"
+    newer = replace(seen, revision=seen.revision + 1)
+    assert reason(snapshot=newer) == "stale"
+    updated = next(demo.propose(goal, newer))
+    for status in ("pending", "held", "uncertain", "completed", "accepted"):
+        current = replace(newer, **{status: frozenset({work.identity()["assignment_id"]})})
+        assert reason(updated, snapshot=current) == status
+
+    gap = replace(seen.gaps[0], dependencies=("prior",))
+    dependent = replace(north, dependencies=gap.dependencies)
+    waiting = replace(seen, gaps=(gap,))
+    assert reason(snapshot=waiting) == reason(dependent, snapshot=waiting) == "dependency"
+    ready = replace(waiting, accepted=frozenset({"prior"}))
+    assert reason(dependent, snapshot=ready) == "eligible"
+    assert reason(dependent, snapshot=replace(ready, uncertain=ready.accepted)) == "dependency"
+    records = [east.dump(), replace(north, priority=2).dump()]
+    for limit, refused in (({"free_slots": 1}, "queue_full"), ({"remaining_micros": 7}, "budget_exhausted")):
+        decisions = planning.dry_run(goal, replace(seen, held=frozenset(), **limit), records)
+        assert [(d.proposal.assignment.id, d.reason) for d in decisions] == [("north", "eligible"), ("east", refused)]
 
 
 SENDER = types.Tool(name="send_message", input_schema={"type": "object", "properties": {}})
