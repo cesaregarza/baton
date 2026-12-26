@@ -23,7 +23,9 @@ from baton.swarm.feedback import Snapshot
 _DATABASE = "observer.db"
 _SCHEMA = (
     "CREATE TABLE supervisor (workspace TEXT, device INTEGER, inode INTEGER, stopped_through INTEGER, stops INTEGER)",
-    "CREATE TABLE observations (position INTEGER PRIMARY KEY, pin TEXT NOT NULL, digest TEXT NOT NULL, applied INTEGER)",
+    """CREATE TABLE observations (
+           position INTEGER PRIMARY KEY, pin TEXT NOT NULL, digest TEXT NOT NULL, applied INTEGER
+       )""",
     "CREATE INDEX by_pin ON observations(pin)",
     "CREATE TABLE findings (assignment TEXT PRIMARY KEY, digest TEXT NOT NULL)",
 )
