@@ -21,7 +21,6 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from baton.aliases import alias_code
 from baton.database import Connection, Row
 from baton.errors import Forbidden, IllegalTransition, InvalidRequest, UnknownTopic
 
@@ -197,6 +196,8 @@ def propose(
 
     Every refusal comes before the first write, and the whole operation is one transaction.
     """
+    from baton.aliases import alias_code  # Keep the MCP SDK out of unrelated CLI commands.
+
     names = _checked_capabilities(capabilities)
     _checked_days(days)
     with conn.transaction():
