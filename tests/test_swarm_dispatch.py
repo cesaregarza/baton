@@ -772,9 +772,16 @@ def test_prepare_the_same_exact_pending_child_after_an_observer_restart(planned,
     assert unchanged.status == "unchanged"
     replayed = prepare(position=3, pin=pin)
     assert replayed.status == "replayed" and replayed.binding == ready.binding
-    # A newer distinct observation must never be skipped, even if the key still looks pending.
-    _, _, newer = observed_job(4, revision=4, pending=seen["pending"])
+    observer = later.keywords["observer"]
+    assert observer.advance(1, "", pytest.fail, pytest.fail, stopped=True).status == "stopped"
+    assert observer.advance(2, pin, pytest.fail, pytest.fail, grant=2).status == "stopped"
+    assert prepare(position=3, pin=pin).status == "stopped"
+    # A fresh restart grant cannot make a superseded pending observation current again.
+    resumed, _, newer = observed_job(4, revision=4, pending=seen["pending"], grant=4)
+    assert resumed.status == "advanced"
     assert prepare(position=4, pin=newer.keywords["pin"]).status == "held"
+    assert prepare(position=3, pin=pin).status == "held"
+    assert offer.selection.stage.pipeline.report()["attempts"][-1]["handoff"] == ready.binding
 
 
 @pytest.mark.parametrize(

@@ -29,7 +29,7 @@ underscore, can change without notice.
 | `baton.swarm.policy.Policy` | One seat's limits. |
 | `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
 | `baton.swarm.observer` | `Observer.create`, `Observer.advance` and `Result` for a [private cursor](#keep-a-private-observer-cursor) over verified `feedback.Snapshot` inputs. |
-| `baton.swarm.reservation` | `one`, `Offer`, `Request` and `parent_ref` for [booking one private child](#reserve-without-starting-a-worker) of the current observation. |
+| `baton.swarm.reservation` | [Book one private child](#reserve-without-starting-a-worker) with `one`, `Offer`, `Request` and `parent_ref`. [Prepare the reserved assignment](#prepare-a-reserved-assignment) with `prepare`, `record_digest`, `Claim`, `Preparation` and `Prepared`. |
 | `baton.swarm.dispatch` | `one`, `Selection`, `Request` and `record_path` for [one reserved assignment](#dispatch-one-selected-assignment). |
 | `baton.swarm.results.ResultForm` | The one result a seat may post. See [One validated result](#one-validated-result). |
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
@@ -354,6 +354,85 @@ may ignore reservations or aliases. A booking has no assigned prompt or recovery
 resumed by the launcher. A future, separately authorized consumer must verify the original run, pipeline
 seal, binding, proposal, pinned inputs and brief, recheck all live authority, and append fresh scope and
 prompt evidence to that same reservation before admission. No promotion or release operation is provided.
+
+## Prepare a reserved assignment
+
+Call `reservation.prepare` to bind one existing claim to a host, account and shared queue for later
+inspection. Use a separate authorization check for preparation. The operation reads local evidence,
+rebuilds the dispatcher's actual single-seat prompt and scope, and writes one digest to the existing
+pipeline decision. The attempt stays `planned`. No guest login, provider, ticket, admission or start
+is involved. Use the same host endpoint as the producer, a non-secret account reference and the
+reserved provider and model. As in `dispatch.one`, the provider must name the supervisor's own
+client. A shared local queue is required. Its availability is a snapshot and can change immediately.
+
+Construct the claim from the authenticated current inventory. Match the exact reservation reply
+`booked` to the pipeline attempt, original private record and observation archive. Check
+`reservation.record_digest(path)` against the attempt's `record_digest`. It covers the original
+directory, journal identity and intact plan and binding. A copied directory fails that check.
+
+```python
+claim = reservation.Claim(
+    key=booked["key"],
+    version=booked["version"],
+    run=booked["run"],
+    pipeline=booked["pipeline"],
+    plan=booked["plan"],
+    receipt=reservation.record_digest(path),
+)
+result = reservation.prepare(
+    claim=claim,
+    observer=observer,
+    position=current_position,
+    pin=current_pin,
+    replay=replay,
+    select=select,
+    store=store,
+    host=host,
+    account=account,
+    provider=provider,
+    model=model,
+    max_pending=max_pending,
+    max_pending_micros=max_pending_micros,
+    authorize=authorize_preparation,
+    stop=stop,
+    now=now,
+)
+```
+
+Use the latest committed observation for `position` and `pin`. The original pin stays in `claim.plan`.
+The trusted `select(snapshot, own)` must reopen verified inputs and return the deterministic winning
+`Offer`, or `None`. It runs on the original observation with `own=None`. One later distinct observation
+may show that exact claim as pending. In that case the selector runs again with the full current
+snapshot and `own=claim`. Verify that the pending item matches the sealed inventory. Rank a temporary
+copy with only `own.key` removed from `seen.pending`. Return the winning offer using that copy.
+Never change the observer or remove another pending item.
+
+The same proposal must still win with its original priority, parent, aliases, expiry, stage and brief.
+Only the observation revision and input pin may change in the winning proposal. The original assignment
+version stays reserved. A changed goal, reviewer availability, gaps, outcomes, other claims or intervening
+distinct input triggers a hold. Identical redeliveries are allowed. The latest budget and slots
+must still cover this assignment. The separate pipeline limits count the reservation once.
+
+Under both locks, `authorize_preparation(candidate)` receives a private `Preparation`. Check its original
+`request`, current snapshot `current`, exact `claim`, `host`, non-secret `account` reference and `queue`.
+Authenticate the original store and producer, current inventory, policy, role, route and remaining
+resources independently on every call. Verify domain evidence that a generic snapshot cannot express.
+Only literal `True` grants preparation. All callbacks must stay local and avoid re-entering either
+transaction. Use the shared STOP event and observer STOP channel as for booking.
+
+On `ready` or `replayed`, the private assignment is `result.assignment.request.offer.selection`.
+Its original task is `selection.proposal.assignment`. Keep the object in trusted memory only.
+`result.binding` matches `handoff` on the same attempt in `pipeline.report()`. It binds the original
+claim, store, prompt and execution settings, including the queue identity and final start check.
+The binding grants no right to start. A later consumer must call `prepare` again, compare the binding,
+then obtain independent admission and start authority. Ordinary dispatch and resume remain blocked.
+
+Every result has `starts=0`. On `held`, `stopped`, `queue_full` or `budget_exhausted` there is no assignment.
+Preserve both native records and reconcile before trying again. A crash before commit leaves the original
+reservation intact. A lost reply after commit can recover only the same binding under fresh authority.
+Until a separate, authorized outcome settles a reservation, it continues to count against both pending
+limits indefinitely. Expiry, STOP and preparation never free space or spend budget. There is no automatic
+release or retry.
 
 ## A small supervisor
 
