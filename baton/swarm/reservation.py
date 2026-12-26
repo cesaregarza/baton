@@ -438,12 +438,14 @@ def _binding(candidate: Preparation) -> str:
     return digest(["handoff/v1", asdict(candidate.claim), request.store_identity, scope, prompt])
 
 
-def _bind(db: Connection, claim: Claim, binding: str) -> str:
+def _bind(db: Connection, claim: Claim, binding: str, confirm: Callable[[], None]) -> str:
     identity = f"{claim.key}/{claim.version}"
     saved = db.execute("SELECT details FROM decisions WHERE identity=?", (identity,)).one()
     details = json.loads(saved["details"], object_pairs_hook=receipts.unique_keys)
+    _require("handoff" not in details or details["handoff"] == binding)
+    # Selection, receipt verification or a queue read may have outlived the original grant.
+    confirm()
     if "handoff" in details:
-        _require(details["handoff"] == binding)
         return "replayed"
     updated = db.execute(
         "UPDATE decisions SET details=json_insert(details, '$.handoff', ?) WHERE identity=?",
@@ -461,12 +463,15 @@ def _prepare(
     select: _Select,
     authorize: Callable[[Preparation], bool],
 ) -> Prepared:
+    def confirm() -> None:
+        _require(booking.ready() and authorize(candidate) is True and booking.ready())
+
     original, request, claim = booking.snapshot, candidate.request, candidate.claim
     _require(booking.ready())
     _proof(db, config, booking, candidate)
     binding = _binding(candidate)
     _winner(original, candidate.current, claim, request.offer, select)
-    _require(booking.ready() and authorize(candidate) is True)
+    confirm()
     checked = select(original, None)
     _require(checked is not None and _verified(checked, original, claim.plan) == request.offer)
     _winner(original, candidate.current, claim, request.offer, select)
@@ -478,7 +483,7 @@ def _prepare(
     _require(booking.ready())
     if reason or len(live[1]) >= candidate.queue.limit:
         return Prepared(reason or "queue_full")
-    status = _bind(db, claim, binding)
+    status = _bind(db, claim, binding, confirm)
     _require(booking.ready())
     return Prepared(status, candidate, binding)
 
