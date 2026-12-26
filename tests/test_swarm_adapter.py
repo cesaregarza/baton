@@ -11,6 +11,7 @@ import json
 import multiprocessing
 import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -1426,7 +1427,7 @@ def test_a_policy_only_narrows_what_the_bridge_offers_and_lets_through():
 
 
 def _hold_second_seat(host, guest, options, claimed):
-    """Stop between the durable start marker and process creation, with a real provider return behind us."""
+    """Stop at the durable start marker or inside a running client, after a real provider return."""
     import tempfile
 
     root = Path(options["record"]).parent
@@ -1434,12 +1435,12 @@ def _hold_second_seat(host, guest, options, claimed):
 
     class Hold(Scripted):
         def turn(self, prepared, model, prompt, mcp_server):
-            if "part-2" in prompt:
+            if "part-2" in prompt and claimed is not None:
                 claimed.set()
                 threading.Event().wait(120)
             return super().turn(prepared, model, prompt, mcp_server)
 
-    client = Hold(root / "first", "ok")
+    client = Hold(root / "first", "ok", "hang")
     supervisor = Supervisor({"part-3": Policy("rules", tools=["whoami"])})
     recovery = adapter.Recovery("pool", lambda _: True)
     launcher.launch(host, guest, **options, client=client, adapter=supervisor, recovery=recovery)
@@ -1513,6 +1514,13 @@ def test_resume_after_process_death_keeps_a_return_and_a_possible_start_and_runs
     with pytest.raises(receipts.Unavailable):
         resume()
     (tmp_path / "missing").rename(marker)
+    returned = record / "sends-1.jsonl"
+    intact = returned.read_bytes()
+    assert json.loads(intact.splitlines()[-1])["event"] == "closed"
+    returned.write_bytes(b"".join(intact.splitlines(keepends=True)[:-1]))
+    with pytest.raises(receipts.Unavailable):
+        resume()
+    returned.write_bytes(intact)
     assert saved_bytes(record) == original and alias_count(north) == 2 and not checked and not supervisor.events
 
     report = resume()
@@ -1526,6 +1534,47 @@ def test_resume_after_process_death_keeps_a_return_and_a_possible_start_and_runs
     after = test_swarm.unchanged(record)
     assert resume()["seats"] == report["seats"] and test_swarm.unchanged(record) == after
     assert checked == [(run, 3, "part-3", 1)] and live(queue.tickets) == [] and not (client.directory / "1").exists()
+
+
+def test_a_surviving_client_holds_the_launch_even_without_a_shared_queue(workspace, tmp_path):
+    north, record = workspace("north"), tmp_path / "record"
+    guest = north.tokens["guest"]
+    work = [{"id": f"part-{n}", "version": 1, "task": f"synthetic task {n}"} for n in (1, 2, 3)]
+    options = dict(
+        workspace="north",
+        provider="script",
+        model="m",
+        assignments=assignments_file(tmp_path / "tasks.json", "north", *work),
+        goal="one shared goal",
+        record=str(record),
+        record_schema=receipts.EVIDENCE,
+        concurrency=1,
+    )
+    context = multiprocessing.get_context("spawn")
+    writer = context.Process(target=_hold_second_seat, args=(north.base, guest, options, None))
+    writer.start()
+    pid = tmp_path / "first" / "pid-1"
+    try:
+        deadline = time.monotonic() + 60
+        while not (tmp_path / "first" / "seen-1").exists():
+            assert writer.is_alive() and time.monotonic() < deadline
+            time.sleep(0.02)
+        writer.kill()
+        writer.join(10)
+        assert not writer.is_alive()
+        run = receipts.inspect(record)["run"]["id"]
+        supervisor = Supervisor({"part-3": Policy("rules", tools=["whoami"])})
+        client = Scripted(tmp_path / "after", "ok")
+        recovery = adapter.Recovery("pool", lambda _: True, run)
+        with pytest.raises(receipts.Unavailable):
+            launcher.launch(north.base, guest, **options, adapter=supervisor, client=client, recovery=recovery)
+        assert alias_count(north) == 2 and not client.prepared
+    finally:
+        if writer.is_alive():
+            writer.kill()
+            writer.join(10)
+        if pid.exists():
+            os.killpg(int(pid.read_text()), signal.SIGKILL)
 
 
 def test_provider_exceptions_on_each_side_of_process_creation_keep_real_execution_and_post_evidence(
@@ -1577,7 +1626,7 @@ def test_provider_exceptions_on_each_side_of_process_creation_keep_real_executio
     assert after["evidence"]["spans"] == [{"phase": "session", "seconds": 0.125}]
     assert {"invoking", "returned"} <= {mark["phase"] for mark in after["evidence"]["marks"]}
     answers = client.note(after["alias"])["answers"]
-    assert "is_error" in answers["error"]
+    assert answers["error"]["error"] == "forbidden"
     assert [p["message_id"] for p in view(record)["seats"][1]["posts"]] == [answers["post"]["message_id"]]
     assert healthy["outcome"] == "completed" and healthy["state"] == "returned"
     assert b"private" not in saved_bytes(record) and "private" not in json.dumps(report)
@@ -1589,6 +1638,8 @@ def test_provider_exceptions_on_each_side_of_process_creation_keep_real_executio
 def test_only_an_explicit_seat_refusal_is_local_and_a_stop_during_authorization_starts_nothing(
     workspace, shared_queue, tmp_path
 ):
+    from baton.graph.failure import Category, TransportError
+
     north = workspace("north")
     work = [{"id": f"task-{n}", "version": 1, "task": f"synthetic task {n}"} for n in (1, 2)]
     tasks = assignments_file(tmp_path / "tasks.json", "north", *work)
@@ -1599,7 +1650,9 @@ def test_only_an_explicit_seat_refusal_is_local_and_a_stop_during_authorization_
                 raise adapter.SeatRefused
             super().observe(event)
 
-    def run(name, supervisor, approve, stop=None):
+    def run(name, supervisor, approve, stop=None, before_turn=lambda: None, provider=Scripted):
+        client = provider(tmp_path / (name + "-turns"), "ok", "ok")
+        client.before_turn = before_turn
         return launcher.launch(
             north.base,
             north.tokens["guest"],
@@ -1611,7 +1664,7 @@ def test_only_an_explicit_seat_refusal_is_local_and_a_stop_during_authorization_
             record=str(tmp_path / name),
             record_schema=receipts.EVIDENCE,
             concurrency=1,
-            client=Scripted(tmp_path / (name + "-turns"), "ok", "ok"),
+            client=client,
             adapter=supervisor,
             recovery=adapter.Recovery("pool", approve),
             stop=stop,
@@ -1634,3 +1687,96 @@ def test_only_an_explicit_seat_refusal_is_local_and_a_stop_during_authorization_
     stopped = run("stopped", Supervisor({}), cancel, stop)
     assert [seat["outcome"] for seat in stopped["seats"]] == ["not_started", "not_started"]
     assert live(queue.tickets) == [] and alias_count(north) == count
+
+    # A valid ticket can lose its authority while the supervisor checks the budget or prepares the client.
+    def change_limit(*args):
+        (shared_queue / "limit").write_text("1\n")
+        return True
+
+    changed = run("quota", Supervisor({}), change_limit)
+    assert changed["lifecycle"]["halted"] and alias_count(north) == count
+    (shared_queue / "limit").write_text("2\n")
+    late = run("late", Supervisor({}), lambda _: True, before_turn=change_limit)
+    assert late["lifecycle"]["halted"] and alias_count(north) == count + 1
+    assert late["state"] == "finished" and late["states"]["returned"] == 0
+    assert not (tmp_path / "late-turns" / "0").exists() and live(queue.tickets) == []
+
+    def replace_queue(plan):
+        shared_queue.rename(tmp_path / "old-queue")
+        shared_queue.mkdir(mode=0o700)
+        limit = shared_queue / "limit"
+        limit.write_text("1\n")
+        limit.chmod(0o600)
+        return True
+
+    replaced = run("replaced", Supervisor({}), replace_queue)
+    assert replaced["lifecycle"]["halted"] and alias_count(north) == count + 1
+
+    def refuse():
+        raise TransportError(Category.AUTHENTICATION, "private")
+
+    class Limited(Scripted):
+        def failure(self, returncode, stdout):
+            raise TransportError(Category.RATE_LIMITED, "private")
+
+    early = run("auth", Supervisor({}), lambda _: True, before_turn=refuse)
+    later = run("rate", Supervisor({}), lambda _: True, provider=Limited)
+    for report, state, reason in (
+        (early, "admitted", "client_not_started"),
+        (later, "returned", "classification_failed"),
+    ):
+        assert report["lifecycle"]["halted"] and report["seats"][1]["alias"] is None
+        assert (report["seats"][0]["state"], report["seats"][0]["reason"]) == (state, reason)
+
+
+def test_a_sibling_whose_bridge_failed_stops_the_next_process_before_the_first_seat_settles(workspace, tmp_path):
+    north, record = workspace("north"), tmp_path / "record"
+    work = [{"id": f"task-{n}", "version": 1, "task": f"synthetic task {n}"} for n in (1, 2)]
+    release = threading.Event()
+    running = threading.Event()
+
+    class Wait(Supervisor):
+        def observe(self, event):
+            if (event["event"], event["seat"]) == ("outcome", 2):
+                release.set()
+            super().observe(event)
+
+    class Losing(Scripted):
+        def turn(self, prepared, model, prompt, mcp_server):
+            if "task-1" in prompt:
+                self.first = json.loads(Path(mcp_server[-1]).read_text())["record"]
+            else:
+                if not running.wait(30):
+                    pytest.fail("first seat did not reach classification")
+                log = receipts.SendLog(self.first)
+                log.failed()
+                log.close()
+            return super().turn(prepared, model, prompt, mcp_server)
+
+        def failure(self, returncode, stdout):
+            if supervisor.local.seat == 1:
+                running.set()
+                if not release.wait(30):
+                    pytest.fail("sibling did not settle")
+            return super().failure(returncode, stdout)
+
+    supervisor = Wait({})
+    client = Losing(tmp_path / "runs", "ok", "ok")
+    report = launcher.launch(
+        north.base,
+        north.tokens["guest"],
+        workspace="north",
+        provider="script",
+        model="m",
+        assignments=assignments_file(tmp_path / "tasks.json", "north", *work),
+        goal="one synthetic goal",
+        record=str(record),
+        record_schema=receipts.EVIDENCE,
+        concurrency=2,
+        client=client,
+        adapter=supervisor,
+        recovery=adapter.Recovery("pool", lambda _: True),
+    )
+    assert report["lifecycle"]["halted"] and not report["record"]["saved"]
+    assert report["seats"][0]["send_log"] == "failed"
+    assert (client.directory / "0").exists() and not (client.directory / "1").exists()

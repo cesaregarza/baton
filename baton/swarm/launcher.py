@@ -31,7 +31,7 @@ from baton import monotonic, remote
 from baton.config import ROLE_NAME, ConfigError
 from baton.config.models import MAX_SWARM_GOAL, usable_swarm_goal
 from baton.errors import BatonError, Forbidden, InvalidRequest
-from baton.graph.failure import TransportError
+from baton.graph.failure import Category, TransportError
 from baton.graph.native import run_process
 from baton.swarm import queue, receipts
 from baton.swarm import rollout as allocation
@@ -427,6 +427,12 @@ class _Dispatch:
                 reporter.halted.set()
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
 
+    def ready(self, descriptors: tuple[int, ...]) -> bool:
+        """Provider setup may have taken time. Check both reservations again before creating a process."""
+        if not queue.held(self.shared, descriptors) or not self.recorder.intact():
+            self.reporter.halted.set()
+        return not self.reporter.halted.is_set()
+
     def admitted(self, number: int, receipt: dict[str, Any], descriptors: tuple[int, ...]) -> dict[str, Any]:
         recorder, reporter = self.recorder, self.reporter
         recovery = reporter.recovery
@@ -469,22 +475,23 @@ class _Dispatch:
         # The ninth argument hands the record the client's optional account of the turn, and decides nothing.
         arm = allocation.worker_arm(receipt.get("arm", "A"))
         worker = self.workers[arm]
-        receipt |= _turn(
-            worker.client,
-            self.prepared[arm],
-            worker.model,
-            prompt,
-            credentials,
-            self.timeout,
-            self.stop,
-            descriptors,
-            functools.partial(_witness, recorder, worker.client, number),
-            recorder.reading,
-            functools.partial(recorder.ran, number),
-            lambda: strict.append(monotonic.now()),
-            reporter.halted if recovery else None,
-            lambda: recorder.intact(number),
-        )
+        with recorder.lease(number) as lease:
+            receipt |= _turn(
+                worker.client,
+                self.prepared[arm],
+                worker.model,
+                prompt,
+                credentials,
+                self.timeout,
+                self.stop,
+                descriptors + lease,
+                functools.partial(_witness, recorder, worker.client, number),
+                recorder.reading,
+                functools.partial(recorder.ran, number),
+                lambda: strict.append(monotonic.now()),
+                reporter.halted if recovery else None,
+                lambda: self.ready(descriptors),
+            )
         recorder.settle(number, receipt["outcome"] in ("timed_out", "interrupted"), *strict)
         if any(secret in json.dumps(receipt) for secret in (self.bearer, bound["binding_token"])):
             receipt["reason"] = "withheld"  # an adapter's category quoted a credential
@@ -535,8 +542,10 @@ def _capacity(
     halted = reporter.halted if reporter.recovery else None
     with queue.reserve(shared, workspace, stop, entered, halted=halted) as descriptors:
         ready = descriptors is not None and not stop.is_set()
-        if ready and reporter.recovery:
+        if ready and halted is not None and descriptors is not None:
             ready = plan is not None and recorder.saved and reporter.authorize(plan)
+            if ready and not queue.held(shared, descriptors):
+                halted.set()
         if not ready or stop.is_set() or (halted and halted.is_set()):
             reporter.tell("cancelled", number, **held)
             yield None
@@ -699,7 +708,7 @@ def _turn(
     ran: Callable[[Any, Any], None] | None = None,
     settled: Callable[[], None] | None = None,
     halted: threading.Event | None = None,
-    saved: Callable[[], bool] | None = None,
+    ready: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run the seat's one turn in the empty directory made beside its credentials, and say how it ended.
 
@@ -722,7 +731,7 @@ def _turn(
             raise
         _provider_fault(halted, error)
         return {"outcome": "failed", "reason": "client_not_started"}
-    if halted is not None and (halted.is_set() or saved is None or not saved()):
+    if halted is not None and (halted.is_set() or ready is None or not ready()):
         return {"outcome": "not_started"}
 
     def spare(optional: Callable[..., Any] | None, *given: Any) -> Any:
@@ -741,9 +750,12 @@ def _turn(
             timeout=timeout,
             max_stdout=MAX_OUTPUT,
             stop=stop,
+            halted=halted,
             pass_fds=descriptors,
         )
-    except TransportError:
+    except TransportError as error:
+        if halted is not None:
+            _provider_fault(halted, error)
         return {"outcome": "failed", "reason": "client_not_started"}
     ended = spare(clock)
     if result.cancelled and result.returncode is None:  # stopped before the client was started
@@ -758,7 +770,8 @@ def _turn(
 
 def _provider_fault(halted: threading.Event, error: Exception) -> None:
     """A provider can surface an authority, queue or storage failure. Stop admissions in that case."""
-    if isinstance(error, (BatonError, ConfigError, OSError)):
+    refused = isinstance(error, TransportError) and error.category in (Category.AUTHENTICATION, Category.RATE_LIMITED)
+    if refused or isinstance(error, (BatonError, ConfigError, OSError)):
         halted.set()
 
 

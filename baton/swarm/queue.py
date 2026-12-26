@@ -127,10 +127,34 @@ def _lock(fd: int, mode: int) -> bool:
     return True
 
 
-def _live(queue: Queue, directory: int, *, reap: bool) -> list[re.Match[str]]:
-    """Under the directory lock, count only tickets still held by a launcher or its child."""
+def _unchanged(queue: Queue, directory: int) -> None:
     if not datadir.same_file(queue.path, queue.identity) or _limit(directory, queue.path) != queue.limit:
         raise Unavailable("the swarm queue changed during this launch")
+
+
+def held(queue: Queue | None, descriptors: tuple[int, ...]) -> bool:
+    """After a slow admission check, is our own active ticket still in the same queue under the same limit?"""
+    if queue is None:
+        return not descriptors
+    if len(descriptors) != 1:
+        return False
+    try:
+        with _directory(queue.path) as directory:
+            _unchanged(queue, directory)
+            ticket = os.fstat(descriptors[0])
+            if ticket.st_nlink != 1 or ticket.st_size or stat.S_IMODE(ticket.st_mode) != 0o600:
+                return False
+            return any(
+                entry["state"] == "active" and datadir.same_file(queue.path / entry[0], ticket)
+                for entry in _tickets(directory)
+            )
+    except Unavailable:
+        return False
+
+
+def _live(queue: Queue, directory: int, *, reap: bool) -> list[re.Match[str]]:
+    """Under the directory lock, count only tickets still held by a launcher or its child."""
+    _unchanged(queue, directory)
     live = []
     for ticket in _tickets(directory):
         name = ticket[0]

@@ -56,7 +56,8 @@ The reference alone proves nothing about the provider's active account.
 
 * A false or missing grant, an unexpected callback exception, or a shared authority or journal
   failure closes admission. The launcher lets running processes settle. A caller's `stop` also
-  interrupts running processes. Queue tickets are released as their holders exit.
+  interrupts running processes. Baton rechecks the queue identity, limit and active ticket after
+  authorization and after provider setup. Queue tickets are released as their holders exit.
 * Raise `baton.swarm.adapter.SeatRefused` from `authorize` or `observe` only for an explicitly
   seat-local decision. Further events for that seat stop. An outcome already recorded stays
   recorded. `lifecycle.refused` lists these seats for this invocation and `lifecycle.halted`
@@ -93,12 +94,18 @@ refusal, a configuration error or an OS error also halts further admissions.
 ## Recovery boundary
 
 One supervisor holds the original private directory's exclusive lock across inspection and dispatch.
+Each child inherits a read-only descriptor for its own empty `intact-N` marker. If the launcher dies
+and a client still holds that marker's lock, continuation refuses the entire run until the client
+exits. This conservative capacity check also works without a shared queue. Clients must preserve
+the inherited descriptors for their lifetime. They inherit no record directory or journal handle.
 The run ID, workspace, provider, model, host endpoint, account reference, queue identity and settings,
 concurrency, timeout, ordered assignments, policy and form digests and full prompts must still match
 to dispatch work. Binding records also keep a digest of each alias ID to prevent sharing an earlier
 alias. A damaged record, missing marker for a start, unsafe send log, copied directory or missing
-prompt seal blocks continuation. An intact but open log can contain an unanswered send. That seat
-stays uncertain while eligible siblings can proceed.
+prompt seal blocks continuation. An outcome after a start marker requires a verified log close.
+Only an interrupted or timed-out process may have a closed log with outstanding work. An intact
+open log on a seat without an outcome can contain an unanswered send. That seat stays uncertain
+while eligible siblings can proceed.
 
 This is single-host recovery on trusted local storage with stable filesystem identity and advisory
 locks. Keep the original record intact. A restored snapshot may have lost prior claims. The launcher

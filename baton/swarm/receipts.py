@@ -67,6 +67,8 @@ import secrets
 import stat
 import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -291,6 +293,7 @@ FIELDS: dict[str, Any] = {
     "rollout": allocation.valid,
     "rollout_digest": _matches(_DIGEST),
     "scope": _matches(_DIGEST),
+    "marker": _matches(_DIGEST),
     "agents": _whole(1, MAX_SEATS),
     "seat": _whole(1, MAX_SEATS),
     "assignment": _matches(_DIGEST),
@@ -356,7 +359,7 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "bound": (frozenset({"seat", *WORK}), frozenset({*POLICY, SELECTION, "limits"})),
     "admitted": (frozenset({"seat"}), frozenset()),
     "identity": (frozenset({"seat", "alias", "code"}), frozenset({"inspector"})),
-    "starting": (frozenset({"seat", "assignment"}), frozenset()),
+    "starting": (frozenset({"seat", "assignment"}), frozenset({"marker"})),
     "outcome": (frozenset({"seat", "outcome"}), frozenset({"reason", "seconds"})),
     "finished": (frozenset(), frozenset()),
     "aborted": (frozenset(), frozenset()),
@@ -717,6 +720,7 @@ class Recorder(_Log):
 
     schema = SCHEMA  # `create` sets the one the launch asked for
     rollout_digest: str | None = None
+    recoverable = False
 
     def __init__(self, path: Path, run: str, *, existing: bool = False) -> None:
         self.previous: dict[int, dict[str, Any]] = {}
@@ -735,18 +739,52 @@ class Recorder(_Log):
             self._checked()
             if self._directory is not None and _lock(self._directory, fcntl.LOCK_EX, 0):
                 info = os.fstat(self._directory)
+                self.recoverable = True
                 return prompt_digest(f"{scope}/{info.st_dev}/{info.st_ino}")
         except OSError:
             pass
         self.close()
         raise Unavailable("the launch record is unavailable or another supervisor holds it")
 
-    def intact(self, seat: int) -> bool:
-        """After provider setup, check that the record and the start's marker are still ours."""
+    @contextmanager
+    def lease(self, seat: int, previous: str | None = None) -> Generator[tuple[int, ...]]:
+        """Only a read-only, empty marker reaches a child. A surviving child holds its lock until exit.
+
+        On resume, probe the same lock before dispatch and remember the marker for subsequent checks.
+        The directory and journal descriptors always stay with the supervisor.
+        """
+        if not self.recoverable:
+            yield ()
+            return
+        try:
+            with self._lock:
+                if self._directory is None:
+                    raise OSError
+                fd = datadir.open_file(
+                    self._directory, f"intact-{seat}", os.O_RDONLY | os.O_NONBLOCK, directory=self.path
+                )
+        except (OSError, datadir.UnsafeDataDir):
+            self.close()
+            raise Unavailable("cannot open the seat's private marker") from None
+        try:
+            with self._lock:
+                info = os.fstat(fd)
+                key = info.st_dev, info.st_ino
+                expected = self._markers.get(seat) == key if previous is None else previous == prompt_digest(str(key))
+                if not expected or not _marked(self._directory, seat, key) or not _lock(fd, fcntl.LOCK_EX, 0):
+                    self.close()
+                    raise Unavailable("a client still holds a seat or its marker changed")
+                self._markers[seat] = key
+            yield (fd,)
+        finally:
+            os.close(fd)  # no LOCK_UN on a descriptor shared with the client
+
+    def intact(self) -> bool:
+        """After provider setup, check all known markers. A sibling bridge may have lost its journal."""
         with self._lock:
             try:
                 self._checked()
-                if _marked(self._directory, seat, self._markers[seat]):
+                if all(_marked(self._directory, seat, key) for seat, key in self._markers.items()):
                     return True
             except OSError:
                 pass
@@ -887,7 +925,8 @@ class Recorder(_Log):
             log.close()
             if not opened:
                 self.close()
-            started = opened and self.note("starting", seat=seat, assignment=assignment)
+            proof = {"marker": prompt_digest(str(self._markers[seat]))} if self.recoverable else {}
+            started = opened and self.note("starting", seat=seat, assignment=assignment, **proof)
             if started:  # the readings so far go into the log now, so a launcher that dies leaves them
                 self._flush(seat)  # no reading is taken here: only `ran` says a client's process was run
             return started
@@ -1109,6 +1148,7 @@ def _restore(recorder: Recorder, plan: dict[str, Any]) -> None:
     recorder.inspectors = set(identities)
     if len(recorder.inspectors) != len(identities):
         raise Unavailable("two seats share one recorded alias")
+    markers = {one["seat"]: one["marker"] for one in events if one["event"] == "starting"}
     expected = {RUN_LOG}
     for seat in saved["seats"]:
         number = seat["seat"]
@@ -1116,6 +1156,8 @@ def _restore(recorder: Recorder, plan: dict[str, Any]) -> None:
             expected.update((f"intact-{number}", f"sends-{number}.jsonl"))
             if seat["send_log"] not in ("complete", "incomplete"):
                 raise Unavailable("one seat has an unsafe send log")
+            with recorder.lease(number, markers[number]):
+                pass
         if seat["state"] != "untouched" or seat["outcome"] is not None:
             recorder.previous[number] = seat
     if names != expected:
@@ -2250,7 +2292,7 @@ def _next(plan: dict, run: dict[str, dict], known: dict[str, dict], record: dict
         alias = f"swarm-{plan['run']}-{record['seat']}"
         if record["alias"] != alias or ("inspector" in record) != ("scope" in plan):
             return False
-    if event == "starting" and record["assignment"] != expected:
+    if event == "starting" and (record["assignment"] != expected or ("marker" in record) != ("scope" in plan)):
         return False
     return STAGES[event] == stage + 1
 
@@ -2259,7 +2301,7 @@ Read = tuple[list[dict], int, bool]
 
 
 def _sends(
-    run: str, seat: int, log: Read | None, schema: int = SCHEMA
+    run: str, seat: int, log: Read | None, schema: int = SCHEMA, *, outcome: str | None = None
 ) -> tuple[list[dict], str | None, bool, list[dict[str, Any]] | None]:
     """One seat's sends in order, how far its log can be trusted, whether it shows more than the launcher's hand,
     and its attempts, which are None for a log that orders none.
@@ -2278,12 +2320,15 @@ def _sends(
     records, torn, marked = log
     sends, damaged, closed, tries = _scan(run, seat, records)
     answered = [send.pop("answered") for send in sends]
-    if torn or damaged or _schema(records) != schema:
+    ended = all(answered) and not _cut(tries)
+    # On a recoverable run a durable outcome follows a verified close, even after killing a process.
+    invalid_end = outcome is not None and (not closed or (not ended and outcome not in ("interrupted", "timed_out")))
+    if torn or damaged or _schema(records) != schema or invalid_end:
         coverage = "damaged"
     elif not marked:  # the seat's bridge removed the marker when it could not keep the log
         coverage = "failed"
     else:
-        coverage = "complete" if closed and all(answered) and not _cut(tries) else "incomplete"
+        coverage = "complete" if closed and ended else "incomplete"
     for send, saved in zip(sends, answered, strict=True):
         if send["status"] != "unknown":
             send["stage"] = "answered"
@@ -2332,7 +2377,16 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
         number: _witnessed(plan["run"], number, log[0], seals.get(number)) for number, log in logs.items() if spare
     }
     ordered = plan["schema"] in ORDERED
-    read = {number: _sends(plan["run"], number, logs.pop(number, None), plan["schema"]) for number in seats}
+    read = {
+        number: _sends(
+            plan["run"],
+            number,
+            logs.pop(number, None),
+            plan["schema"],
+            outcome=known.get("outcome", {}).get("outcome") if "scope" in plan else None,
+        )
+        for number, known in seats.items()
+    }
     # Sends where the launcher's lines say no client ran, and files for seats the plan lacks, are damage too.
     written = [known for number, known in seats.items() if read[number][2]]
     contradicted = sum("outcome" in known and not _ran(known) for known in written)
