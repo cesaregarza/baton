@@ -49,14 +49,42 @@ def decision(db: Connection, identity: str) -> tuple[Row, dict[str, Any]]:
            JOIN launches l USING(run) JOIN decisions d USING(identity) WHERE identity=?""",
         (identity,),
     ).one()
-    _require(row["seat"] == 1 and not row["disputed"])
-    return row, json.loads(row["details"], object_pairs_hook=receipts.unique_keys)
+    _require(row["seat"] == 1 and row["disputed"] == 0)
+    _require(db.execute("SELECT count(*) FROM attempts WHERE run=?", (row["run"],)).one()[0] == 1)
+    details = json.loads(row["details"], object_pairs_hook=receipts.unique_keys)
+    if "reservation" in details:
+        _exclusive(db, identity, details)
+    return row, details
+
+
+def _exclusive(db: Connection, identity: str, details: dict[str, Any]) -> None:
+    """A second decision under this key, any alias or another version invalidates the proof."""
+    keys = details["aliases"]
+    _require(details["assignment_id"] in keys and keys == sorted(set(keys)))
+    conflict = db.execute(
+        """SELECT 1 FROM decisions AS d LEFT JOIN json_each(d.details, '$.aliases') AS alias
+           WHERE d.identity<>? AND (
+             alias.value IN (SELECT value FROM json_each(?))
+             OR substr(d.identity,1,instr(d.identity,'/')-1) IN (SELECT value FROM json_each(?))
+           ) LIMIT 1""",
+        (identity, json.dumps(keys), json.dumps(keys)),
+    ).fetchone()
+    _require(conflict is None)
+    _require(details["exclusion"] is None and details["experiment"] is None and details["arm"] is None)
+    (sample,) = details["samples"]
+    lineage = db.execute(
+        """SELECT samples, exclusion FROM inputs LEFT JOIN lineage USING(ref) WHERE identity=?""", (identity,)
+    ).one()
+    _require(lineage["exclusion"] is None and json.loads(lineage["samples"]) == [sample])
+    root = db.execute("SELECT protected FROM roots WHERE sample=?", (sample,)).one()
+    routes = {"protected"} if root["protected"] else {"eligible", "already_enrolled"}
+    _require(details["route"] in routes)
 
 
 def _parent(db: Connection, identity: str, path: Path, workspace: str, terms: dict[str, Any]) -> None:
     source = terms["parent"]
     edge = db.execute(
-        """SELECT ref, run, seat, exclusion FROM inputs JOIN lineage USING(ref) WHERE identity=?""", (identity,)
+        """SELECT ref, run, seat, exclusion FROM inputs LEFT JOIN lineage USING(ref) WHERE identity=?""", (identity,)
     ).one()
     _require(tuple(edge) == (source["ref"], source["run"], 1, None))
     parent = record_path(path.parent, workspace, source["assignment_id"])

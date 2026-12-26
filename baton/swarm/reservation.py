@@ -122,12 +122,15 @@ def _producer(db: Connection, store: Path, offer: Offer, snapshot: Snapshot) -> 
     _require(seat["policy_revision"] == source.policy_revision)
     _require(seat["state"] == "returned" and seat["outcome"] == "completed" and seat["send_log"] == "complete")
     match = db.execute(
-        """SELECT 1 FROM lineage JOIN attempts USING(run,seat) JOIN launches USING(run)
+        """SELECT identity, details FROM lineage JOIN attempts USING(run,seat)
+           JOIN launches USING(run) JOIN decisions USING(identity)
            WHERE ref=? AND run=? AND seat=1 AND identity=? AND seal=? AND exclusion IS NULL
              AND state='returned' AND outcome='completed' AND disputed=0""",
         (parent.ref, parent.run, f"{parent.assignment_id}/{parent.version}", run["pipeline"]),
-    ).fetchone()
-    _require(match is not None)
+    ).one()
+    details = json.loads(match["details"], object_pairs_hook=receipts.unique_keys)
+    if "reservation" in details:
+        _require(settlement.confirmed(db, offer.selection.stage.pipeline, store, match["identity"], details))
 
 
 def _capacity(db: Connection, request: Request, cost: int | None = None) -> str | None:

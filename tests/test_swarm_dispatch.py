@@ -1482,3 +1482,60 @@ def test_missing_process_reply_does_not_repeat_the_worker_or_poison_healthy_work
     assert report["incomplete"] and report["committed_micros"] == 4
     assert [item["receipt"] for item in report["attempts"]] == ["matched", "uncertain", "matched"]
     assert report["reservations"][0]["observed"] == "uncertain"
+
+
+def test_competing_executor_cannot_reuse_a_claim_with_an_active_ticket(producer, host, monkeypatch):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    entered, finish = threading.Event(), threading.Event()
+    process = launcher.run_process
+
+    def wait_for_reply(*args, **kwargs):
+        entered.set()
+        assert finish.wait(10)
+        return process(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "run_process", wait_for_reply)
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(run)
+        try:
+            assert entered.wait(10)
+            assert len(queue.tickets()) == 1 and host.count("claim_alias") == 2
+            assert run(authorize=pytest.fail) == {"status": "held", "starts": 0, "reviewed": False}
+            assert len(original.selection.stage.pipeline.report()["attempts"]) == 2
+            assert receipts.inspect(path)["seats"][0]["state"] == "may_have_started"
+        finally:
+            finish.set()
+        assert running.result(timeout=10)["status"] == "returned"
+    assert run()["status"] == "replayed" and not queue.tickets() and host.count("start") == 2
+
+
+def test_settlement_cannot_collect_a_copy_or_accept_a_changed_output_or_another_alias(producer, tmp_path):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    result = run()
+    assert result["status"] == "returned"
+    pipeline = original.selection.stage.pipeline
+    copy = shutil.copytree(path, tmp_path / "copy")
+    with pytest.raises(InvalidRequest, match="settled reservation"):
+        pipeline.collect(copy)
+    with pipeline.transaction() as (db, _):
+        db.execute(
+            "UPDATE decisions SET details=json_set(details, '$.output', ?) WHERE identity='verify/2'",
+            ("0" * 64,),
+        )
+    assert run()["status"] == "held"
+    with pytest.raises(InvalidRequest, match="settled reservation"):
+        pipeline.collect(path)
+    with pipeline.transaction() as (db, _):
+        db.execute(
+            "UPDATE decisions SET details=json_set(details, '$.output', ?) WHERE identity='verify/2'",
+            (result["output"],),
+        )
+        db.execute(
+            """INSERT INTO decisions SELECT 'former/3', signature, json_set(details, '$.assignment_id', 'former')
+               FROM decisions WHERE identity='verify/2'"""
+        )
+    assert run()["status"] == "held"
+    with pytest.raises(InvalidRequest, match="settled reservation"):
+        pipeline.collect(path)

@@ -160,6 +160,10 @@ class _Capture:
     guard: _Guard
     client: Provider
 
+    def __getattr__(self, name: str) -> Any:
+        # Retain the launcher's optional, bounded observations and timings from the original client.
+        return getattr(self.client, name)
+
     def prepare(self, model: str, scratch: Path) -> Any:
         return self.client.prepare(model, scratch)
 
