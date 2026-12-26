@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,18 @@ class Cancellation:
     binding: str
     receipt: str
     state: str
+    outcome: str | None
+
+
+@contextmanager
+def supervise(store: Path, workspace: str, claim: Claim, binding: str) -> Generator[receipts.Recorder]:
+    """Take the original journal's nonblocking supervisor lock before either consumption or disposition."""
+    path = record_path(store, workspace, claim.key)
+    with closing(receipts.Recorder(path, claim.run, existing=True)) as recorder:
+        recorder.schema = receipts.EVIDENCE
+        recorder.supervise(binding, recoverable=False)
+        _require(origin(path, receipts._snapshot(path)[1]) == claim.receipt)
+        yield recorder
 
 
 def origin(path: Path, lines: list[dict]) -> str:
@@ -118,9 +131,22 @@ def _seal(pipeline: Pipeline, row: Row, details: dict[str, Any], run: dict[str, 
     _require(row["seal"] == run["pipeline"] == digest([*sealed, details["aliases"], details["reservation"]]))
 
 
-def _terminal(path: Path, claim: Claim, binding: str, details: dict[str, Any]) -> dict[str, Any]:
+def _nonstart(seat: dict[str, Any]) -> None:
+    """Allow only native phases that rule out a process, independently of the clearance check."""
+    _require(seat["state"] in ("untouched", "admitted") and "seconds" not in seat)
+    if seat["outcome"] == "failed":
+        expected = "local_setup" if seat["assignment"] is None else "client_not_started"
+        _require(seat["reason"] == expected)
+    else:
+        _require(seat["outcome"] in (None, "not_started", "refused"))
+    evidence = seat.get("evidence", {})
+    _require(not any(evidence.get(k) for k in ("observed", "spans", "conclusions", "refused_conclusions")))
+    _require(all(mark["phase"] in receipts.LAUNCH_MARKS[:-2] for mark in evidence.get("marks", ())))
+
+
+def _record(path: Path, claim: Claim, binding: str, details: dict[str, Any]) -> dict[str, Any]:
     names, lines, record = receipts._snapshot(path)
-    _require(record["run"]["state"] == "finished" and lines[2]["event"] == "assigned")
+    _require(record["run"]["state"] in ("unfinished", "aborted", "finished"))
     _require(origin(path, lines) == details["record_digest"] == claim.receipt)
     (seat,) = record["seats"]
     identity = (seat["assignment_id"], seat["assignment_version"], seat["policy_revision"])
@@ -131,10 +157,21 @@ def _terminal(path: Path, claim: Claim, binding: str, details: dict[str, Any]) -
         _require(names == {receipts.RUN_LOG} and seat["send_log"] is None)
     else:
         _require(names == {receipts.RUN_LOG, "intact-1", "sends-1.jsonl"} and seat["send_log"] == "complete")
+    if seat["outcome"] == "completed":
+        _require(record["run"]["state"] == "finished" and seat["assignment"] is not None)
+    else:
+        _nonstart(seat)
     root = _store(path.parent)
     store = (root.st_dev, root.st_ino)
     _require(details["reservation"]["store"] == list(store))
-    (prompt,) = lines[2]["assignments"]
+    if len(lines) > 2 and lines[2]["event"] == "assigned":
+        (prompt,) = lines[2]["assignments"]
+        _require(details.get("prompt", prompt) == prompt)
+    else:
+        # Preparation, login or supervisor loss may have left only the original plan and binding.
+        _require([line["event"] for line in lines[2:]] in ([], ["aborted"]))
+        prompt = details["prompt"]
+        _require(receipts.FIELDS["digest"](prompt))
     _require(receipts.FIELDS["digest"](details["scope"]))
     _require(claim.binding(store, details["scope"], prompt) == binding)
     _require(details["consumed"] == details["handoff"] == binding)
@@ -154,7 +191,7 @@ def _proof(
     for alias in details["aliases"]:
         _require(alias == claim.key or not _occupied(record_path(store, pipeline.workspace, alias)))
     _parent(db, claim.identity, path, pipeline.workspace, terms)
-    record = _terminal(path, claim, binding, details)
+    record = _record(path, claim, binding, details)
     _seal(pipeline, row, details, record["run"])
     (seat,) = record["seats"]
     result = dict(
@@ -174,13 +211,18 @@ def _proof(
     return row, details, result
 
 
-def _unstarted(details: dict[str, Any], result: dict[str, Any]) -> None:
-    _require(result["outcome"] == "not_started" and result["state"] in ("untouched", "admitted"))
+def _unstarted(db: Connection, details: dict[str, Any], result: dict[str, Any]) -> None:
+    _require(result["state"] in ("untouched", "admitted"))
     _require(type(details["clearance"]) is int and details["clearance"] == 0)
     _require(not details.keys() & {"execution", "output", "output_proof"})
+    effects = db.execute(
+        "SELECT 1 FROM sends WHERE run=? UNION ALL SELECT 1 FROM outputs WHERE run=? LIMIT 1",
+        (result["run"], result["run"]),
+    ).fetchone()
+    _require(effects is None)
 
 
-def cancel(
+def _cancel(
     db: Connection,
     pipeline: Pipeline,
     store: Path,
@@ -190,7 +232,7 @@ def cancel(
 ) -> dict[str, Any]:
     """Close an unstarted attempt under the pipeline write lock, without reopening its identity."""
     row, details, result = _proof(db, pipeline, store, claim, binding)
-    _unstarted(details, result)
+    _unstarted(db, details, result)
     if "not_started" not in details:
         _require(row["state"] == "planned" and row["outcome"] is None)
         request = Cancellation(
@@ -200,17 +242,30 @@ def cancel(
             binding=binding,
             receipt=result["receipt"],
             state=result["state"],
+            outcome=result["outcome"],
         )
         _require(authorize(request) is True)
         _require(_proof(db, pipeline, store, claim, binding) == (row, details, result))
         db.execute(
-            "UPDATE attempts SET state=?, outcome='not_started' WHERE identity=?", (result["state"], claim.identity)
+            "UPDATE attempts SET state=?, outcome=? WHERE identity=?",
+            (result["state"], result["outcome"], claim.identity),
         )
         db.execute(
             "UPDATE decisions SET details=json_insert(details, '$.not_started', ?) WHERE identity=?",
             (result["receipt"], claim.identity),
         )
     return verify(db, pipeline, store, claim, binding)
+
+
+def cancel(
+    pipeline: Pipeline, store: Path, claim: Claim, binding: str, authorize: Callable[[Cancellation], bool]
+) -> dict[str, Any]:
+    """Hold the original directory through the pipeline commit. No journal mutation or retry."""
+    with supervise(store, pipeline.workspace, claim, binding) as recorder:
+        with pipeline.transaction() as (db, _):
+            result = _cancel(db, pipeline, store, claim, binding, authorize)
+            recorder._checked()
+            return result
 
 
 def verify(
@@ -220,8 +275,8 @@ def verify(
     row, details, result = _proof(db, pipeline, store, claim, binding)
     fingerprint = result["receipt"]
     if "not_started" in details:
-        _unstarted(details, result)
-        _require(row["state"] == result["state"] and row["outcome"] == "not_started")
+        _unstarted(db, details, result)
+        _require(row["state"] == result["state"] and row["outcome"] == result["outcome"])
         _require(details["not_started"] == fingerprint)
         return result | {"status": "not_started"}
     _require(result["state"] == "returned" and result["outcome"] == "completed")

@@ -491,8 +491,9 @@ and the remaining budget including review. Return literal `True` only for the re
 Callbacks run under supervisor locks and can repeat. Keep them local and free of side effects.
 
 1. At `reserve` the ticket is absent. Baton reranks and rechecks the original plan, route, prompt,
-   grant, parent, aliases and limits. It commits `consumed` and the execution scope digest to the
-   existing pipeline decision before asking a client or host anything.
+   grant, parent, aliases and limits. Under the original record's supervisor lock, it commits
+   `consumed`, the execution scope and prompt digests, and zero process clearance to the existing
+   decision before asking a client or host anything. It holds that lock through execution.
 2. At `admit` the shared queue holds `request.ticket`. Baton checks again before claiming the alias.
    At `start` the same ticket must remain active. This check runs after building the turn and before
    creating a process. The original run, seat, version and journal remain in use. There is no generic
@@ -520,8 +521,9 @@ eligible within the outstanding limits. Before consumption, `stopped`, `queue_fu
 
 An observer advance, **even an unchanged wake**, invalidates the position required at admission
 and before start. A busy queue lock can also close admission. Prefer a quiet observation window
-while the ticket waits. Never suppress STOP. If the seat ends with a finished, intact `not_started`
-receipt, the owner may separately authorize releasing its pending commitment.
+while the ticket waits. Never suppress STOP. When the supervisor no longer holds the record and
+the journal proves the worker never ran, the owner may separately authorize releasing its pending
+commitment. Use the same operation after a setup failure, bind refusal or abandoned supervisor.
 
 ```python
 closed = execution.settle_not_started(
@@ -530,12 +532,21 @@ closed = execution.settle_not_started(
 ```
 
 Authenticate every field of the private `Cancellation` against the independent inventory, including
-the original pipeline, store, claim, binding, receipt fingerprint and seat state. Return literal
+the original pipeline, store, claim, binding, receipt fingerprint, seat state and outcome. Return literal
 `True` only to close that exact non-start. Keep the callback local, without re-entering the pipeline.
-Baton checks that there was no final process clearance, output or ambiguous effect. A starting marker
-can precede a denied final check. Any granted start, missing end, damaged journal or disputed attempt
-stays held. Even a clean cancellation can have claimed a host alias. The result `not_started` frees
-only pending capacity, never the key or aliases. It cannot be collected or retried. Subsequent
+Baton takes the original record's exclusive supervisor lock before the pipeline transaction. A live
+supervisor blocks settlement. Process clearance must still be zero and the intact journal must
+independently rule out a start. An untouched plan after a failed login or preparation is checked
+against the prompt digest saved at consumption. A refusal, local setup failure or abandonment
+before a start marker must have no send log or marker files. A marker can precede a denied final
+check. Once recorded, it requires an intact marker, a complete send log with no effects and an
+explicit non-start outcome. A missing or damaged log at that stage, uncertain start, disputed
+attempt, output, send, or final process grant leaves the commitment held.
+
+The result `status="not_started"` frees only pending capacity, never the key or aliases. The
+original journal and native `outcome` remain unchanged, including a refusal, failure or null for
+abandoned setup. This bookkeeping decision does not undo a host alias or prove that a host never
+received a bind request. It cannot be collected or retried. Subsequent
 `receipt` or `recover` calls can read this decision without granting it. Keep accounting for any
 actual costs separately, including unreviewed work. A released commitment never restores spend budget.
 

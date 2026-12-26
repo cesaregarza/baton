@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Callable
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -66,10 +65,9 @@ def settle_not_started(
     binding: str,
     authorize: Callable[[Cancellation], bool],
 ) -> dict[str, Any]:
-    """Release only pending capacity after a separately authorized, provably unstarted terminal attempt."""
+    """Release pending capacity for a separately authorized, provably unstarted or abandoned attempt."""
     try:
-        with pipeline.transaction() as (db, _):
-            return settlement.cancel(db, pipeline, store, claim, binding, authorize)
+        return settlement.cancel(pipeline, store, claim, binding, authorize)
     except Exception:
         return _held()
 
@@ -126,7 +124,8 @@ class _Guard(LaunchAdapter):
         _, details = settlement.decision(db, claim.identity)
         _require(details["handoff"] == self.binding)
         if phase != "reserve":
-            _require(details["scope"] == scope and details["consumed"] == self.binding)
+            _require(details["scope"] == scope and details["prompt"] == prompt)
+            _require(details["consumed"] == self.binding)
         reservation._proof(db, config, booking, candidate, phase=phase, prompt=prompt)
         reservation._winner(booking.snapshot, candidate.current, claim, booking.offer, self.select)
         reason = _capacity(db, grant)
@@ -145,10 +144,13 @@ class _Guard(LaunchAdapter):
         if phase == "reserve":
             # Commit the single use before touching the provider, host or queue. Even an empty tail is held.
             updated = db.execute(
-                """UPDATE decisions SET details=json_insert(details, '$.consumed', ?, '$.scope', ?, '$.clearance', 0)
+                """UPDATE decisions SET details=json_insert(
+                       details, '$.consumed', ?, '$.scope', ?, '$.prompt', ?, '$.clearance', 0
+                   )
                    WHERE identity=? AND json_type(details, '$.consumed') IS NULL
-                     AND json_type(details, '$.scope') IS NULL AND json_type(details, '$.clearance') IS NULL""",
-                (self.binding, scope, claim.identity),
+                     AND json_type(details, '$.scope') IS NULL AND json_type(details, '$.clearance') IS NULL
+                     AND json_type(details, '$.prompt') IS NULL""",
+                (self.binding, scope, prompt, claim.identity),
             )
             _require(updated.rowcount == 1)
         elif phase == "start":
@@ -290,37 +292,35 @@ def one(
         _require(isinstance(stop, threading.Event) and type(claim) is Claim and receipts.FIELDS["digest"](binding))
         _require(type(bearer) is str and bool(bearer.strip()) and client is not None)
         launcher._client(provider, client)
-        with observer.current(position, pin, replay, stop=stop, origin=claim.plan) as pair:
-            if pair is None:
-                return _held(status="stopped")
-            booking, candidate = reservation._candidate(
-                pair,
-                claim,
-                observer,
-                pin,
-                select,
-                store,
-                host,
-                account,
-                provider,
-                model,
-                max_pending,
-                max_pending_micros,
-                stop,
-                now,
-            )
-            guard = _Guard(booking, candidate, binding, observer, replay, select, authorize)
-            _require(reservation._binding(candidate) == binding)
-            with guard.pipeline.transaction() as (db, config):
-                _, details = settlement.decision(db, claim.identity)
-                if "consumed" in details:
-                    return settlement.verify(db, guard.pipeline, store, claim, binding, reconcile=True)
-                reason = guard.check(db, config, "reserve")
-                if reason:
-                    return _held(status=reason)
-        with closing(receipts.Recorder(booking.path, claim.run, existing=True)) as recorder:
-            recorder.schema = receipts.EVIDENCE
-            recorder.supervise(binding, recoverable=False)
+        with settlement.supervise(store, observer.workspace, claim, binding) as recorder:
+            with observer.current(position, pin, replay, stop=stop, origin=claim.plan) as pair:
+                if pair is None:
+                    return _held(status="stopped")
+                booking, candidate = reservation._candidate(
+                    pair,
+                    claim,
+                    observer,
+                    pin,
+                    select,
+                    store,
+                    host,
+                    account,
+                    provider,
+                    model,
+                    max_pending,
+                    max_pending_micros,
+                    stop,
+                    now,
+                )
+                guard = _Guard(booking, candidate, binding, observer, replay, select, authorize)
+                _require(booking.path == recorder.path and reservation._binding(candidate) == binding)
+                with guard.pipeline.transaction() as (db, config):
+                    _, details = settlement.decision(db, claim.identity)
+                    if "consumed" in details:
+                        return settlement.verify(db, guard.pipeline, store, claim, binding, reconcile=True)
+                    reason = guard.check(db, config, "reserve")
+                    if reason:
+                        return _held(status=reason)
             _require(reservation.record_digest(booking.path) == claim.receipt)
             return _run(guard, bearer, client, recorder)
     except HandoffStopped:

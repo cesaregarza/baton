@@ -1669,3 +1669,143 @@ def test_map_survey_uses_the_same_prepared_execution_and_recovery(job, host, tmp
     )
     assert recovered == result | {"status": "replayed", "starts": 0}
     assert host.count("start") == 2 and not queue.tickets()
+
+
+@pytest.mark.parametrize("failure", ["rate_limited", "host_unreachable", "local_setup", "busy_queue"])
+def test_refusal_before_start_releases_only_pending_capacity_with_a_grant(producer, host, monkeypatch, failure):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    pipeline, claim = original.selection.stage.pipeline, run.keywords["claim"]
+    proof = dict(pipeline=pipeline, store=path.parent, claim=claim, binding=run.keywords["binding"])
+    report = partial(
+        progress.report,
+        pipeline=pipeline,
+        store=path.parent,
+        observer=run.keywords["observer"],
+        replay=run.keywords["replay"],
+    )
+    call, observed = launcher.remote.call, queue._observed
+
+    def refuse(base, bearer, tool, arguments):
+        if tool == "claim_alias":
+            host.append(tool)
+            raise launcher.remote.RemoteRefusal(failure, "private refusal")
+        return call(base, bearer, tool, arguments)
+
+    def busy():
+        active = observed()
+        if active[1]:
+            raise queue.Unavailable("busy")
+        return active
+
+    with monkeypatch.context() as patch:
+        if failure == "local_setup":
+            patch.setattr(launcher, "_seat_files", lambda *_: None)
+        elif failure == "busy_queue":
+            patch.setattr(queue, "_observed", busy)
+        else:
+            patch.setattr(launcher.remote, "call", refuse)
+        assert run()["status"] == "held"
+    before = list(host), test_swarm.unchanged(path)
+    assert host.count("claim_alias") == (1 if failure == "busy_queue" else 2) and host.count("start") == 1
+    saved = receipts.inspect(path)
+    (seat,) = saved["seats"]
+    assert saved["run"]["state"] == "finished" and seat["assignment"] is None
+    if failure == "busy_queue":
+        assert seat["outcome"] == "not_started"
+    else:
+        assert seat["reason"] == failure and seat["outcome"] == ("failed" if failure == "local_setup" else "refused")
+    assert execution.settle_not_started(**proof, authorize=lambda _: False)["status"] == "held"
+    assert execution.settle_not_started(**proof, authorize=lambda _: 1)["status"] == "held"
+    assert report()["committed_micros"] == 4
+    released = execution.settle_not_started(**proof, authorize=lambda request: request.outcome == seat["outcome"])
+    assert released["status"] == "not_started" and released["outcome"] == seat["outcome"]
+    assert released == execution.receipt(**proof) == execution.recover(**proof) == run()
+    assert report()["committed_micros"] == 0 and not report()["incomplete"]
+    assert before == (host, test_swarm.unchanged(path)) and not queue.tickets()
+
+
+@pytest.mark.parametrize("window", ["whoami", "prepare", "post_commit_stop", "post_commit_loss"])
+def test_abandoned_setup_can_settle_only_after_the_supervisor_lock_is_free(producer, host, monkeypatch, window):
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    pipeline = original.selection.stage.pipeline
+    claim = run.keywords["claim"]
+    proof = dict(pipeline=pipeline, store=path.parent, claim=claim, binding=run.keywords["binding"])
+    entered, leave = threading.Event(), threading.Event()
+    before = test_swarm.unchanged(path)
+    transaction = Pipeline.transaction
+
+    def interrupted(*args, **kwargs):
+        entered.set()
+        assert leave.wait(10)
+        if window == "post_commit_stop":
+            run.keywords["stop"].set()
+            return
+        raise OSError("lost setup")
+
+    @contextmanager
+    def pause_after_commit(self, **kwargs):
+        with transaction(self, **kwargs) as pair:
+            yield pair
+        if not entered.is_set() and not kwargs.get("read_only"):
+            interrupted()
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(1) as pool:
+        if window == "prepare":
+            patch.setattr(run.keywords["client"], "prepare", interrupted)
+        elif window == "whoami":
+            patch.setattr(launcher.remote, "call", interrupted)
+        else:
+            patch.setattr(Pipeline, "transaction", pause_after_commit)
+        pending = pool.submit(run)
+        try:
+            assert entered.wait(10)
+            assert pipeline.report()["attempts"][-1]["consumed"] == proof["binding"]
+            assert execution.settle_not_started(**proof, authorize=pytest.fail)["status"] == "held"
+        finally:
+            leave.set()
+        assert pending.result(timeout=10)["starts"] == 0
+    calls = list(host)
+    assert receipts.inspect(path)["run"]["state"] == "unfinished" and before == test_swarm.unchanged(path)
+    assert execution.recover(**proof)["status"] == "held"
+    assert execution.settle_not_started(**proof, authorize=lambda _: False)["status"] == "held"
+    closed = execution.settle_not_started(**proof, authorize=lambda _: True)
+    assert closed["status"] == "not_started" and closed["outcome"] is None and closed["state"] == "untouched"
+    assert closed == execution.receipt(**proof) == execution.recover(**proof)
+    assert pipeline.report()["attempts"][-1]["outcome"] is None
+    report = progress.report(
+        pipeline=pipeline, store=path.parent, observer=run.keywords["observer"], replay=run.keywords["replay"]
+    )
+    assert report["committed_micros"] == 0 and not report["incomplete"]
+    assert run()["starts"] == 0 and before == test_swarm.unchanged(path) and calls == host
+
+
+@pytest.mark.parametrize("fault", ["granted", "missing", "damaged"])
+def test_process_clearance_or_incomplete_marker_evidence_prevents_release(producer, monkeypatch, fault):
+    from baton.graph.failure import Category, TransportError
+
+    original, path, prepare = plan_child(producer)
+    run = worker(prepare)
+    pipeline = original.selection.stage.pipeline
+    claim = run.keywords["claim"]
+    proof = dict(pipeline=pipeline, store=path.parent, claim=claim, binding=run.keywords["binding"])
+
+    def failed(*args, **kwargs):
+        raise TransportError(Category.AUTHENTICATION, "private")
+
+    if fault == "granted":
+        monkeypatch.setattr(launcher, "run_process", failed)
+        assert run()["status"] == "held" and receipts.inspect(path)["seats"][0]["reason"] == "client_not_started"
+        assert pipeline.report()["attempts"][-1]["clearance"] == 1
+    else:
+        assert run(authorize=lambda request: request.phase != "start")["status"] == "held"
+        log = path / "sends-1.jsonl"
+        if fault == "missing":
+            log.unlink()
+        else:
+            with log.open("ab") as stream:
+                stream.write(b"{}\n")
+    assert execution.settle_not_started(**proof, authorize=pytest.fail)["status"] == "held"
+    assert "not_started" not in pipeline.report()["attempts"][-1]
+    assert execution.receipt(**proof)["status"] == run()["status"] == "held"
