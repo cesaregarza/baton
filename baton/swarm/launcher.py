@@ -339,6 +339,9 @@ def _seats(
     told once, and a failure then changes nothing that happened.
     """
     workspace = plan["workspace"]
+    if recorder.shared_refusal:
+        reporter.halted.set()
+        return []
     pending = [number for number in range(1, agents + 1) if number not in recorder.previous]
     if not pending:
         return []
@@ -429,7 +432,7 @@ class _Dispatch:
 
     def ready(self, descriptors: tuple[int, ...]) -> bool:
         """Provider setup may have taken time. Check both reservations again before creating a process."""
-        if not queue.held(self.shared, descriptors) or not self.recorder.intact():
+        if not queue.held(self.shared, descriptors) or not self.recorder.can_start():
             self.reporter.halted.set()
         return not self.reporter.halted.is_set()
 
@@ -437,14 +440,15 @@ class _Dispatch:
         recorder, reporter = self.recorder, self.reporter
         recovery = reporter.recovery
         try:
-            bound = _bind(self.host, self.bearer, self.workspace, f"swarm-{reporter.run}-{number}")
+            name = f"swarm-{reporter.run}-{number}"
+            bound = _bind(self.host, self.bearer, self.workspace, name, recorder.seat_refusals)
             inspector = receipts.inspector_digest(bound["alias_id"])
             with self.lock:
                 if inspector in recorder.inspectors:
                     raise Forbidden("this seat's alias is already another seat's")
                 recorder.inspectors.add(inspector)
         except BatonError as error:
-            if recovery is not None and error.code in ("unauthorized", "forbidden", "limit_exceeded", "rate_limited"):
+            if recovery is not None and error.code in receipts.SHARED_BIND_REFUSALS:
                 reporter.halted.set()
             return {**receipt, "outcome": "refused", "reason": error.code}
         receipt |= {"alias": bound["alias"], "code": bound["code"]}
@@ -493,6 +497,8 @@ class _Dispatch:
                 lambda: self.ready(descriptors),
             )
         recorder.settle(number, receipt["outcome"] in ("timed_out", "interrupted"), *strict)
+        if recorder.shared_refusal:
+            reporter.halted.set()
         if any(secret in json.dumps(receipt) for secret in (self.bearer, bound["binding_token"])):
             receipt["reason"] = "withheld"  # an adapter's category quoted a credential
         return receipt
@@ -544,7 +550,7 @@ def _capacity(
         ready = descriptors is not None and not stop.is_set()
         if ready and halted is not None and descriptors is not None:
             ready = plan is not None and recorder.saved and reporter.authorize(plan)
-            if ready and not queue.held(shared, descriptors):
+            if ready and not (queue.held(shared, descriptors) and recorder.can_start()):
                 halted.set()
         if not ready or stop.is_set() or (halted and halted.is_set()):
             reporter.tell("cancelled", number, **held)
@@ -636,24 +642,26 @@ def _preflight(host: str, bearer: str, workspace: str, goal: str | None) -> str:
     return goal.strip()
 
 
-def _ask(host: str, bearer: str, tool: str, arguments: dict[str, Any]) -> Any:
+def _ask(
+    host: str, bearer: str, tool: str, arguments: dict[str, Any], allowed: frozenset[str] = receipts.SEAT_REFUSALS
+) -> Any:
     """Call the host. A refusal keeps the host's code when it is one of a fixed list, and never the host's words."""
     try:
         answer = remote.call(host, bearer, tool, arguments)
     except BatonError as error:
-        code = error.code if error.code in receipts.SEAT_REFUSALS else "host_error"
+        code = error.code if error.code in allowed else "host_error"
         raise remote.RemoteRefusal(code, f"the host refused or failed {tool}") from None
     if not isinstance(answer, dict):
         raise remote.RemoteRefusal("host_error", f"the host gave no usable answer to {tool}")
     return answer
 
 
-def _bind(host: str, bearer: str, workspace: str, name: str) -> dict[str, Any]:
+def _bind(host: str, bearer: str, workspace: str, name: str, allowed: frozenset[str]) -> dict[str, Any]:
     """A new alias for one seat, with the host's own word on who its binding is. Nobody keeps its passphrase."""
-    bound = _ask(host, bearer, "claim_alias", {"name": name, "passphrase": secrets.token_urlsafe(32)})
+    bound = _ask(host, bearer, "claim_alias", {"name": name, "passphrase": secrets.token_urlsafe(32)}, allowed)
     if not all(isinstance(bound.get(key), str) for key in ("alias_id", "alias", "code", "binding_token")):
         raise remote.RemoteRefusal("host_error", "the host gave no usable binding")
-    me = _ask(host, bearer, "whoami", {"token": bound["binding_token"]})
+    me = _ask(host, bearer, "whoami", {"token": bound["binding_token"]}, allowed)
     require_guest_seat(me, workspace)
     if me.get("alias") != name or bound["alias"] != name:
         raise Forbidden("the host did not bind this seat's own alias")

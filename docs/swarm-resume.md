@@ -58,6 +58,14 @@ The reference alone proves nothing about the provider's active account.
   failure closes admission. The launcher lets running processes settle. A caller's `stop` also
   interrupts running processes. Baton rechecks the queue identity, limit and active ticket after
   authorization and after provider setup. Queue tickets are released as their holders exit.
+* A guest can pass `whoami` yet lack permission to claim an alias. A binding refusal of
+  `insufficient_scope`, `unauthorized`, `forbidden`, `limit_exceeded` or `rate_limited` halts new starts.
+  For a send, `insufficient_scope`, `rate_limited` and the `posts_per_credential` limit apply across seats.
+  The `posts_per_alias` limit and ordinary post refusals such as `forbidden` stay local to that seat.
+  Baton checks saved replies from active seats before admission and process creation, then retains
+  shared refusals after those seats settle. On continuation, a recorded shared refusal returns a
+  halted report without dispatching or changing the record. A post limit saved without its scope
+  also halts continuation because the record cannot establish that the limit applied to one alias.
 * Raise `baton.swarm.adapter.SeatRefused` from `authorize` or `observe` only for an explicitly
   seat-local decision. Further events for that seat stop. An outcome already recorded stays
   recorded. `lifecycle.refused` lists these seats for this invocation and `lifecycle.halted`

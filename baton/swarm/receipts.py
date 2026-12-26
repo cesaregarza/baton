@@ -122,6 +122,8 @@ FAILURES = frozenset(
 SEAT_REFUSALS = frozenset(
     {"forbidden", "limit_exceeded", "rate_limited", "invalid_request", "unauthorized", "host_unreachable", "host_error"}
 )
+RECOVERY_REFUSALS = SEAT_REFUSALS | {"insufficient_scope"}
+SHARED_BIND_REFUSALS = frozenset({"unauthorized", "forbidden", "limit_exceeded", "rate_limited", "insufficient_scope"})
 # The host's refusals of `send_message` that mean it stored nothing.
 SEND_REFUSALS = frozenset(
     {
@@ -334,7 +336,7 @@ FIELDS: dict[str, Any] = {
     "alias": _matches(re.compile(r"swarm-[a-f0-9]{8}-[1-9][0-9]{0,2}")),
     "code": _matches(re.compile(r"[a-f0-9]{4}"), optional=True),
     "outcome": _one_of(OUTCOMES),
-    "reason": _one_of(FAILURES | SEAT_REFUSALS),
+    "reason": _one_of(FAILURES | RECOVERY_REFUSALS),
     "seconds": lambda value: type(value) in (int, float) and 0 <= value < 1e9,
     "send": _matches(re.compile(r"[a-f0-9]{16}")),
     "sends": _whole(0, 10**9),
@@ -346,6 +348,7 @@ FIELDS: dict[str, Any] = {
     "saves": lambda value: value is True,
     "message_id": _matches(MESSAGE_ID),
     "refusal": _one_of(SEND_REFUSALS),
+    "limit": _one_of(POST_LIMITS),
 }
 # Each event's required fields, then its optional ones. Every line also has `at`, `run` and `event`.
 EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
@@ -374,7 +377,8 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "rejected": (frozenset({"seat", "problem"}), frozenset({"attempt", "field", "check_reason"})),
     "intent": (frozenset({"seat", "send", "request", "request_id", "digest"}), frozenset({"payload", "attempt"})),
     # A record from before `stage` has none, and its unknown sends read as `unestablished`.
-    "result": (frozenset({"seat", "send", "status"}), frozenset({"message_id", "refusal", "stage"})),
+    # Only a recoverable run saves the host's post limit, and only on a refusal for that limit.
+    "result": (frozenset({"seat", "send", "status"}), frozenset({"message_id", "refusal", "limit", "stage"})),
     # `notes` is how many `NOTES` lines the log held when it was closed. Only a log that held a `COUNTED` line has
     # the count, so a log with nothing but `rejected` lines closes as it did before inspections. `clock` and
     # `ticks` are the launcher's reading of `baton.monotonic` once the seat's turn was over, kept only for a log
@@ -471,13 +475,15 @@ def _plan(record: dict[str, Any]) -> bool:
 def _coherent(record: dict[str, Any]) -> bool:
     """The fields that depend on the outcome or the status beside them."""
     if record["event"] == "outcome":
-        reasons = {"refused": SEAT_REFUSALS, "failed": FAILURES}.get(record["outcome"])
+        reasons = {"refused": RECOVERY_REFUSALS, "failed": FAILURES}.get(record["outcome"])
         return record.get("reason") in reasons if reasons else "reason" not in record
     if record["event"] == "result":
         stored = record["status"] in ("confirmed", "replayed")
         if "stage" in record and record["status"] != "unknown":
             return False
-        return ("message_id" in record) == stored and ("refusal" in record) == (record["status"] == "refused")
+        refused = record["status"] == "refused"
+        valid_limit = "limit" not in record or record.get("refusal") == "limit_exceeded"
+        return valid_limit and ("message_id" in record) == stored and ("refusal" in record) == refused
     if record["event"] == "plan":
         return _plan(record)
     if record["event"] == "bound":  # a form has a name and a version, and comes only with a policy
@@ -715,18 +721,29 @@ class _Log:
             self._fd = self._directory = None
 
 
+def _shared_refusal(sends: list[dict]) -> bool:
+    """Only a proven alias limit is local. An older refusal without a limit cannot rule out a shared cap."""
+    return any(
+        send.get("refusal") in ("insufficient_scope", "rate_limited")
+        or (send.get("refusal") == "limit_exceeded" and send.get("limit") != "posts_per_alias")
+        for send in sends
+    )
+
+
 class Recorder(_Log):
     """The launcher's side of one run's record. Its lock orders every step, so none uses a closed record."""
 
     schema = SCHEMA  # `create` sets the one the launch asked for
     rollout_digest: str | None = None
     recoverable = False
+    shared_refusal = False
 
     def __init__(self, path: Path, run: str, *, existing: bool = False) -> None:
         self.previous: dict[int, dict[str, Any]] = {}
         self.inspectors: set[str] = set()
         self._assigned: dict[str, Any] | None = None
         self._markers: dict[int, tuple[int, int]] = {}
+        self._active: set[int] = set()
         # Readings of `baton.monotonic` kept for each seat until its send log can take them, on an `EVIDENCE` run.
         self._steps: dict[int, list[tuple[str, tuple[str, int]]]] = {}
         self._planned: tuple[str, int] | None = None
@@ -779,14 +796,29 @@ class Recorder(_Log):
         finally:
             os.close(fd)  # no LOCK_UN on a descriptor shared with the client
 
-    def intact(self) -> bool:
-        """After provider setup, check all known markers. A sibling bridge may have lost its journal."""
+    def _check_active(self, seat: int) -> None:
+        """A running sibling may already have a saved refusal. Read under the same lock as the bridge."""
+        if self._directory is None:
+            raise Unavailable("the launch record is closed")
+        try:
+            records, torn = _read(self._directory, f"sends-{seat}.jsonl", self.path, strict=True)
+        except (OSError, datadir.UnsafeDataDir):
+            raise Unavailable("cannot verify a seat's send log") from None
+        sends, damaged, _, _ = _scan(self.run, seat, records)
+        if torn or damaged or _schema(records) != self.schema:
+            raise Unavailable("a seat has an unsafe send log")
+        self.shared_refusal |= _shared_refusal(sends)
+
+    def can_start(self) -> bool:
+        """Check all markers and only the still active logs. Settled refusals remain in force."""
         with self._lock:
             try:
                 self._checked()
+                for seat in self._active:
+                    self._check_active(seat)
                 if all(_marked(self._directory, seat, key) for seat, key in self._markers.items()):
-                    return True
-            except OSError:
+                    return not self.shared_refusal
+            except (OSError, Unavailable):
                 pass
             self.close()
             return False
@@ -928,6 +960,8 @@ class Recorder(_Log):
             proof = {"marker": prompt_digest(str(self._markers[seat]))} if self.recoverable else {}
             started = opened and self.note("starting", seat=seat, assignment=assignment, **proof)
             if started:  # the readings so far go into the log now, so a launcher that dies leaves them
+                if self.recoverable:
+                    self._active.add(seat)
                 self._flush(seat)  # no reading is taken here: only `ran` says a client's process was run
             return started
 
@@ -962,6 +996,9 @@ class Recorder(_Log):
                 ended = all(send["answered"] for send in sends) and not _cut(tries)
                 marked = _marked(log._directory, seat, self._markers.get(seat, (-1, -1)))
                 clean.append((killed or ended) and marked and not (torn or damaged or closed))
+                if self.recoverable:
+                    self.shared_refusal |= _shared_refusal(sends)
+                    self._active.discard(seat)
                 noted = sum(len(_noted(self.run, seat, records, event)) for event in COUNTED)
                 noted += len(_rejected(self.run, seat, records)) if noted or tries is not None else 0
                 looked = _noted(self.run, seat, records, "inspected")
@@ -980,12 +1017,16 @@ class Recorder(_Log):
             if not (closed and clean[0]):
                 self.close()
 
+    @property
+    def seat_refusals(self) -> frozenset[str]:
+        return RECOVERY_REFUSALS if self.recoverable else SEAT_REFUSALS
+
     def outcome(self, seat: int, receipt: dict[str, Any]) -> bool:
         """Save how a seat ended, in the printed receipt's words where they are from the fixed lists."""
         result, reason = receipt["outcome"], receipt.get("reason")
         known: dict[str, Any] = {}
         if result == "refused":
-            known["reason"] = reason if reason in SEAT_REFUSALS else "host_error"
+            known["reason"] = reason if reason in self.seat_refusals else "host_error"
         if result == "failed":
             known["reason"] = reason if reason in FAILURES else "other"
         if "seconds" in receipt:
@@ -1003,7 +1044,7 @@ class Recorder(_Log):
                 log = (*_read(directory, f"sends-{seat}.jsonl", self.path), _marked(directory, seat))
         except (OSError, datadir.UnsafeDataDir, Unavailable):
             return {}
-        sends, coverage, _, _ = _sends(self.run, seat, log, self.schema)
+        sends, coverage, _, _ = _sends(self.run, seat, log, self.schema, recoverable=self.recoverable)
         turned = {"rejected": len(_rejected(self.run, seat, log[0]))} if formed else {}
         return {"send_log": coverage, "sends": _counts(sends), **turned}
 
@@ -1152,12 +1193,15 @@ def _restore(recorder: Recorder, plan: dict[str, Any]) -> None:
     expected = {RUN_LOG}
     for seat in saved["seats"]:
         number = seat["seat"]
+        recorder.shared_refusal |= seat.get("reason") in SHARED_BIND_REFUSALS or _shared_refusal(seat["sends"])
         if seat["assignment"] is not None:
             expected.update((f"intact-{number}", f"sends-{number}.jsonl"))
             if seat["send_log"] not in ("complete", "incomplete"):
                 raise Unavailable("one seat has an unsafe send log")
             with recorder.lease(number, markers[number]):
-                pass
+                if seat["send_log"] == "incomplete":
+                    # A surviving bridge could have settled a send between the snapshot and the lease.
+                    recorder._check_active(number)
         if seat["state"] != "untouched" or seat["outcome"] is not None:
             recorder.previous[number] = seat
     if names != expected:
@@ -1723,7 +1767,7 @@ def _scan(run: str, seat: int, records: list[dict]) -> Scan:
             listed[key] = {"send": key, "status": "unknown", **kept, "answered": False}
             _end(tries, record)
         elif entry and event == "result" and not (entry["answered"] or "held" in entry):
-            shown = ("status", "message_id", "refusal", "stage")
+            shown = ("status", "message_id", "refusal", "limit", "stage")
             found = {name: record[name] for name in shown if name in record}
             if sealed and record["status"] != "unknown":
                 entry["held"] = found
@@ -2163,7 +2207,12 @@ class SendLog(_Log):
         if reply is None:
             found = {"status": "unknown", "stage": "no_reply"}
         else:
-            found = verdict(answer_of(reply), bool(reply.is_error), sent)
+            answer = answer_of(reply)
+            found = verdict(answer, bool(reply.is_error), sent)
+            if self.evident and found.get("refusal") == "limit_exceeded":
+                records = self._run()
+                if records and "scope" in records[0]:
+                    found["limit"] = answer["limit"]  # the exact post limit checked by verdict
             if found["status"] == "unknown":
                 found["stage"] = "unusable_reply"
         if not self._save("result", {"seat": self.seat, "send": send, **found}, self._open):
@@ -2173,13 +2222,15 @@ class SendLog(_Log):
         return found["status"]
 
 
-def _read(directory: int, name: str, path: Path) -> tuple[list[dict], int]:
+def _read(directory: int, name: str, path: Path, *, strict: bool = False) -> tuple[list[dict], int]:
     """A log's well-formed records in order, and how many of its lines are damaged."""
     fd = datadir.open_file(directory, name, os.O_RDONLY | os.O_NONBLOCK, directory=path)
     try:
         if os.fstat(fd).st_nlink != 1:
             raise Unavailable("the run's record holds a file with more than one name")
-        _lock(fd, fcntl.LOCK_SH, 1.0)  # a writer holds the lock for one line. A stuck one is read past
+        # Offline inspection may read past a stuck writer. A decision to start work needs a locked read.
+        if not _lock(fd, fcntl.LOCK_SH, LOCK_WAIT if strict else 1.0) and strict:
+            raise Unavailable("another writer holds the seat's send log")
         return _parsed(fd)
     finally:
         os.close(fd)
@@ -2283,6 +2334,8 @@ def _next(plan: dict, run: dict[str, dict], known: dict[str, dict], record: dict
     expected = own[record["seat"] - 1] if own else run["assigned"]["assignment"]
     stage = sum(name in known for name in STAGES)
     if event == "outcome":
+        if record.get("reason") == "insufficient_scope" and "scope" not in plan:
+            return False
         if record["outcome"] == "not_started" and "scope" in plan and stage == 1:
             return True  # cancelled at admission, before binding
         if record["outcome"] == "failed":
@@ -2301,7 +2354,13 @@ Read = tuple[list[dict], int, bool]
 
 
 def _sends(
-    run: str, seat: int, log: Read | None, schema: int = SCHEMA, *, outcome: str | None = None
+    run: str,
+    seat: int,
+    log: Read | None,
+    schema: int = SCHEMA,
+    *,
+    recoverable: bool = False,
+    outcome: str | None = None,
 ) -> tuple[list[dict], str | None, bool, list[dict[str, Any]] | None]:
     """One seat's sends in order, how far its log can be trusted, whether it shows more than the launcher's hand,
     and its attempts, which are None for a log that orders none.
@@ -2318,11 +2377,15 @@ def _sends(
     if log is None:
         return [], None, False, None
     records, torn, marked = log
+    if not recoverable and any("limit" in record for record in records):
+        records = [record for record in records if "limit" not in record]
+        torn += 1
     sends, damaged, closed, tries = _scan(run, seat, records)
     answered = [send.pop("answered") for send in sends]
     ended = all(answered) and not _cut(tries)
     # On a recoverable run a durable outcome follows a verified close, even after killing a process.
-    invalid_end = outcome is not None and (not closed or (not ended and outcome not in ("interrupted", "timed_out")))
+    unfinished = not ended and outcome not in ("interrupted", "timed_out")
+    invalid_end = recoverable and outcome is not None and (not closed or unfinished)
     if torn or damaged or _schema(records) != schema or invalid_end:
         coverage = "damaged"
     elif not marked:  # the seat's bridge removed the marker when it could not keep the log
@@ -2383,7 +2446,8 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
             number,
             logs.pop(number, None),
             plan["schema"],
-            outcome=known.get("outcome", {}).get("outcome") if "scope" in plan else None,
+            recoverable="scope" in plan,
+            outcome=known.get("outcome", {}).get("outcome"),
         )
         for number, known in seats.items()
     }

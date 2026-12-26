@@ -1858,7 +1858,7 @@ def test_provider_exceptions_on_each_side_of_process_creation_keep_real_executio
 
 
 def test_only_an_explicit_seat_refusal_is_local_and_a_stop_during_authorization_starts_nothing(
-    workspace, shared_queue, tmp_path
+    workspace, shared_queue, tmp_path, monkeypatch
 ):
     from baton.graph.failure import Category, TransportError
 
@@ -1910,6 +1910,25 @@ def test_only_an_explicit_seat_refusal_is_local_and_a_stop_during_authorization_
     assert [seat["outcome"] for seat in stopped["seats"]] == ["not_started", "not_started"]
     assert live(queue.tickets) == [] and alias_count(north) == count
 
+    # A read-only guest passes the login check but its first write is denied for every seat.
+    calls = []
+    original = remote.call
+
+    def read_only(host, bearer, tool, arguments):
+        calls.append(tool)
+        if tool == "claim_alias":
+            raise remote.RemoteRefusal("insufficient_scope", "private denial")
+        return original(host, bearer, tool, arguments)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(remote, "call", read_only)
+        scope = run("scope", Supervisor({}), lambda _: True)
+    first, waiting = scope["seats"]
+    assert scope["lifecycle"]["halted"] and calls == ["whoami", "claim_alias"]
+    assert (first["outcome"], first["reason"]) == ("refused", "insufficient_scope")
+    assert (waiting["state"], waiting["outcome"]) == ("untouched", "not_started")
+    assert b"private denial" not in saved_bytes(tmp_path / "scope") and live(queue.tickets) == []
+
     # A valid ticket can lose its authority while the supervisor checks the budget or prepares the client.
     def change_limit(*args):
         (shared_queue / "limit").write_text("1\n")
@@ -1951,7 +1970,53 @@ def test_only_an_explicit_seat_refusal_is_local_and_a_stop_during_authorization_
         assert (report["seats"][0]["state"], report["seats"][0]["reason"]) == (state, reason)
 
 
-def test_a_sibling_whose_bridge_failed_stops_the_next_process_before_the_first_seat_settles(workspace, tmp_path):
+@pytest.mark.parametrize("limit", ["posts_per_alias", "posts_per_credential"])
+def test_only_a_shared_post_limit_halts_new_starts_and_resume(workspace, tmp_path, monkeypatch, limit):
+    north = workspace("north", **{f"max_{limit}_per_hour": 1})
+    thread, record = board_thread(north), tmp_path / "record"
+    work = [{"id": f"task-{n}", "version": 1, "task": f"synthetic task {n}"} for n in (1, 2)]
+    posts = {text: ("send_message", {"conversation_id": thread, "text": text}) for text in ("first", "second")}
+    client = Probe(tmp_path / "notes", {"1": posts, "2": {}})
+    options = dict(
+        workspace="north",
+        provider="probe",
+        model="m",
+        assignments=assignments_file(tmp_path / "tasks.json", "north", *work),
+        goal="synthetic goal",
+        record=str(record),
+        record_schema=receipts.EVIDENCE,
+        concurrency=1,
+        client=client,
+    )
+    recovery = adapter.Recovery("pool", lambda _: True)
+    report = launcher.launch(north.base, north.tokens["guest"], **options, recovery=recovery)
+    first, second = report["seats"]
+    accepted, denied = first["sends"]
+    assert first["outcome"] == "completed" and first["send_log"] == "complete"
+    assert accepted["status"] == "confirmed"
+    assert (denied["status"], denied["refusal"], denied["limit"]) == ("refused", "limit_exceeded", limit)
+    if limit == "posts_per_alias":
+        assert not report["lifecycle"]["halted"] and second["outcome"] == "completed"
+        return
+    assert report["lifecycle"]["halted"] and report["record"]["saved"]
+    assert second["state"] == "untouched" and second["alias"] is None and alias_count(north) == 1
+
+    # Reopen the durable prefix from just after the first turn, before the queued seat got its cancellation.
+    journal = record / receipts.RUN_LOG
+    lines = journal.read_bytes().splitlines(keepends=True)
+    assert json.loads(lines[-2])["seat"] == 2 and json.loads(lines[-1])["event"] == "finished"
+    journal.write_bytes(b"".join(lines[:-2]))
+    before = test_swarm.unchanged(record)
+    test_swarm.offline(monkeypatch)
+    same = replace(recovery, resume=report["run"])
+    resumed = launcher.launch(north.base, north.tokens["guest"], **options, recovery=same)
+    assert resumed["lifecycle"]["halted"] and resumed["state"] == "unfinished"
+    assert resumed["seats"][0] == first and resumed["seats"][1]["outcome"] is None
+    assert test_swarm.unchanged(record) == before
+
+
+@pytest.mark.parametrize("failure", ["journal", "posts_per_credential", "insufficient_scope"])
+def test_a_shared_failure_stops_the_next_process_before_the_first_seat_settles(workspace, tmp_path, failure):
     north, record = workspace("north"), tmp_path / "record"
     work = [{"id": f"task-{n}", "version": 1, "task": f"synthetic task {n}"} for n in (1, 2)]
     release = threading.Event()
@@ -1971,7 +2036,13 @@ def test_a_sibling_whose_bridge_failed_stops_the_next_process_before_the_first_s
                 if not running.wait(30):
                     pytest.fail("first seat did not reach classification")
                 log = receipts.SendLog(self.first)
-                log.failed()
+                if failure == "journal":
+                    log.failed()
+                else:
+                    refusal = {"error": "insufficient_scope"}
+                    if failure == "posts_per_credential":
+                        refusal = {"error": "limit_exceeded", "limit": failure}
+                    test_swarm.bridge_send(RecordedHost(lambda _: refusal), log)
                 log.close()
             return super().turn(prepared, model, prompt, mcp_server)
 
@@ -1999,6 +2070,6 @@ def test_a_sibling_whose_bridge_failed_stops_the_next_process_before_the_first_s
         adapter=supervisor,
         recovery=adapter.Recovery("pool", lambda _: True),
     )
-    assert report["lifecycle"]["halted"] and not report["record"]["saved"]
-    assert report["seats"][0]["send_log"] == "failed"
+    assert report["lifecycle"]["halted"] and report["record"]["saved"] == (failure != "journal")
+    assert report["seats"][0]["send_log"] == ("failed" if failure == "journal" else "complete")
     assert (client.directory / "0").exists() and not (client.directory / "1").exists()
