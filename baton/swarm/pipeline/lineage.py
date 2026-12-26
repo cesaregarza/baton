@@ -40,7 +40,10 @@ _SCHEMA = (
        )""",
     "CREATE INDEX by_assignment ON attempts(identity)",
     "CREATE INDEX by_producer ON outputs(run, seat)",
-    "CREATE TABLE sends (run TEXT, seat INTEGER, send TEXT, proof TEXT, PRIMARY KEY (run, seat, send))",
+    """CREATE TABLE sends (
+          run TEXT, seat INTEGER, send TEXT, ref TEXT, place TEXT, PRIMARY KEY (run, seat, send, ref)
+       )""",
+    "CREATE INDEX by_post ON sends(ref)",
     """CREATE VIEW lineage AS
        SELECT ref, samples, run, seat,
               CASE WHEN disputed=1 THEN 'proof_conflict' ELSE exclusion END AS exclusion
@@ -227,39 +230,56 @@ def _collect_seat(db: Connection, seat: dict[str, Any]) -> dict[str, Any]:
         "UPDATE attempts SET state=?, outcome=? WHERE run=? AND seat=? AND outcome IS NULL",
         (execution["state"], execution["outcome"], *key),
     )
-    if "proof_conflict" in seat["gaps"] or not _consistent(db, seat):
-        # Remember the conflict even if a later collection supplies just one of the two proofs.
-        # Previously linked descendants and in-flight children must also lose clean attribution.
-        db.execute(
-            """WITH RECURSIVE affected(run, seat) AS (
-                   SELECT ?, ?
-                   UNION
-                   SELECT a.run, a.seat FROM affected AS parent
-                   JOIN outputs AS o ON (o.run, o.seat)=(parent.run, parent.seat)
-                   JOIN inputs AS i ON i.ref=o.ref JOIN attempts AS a ON a.identity=i.identity
-               )
-               UPDATE attempts SET disputed=1 WHERE (run, seat) IN (SELECT run, seat FROM affected)""",
-            key,
-        )
-    elif not db.execute("SELECT disputed FROM attempts WHERE run=? AND seat=?", key).one()["disputed"]:
-        for post in seat["posts"]:
-            early = bool(set(post["sends"]).intersection(seat.get("early_sends", ())))
-            _output(db, seat, details, post["message_id"], early=early)
+    if "proof_conflict" in seat["gaps"]:
+        _quarantine(db, key)
+    for post in (*seat["posts"], *seat["conflicts"]):
+        _remember(db, key, post)
+    if not db.execute("SELECT disputed FROM attempts WHERE run=? AND seat=?", key).one()["disputed"]:
+        # A previous collection may have settled an intent while the local reply was still pending.
+        proven: dict[str, set[str]] = {}
+        for row in db.execute("SELECT ref, send FROM sends WHERE run=? AND seat=?", key):
+            proven.setdefault(row["ref"], set()).add(row["send"])
+        for ref, sends in proven.items():
+            early = bool(sends.intersection(seat.get("early_sends", ())))
+            _output(db, seat, details, ref, early=early)
     return details
 
 
-def _consistent(db: Connection, seat: dict[str, Any]) -> bool:
-    """A send cannot prove two different posts or two different places, even across collections."""
-    for post in seat["posts"]:
-        proof = digest([post["message_id"], post["conversation_id"], post["seq"]])
-        for send in post["sends"]:
-            key = (seat["run"], seat["seat"], send)
-            found = db.execute("SELECT proof FROM sends WHERE run=? AND seat=? AND send=?", key).fetchone()
-            if found is None:
-                db.execute("INSERT INTO sends VALUES (?, ?, ?, ?)", (*key, proof))
-            elif found["proof"] != proof:
-                return False
-    return True
+def _quarantine(db: Connection, key: tuple[str, int]) -> None:
+    """Previously linked descendants and in-flight children must also lose clean attribution."""
+    db.execute(
+        """WITH RECURSIVE affected(run, seat) AS (
+               SELECT ?, ?
+               UNION
+               SELECT a.run, a.seat FROM affected AS parent
+               JOIN outputs AS o ON (o.run, o.seat)=(parent.run, parent.seat)
+               JOIN inputs AS i ON i.ref=o.ref JOIN attempts AS a ON a.identity=i.identity
+           )
+           UPDATE attempts SET disputed=1 WHERE (run, seat) IN (SELECT run, seat FROM affected)""",
+        key,
+    )
+
+
+def _remember(db: Connection, key: tuple[str, int], post: dict[str, Any]) -> None:
+    """A post has one producer and place. Local receipts only prove its ID."""
+    ref = post["message_id"]
+    place = digest([post["conversation_id"], post["seq"]]) if post["seq"] is not None else None
+    for other in db.execute("SELECT DISTINCT run, seat, place FROM sends WHERE ref=?", (ref,)):
+        owner = (other["run"], other["seat"])
+        if owner != key:
+            _quarantine(db, owner)
+            _quarantine(db, key)
+        elif place and other["place"] and other["place"] != place:
+            _quarantine(db, key)
+    for send in post["sends"]:
+        claim = (*key, send, ref)
+        if db.execute("SELECT 1 FROM sends WHERE run=? AND seat=? AND send=? AND ref<>?", claim).fetchone():
+            _quarantine(db, key)
+        db.execute(
+            """INSERT INTO sends VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT DO UPDATE SET place=coalesce(sends.place, excluded.place)""",
+            (*claim, place),
+        )
 
 
 def _output(db: Connection, seat: dict[str, Any], details: dict[str, Any], ref: str, *, early: bool = False) -> None:

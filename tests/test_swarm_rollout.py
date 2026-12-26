@@ -6,6 +6,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import anyio
 import pytest
 import test_swarm
 import test_swarm_adapter
@@ -486,6 +487,9 @@ def test_competing_supervisors_only_enroll_one_branch_and_refused_plans_do_not_s
     pipeline = Pipeline.create(root, "north", "jobs")
     pipeline.intake("listing", "private:listing")
     inputs = {"failed": ("private:listing",)}
+    with pytest.raises(InvalidRequest, match="outside"):
+        private_launch(tmp_path / "input", Stage(pipeline, "read", "r1"), inputs, spec=SPEC, record=str(root / "run"))
+    assert not (root / "run").exists()
     (tmp_path / "occupied").mkdir()
     with pytest.raises(receipts.Unavailable):
         private_launch(tmp_path / "occupied", Stage(pipeline, "read", "r1"), inputs, spec=SPEC)
@@ -535,8 +539,36 @@ def test_a_mixed_branch_or_unknown_input_cannot_acquire_a_clean_descendant(host,
     assert pipeline.report()["descendants"] == 2
 
 
-@pytest.mark.parametrize("same_collection", [False, True])
-def test_lost_post_acknowledgement_needs_matching_proof_and_cannot_fork_lineage(host, tmp_path, same_collection):
+@pytest.mark.parametrize("acknowledged", [True, False])
+def test_reconciliation_before_the_end_of_a_turn_survives_a_delayed_or_lost_ack(host, tmp_path, acknowledged):
+    jobs = Pipeline.create(tmp_path / "history", "north", "jobs")
+    jobs.intake("one", "private:original", protected=True)
+    record = tmp_path / "post"
+    thread = test_swarm_evidence.THREAD
+
+    class Delayed(Client):
+        def turn(self, prepared, model, prompt, mcp_server):
+            seat = json.loads(Path(mcp_server[-1]).read_text())
+            log = receipts.SendLog(seat["record"], {"policy": seat["policy"]})
+            sent, send = log.intent(test_swarm.POST | {"conversation_id": thread})
+            reply = anyio.run(test_swarm.RecordedHost(test_swarm.stored).call_tool, "send_message", sent)
+            proof = test_swarm_evidence.reconciled(record, message_id=test_swarm.NEW, seq=1, conversation_id=thread)
+            assert jobs.collect(record, reconciled=[proof]) == []
+            assert jobs.report()["outputs"][test_swarm.NEW]["exclusion"] == "pending"
+            log.result(send, reply if acknowledged else None, sent)
+            log.close()
+            return super().turn(prepared, model, prompt, mcp_server)
+
+    supervisor = test_swarm_adapter.Supervisor({"answer": Policy("v1", conversation=thread)})
+    private_launch(
+        record, Stage(jobs, "post", "v1"), {"answer": ("private:original",)}, client=Delayed(), adapter=supervisor
+    )
+    assert jobs.collect(record) == []
+    assert jobs.report()["outputs"][test_swarm.NEW]["clean_control"]
+
+
+@pytest.mark.parametrize("conflict", ["together", "different_id", "different_place", "different_seat"])
+def test_lost_post_acknowledgement_needs_matching_proof_and_cannot_fork_lineage(host, tmp_path, conflict):
     class Lost(Client):
         def turn(self, prepared, model, prompt, mcp_server):
             seat = json.loads(Path(mcp_server[-1]).read_text())
@@ -550,14 +582,22 @@ def test_lost_post_acknowledgement_needs_matching_proof_and_cannot_fork_lineage(
     jobs = Pipeline.create(tmp_path / "history", "north", "jobs")
     jobs.intake("one", "private:original", protected=True)
     record = tmp_path / "post"
-    supervisor = test_swarm_adapter.Supervisor({"answer": Policy("v1", conversation=test_swarm_evidence.THREAD)})
-    private_launch(
-        record, Stage(jobs, "post", "v1"), {"answer": ("private:original",)}, client=Lost(), adapter=supervisor
+    inputs = {"answer": ("private:original",)}
+    if conflict == "different_seat":
+        inputs["other"] = ("private:original",)
+    supervisor = test_swarm_adapter.Supervisor(
+        {key: Policy("v1", conversation=test_swarm_evidence.THREAD) for key in inputs}
     )
+    private_launch(record, Stage(jobs, "post", "v1"), inputs, client=Lost(), adapter=supervisor)
     assert jobs.report()["descendants"] == 0
     found = dict(message_id=test_swarm.NEW, seq=1, conversation_id=test_swarm_evidence.THREAD)
     proof = test_swarm_evidence.reconciled(record, **found)
-    conflict = test_swarm_evidence.reconciled(record, **(found | {"message_id": test_swarm.SEEN}))
+    if conflict == "different_seat":
+        first, second = proof["seats"]
+        proof, later = proof | {"seats": [first]}, proof | {"seats": [second]}
+    else:
+        change = {"seq": 2} if conflict == "different_place" else {"message_id": test_swarm.SEEN}
+        later = test_swarm_evidence.reconciled(record, **(found | change))
     assert jobs.collect(record, reconciled=[proof, proof]) == []
     jobs.collect(record, reconciled=[proof])
     assert jobs.report()["descendants"] == 1
@@ -594,14 +634,15 @@ def test_lost_post_acknowledgement_needs_matching_proof_and_cannot_fork_lineage(
     )
     launcher.launch(HOST, LOGIN, **args)
     assert jobs.report()["outputs"][test_swarm.ASKED]["clean_control"]
-    assert jobs.collect(record, reconciled=[proof, conflict] if same_collection else [conflict]) == [1]
-    assert jobs.collect(record, reconciled=[proof]) == [1]
+    disputed = [1, 2] if conflict == "different_seat" else [1]
+    assert jobs.collect(record, reconciled=[proof, later] if conflict == "together" else [later]) == disputed
+    assert jobs.collect(record, reconciled=[proof]) == disputed
     report = jobs.report()
     assert report["clean_control_roots"] == 0 and report["descendants"] == 2
     assert all(report["outputs"][ref]["exclusion"] == "proof_conflict" for ref in (test_swarm.NEW, test_swarm.ASKED))
     with pytest.raises(InvalidRequest):
         launcher.launch(HOST, LOGIN, **(args | {"record": str(tmp_path / "retry")}))
-    assert test_swarm.SEEN not in report["outputs"] and host.count("start") == 2
+    assert test_swarm.SEEN not in report["outputs"] and host.count("start") == len(inputs) + 1
 
 
 def test_recovery_reuses_the_original_mixed_draw_after_supervisor_death(workspace, tmp_path):

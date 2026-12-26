@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from baton import monotonic, remote
+from baton import datadir, monotonic, remote
 from baton.config import ROLE_NAME, ConfigError
 from baton.config.models import MAX_SWARM_GOAL, usable_swarm_goal
 from baton.errors import BatonError, Forbidden, InvalidRequest
@@ -210,6 +210,8 @@ def _assigned(
     if stage is not None:
         if not record or schema != receipts.EVIDENCE:
             raise InvalidRequest("a pipeline needs an EVIDENCE record")
+        if datadir.canonical(record).is_relative_to(datadir.canonical(stage.pipeline.directory)):
+            raise InvalidRequest("keep launch records outside the private pipeline directory")
         own = tuple(restrict(task, seat) for task, seat in zip(work, own, strict=True))
     return tuple((task, seat, task.identity() | seat.identity()) for task, seat in zip(work, own, strict=True))
 

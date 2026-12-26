@@ -53,7 +53,7 @@ def validate(pipeline, host, guest, client, adapter, tasks, record):
     )
 ```
 
-Use a new directory under a checked parent. Reopen it with
+Use a new directory under a checked parent. Keep launch records outside this directory. Reopen the pipeline with
 `Pipeline(directory, "demo", "batch-42")`. Keep **one original store** for all supervisors.
 The workspace, run, database identity and first launcher endpoint must stay fixed. Use opaque
 machine IDs for samples, runs, stages and baseline revisions. Choose `protected=True` or
@@ -103,7 +103,8 @@ After a crash or lost reply, use `pipeline.collect(record, reconciled=[report])`
 matching supervisor [reconciliation](swarm.md#asking-the-host-about-unknown-sends).
 An unknown send creates no link. Repeated evidence for one output keeps one link.
 A reference cannot move to a different producer. A post seen before the seat's outcome
-stays `pending` until collected with that outcome. A read only counts for a post if the
+stays `pending` until collected with that outcome. The supervisor remembers a proven
+post even if the local reply never arrives. A read only counts for a post if the
 receipt precedes its send intent, or its submission for a result form. A later read cannot
 qualify an earlier post. Conflicting host proofs quarantine the affected attempt and its
 descendants, even across separate collections. `collect` returns the disputed seat numbers
