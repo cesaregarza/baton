@@ -23,7 +23,6 @@ from baton.swarm.providers import Provider, Turn
 from baton.swarm.reservation import Claim, Preparation
 
 type _Phase = Literal["reserve", "admit", "start"]
-type _Pair = tuple[Snapshot, Snapshot | None]
 
 
 @dataclass(frozen=True, kw_only=True, repr=False)
@@ -118,7 +117,8 @@ class _Guard(LaunchAdapter):
             return reason
         _require(booking.ready() and self.authorize(grant) is True and booking.ready())
         selected = self.select(booking.snapshot, None)
-        _require(selected is not None and reservation._verified(selected, booking.snapshot, claim.plan) == booking.offer)
+        checked = None if selected is None else reservation._verified(selected, booking.snapshot, claim.plan)
+        _require(checked == booking.offer)
         reservation._winner(booking.snapshot, candidate.current, claim, booking.offer, self.select)
         reservation._proof(db, config, booking, candidate, phase=phase, prompt=prompt)
         reason = _capacity(db, grant)

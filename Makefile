@@ -9,7 +9,7 @@ lint:
 	$(UV) run --locked ruff check .
 
 format-check:
-	$(UV) run --locked ruff format --check .
+	$(UV) run --locked ruff format --check --diff .
 
 typecheck:
 	$(UV) run --locked ty check
