@@ -64,6 +64,9 @@ class Observation:
     free_slots: int
     remaining_micros: int
 
+    def occupied(self) -> frozenset[str]:
+        return self.accepted | self.completed | self.uncertain | self.pending | self.held
+
     def blocked(self, key: str) -> str | None:
         """An unresolved assignment takes precedence even if an older result was accepted."""
         if key in self.uncertain:

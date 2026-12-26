@@ -204,7 +204,7 @@ def tick(
         if replace(previous, position=now.position) == now:
             return "unchanged", ()
     seen = now.seen
-    taken = seen.accepted | seen.completed | seen.uncertain | seen.pending | seen.held
+    taken = seen.occupied()
     if all(gap.key in taken for gap in seen.gaps):
         return "idle", ()
     if not seen.free_slots:

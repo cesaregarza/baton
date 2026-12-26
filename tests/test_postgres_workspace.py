@@ -149,6 +149,7 @@ def test_every_sqlite_object_is_ported_or_named_as_left_out(tmp_path: Path) -> N
         "agents/secretary/attention/state.py",
         "graph/entries.py",
         "integrations/secretary/instance.py",
+        "swarm/observer.py",
         "swarm/pipeline/lineage.py",
     }
 
