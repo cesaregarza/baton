@@ -17,7 +17,7 @@ from baton.swarm import dispatch, queue, receipts
 from baton.swarm.adapter import MAX_BRIEF, Seat
 from baton.swarm.dispatch import _occupied, _require, _store, _utc, record_path
 from baton.swarm.feedback import Outcome, Snapshot
-from baton.swarm.observer import Observer
+from baton.swarm.observer import HandoffStopped, Observer
 from baton.swarm.pipeline import PrivateOutput
 from baton.swarm.pipeline.lineage import digest
 
@@ -215,6 +215,8 @@ class _Booking:
         for name in choice.aliases - {choice.key}:
             _require(not _occupied(record_path(self.path.parent, choice.goal.workspace, name)))
         _producer(db, self.path.parent, self.offer, self.snapshot)
+        if not self.ready():
+            return {"status": "stopped", "starts": 0}
         if _occupied(self.path):
             replayed = self.verify(db) | {"status": "replayed"}
             return replayed if self.ready() else {"status": "stopped", "starts": 0}
@@ -227,10 +229,10 @@ class _Booking:
         stage = replace(choice.stage, exclusive_keys=choice.aliases | {choice.key})
         stage._unused(db, (choice.proposal.assignment,))
         reason = _capacity(db, self.request.max_pending, self.request.max_pending_micros, choice.goal.ceiling_micros)
-        if reason:
-            return {"status": reason, "starts": 0}
         if not self.ready():
             return {"status": "stopped", "starts": 0}
+        if reason:
+            return {"status": reason, "starts": 0}
         self.save(db, config)
         result = self.verify(db) | {"status": "reserved"}
         _require(self.ready())
@@ -266,7 +268,7 @@ def one(
             current, previous = pair
             initial = select(current, previous)
             if initial is None:
-                return {"status": "idle", "starts": 0}
+                return {"status": "stopped" if stop.is_set() else "idle", "starts": 0}
             offer = _verified(initial, current, pin)
             choice = offer.selection
             path = record_path(store, choice.goal.workspace, choice.key)
@@ -298,8 +300,9 @@ def one(
                     return {"status": "stopped", "starts": 0}
                 failure = {"status": "held", "starts": 0, "key": choice.key}
                 return booking.book(db, config)
+    except HandoffStopped:
+        # Never obscure a possible partial write, even when the observer did persist the stop.
+        return failure if failure["status"] == "held" else {"status": "stopped", "starts": 0}
     except Exception:
-        # Keep untrusted input, private paths and authority errors out of the response.
-        if isinstance(stop, threading.Event) and stop.is_set():
-            return {"status": "stopped", "starts": 0}
+        # Storage failures cannot confirm a durable stop. Keep private exception details out of the response.
         return failure

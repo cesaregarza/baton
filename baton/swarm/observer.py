@@ -40,6 +40,10 @@ class Result[T]:
     report: T | None = None
 
 
+class HandoffStopped(Exception):
+    """A failed callback coincided with STOP, and the observer committed the stop."""
+
+
 def _digest(snapshot: Snapshot) -> str:
     """Include adapter dataclass fields. The same input may be observed at several positions."""
     fields = asdict(replace(snapshot, position=0))
@@ -207,6 +211,8 @@ class Observer:
                 _pause(db, position)
         # Commit a STOP seen during replay or authorization before propagating the failure.
         if failure is not None:
+            if isinstance(failure, Exception):
+                raise HandoffStopped from failure
             raise failure
 
     def advance[T](

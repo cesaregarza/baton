@@ -523,7 +523,7 @@ def test_booking_rechecks_authority_parent_and_pending_limits_and_retains_aliase
 
     with monkeypatch.context() as patch:
         patch.setattr(receipts, "inspect", halt)
-        assert book(stop=stop)["status"] == "stopped"
+        assert book(stop=stop, max_pending=0)["status"] == "stopped"
     assert len(pipeline.report()["attempts"]) == 1
     stop.clear()
     assert book(stop=stop)["status"] == "stopped"
@@ -541,10 +541,14 @@ def test_booking_rechecks_authority_parent_and_pending_limits_and_retains_aliase
     assert len(pipeline.report()["attempts"]) == 3
 
 
-def test_stop_during_failed_handoff_requires_a_new_grant(observed_job):
+def test_stop_during_failed_handoff_requires_a_new_grant(observed_job, tmp_path):
     _, _, book = observed_job(1)
     stop = threading.Event()
     stop.set()
+    path = book.keywords["observer"].directory
+    moved = path.rename(tmp_path / "unavailable")
+    assert book(stop=stop)["status"] == "refused"
+    moved.rename(path)
     assert book(stop=stop, replay=pytest.fail)["status"] == "stopped"
     stop.clear()
     assert book()["status"] == "stopped"
@@ -558,6 +562,15 @@ def test_stop_during_failed_handoff_requires_a_new_grant(observed_job):
         assert book(stop=stop, **{callback: interrupt})["status"] == "stopped"
         stop.clear()
         assert book(stop=stop)["status"] == "stopped"
+
+    def idle(*args):
+        stop.set()
+        return None
+
+    _, _, book = observed_job(4, grant=4)
+    assert book(stop=stop, select=idle)["status"] == "stopped"
+    stop.clear()
+    assert book(stop=stop)["status"] == "stopped"
 
 
 def test_intake_cannot_replace_a_producer(observed_job, job):
@@ -593,14 +606,19 @@ def test_commit_failure_after_record_creation_does_not_rebook(observed_job, job,
     _, candidate, book = observed_job(1)
     pipeline = candidate.selection.stage.pipeline
     create = receipts.create
+    stop = threading.Event()
 
     def interrupted(*args, **kwargs):
         create(*args, **kwargs).close()
+        stop.set()
         raise InterruptedError
 
     with monkeypatch.context() as patch:
         patch.setattr(receipts, "create", interrupted)
-        assert book()["status"] == "held"
+        assert book(stop=stop)["status"] == "held"
+    stop.clear()
+    assert book(stop=stop)["status"] == "stopped"
+    _, _, book = observed_job(2, grant=2)
     path = dispatch.record_path(job["store"], pipeline.workspace, candidate.selection.key)
     before = test_swarm.unchanged(path)
     assert book()["status"] == "held" and test_swarm.unchanged(path) == before
