@@ -11,7 +11,7 @@ import stat
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -85,9 +85,15 @@ def _occupied(path: Path) -> bool:
     return True
 
 
+def _utc(value: datetime) -> datetime:
+    # Comparisons in the same time zone ignore fold during a repeated hour.
+    _require(value.utcoffset() is not None)
+    return value.astimezone(UTC)
+
+
 def _validated(choice: Selection) -> Selection:
     goal, seen, stage = choice.goal, choice.seen, choice.stage
-    _require(choice.expires.utcoffset() is not None)
+    expires = _utc(choice.expires)
     (decision,) = planning.dry_run(goal, seen, [choice.proposal.dump()])
     _require(decision.reason == "eligible" and decision.proposal == choice.proposal)
     _require(isinstance(choice.aliases, frozenset) and all(map(receipts.FIELDS["assignment_id"], choice.aliases)))
@@ -95,7 +101,7 @@ def _validated(choice: Selection) -> Selection:
     _require(goal.workspace == stage.pipeline.workspace and not stage.exclusive_keys)
     # The supervisor may reuse a mutable dictionary when rebuilding the private input mapping.
     frozen = replace(stage, private_inputs=MappingProxyType(dict(stage.private_inputs)))
-    return replace(choice, stage=frozen)
+    return replace(choice, stage=frozen, expires=expires)
 
 
 class _Guard(LaunchAdapter):
@@ -144,7 +150,7 @@ class _Guard(LaunchAdapter):
                 and ticket["label"] == request.queue.label
             )
             _require(choice.stage.pending(request.run, choice.proposal.assignment))
-        _require(self.now() < choice.expires and not self.stop.is_set())
+        _require(_utc(self.now()) < choice.expires and not self.stop.is_set())
 
     def check(self, phase: Literal["reserve", "admit", "start"], plan: SeatPlan | None = None) -> bool:
         request = self.request

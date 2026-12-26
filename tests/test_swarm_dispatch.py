@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 import test_swarm
@@ -220,6 +221,26 @@ def test_dispatch_requires_an_intact_route_approved_snapshot_and_private_storage
     monkeypatch.delenv(queue.DIRECTORY_ENV)
     assert offer(job)["status"] == "refused"
     assert not host and not job["client"].prepared and not choice.stage.pipeline.report()["attempts"]
+
+
+def test_dispatch_checks_elapsed_time_and_deadline_changes_during_the_repeated_hour(host, job):
+    first = datetime(2026, 11, 1, 1, 15, tzinfo=ZoneInfo("America/Chicago"))
+    deadline = first.replace(minute=45)
+    choice = replace(job["select"](), expires=deadline)
+    assert offer(job, select=lambda: choice, now=lambda: first.replace(fold=1))["status"] == "refused"
+    assert offer(job, select=lambda: choice, now=lambda: first.replace(tzinfo=None))["status"] == "refused"
+    naive = replace(choice, expires=deadline.replace(tzinfo=None))
+    assert offer(job, select=lambda: naive, now=lambda: first)["status"] == "refused"
+
+    def grant(request):
+        nonlocal choice
+        # Both deadlines are still in the future, but only the first was authorized.
+        choice = replace(choice, expires=deadline.replace(fold=1))
+        return True
+
+    assert offer(job, select=lambda: choice, now=lambda: first, authorize=grant)["status"] == "refused"
+    assert choice.expires.fold == 1
+    assert not host and not list(job["store"].iterdir()) and not choice.stage.pipeline.report()["attempts"]
 
 
 def test_dispatch_respects_other_record_locations_in_the_pipeline_and_never_guesses_parents(host, job, tmp_path):
