@@ -244,7 +244,7 @@ read, or borrows an existing transaction.
 
 ### Secretary workflow
 
-The [secretary developer guide](../baton/experiments/secretary/README.md) documents model setup, host delivery,
+The [secretary developer guide](../baton/experiments/secretary/GUIDE.md) documents model setup, host delivery,
 and source references. The planned principal feedback loop is described in the [roadmap](roadmap.md).
 
 Installation binds the activation floor to the current database head. Standalone implicit decisions check due

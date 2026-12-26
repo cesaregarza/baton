@@ -11,7 +11,7 @@ Use this skill when setting up or operating a Baton secretary instance that pres
 
 1. Check the current Codex hook support using the installed `codex --help` and the in-product `/hooks` command. If the installed version does not support the required hook events, stop and report that; do not guess a compatible configuration.
 2. Copy this skill folder into the project at `.agents/skills/baton-secretary-codex/` so it is available to that project's Codex sessions.
-3. Choose an absolute, private, empty destination directory for the instance. Use a complete v3 secretary policy, Baton config, and project paths. Start from the [policy example](../../../baton/experiments/secretary/README.md#policy); do not omit explicit model or decision-engine settings.
+3. Choose an absolute, private, empty destination directory for the instance. Use a complete v3 secretary policy, Baton config, and project paths. Start from the [policy example](../../../baton/experiments/secretary/GUIDE.md#policy); do not omit explicit model or decision-engine settings.
 4. Generate the integration artifacts with the repository's current CLI:
 
    ```sh
@@ -82,4 +82,4 @@ Verify with a synthetic config and inspect `status`, hook visibility, and delive
 
 - [Codex hooks](https://learn.chatgpt.com/docs/hooks)
 - [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
-- [Secretary harness and policy](../../../baton/experiments/secretary/README.md)
+- [Secretary harness and policy](../../../baton/experiments/secretary/GUIDE.md)

@@ -49,7 +49,7 @@ delivery ranges merge only when contiguous, so acknowledging a later wake cannot
 
 From the repository environment where `baton` is importable, use absolute paths:
 
-Create the version 3 policy using the complete [policy example](../../baton/experiments/secretary/README.md#policy).
+Create the version 3 policy using the complete [policy example](../../baton/experiments/secretary/GUIDE.md#policy).
 Set `principal` to the actual Baton role and choose stable `secretary_id` and explicit provider settings. The
 policy is the same whether the principal runs in Codex or Claude Code.
 

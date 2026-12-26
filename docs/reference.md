@@ -707,7 +707,7 @@ host-side policy file or policy configuration. The MCP tool `read_secretary_summ
 read. Local secretary actions require a version 3 JSON policy with `principal`, stable
 `secretary_id`, explicit `model` and `decision_engine` objects, `max_tool_calls`, `max_events`, `context_bytes`,
 `summary_bytes`, `wake_threshold`, `retry_initial_seconds`, `retry_max_seconds`, `max_attempts`, and
-`digest_seconds`. The [secretary guide](../baton/experiments/secretary/README.md#policy) has a complete example.
+`digest_seconds`. The [secretary guide](../baton/experiments/secretary/GUIDE.md#policy) has a complete example.
 `decide` writes private assessment/queue state and appends deliverable summaries to `baton.db`, so the local
 database must be writable. `read` reads source messages from a read-only snapshot; `summaries` only reads the archive.
 Model and engine IDs and HTTP endpoints are selected in the policy; Baton does not supply model, URL, or

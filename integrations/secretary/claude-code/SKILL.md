@@ -11,7 +11,7 @@ Use this skill when setting up or operating a Baton secretary instance that pres
 
 1. Check the installed Claude Code version and official hook docs for `SessionStart`, `Stop`, background hooks, and `FileChanged`. Confirm the generated `FileChanged` hook's `asyncRewake` setting is supported by the installed version before applying hooks. If not, stop and report the version limitation.
 2. Copy this skill folder into the project at `.claude/skills/baton-secretary-claude-code/` so it is available to that project's Claude Code sessions.
-3. Choose an absolute, private, empty destination directory for the instance. Use a complete v3 secretary policy, Baton config, and project paths. Start from the [policy example](../../../baton/experiments/secretary/README.md#policy); do not omit explicit model or decision-engine settings.
+3. Choose an absolute, private, empty destination directory for the instance. Use a complete v3 secretary policy, Baton config, and project paths. Start from the [policy example](../../../baton/experiments/secretary/GUIDE.md#policy); do not omit explicit model or decision-engine settings.
 4. Generate the integration artifacts with the repository's current CLI:
 
    ```sh
@@ -82,4 +82,4 @@ Verify with a synthetic config and inspect `status`, hook visibility, and delive
 
 - [Claude Code hooks](https://code.claude.com/docs/en/hooks#filechanged)
 - [Background hooks](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background)
-- [Secretary harness and policy](../../../baton/experiments/secretary/README.md)
+- [Secretary harness and policy](../../../baton/experiments/secretary/GUIDE.md)
