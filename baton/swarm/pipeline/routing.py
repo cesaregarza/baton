@@ -69,6 +69,19 @@ def _reserve_root(db: Connection, sample: str, identity: str, offered: bool) -> 
     return "enrolled"
 
 
+def _overlap(db: Connection, keys: frozenset[str], *, planned_only: bool) -> bool:
+    """Aliases from the original reservation still protect a renamed key after another alias changes."""
+    return (
+        db.execute(
+            """SELECT 1 FROM decisions AS d, json_each(d.details, '$.aliases') AS alias
+               WHERE alias.value IN (SELECT value FROM json_each(?))
+               AND (?=0 OR json_extract(d.details, '$.reservation') IS NOT NULL) LIMIT 1""",
+            (json.dumps(sorted(keys)), int(planned_only)),
+        ).fetchone()
+        is not None
+    )
+
+
 @dataclass(frozen=True)
 class Stage:
     """The supervisor names the pinned baseline and supplies private parents by assignment ID.
@@ -87,6 +100,8 @@ class Stage:
         """Serialize the cross-version check with the decision and the exclusive launch record create."""
         if len(work) != 1 or work[0].id not in self.exclusive_keys or not all(map(machine_id, self.exclusive_keys)):
             raise InvalidRequest("exclusive dispatch needs one assignment and its equivalent IDs")
+        if _overlap(db, self.exclusive_keys, planned_only=False):
+            raise InvalidRequest("an equivalent assignment already has a reservation")
         for key in self.exclusive_keys:
             # Machine IDs contain neither '/' nor glob metacharacters. Use the decisions primary-key index.
             if db.execute("SELECT 1 FROM decisions WHERE identity GLOB ? LIMIT 1", (key + "/*",)).fetchone():
@@ -169,6 +184,8 @@ class Stage:
         with self.pipeline.transaction() as (db, config):
             if self.exclusive_keys:
                 self._unused(db, work)
+            elif _overlap(db, frozenset(one.id for one in work), planned_only=True):
+                raise InvalidRequest("a planned reservation cannot be launched or resumed")
             self._pin(db, config["host"], plan | {"host": digest(host)}, goal)
             draw = self._book(db, plan, work, bindings, spec, config["seed"], resume)
             yield draw
@@ -182,6 +199,7 @@ class Stage:
         spec: dict[str, Any] | None,
         seed: int,
         resume: bool,
+        reservation: dict[str, Any] | None = None,
     ) -> Selection:
         names = {one.id for one in work}
         settings, brief = None, None
@@ -207,6 +225,10 @@ class Stage:
         sealed = [self.pipeline.run, plan, self.name, self.baseline, [sig for _, sig, _ in choices], draw]
         if self.exclusive_keys:
             sealed.append(sorted(self.exclusive_keys))  # An ordinary stage cannot resume this reservation.
+            choices[0][2]["aliases"] = sorted(self.exclusive_keys)
+        if reservation is not None:
+            choices[0][2]["reservation"] = reservation
+            sealed.append(reservation)
         plan["pipeline"] = digest(sealed)
         _save(db, plan, choices, draw, resume)
         return (draw, brief) if draw else None

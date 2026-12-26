@@ -159,6 +159,33 @@ class Observer:
                     raise InvalidRequest("observer store does not match this workspace or file")
                 yield db, row
 
+    @contextmanager
+    def current(
+        self, position: int, pin: str, replay: Callable[[int, str], Snapshot]
+    ) -> Generator[tuple[Snapshot, Snapshot | None] | None]:
+        """Hold the exact committed observation through a local handoff, yielding None on STOP.
+
+        Rebuild even after a lost preview. A newer observation or STOP cannot commit during the handoff.
+        """
+        with self._transaction() as (db, state):
+            if state["stopped_through"] is not None:
+                yield None
+                return
+            rows = db.execute("SELECT * FROM observations WHERE applied=1 ORDER BY position DESC LIMIT 2").fetchall()
+            if type(position) is not int or not rows or (position, pin) != (rows[0]["position"], rows[0]["pin"]):
+                raise InvalidRequest("handoff needs the latest committed observation")
+            snapshots = []
+            for row in rows:
+                snapshot = replay(row["position"], row["pin"])
+                if _stopped(snapshot, self.workspace, row["position"]):
+                    _pause(db, position)
+                    yield None
+                    return
+                if _digest(snapshot) != row["digest"]:
+                    raise InvalidRequest("saved observation no longer matches its evidence")
+                snapshots.append(snapshot)
+            yield snapshots[0], snapshots[1] if len(snapshots) == 2 else None
+
     def advance[T](
         self,
         position: int,
