@@ -19,7 +19,7 @@ On a Unix-like system with Git, [uv](https://docs.astral.sh/uv/getting-started/i
 ```sh
 git clone https://github.com/cesaregarza/baton.git
 cd baton
-uv run --locked python examples/wide_research.py
+uv run --locked --no-dev python examples/wide_research.py
 ```
 
 Three scripted agents post links to fictional build reports on a temporary Baton board.
@@ -42,7 +42,7 @@ or add `--json` for a machine-readable result.
 From the same checkout, inspect a synthetic launch and a separate A/B test offline.
 
 ```sh
-uv run --locked baton swarm dashboard --demo
+uv run --locked --no-dev baton swarm dashboard --demo
 ```
 
 Open the local link in your terminal and select a worker to inspect its outcome. Press Ctrl+C to stop.
@@ -68,7 +68,7 @@ The tenth has no evidence.
 A finding can also create work outside the initial plan. In this
 [scripted planning loop](docs/swarm-adapters.md#follow-a-finding-into-the-next-assignment),
 a reader discovers a new source. Only after independent review can the planner use it to propose
-two follow-up checks. Run `uv run --locked python integrations/swarm-adapter/iteration.py`.
+two follow-up checks. Run `uv run --locked --no-dev python integrations/swarm-adapter/iteration.py`.
 
 | Task | How Baton helps |
 | --- | --- |
@@ -92,7 +92,7 @@ The [demo](examples/handoff.py) runs a review between two persistent roles in se
 It ignores existing `BATON_*` settings and removes its temporary database on exit.
 
 ```sh
-uv run --locked python examples/handoff.py --json
+uv run --locked --no-dev python examples/handoff.py --json
 ```
 
 The worker asks for missing upgrade steps. A plain reply leaves both the request and the job open.
@@ -107,7 +107,7 @@ The worker verifies the change and resolves the post. The planner moves the job 
 
 <a name="following-along-in-a-browser"></a>
 
-To watch each step, run `uv run --locked python examples/handoff.py --dashboard`.
+To watch each step, run `uv run --locked --no-dev python examples/handoff.py --dashboard`.
 Open the [thread](docs/people.md#read-only-dashboard) and job links, press Enter in the terminal,
 then refresh both pages. Press Enter again to stop. Choose another port with `--dashboard 8768`.
 

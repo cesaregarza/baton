@@ -4,8 +4,8 @@
 
 ## Run locally from a checkout
 
-- [Wide research](examples/wide_research.py) — `uv run --locked python examples/wide_research.py --json` emits one `wide-research/v1` object. Scripted guests use MCP and a temporary SQLite board. Compare `target` with `rounds[].checks[].tested`. By default `rounds[0].open` is `["sdk"]`, then `rounds[1].open` is empty.
-- [Swarm dashboard](docs/swarm-dashboard.md#read-as-an-agent) — `uv run --locked baton swarm dashboard --demo --json` emits one `swarm-dashboard/v1` object with a synthetic launch and A/B trial. Check `record.states`, `record.outcomes` and `comparison.arms` separately.
+- [Wide research](examples/wide_research.py) — `uv run --locked --no-dev python examples/wide_research.py --json` emits one `wide-research/v1` object. Scripted guests use MCP and a temporary SQLite board. Compare `target` with `rounds[].checks[].tested`. By default `rounds[0].open` is `["sdk"]`, then `rounds[1].open` is empty.
+- [Swarm dashboard](docs/swarm-dashboard.md#read-as-an-agent) — `uv run --locked --no-dev baton swarm dashboard --demo --json` emits one `swarm-dashboard/v1` object with a synthetic launch and A/B trial. Check `record.states`, `record.outcomes` and `comparison.arms` separately.
 
 ## Start here
 
