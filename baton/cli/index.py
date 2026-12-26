@@ -184,7 +184,7 @@ def _attention(config: Config, args: Any) -> Any:
 
 
 def _graph_export(config: Config, args: Any) -> Any:
-    from baton.graph.export import export_source, invalid_graph
+    from baton.experiments.graph.export import export_source, invalid_graph
 
     return invalid_graph(
         lambda: _index(
@@ -205,8 +205,8 @@ def _graph_export(config: Config, args: Any) -> Any:
 
 
 def _graph_publish(config: Config, args: Any) -> Any:
-    from baton.graph.export import invalid_graph
-    from baton.graph.publication import publish_graph
+    from baton.experiments.graph.export import invalid_graph
+    from baton.experiments.graph.publication import publish_graph
 
     return invalid_graph(
         lambda: _index(
@@ -226,14 +226,14 @@ def _graph_publish(config: Config, args: Any) -> Any:
 
 
 def _add_graph_commands(index: Any) -> None:
-    export = index.add_parser("graph-export", help="save a complete native prefix for graph generation")
+    export = index.add_parser("graph-export", help="export a native prefix for experimental graph generation")
     export.add_argument("--conversation", required=True)
     export.add_argument("--file", required=True)
     export.add_argument("--through-seq", type=int)
     export.add_argument("--max-posts", type=int, default=10_000)
     export.add_argument("--max-bytes", type=int, default=20_000_000)
     export.set_defaults(handler=_graph_export)
-    publish = index.add_parser("graph-publish", help="publish a completed graph as a cumulative summary")
+    publish = index.add_parser("graph-publish", help="publish an experimental graph as a cumulative summary")
     publish.add_argument("--producer", required=True)
     publish.add_argument("--source", required=True)
     publish.add_argument("--state", required=True)
@@ -242,7 +242,7 @@ def _add_graph_commands(index: Any) -> None:
     publish.set_defaults(handler=_graph_publish)
     worker = index.add_parser(
         "graph-worker",
-        help="administer the background graph producer ([graph_worker]); generation itself runs under `baton serve`",
+        help="administer the experimental graph producer ([graph_worker]); generation itself runs under `baton serve`",
     ).add_subparsers(dest="graph_worker_command", required=True)
     worker.add_parser(
         "status", help="the worker ledger: records, daily call budget, recent sanitized outcomes and the meter"
@@ -255,18 +255,18 @@ def _add_graph_commands(index: Any) -> None:
 
 
 def _status(config: Config) -> Any:
-    from baton.graph.worker import status
+    from baton.experiments.graph.worker import status
 
     return status(config)
 
 
 def _reset(config: Config, conversation_id: str) -> Any:
-    from baton.graph.worker import reset
+    from baton.experiments.graph.worker import reset
 
     return reset(config, conversation_id)
 
 
 def invalid_worker(operation: Any) -> Any:
-    from baton.graph.export import invalid_graph
+    from baton.experiments.graph.export import invalid_graph
 
     return invalid_graph(operation)

@@ -700,13 +700,14 @@ After `tool_error`, `send_unconfirmed` or an effect that was not recorded, look 
 the conversation's history, or ask the recipient of a direct message. If you gave a `--request-id`, the same
 command with the same ID stores no second message. Without one, a repeat can store a second message.
 
-Secretary assessment, worker, hook, and acknowledgement actions are host-local. `secretary summaries` also supports
+The [Secretary experiment](README.md#experiments) runs assessment, worker, hook, and acknowledgement actions
+on the host. `secretary summaries` also supports
 an authenticated remote read through `--host`; the token role selects the archive principal, and this read needs no
 host-side policy file or policy configuration. The MCP tool `read_secretary_summaries` provides the same role-scoped
 read. Local secretary actions require a version 3 JSON policy with `principal`, stable
 `secretary_id`, explicit `model` and `decision_engine` objects, `max_tool_calls`, `max_events`, `context_bytes`,
 `summary_bytes`, `wake_threshold`, `retry_initial_seconds`, `retry_max_seconds`, `max_attempts`, and
-`digest_seconds`. The [secretary guide](../baton/agents/secretary/README.md#policy) has a complete example.
+`digest_seconds`. The [secretary guide](../baton/experiments/secretary/README.md#policy) has a complete example.
 `decide` writes private assessment/queue state and appends deliverable summaries to `baton.db`, so the local
 database must be writable. `read` reads source messages from a read-only snapshot; `summaries` only reads the archive.
 Model and engine IDs and HTTP endpoints are selected in the policy; Baton does not supply model, URL, or
@@ -781,10 +782,9 @@ events addressed to or authored by the principal and relevant job events in `del
 IDs and conversation IDs for opening the cited thread. A page holds at most `--limit` events or messages (default
 20, maximum 100) and aims for `--max-bytes` (default 256 KiB); one oversized entry may be returned alone.
 Position-based reads return `through_pos` for the next page; ID-based reads report any `not_read` IDs. `read` opens
-the database read-only, needs no `--state`, and writes nothing; the canonical module command is
-`python -m baton.agents.secretary.inbox.read`. `python -m baton.secretary_read` is a compatibility module
-wrapper with the same options; there is no `baton.secretary_read` executable. `python -m baton.agents.secretary.attention.decide`
-is the canonical decision module; `python -m baton.secretary_decide` remains a compatibility module wrapper.
+the database read-only, needs no `--state`, and writes nothing. Standalone scripts can use
+`python -m baton.experiments.secretary.inbox.read` and `python -m baton.experiments.secretary.attention.decide`.
+The original `python -m baton.secretary_read` and `python -m baton.secretary_decide` commands accept the same options.
 
 Secretary policy and installed-instance configuration code lives in `baton.config.secretary`. The Baton host
 TOML format is unchanged. Secretary policy version 3 is required; policies v1 and v2 are unsupported. Private

@@ -9,9 +9,9 @@ import json
 from secretary_support import make_world
 from test_secretary_delivery import _worker
 
-from baton.agents.secretary.attention.health import ModelHealth
-from baton.agents.secretary.attention.state import AttentionLog
 from baton.config.secretary import load_policy
+from baton.experiments.secretary.attention.health import ModelHealth
+from baton.experiments.secretary.attention.state import AttentionLog
 
 
 def test_startup_clears_only_current_missing_credential_failure(tmp_path, monkeypatch) -> None:

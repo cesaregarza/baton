@@ -9,7 +9,7 @@ import pytest
 from secretary_support import archived_summary_count, conversation, make_world, say
 from test_secretary_recovery import _step, _worker
 
-from baton.agents.secretary.attention.decide import SecretaryUnavailable
+from baton.experiments.secretary.attention.decide import SecretaryUnavailable
 
 
 def _policy(world, **changes: object) -> None:
@@ -19,8 +19,8 @@ def _policy(world, **changes: object) -> None:
 
 
 def _windows(world) -> list[tuple[int, int, str, int, int, str]]:
-    from baton.agents.secretary.attention.backlog import Backlog
-    from baton.agents.secretary.attention.state import AttentionLog
+    from baton.experiments.secretary.attention.backlog import Backlog
+    from baton.experiments.secretary.attention.state import AttentionLog
 
     backlog = Backlog(AttentionLog(world.state_path, world.config.data_dir, "planner"))
     with backlog.log.connection() as conn:
@@ -63,15 +63,15 @@ def test_saved_result_recovers_after_persist_crash_without_reassessment(
     changed_engine_plan,
     kind,
 ) -> None:
-    from baton.agents.secretary.attention import decide as decide_module
-    from baton.integrations.secretary.worker import Worker
+    from baton.experiments.secretary.attention import decide as decide_module
+    from baton.experiments.secretary.integration.worker import Worker
 
     with make_world(tmp_path) as world:
         room = conversation(world)
         worker, model = _worker(world, tmp_path, plan=model_plan)
         model.set_engine_plan(engine_plan)
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         sent = say(world, room, "worker", "Keep this assessment available for recovery", attention=["planner"])
 
@@ -127,7 +127,7 @@ def test_untriggered_standalone_retry_waits_then_recovers_old_page_before_new_tr
         worker, model = _worker(world, tmp_path, plan={"steps": [{"exit": 1}, {}, {}]})
         _policy(world, max_events=1, retry_initial_seconds=1, retry_max_seconds=1)
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         secretary = worker.instance.secretary
         asyncio.run(secretary.activate())
         first = say(world, room, "worker", "This first page fails and must be retained", attention=["planner"])
@@ -181,7 +181,7 @@ def test_untriggered_digest_retry_returns_acknowledgeable_keep_summary(tmp_path,
         )
         _policy(world, retry_initial_seconds=1, retry_max_seconds=1, digest_seconds=1)
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         secretary = worker.instance.secretary
         asyncio.run(secretary.activate())
         sent = say(world, room, "worker", "Hold this event for a scheduled digest", attention=["planner"])

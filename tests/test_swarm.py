@@ -33,10 +33,10 @@ from topic_backing import back_topics
 from baton import auth, config, datadir, remote
 from baton.cli import swarm as swarm_cli
 from baton.cli.main import _parser, main
+from baton.clients import native
+from baton.clients.native import CODEX_CATALOG_CLEARED
 from baton.database import connection
 from baton.errors import BatonError, Forbidden
-from baton.graph import native
-from baton.graph.native import CODEX_CATALOG_CLEARED
 from baton.messages import content as message_content
 from baton.swarm import assignments, bridge, launcher, queue, receipts, recovery
 from baton.swarm.providers import PROVIDERS, Codex, Turn

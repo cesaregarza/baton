@@ -10,13 +10,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from baton.agents.secretary.connections.decisions import (
+from baton.experiments.secretary.connections.decisions import (
     AttentionDecision,
     AttentionVerdict,
     EngineUnavailable,
     JevDecisionEngine,
 )
-from baton.agents.secretary.harness.tools import SecretaryTools
+from baton.experiments.secretary.harness.tools import SecretaryTools
 
 
 @pytest.mark.parametrize(
@@ -81,7 +81,7 @@ def test_engine_failure_is_logged_with_safe_category_and_remains_inspectable(cap
             )
 
     tools = SecretaryTools({}, engine=BrokenEngine())
-    with caplog.at_level(logging.WARNING, logger="baton.agents.secretary.harness.tools"):
+    with caplog.at_level(logging.WARNING, logger="baton.experiments.secretary.harness.tools"):
         assert asyncio.run(tools.evaluate({"events": []}, 1)) is None
 
     assert tools.health == {"status": "unavailable", "last_failure": "transport"}

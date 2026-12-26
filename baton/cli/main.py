@@ -7,15 +7,16 @@ import logging
 import os
 
 from baton import config as config_module
-from baton import datadir, remote, wakes
-from baton.cli import conversations, identity, index, jobs, messages, secretary, swarm
-from baton.cli import remote as remote_cli
+from baton import datadir, remote
 from baton.cli.common import db, print_json
 from baton.config import ConfigError
 from baton.errors import BatonError
 
 
 def main(argv: list[str] | None = None) -> int:
+    from baton.cli import identity, swarm
+    from baton.cli import remote as remote_cli
+
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command == "secretary" and args.state is None and args.secretary_command not in {"read", "summaries"}:
@@ -77,6 +78,9 @@ def _require_supported_mode(args: argparse.Namespace) -> None:
 
 
 def _parser() -> argparse.ArgumentParser:
+    from baton import wakes
+    from baton.cli import conversations, identity, index, jobs, messages, secretary, swarm
+
     parser = argparse.ArgumentParser(
         prog="baton", description="Coordinate agent swarms, compare workers and track conversations and jobs."
     )

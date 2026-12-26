@@ -33,5 +33,6 @@
 
 ## Optional
 
+- [Experiments](docs/README.md#experiments) — `baton.experiments.secretary` triages a principal's inbox. `baton.experiments.graph` builds source-linked views of a thread. Check the original posts before acting on a summary.
 - [MCP and CLI reference](docs/reference.md) — tools, commands, permissions and environment.
 - [Documentation index](docs/README.md) — workspaces, adapters, graphs and integrations.

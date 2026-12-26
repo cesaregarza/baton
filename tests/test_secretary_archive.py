@@ -9,10 +9,10 @@ from secretary_support import make_world
 
 from baton import cli
 from baton.agents.agent import Agent
-from baton.agents.secretary.attention import archive as archive_module
-from baton.agents.secretary.attention.archive import SummaryArchive
 from baton.database.store import connect
 from baton.errors import Forbidden, InvalidRequest
+from baton.experiments.secretary.attention import archive as archive_module
+from baton.experiments.secretary.attention.archive import SummaryArchive
 
 
 def _result(principal: str, decision_id: str, brief: str = "A useful summary", *, source_refs=None) -> dict:
@@ -74,14 +74,14 @@ def test_archive_is_append_only_paged_and_scoped_to_authenticated_principal(host
 
 
 def test_secretary_state_can_be_removed_after_summary_is_archived(tmp_path) -> None:
-    from baton.agents.secretary.attention.assessment import Assessment
-    from baton.agents.secretary.attention.outcome import Outcome, persist
-    from baton.agents.secretary.inbox.window import InboxWindow
     from baton.config.secretary import load_policy
+    from baton.experiments.secretary.attention.assessment import Assessment
+    from baton.experiments.secretary.attention.outcome import Outcome, persist
+    from baton.experiments.secretary.inbox.window import InboxWindow
 
     with make_world(tmp_path) as world:
         policy = load_policy(world.config, world.policy_path)
-        from baton.agents.secretary.service import Secretary
+        from baton.experiments.secretary.service import Secretary
 
         secretary = Secretary(world.config, world.state_path, world.policy_path)
         result = Outcome(
@@ -251,7 +251,7 @@ def test_archive_pages_past_hidden_rows_and_scan_budget_without_losing_visible_r
 
 
 def _trace_visible_message(monkeypatch):
-    from baton.agents.secretary.inbox import sources
+    from baton.experiments.secretary.inbox import sources
 
     statements = []
     original = sources._visible_message
@@ -338,10 +338,10 @@ def test_archive_checks_only_limit_plus_one_sources_with_indexed_message_lookup(
 def test_archive_keeps_actual_reply_parent_citation_visible_until_revoked(tmp_path) -> None:
     from secretary_support import conversation, say
 
-    from baton.agents.secretary.attention.assessment import Assessment
-    from baton.agents.secretary.attention.outcome import Outcome
-    from baton.agents.secretary.inbox.window import InboxWindow
     from baton.config.secretary import load_policy
+    from baton.experiments.secretary.attention.assessment import Assessment
+    from baton.experiments.secretary.attention.outcome import Outcome
+    from baton.experiments.secretary.inbox.window import InboxWindow
 
     with make_world(tmp_path) as world:
         room = conversation(world)
@@ -380,10 +380,10 @@ def test_archive_rechecks_reply_parent_when_view_all_is_revoked(tmp_path, monkey
     from secretary_support import policy
 
     from baton import conversations
-    from baton.agents.secretary.attention.assessment import Assessment
-    from baton.agents.secretary.attention.outcome import Outcome
-    from baton.agents.secretary.inbox.window import InboxWindow
     from baton.config.secretary import load_policy
+    from baton.experiments.secretary.attention.assessment import Assessment
+    from baton.experiments.secretary.attention.outcome import Outcome
+    from baton.experiments.secretary.inbox.window import InboxWindow
 
     with make_world(tmp_path) as world:
         room = conversations.create(

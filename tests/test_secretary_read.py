@@ -17,7 +17,7 @@ import pytest
 from secretary_support import conversation, make_world, say, table_hashes
 
 import baton
-import baton.agents.secretary.inbox.read as read_module
+import baton.experiments.secretary.inbox.read as read_module
 from baton import cli, conversations, events, jobs, messages
 from baton.database import store
 from baton.database.store import transaction
@@ -262,8 +262,7 @@ def test_the_read_path_opens_baton_read_only_and_writes_nothing(tmp_path, capsys
 
 
 def test_the_standalone_entry_prints_the_same_page_and_exit_status_as_the_subcommand(tmp_path, capsys) -> None:
-    """The page through the standalone `main`, in this process; then one real `python -m baton.secretary_read` run,
-    a refusal, because only a nonzero code shows that the module entry hands main's exit status on."""
+    """A real refusal verifies that each standalone command forwards the nonzero exit status."""
     with make_world(tmp_path) as world:
         messages.send(world.baton, sender="worker", recipient="planner", text="Same words")
         code, from_cli = _read(world, capsys, "--after", "0", "--limit", "5")
@@ -271,14 +270,20 @@ def test_the_standalone_entry_prints_the_same_page_and_exit_status_as_the_subcom
         standalone = read_module.main([*options, "--limit", "5"])
         assert (code, standalone) == (0, 0) and json.loads(capsys.readouterr().out) == from_cli
         root = Path(baton.__file__).resolve().parents[1]
-        refused = subprocess.run(
-            [sys.executable, "-m", "baton.secretary_read", *options, "--limit", "0"],
-            capture_output=True,
-            text=True,
-            env={**os.environ, "PYTHONPATH": str(root)},
-            check=False,
-        )
-        assert refused.returncode == 1 and json.loads(refused.stdout)["error"] == "invalid_request"
+        for module in (
+            "baton.secretary_read",
+            "baton.agents.secretary.inbox.read",
+            "baton.experiments.secretary.inbox.read",
+        ):
+            refused = subprocess.run(
+                [sys.executable, "-m", module, *options, "--limit", "0"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONPATH": str(root)},
+                check=False,
+            )
+            assert refused.returncode == 1 and json.loads(refused.stdout)["error"] == "invalid_request", module
+            assert "RuntimeWarning" not in refused.stderr
 
 
 def test_a_read_outside_its_bounds_is_refused_before_anything_is_read(tmp_path, capsys) -> None:
@@ -401,7 +406,7 @@ def test_read_refuses_to_migrate_an_old_source_database(tmp_path) -> None:
     import sqlite3
     from dataclasses import replace
 
-    from baton.agents.secretary.inbox import read as secretary_read
+    from baton.experiments.secretary.inbox import read as secretary_read
 
     with make_world(tmp_path) as world:
         old_dir = tmp_path / "old-schema"

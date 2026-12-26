@@ -10,13 +10,13 @@ from pathlib import Path
 from secretary_support import archived_summary_count, conversation, make_world, say, table_hashes
 from test_secretary_model import Model
 
-from baton.agents.secretary import Secretary
-from baton.agents.secretary.attention.backlog import Backlog
-from baton.agents.secretary.attention.runtime import DatabaseWorker
-from baton.agents.secretary.attention.state import AttentionLog
-from baton.integrations.secretary.hooks import receive
-from baton.integrations.secretary.instance import Instance
-from baton.integrations.secretary.worker import Worker
+from baton.experiments.secretary import Secretary
+from baton.experiments.secretary.attention.backlog import Backlog
+from baton.experiments.secretary.attention.runtime import DatabaseWorker
+from baton.experiments.secretary.attention.state import AttentionLog
+from baton.experiments.secretary.integration.hooks import receive
+from baton.experiments.secretary.integration.instance import Instance
+from baton.experiments.secretary.integration.worker import Worker
 
 
 def _worker(world, tmp_path: Path, *, plan: dict | None = None, product: str = "claude-code"):
@@ -116,7 +116,7 @@ def test_failed_page_is_recorded_and_does_not_block_later_new_work(tmp_path, mon
         )
         asyncio.run(worker.instance.secretary.activate())
         first = say(world, room, "worker", "This page will fail once", attention=["planner"])
-        monkeypatch.setattr("baton.integrations.secretary.worker.time.time", lambda: 100.0)
+        monkeypatch.setattr("baton.experiments.secretary.integration.worker.time.time", lambda: 100.0)
 
         failure = asyncio.run(_step(worker))
         failed_through = Backlog(AttentionLog(world.state_path, world.config.data_dir, "planner")).scanned()
@@ -166,7 +166,7 @@ def test_held_page_is_reassessed_hourly_and_can_later_become_a_summary(tmp_path,
             plan={"steps": [{"decision": "hold", "summary": "", "sources": []}, {}]},
         )
         now = [100.0]
-        monkeypatch.setattr("baton.integrations.secretary.worker.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.integration.worker.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         say(world, room, "worker", "A held request gains urgency", attention=["planner"])
 
@@ -188,7 +188,7 @@ def test_failed_alert_recovers_after_sixty_seconds_without_becoming_a_digest(tmp
         room = conversation(world)
         worker, model = _worker(world, tmp_path, plan={"steps": [{"exit": 1}, {}]})
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         sent = say(world, room, "worker", "Retry this alert after one minute", attention=["planner"])
 
@@ -219,7 +219,7 @@ def test_three_held_pages_combine_into_one_hourly_digest_call(tmp_path, monkeypa
         policy["max_events"] = 3
         world.policy_path.write_text(json.dumps(policy))
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
 
         for index in range(3):

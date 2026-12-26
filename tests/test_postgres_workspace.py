@@ -144,11 +144,11 @@ def test_every_sqlite_object_is_ported_or_named_as_left_out(tmp_path: Path) -> N
         if path.parent.name != "database" and re.search(r"CREATE (VIRTUAL )?TABLE", path.read_text())
     }
     assert declaring == {
-        "agents/secretary/attention/backlog.py",
-        "agents/secretary/attention/health.py",
-        "agents/secretary/attention/state.py",
-        "graph/entries.py",
-        "integrations/secretary/instance.py",
+        "experiments/secretary/attention/backlog.py",
+        "experiments/secretary/attention/health.py",
+        "experiments/secretary/attention/state.py",
+        "experiments/graph/entries.py",
+        "experiments/secretary/integration/instance.py",
         "swarm/observer.py",
         "swarm/pipeline/lineage.py",
     }

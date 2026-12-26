@@ -10,7 +10,7 @@ baton/
   app/                 MCP server, authentication guard, tool schemas and adapters
   cli/                 Command parser and commands grouped by feature
   agents/              Agent, Permissions and thread access
-    secretary/         Model-driven inbox triage and summary delivery, split by responsibility
+  clients/             Process limits, environment filtering and model catalog shared by swarms and graph producers
   config/              Configuration values, loading, validation, including secretary policy/config
   messages/            DirectMessage, Inbox, Post and mailbox delivery
   conversations/       Conversation, membership, group delivery, history and listing
@@ -20,7 +20,10 @@ baton/
   jobs.py              Job creation, transitions, revisions and events
   database/            Connection driver, checked files, schema and migrations
   derived/             Index generations, batches, artifacts and vectors
-  graph/               Source-bound graph producer, background worker, canonical snapshot publication and readers
+  experiments/         Optional features bundled with Baton
+    graph/             Source-bound graph producer, background worker, snapshot publication and readers
+    secretary/         Inbox triage, attention decisions and summary delivery
+      integration/     Persistent worker, installation and product hooks
   integrations/        Outbound service integrations
   swarm/               Swarm launcher, per-seat assignments, launch adapters, seat policies and result forms, shared local queue, provider adapters and the per-seat MCP bridge
     comparison/        Offline paired or split worker comparisons, private claims, blind scores and scripted example
@@ -43,11 +46,18 @@ baton/
   errors.py            Domain errors and their public codes
 ```
 
-The top-level `secretary_decide.py` and `secretary_read.py` modules remain compatibility wrappers, executable
-with `python -m baton.secretary_decide` and `python -m baton.secretary_read`. They delegate to the canonical
-CLI entrypoints `agents/secretary/attention/decide.py` and `agents/secretary/inbox/read.py`; callers should
-import from those canonical modules. The separate Python API exports `Secretary`, `show`, `Policy`, and
-`load_policy` from `baton.agents.secretary`.
+The [experiments](README.md#experiments) load when a command, tool or configured worker needs them.
+The host keeps its configuration, storage and access checks. Swarms use the shared process controls
+in `clients/native.py` directly.
+
+| Feature | Import for new code | Compatible import | Command |
+| --- | --- | --- | --- |
+| Conversation graph | `baton.experiments.graph` | `baton.graph` | `baton-graph` or `python -m baton.experiments.graph` |
+| Inbox triage | `baton.experiments.secretary` | `baton.agents.secretary` | `baton secretary` |
+| Worker and hooks | `baton.experiments.secretary.integration` | `baton.integrations.secretary` | `python -m baton.experiments.secretary.integration` |
+
+The original `python -m baton.graph`, `python -m baton.secretary_decide` and `python -m baton.secretary_read`
+commands remain available. Existing hook commands, host configuration and stored data need no migration.
 
 ## Where to make a change
 
@@ -95,17 +105,17 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change how an operator installs, inspects, upgrades or opens a PostgreSQL workspace | `database/postgres_workspace.py` | No route, tool, command or configuration reaches it. `catalogue` is the shape that `_record` seals and every use compares, `_check_login`, `_check_role` and `_check_rights` hold the two roles to theirs, and `_check_log_meta` requires the rows of `_seed`. `_as_owner` locks the schema and then the runtime role. The guide is `docs/postgres.md` and cases live in `tests/test_postgres_workspace.py` |
 | Change the authoritative schema | `database/schema.py`, `database/migrations.py` | `database/store.py` opens and initializes the database. Make the same change in `database/postgres_schema.py`, raise both versions there and add the upgrade step to `database/postgres_workspace.py`; `tests/test_postgres_workspace.py` fails until the two schemas agree |
 | Change secretary policy validation or installed-instance configuration | `config/secretary.py` | Owns `Policy`, `load_policy`, `fingerprint`, and `IntegrationConfig`; the Baton host TOML format is unchanged |
-| Change offline graph extraction, validation, local persistence or provider calls | `graph/contract.py`, `graph/operations.py`, `graph/validation.py` | `graph/source.py`, `graph/storage.py`, `graph/provider.py`; `python -m baton.graph` and `baton-graph` share `graph/cli.py` |
-| Change graph preflight, evidence selection or local statement labels | `graph/operations.py` (`preflight`, `select_evidence`), `graph/validation.py` (`assign_statement_ids`) | Preflight runs `validation.build_patch` with inexact quotes collected, so a rule added there reaches both it and `apply`. Raise `PREFLIGHT_VERSION` in `graph/contract.py` when the interface changes. The guide is `docs/graph-builder.md` and cases live in `tests/test_graph_builder.py` |
-| Change what an extraction request shows of the graph | `graph/context.py` | `graph/entries.py` renders the lines and runs the search; `validation.build_patch` rejects changes to anything not shown |
-| Export a native graph source or publish completed graph W | `graph/export.py`, `graph/publication.py` | `cli/index.py`; uses existing `derived` batch/receipt APIs, no alternate writer. `publication.publish_graph(view=..., attach_graph=True)` commits the compact view with its canonical snapshot in one derived transaction |
-| Change the canonical graph snapshot or its host validation | `graph/snapshot.py` | Shared by the worker and `derived/batches.py`; `derived/storage.py` writes `graph_snapshots` in the commit transaction |
-| Change the compact working view contract or its structural checks | `graph/compact.py` | Request shape, writing instructions, deterministic rendering and `validate_compact` |
-| Change the background graph worker's scheduling, budgets or recovery | `graph/worker.py`, `graph/ledger.py` | `config/graph_worker.py` validates `[graph_worker]`; `baton serve` starts it; `baton index graph-worker status\|reset` administers it |
-| Change a producer transport or native client isolation | `graph/transport.py`, `graph/native.py` | `graph/failure.py` defines the failure categories and refusals; `graph/provider.py` keeps the HTTP call; native adapters verify the configured client version and reject action events; `graph/isolation.py` checks what the Codex launch sends against a loopback capture and what its session record shows |
-| Change graph reads served to roles and guests | `graph/reader.py` | `app/graph_tools.py` is the MCP adapter; `search.served_summaries`/`summary_winner` select the same summary as `read_context` |
+| Change offline graph extraction, validation, local persistence or provider calls | `experiments/graph/contract.py`, `experiments/graph/operations.py`, `experiments/graph/validation.py` | `experiments/graph/source.py`, `experiments/graph/storage.py`, `experiments/graph/provider.py`; `python -m baton.experiments.graph` and `baton-graph` share `experiments/graph/cli.py` |
+| Change graph preflight, evidence selection or local statement labels | `experiments/graph/operations.py` (`preflight`, `select_evidence`), `experiments/graph/validation.py` (`assign_statement_ids`) | Preflight runs `validation.build_patch` with inexact quotes collected, so a rule added there reaches both it and `apply`. Raise `PREFLIGHT_VERSION` in `experiments/graph/contract.py` when the interface changes. The guide is `docs/graph-builder.md` and cases live in `tests/test_graph_builder.py` |
+| Change what an extraction request shows of the graph | `experiments/graph/context.py` | `experiments/graph/entries.py` renders the lines and runs the search; `validation.build_patch` rejects changes to anything not shown |
+| Export a native graph source or publish completed graph W | `experiments/graph/export.py`, `experiments/graph/publication.py` | `cli/index.py`; uses existing `derived` batch/receipt APIs, no alternate writer. `publication.publish_graph(view=..., attach_graph=True)` commits the compact view with its canonical snapshot in one derived transaction |
+| Change the canonical graph snapshot or its host validation | `experiments/graph/snapshot.py` | Shared by the worker and `derived/batches.py`; `derived/storage.py` writes `graph_snapshots` in the commit transaction |
+| Change the compact working view contract or its structural checks | `experiments/graph/compact.py` | Request shape, writing instructions, deterministic rendering and `validate_compact` |
+| Change the background graph worker's scheduling, budgets or recovery | `experiments/graph/worker.py`, `experiments/graph/ledger.py` | `config/graph_worker.py` validates `[graph_worker]`; `baton serve` starts it; `baton index graph-worker status\|reset` administers it |
+| Change a producer transport or native client isolation | `experiments/graph/transport.py`, `experiments/graph/native.py` | `clients/failure.py` defines the categories. `experiments/graph/failure.py` classifies refusals. `experiments/graph/provider.py` sends the HTTP call. `experiments/graph/isolation.py` checks the Codex loopback probe and session record |
+| Change graph reads served to roles and guests | `experiments/graph/reader.py` | `app/graph_tools.py` is the MCP adapter; `search.served_summaries`/`summary_winner` select the same summary as `read_context` |
 | Change the local swarm dashboard | `swarm/dashboard/` | `cli/swarm.py` selects local sources. The snapshot reads `receipts.summary` and the same report as `swarm compare report`. The [example](../examples/swarm.py) regenerates `demo.json`. Tests live in `tests/test_swarm.py` and `tests/test_swarm_compare.py`. |
-| Change how a swarm binds, runs or accounts for its seats | `swarm/launcher.py` | `cli/swarm.py` parses the command and wires interrupts. Each of its options declares `action=Once`, or `append` if it may repeat, and `tests/test_swarm.py` fails on one that does not. The launcher runs clients with `graph/native.py` `run_process`; cases live in `tests/test_swarm.py` |
+| Change how a swarm binds, runs or accounts for its seats | `swarm/launcher.py` | `cli/swarm.py` parses the command and wires interrupts. Each of its options declares `action=Once`, or `append` if it may repeat, and `tests/test_swarm.py` fails on one that does not. The launcher runs clients with `run_process` in `clients/native.py`; cases live in `tests/test_swarm.py` |
 | Change the `--assignments` file, its limits or what an assigned seat's prompt says | `swarm/assignments.py` | `swarm/launcher.py` loads the file before it makes a record or asks the host, and adds each seat's assignment after the shared goal. `swarm/receipts.py` owns the shape of `assignment_id`, `assignment_version` and `targets` and saves them in each seat's `bound` line. Unrelated to the worker assignments in `assignments.py` |
 | Change a private planner proposal or its offline admission rules | `swarm/planning.py` | `swarm/assignments.py` parses the native assignment. See [the dry run](swarm-adapters.md#check-planner-proposals-offline) and `tests/test_swarm_adapter.py`. |
 | Reserve one selected assignment across revisions and aliases | `swarm/dispatch.py` | `pipeline/routing.py` checks earlier attempts in the launch transaction. `adapter.py` and `launcher.py` check authority at admission and before process creation. See [dispatch](swarm-adapters.md#dispatch-one-selected-assignment) and `tests/test_swarm_dispatch.py`. |
@@ -126,24 +136,25 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change the `offer-observations/v1` view of what became of each target a seat was offered, or the host's account it joins | `swarm/evidence.py` (`offers`, `tally`, `HOLDS`, `REASONED`), `swarm/attention.py` (`host_evidence`) | `offers` reads `view` and nothing else. `_hold` says why a turn is no settled, whole account, `_reservation` makes one observation for each sealed target and `_choose` gives `selected`, `unchosen` and `reason`. Unchosen needs a settled `choice` turn and either the host's whole account of the seat or the caller's `exclusive` rule, and neither when two selected targets contradict that rule. `_host` uses a host's account only under its `host_seal` and in the shape of `HOSTED`, and `_joined` holds each entry to its seat: whole only for the same `seat_state`, with every observation and stored post the record proves. `attention.host_evidence` reads each seat's alias's rows of `post_inspections` and the posts that link to each target, at one snapshot, seals the answer and writes nothing. It is no part of `attention.report`. `tally` counts each offer once and puts two views that differ under `differing`. Raise `OFFERS` or `HOST_EVIDENCE` when a key changes meaning. The guide is in `docs/swarm.md` under "What became of each offered target" and cases live in `tests/test_swarm_evidence.py` |
 | Change how `swarm reconcile` asks a host about a saved run's unknown sends, or what the host answers | `swarm/recovery.py` | `reconcile` reads the record through `receipts.inspect`. `observe` is the host's read behind the `reconcile_send` tool in `app/tools.py`. `cli/swarm.py` wires the command and the token |
 | Change how `swarm collect` credits a thread's visible posts to a saved run's seats | `swarm/collector.py` | `collect` reads the record through `receipts.inspect` and the host only through the `whoami`, `read_history` and `get_message` tools it is handed. `total` folds pages offline. `cli/swarm.py` wires the command. The guide is `docs/swarm-collector.md` and cases live in `tests/test_swarm_collector.py` |
-| Add a swarm provider or change Codex's flags and result parsing | `swarm/providers.py` | One class per client, registered in `PROVIDERS`. Codex takes its feature switches and one-model catalog from `graph/native.py`. `Codex.failure` decides completion from the exit status and the top-level lifecycle events alone, and `Codex.usage` reads the optional counters apart from it. Cases live in `tests/test_swarm.py` |
+| Add a swarm provider or change Codex's flags and result parsing | `swarm/providers.py` | One class per client, registered in `PROVIDERS`. Codex takes its feature switches and one-model catalog from `clients/native.py`. `Codex.failure` decides completion from the exit status and the top-level lifecycle events alone, and `Codex.usage` reads the optional counters apart from it. Cases live in `tests/test_swarm.py` |
 | Change which tools a swarm seat is offered | `swarm/bridge.py` (`TOOLS`) | Forwards to the host's MCP tools with the seat's binding; the host's guard still decides. `recorded_send` and `relay` hold what the model is told when a send's reply is lost or proves nothing. `inspect` passes on `inspect_open_post` only as the host's whole receipt, which `receipts.inspection` checks, and saves it as an `inspected` line. `note_blocked` saves a `blocked` line for a write that came to nothing, only for a seat that is offered `inspect_open_post`. A new tool also needs `seat` set in `app/tool_policy.py` |
 | Change what a launch adapter gives a seat, what it is told, or how a seat's policy narrows its tools and sends | `swarm/adapter.py`, `swarm/policy.py` | `adapter.py` holds `LaunchAdapter`, `Seat`, the per-seat check and the `Reporter` that tells each step. `policy.py` holds `Policy` and the one narrowed schema that both the offered tool and the forwarded call are held to, for `send_message`, `get_message`, `list_references` and `list_open_posts`. `swarm/launcher.py` asks the adapter before it makes a record and writes the policy into the seat's private file. `swarm/bridge.py` (`restricted`, `permitted`) applies it. `swarm/receipts.py` saves only `policy_revision`, in the seat's `bound` line, and a seat's declared `selection` under its own name beside it. `Policy.offers` leaves `inspect_open_post` out unless `tools` names it. `swarm/queue.py` gives each ticket's local ID to `reserve` and `tickets`. The guide is `docs/swarm-adapters.md`, the example is `integrations/swarm-adapter/supervisor.py` and cases live in `tests/test_swarm_adapter.py` |
 | Change the one validated result a seat may post, its form or the supervisor's check | `swarm/results.py` | `ResultForm` is the definition and `AssignedForm` binds it to a seat, checks a value and makes the text. `AssignedForm.tool` shows the schema and adds MCP write hints when there is no check or the supervisor declares `check_local_read_only`. `swarm/adapter.py` checks the fit before a launch. `swarm/bridge.py` `submit` holds the order of check, save and send. `swarm/receipts.py` saves each `rejected` word and the `payload` digest, and `SendLog.standing` counts attempts from the log. The guide is `docs/swarm-adapters.md`, the example is `integrations/swarm-adapter/checked_results.py` and cases live in `tests/test_swarm_adapter.py` |
 | Change which kinds of result a seat may submit, what it is told of them and its corrections, or the reason codes its check may give | `swarm/results.py` (`ResultForm.kinds`, `reasons`, `allowed`, `terms`, `record_schema`) | `terms` is the one wording behind `AssignedForm.tool` and, only for a form that names its `kinds`, what `adapter.Seat.prompt` adds after `adapter.RESULT`. `RESULT` itself is the exact historical text, so the prompt and digest of a form without `kinds` never change. `allowed` is what `tool`, `accept`, `Rejected.told` and `bridge.reply_path` go by. `reasons` are words from `receipts.REASONS` only. `launcher._prompts` asks `assignments.Assignment.prompt` to leave out its `send_message` advice only for a seat whose form names its `kinds`, so every other prompt digest is unchanged. `SendLog._standing` also counts an earlier blocked submitted attempt as `NO_MORE` for such a form. `seat_file` writes `kinds` and `reasons` only when set, with `RESTRICTIONS` as `restriction`, and `read` refuses another revision. `record_schema` is the least schema such a form needs, which `adapter.seats(schema=)` and `bridge._formed` both hold a launch to. `receipts.SendLog.strict` reads `restriction` from the sealed seat file, and `SendLog._standing` then counts a send the host refused or an attempt with no end as `NO_MORE`, so `bridge.submit` and the locked `_due` allow no second send. Raise `RESTRICTIONS` when `kinds` changes meaning. The guide is in `docs/swarm-adapters.md` under "Naming the kinds a seat may submit" and cases live in `tests/test_swarm_adapter.py` |
-| Change the model's inbox context or size limits | `agents/secretary/inbox/window.py` | `inbox/read.py` and `inbox/sources.py` load visible records and source context; oversized full windows fail |
-| Change wake/hold/keep assessment and callback lifecycle | `agents/secretary/attention/decide.py` | Coordinates the window, model call, cache and visibility recheck |
-| Change model or independent decision-engine transport | `agents/secretary/connections/` | `connections/model.py` selects model transport; `connections/decisions.py` owns typed engine adapters; `connections/transport.py` bounds I/O |
-| Change instructions or structured response shape | `agents/secretary/harness/prompt.py`, `attention/assessment.py` | Assessment validation checks decisions, summary bounds and cited source keys |
-| Change bounded model/tool turns | `agents/secretary/harness/run.py`, `harness/tools.py` | `harness/prompt.py` builds ordered prompt layers; tool verdict reuse remains per assessment |
-| Change private assessment cache or delivery acknowledgment | `agents/secretary/attention/state.py`, `service.py` | Acknowledged ranges merge into delivered coverage only when contiguous |
-| Change durable secretary backlog or shared summary archive | `agents/secretary/attention/backlog.py`, `attention/archive.py` | Backlog owns retries and delivery IDs; `baton.db` stores append-only summaries |
-| Change secretary source visibility or read output | `agents/secretary/inbox/read.py`, `inbox/sources.py` | Reads current authoritative data without advancing Baton inbox cursors |
+| Change the model's inbox context or size limits | `experiments/secretary/inbox/window.py` | `inbox/read.py` and `inbox/sources.py` load visible records and source context; oversized full windows fail |
+| Change wake/hold/keep assessment and callback lifecycle | `experiments/secretary/attention/decide.py` | Coordinates the window, model call, cache and visibility recheck |
+| Change model or independent decision-engine transport | `experiments/secretary/connections/` | `connections/model.py` selects model transport; `connections/decisions.py` owns typed engine adapters; `connections/transport.py` bounds I/O |
+| Change instructions or structured response shape | `experiments/secretary/harness/prompt.py`, `attention/assessment.py` | Assessment validation checks decisions, summary bounds and cited source keys |
+| Change bounded model/tool turns | `experiments/secretary/harness/run.py`, `harness/tools.py` | `harness/prompt.py` builds ordered prompt layers; tool verdict reuse remains per assessment |
+| Change private assessment cache or delivery acknowledgment | `experiments/secretary/attention/state.py`, `service.py` | Acknowledged ranges merge into delivered coverage only when contiguous |
+| Change durable secretary backlog or shared summary archive | `experiments/secretary/attention/backlog.py`, `attention/archive.py` | Backlog owns retries and delivery IDs; `baton.db` stores append-only summaries |
+| Change secretary source visibility or read output | `experiments/secretary/inbox/read.py`, `inbox/sources.py` | Reads current authoritative data without advancing Baton inbox cursors |
 
 Secretary packages are organized around assessment lifecycle (`attention`), authorized inbox context (`inbox`),
-model prompting and bounded turns (`harness`), and model/decision-engine I/O (`connections`). Their package
+model prompting and bounded turns (`harness`), model and decision-engine I/O (`connections`) and the
+installed worker and hooks (`integration`). Their package
 `__init__.py` files contain docstrings only; import implementation from its canonical module, for example
-`from baton.agents.secretary.harness.run import SecretaryHarness`. The root package keeps the public
+`from baton.experiments.secretary.harness.run import SecretaryHarness`. The root package keeps the public
 `Secretary`, `show`, `Policy`, and `load_policy` API. Configuration code is centralized in `config/secretary.py`.
 The Baton host TOML format is unchanged. Secretary policy version 3 is required, with explicit model, decision
 engine, threshold, retry, and page settings. Private state version 1 is refused and requires a new file; version
@@ -217,7 +228,7 @@ Existing TOML role flags still load into that set; the configuration format has 
 The MCP guard still validates credential scopes and binding proofs. `Permissions` owns role capabilities
 and guest/tool restrictions, while conversation membership and delegated topic grants are checked against
 current database state inside the operation. An agent's permissions are derived on access; thread handles
-do not cache membership. The secretary is an optional agent-side attention feature under `agents/secretary/`,
+do not cache membership. The secretary is an optional agent-side attention feature under `experiments/secretary/`,
 with its existing private state and read-only access to authoritative records; deliverable summaries are also
 appended to the shared `secretary_summaries` archive.
 
@@ -233,7 +244,7 @@ read, or borrows an existing transaction.
 
 ### Secretary workflow
 
-The [secretary developer guide](../baton/agents/secretary/README.md) documents model setup, host delivery,
+The [secretary developer guide](../baton/experiments/secretary/README.md) documents model setup, host delivery,
 and source references. The planned principal feedback loop is described in the [roadmap](roadmap.md).
 
 Installation binds the activation floor to the current database head. Standalone implicit decisions check due

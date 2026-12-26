@@ -11,7 +11,7 @@ from dataclasses import replace
 from secretary_support import conversation, make_world, say
 from test_secretary_delivery import _worker
 
-from baton.integrations.secretary.worker import Worker
+from baton.experiments.secretary.integration.worker import Worker
 
 
 async def _wait_for(predicate, *, timeout: float = 15.0) -> None:

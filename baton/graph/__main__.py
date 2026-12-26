@@ -1,5 +1,5 @@
-"""Run with python -m baton.graph without live Baton configuration."""
+"""Keep python -m baton.graph available to existing callers."""
 
-from baton.graph.cli import main
+from baton.experiments.graph.cli import main
 
 raise SystemExit(main())

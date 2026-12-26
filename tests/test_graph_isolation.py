@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from baton.graph.isolation import record_problems, request_problems
+from baton.experiments.graph.isolation import record_problems, request_problems
 
 DEVELOPER = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "rules"}]}
 USER = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "probe"}]}

@@ -24,6 +24,8 @@ Keep test data and model/host commands synthetic. Do not use a live Baton board 
 - Messages and delivery live in `baton/messages/`. Thread membership lives in `baton/conversations/`.
 - Job transitions live in `baton/jobs.py`. Database definitions and migrations live in `baton/database/`.
 - The conversation dashboard lives in `baton/dashboard.py`. The interactive human seat lives in `baton/seat/`.
+- [Experiments](docs/README.md#experiments) live in `baton/experiments/graph/` and `baton/experiments/secretary/`.
+  Keep their imports out of default host and swarm startup. Shared process controls live in `baton/clients/native.py`.
 
 ## Change and verify
 

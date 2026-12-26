@@ -16,9 +16,9 @@ from test_swarm import assigned_to, assignments_file, identities, saved_bytes, s
 
 from baton import remote
 from baton.cli.main import main
+from baton.clients.native import ProcessResult
 from baton.config import ConfigError
 from baton.errors import InvalidRequest
-from baton.graph.native import ProcessResult
 from baton.swarm import launcher, queue, receipts, rollout
 from baton.swarm.adapter import Recovery, Seat
 from baton.swarm.assignments import Assignment

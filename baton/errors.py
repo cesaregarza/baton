@@ -228,6 +228,10 @@ class ReconcileRequired(BatonError):
         self.extra = {"pairs": pairs, "bound": bound, "key": "indexer.max_activation_reconcile"}
 
 
+class GraphError(ValueError):
+    """Safe, source-free diagnostic for an invalid graph operation."""
+
+
 class GraphUnavailable(BatonError):
     """No served summary with a graph attachment that the caller may read; the same refusal whatever the cause."""
 

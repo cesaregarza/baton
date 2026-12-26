@@ -12,9 +12,9 @@ import pytest
 from secretary_support import conversation, make_world, say
 from test_secretary_delivery import _worker
 
-from baton.agents.secretary.attention.health import EngineHealth
-from baton.agents.secretary.attention.state import AttentionLog
-from baton.integrations.secretary.worker import Worker
+from baton.experiments.secretary.attention.health import EngineHealth
+from baton.experiments.secretary.attention.state import AttentionLog
+from baton.experiments.secretary.integration.worker import Worker
 
 
 async def _run_until_engine_health(worker: Worker) -> dict:
@@ -68,7 +68,7 @@ def test_worker_persists_engine_failure_when_model_holds_or_fails(tmp_path, monk
         model.set_engine_plan({"steps": [{"exit": 1}]})
         _hook_compatible_policy(world)
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         say(world, room, "worker", "A low-priority synthetic update", attention=["planner"])
 

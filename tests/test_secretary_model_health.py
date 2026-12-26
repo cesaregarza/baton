@@ -14,8 +14,8 @@ from secretary_support import archived_summary_count, conversation, make_world, 
 from test_secretary_observability import _run_until_engine_health
 from test_secretary_recovery import _backlog, _step, _worker
 
-from baton.agents.secretary.attention.health import ModelHealth
 from baton.config.secretary import load_policy
+from baton.experiments.secretary.attention.health import ModelHealth
 
 
 @contextmanager
@@ -96,7 +96,7 @@ def test_rejected_or_unavailable_model_is_reported_then_recovers(tmp_path, monke
         worker, _ = _worker(world, tmp_path)
         monkeypatch.setenv("BATON_SYNTHETIC_MODEL_KEY", "synthetic-key-marker")
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         behavior, requests = {"failure": status}, []
         with _model_api(world, behavior, requests):
             asyncio.run(worker.instance.secretary.activate())
@@ -139,7 +139,7 @@ def test_other_successful_pages_allow_large_failed_page_to_split(tmp_path, monke
         worker, _ = _worker(world, tmp_path)
         monkeypatch.setenv("BATON_SYNTHETIC_MODEL_KEY", "synthetic-key-marker")
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         requests = []
         with _model_api(world, {"failure": failure, "max_events": 2}, requests):
             asyncio.run(worker.instance.secretary.activate())

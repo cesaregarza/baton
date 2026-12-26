@@ -11,10 +11,10 @@ import pytest
 from secretary_support import conversation, make_world, say
 from test_secretary_recovery import _backlog, _step, _worker
 
-from baton.agents.secretary.attention.decide import SecretaryUnavailable
-from baton.agents.secretary.attention.health import ModelHealth
-from baton.agents.secretary.attention.state import AttentionLog
 from baton.config.secretary import load_policy
+from baton.experiments.secretary.attention.decide import SecretaryUnavailable
+from baton.experiments.secretary.attention.health import ModelHealth
+from baton.experiments.secretary.attention.state import AttentionLog
 
 
 def _openai_model(base_url: str = "https://secretary-test.invalid") -> dict:
@@ -41,7 +41,7 @@ def test_connect_and_pool_timeouts_remain_outages_through_queue_retries(tmp_path
         world.policy_path.write_text(json.dumps(policy_value))
         monkeypatch.setenv("BATON_SYNTHETIC_MODEL_KEY", "synthetic-key-marker")
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
 
         request_sizes: list[int] = []
 
@@ -71,7 +71,7 @@ def test_connect_and_pool_timeouts_remain_outages_through_queue_retries(tmp_path
             return real_client(*args, **kwargs)
 
         monkeypatch.setattr(
-            "baton.agents.secretary.connections.transport.httpx.AsyncClient",
+            "baton.experiments.secretary.connections.transport.httpx.AsyncClient",
             client_with_fault_boundary,
         )
 
@@ -118,7 +118,7 @@ def test_command_failure_can_become_page_specific_after_another_page_answers(tmp
         policy["model"].update(provider="command", command=[sys.executable, "-I", "-S", str(command)])
         world.policy_path.write_text(json.dumps(policy))
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         for index in range(4):
             say(world, room, "worker", f"Command-failing large page event {index}", attention=["planner"])

@@ -35,9 +35,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from baton.clients import native
+from baton.clients.failure import TransportError
 from baton.config import ConfigError
-from baton.graph import native
-from baton.graph.failure import TransportError
 
 # Runtime basics only. Baton's own variables, and so the launcher's token, never reach a model client.
 ENVIRONMENT = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR")
@@ -79,11 +79,11 @@ class Codex:
     """The Codex CLI, one `codex exec` per seat, with the seat's bridge as its only tools.
 
     The client's switches alone leave tools in the request, such as the one that starts more agents. So each
-    launch runs the client from a private one-model catalog with the fields that add tools cleared, beside the
-    feature and instruction settings Baton's graph worker uses.
+    launch runs the client from a private one-model catalog with the fields that add tools cleared, alongside the
+    shared client restrictions.
     """
 
-    # Features the graph worker's list does not name.
+    # Additional features disabled for a swarm seat.
     ALSO_DISABLED = ("unified_exec", "shell_snapshot")
     SERVER = "baton"
     COUNTERS = ("input_tokens", "cached_input_tokens", "output_tokens")
@@ -94,8 +94,8 @@ class Codex:
         catalog = scratch / "codex-catalog.json"
         try:
             executable = native.resolve_executable(["codex"], env)
-            listing = native._introspect(["codex", "debug", "models"], executable, env, native.CODEX_CATALOG_OUTPUT)
-            native._write_catalog(str(catalog), model, listing)
+            listing = native.introspect(["codex", "debug", "models"], executable, env, native.CODEX_CATALOG_OUTPUT)
+            native.write_catalog(str(catalog), model, listing)
         except TransportError:
             raise ConfigError(
                 "the codex provider needs the `codex` command on PATH and an entry for the model in "

@@ -25,7 +25,7 @@ from baton.app.tool_policy import SEARCH_TOOLS as SEARCH_TOOLS
 from baton.app.tool_policy import TOOLS as TOOLS
 from baton.app.tool_policy import WIKI_TOOLS as WIKI_TOOLS
 from baton.config import ROLE_NAME, Config
-from baton.graph.snapshot import STATEMENT_ID, STRAND_ID
+from baton.derived.constants import STATEMENT_ID, STRAND_ID
 from baton.swarm import receipts
 
 _INSTRUCTIONS = """baton relays messages and job state between agents. You act as one role, fixed by your credential.

@@ -13,11 +13,11 @@ from secretary_support import archived_summary_count, make_world, table_hashes
 from test_secretary_model import Model, _decide, _positions
 
 from baton import messages
-from baton.agents.secretary import show
-from baton.agents.secretary.attention.decide import SecretaryUnavailable
-from baton.agents.secretary.connections.transport import ModelUnavailable
-from baton.agents.secretary.harness.run import SecretaryHarness
 from baton.config.secretary import load_policy
+from baton.experiments.secretary import show
+from baton.experiments.secretary.attention.decide import SecretaryUnavailable
+from baton.experiments.secretary.connections.transport import ModelUnavailable
+from baton.experiments.secretary.harness.run import SecretaryHarness
 
 
 def _context(*, event: str = "one", knowledge: str = "shared knowledge", instructions: str = "shared guidance") -> dict:

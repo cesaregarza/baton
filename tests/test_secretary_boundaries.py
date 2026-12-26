@@ -10,10 +10,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from baton.agents.secretary.connections.command import Command
 from baton.config import ConfigError
 from baton.config.secretary import _engine, _model
-from baton.integrations.secretary.hooks import summaries_text, summary_text
+from baton.experiments.secretary.connections.command import Command
+from baton.experiments.secretary.integration.hooks import summaries_text, summary_text
 
 
 def test_hook_summary_json_frames_untrusted_unicode_and_markup() -> None:

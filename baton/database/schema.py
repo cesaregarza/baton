@@ -390,7 +390,7 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS artifact_inputs_by_seq ON artifact_inputs (conversation_id, from_seq, to_seq)",
     "CREATE INDEX IF NOT EXISTS artifact_inputs_by_version ON artifact_inputs (version_id)",
     "CREATE TABLE IF NOT EXISTS artifact_depends_on (version_id TEXT PRIMARY KEY, prior_id TEXT NOT NULL)",
-    # A summary version's optional canonical graph snapshot (baton.graph.snapshot), written in the same commit
+    # Optional summary graph snapshot (baton.experiments.graph.snapshot), written in the same commit
     # transaction as the version itself. Immutable; it lives and dies with its version, and nothing indexes its text.
     """CREATE TABLE IF NOT EXISTS graph_snapshots (
         version_id TEXT PRIMARY KEY REFERENCES artifact_versions(id) ON DELETE CASCADE,

@@ -15,8 +15,8 @@ import pytest
 from secretary_support import archived_summary_count, conversation, make_world, say, table_hashes
 from test_secretary_model import Model
 
-from baton.agents.secretary.attention.state import AttentionLog
-from baton.integrations.secretary.instance import Receipts
+from baton.experiments.secretary.attention.state import AttentionLog
+from baton.experiments.secretary.integration.instance import Receipts
 
 ROOT = Path(__file__).resolve().parents[1]
 SESSION = "synthetic_session"
@@ -94,7 +94,7 @@ def _install(world, tmp_path: Path, product: str, *, project_name: str = "projec
         world, tmp_path, product, project_name=project_name
     )
     installed = subprocess.run(
-        [sys.executable, "-m", "baton.integrations.secretary", *args],
+        [sys.executable, "-m", "baton.experiments.secretary.integration", *args],
         cwd=ROOT,
         env=_env(),
         text=True,

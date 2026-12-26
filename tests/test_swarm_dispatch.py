@@ -1783,7 +1783,7 @@ def test_abandoned_setup_can_settle_only_after_the_supervisor_lock_is_free(produ
 
 @pytest.mark.parametrize("fault", ["granted", "missing", "damaged"])
 def test_process_clearance_or_incomplete_marker_evidence_prevents_release(producer, monkeypatch, fault):
-    from baton.graph.failure import Category, TransportError
+    from baton.clients.failure import Category, TransportError
 
     original, path, prepare = plan_child(producer)
     run = worker(prepare)

@@ -25,7 +25,7 @@ postgres = ["psycopg[binary]>=3.2,<4"]
 
 [project.scripts]
 baton = "baton.cli:main"
-baton-graph = "baton.graph.cli:main"
+baton-graph = "baton.experiments.graph.cli:main"
 
 [dependency-groups]
 dev = [

@@ -16,8 +16,9 @@ fails is off for that run, and the host serves without it: it raises
 `IntegrationUnavailable` with a message that is safe to log, and any other
 failure is logged by its type alone.
 
-The secretary subpackage is a separate host-local worker and product-hook CLI;
-its installation skills live in integrations/secretary at the repository root.
+Existing secretary hooks forward to the host-local worker in
+`baton.experiments.secretary.integration`. Its installation skills live in
+integrations/secretary at the repository root.
 """
 
 from __future__ import annotations

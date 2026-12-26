@@ -11,7 +11,7 @@ import pytest
 
 from baton.database import store
 from baton.errors import BatonError
-from baton.graph.entries import WHOLE_BYTES, Entries
+from baton.experiments.graph.entries import WHOLE_BYTES, Entries
 
 LONG = "Rotate the signing key every ninety days. " + "The schedule is reviewed by the operator each quarter. " * 8
 

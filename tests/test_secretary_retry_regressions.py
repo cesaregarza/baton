@@ -11,10 +11,10 @@ from secretary_support import archived_summary_count, conversation, make_world, 
 from test_secretary_model import KILL_TIMEOUT, PAST_KILL
 from test_secretary_recovery import _backlog, _step, _worker
 
-from baton.agents.secretary.attention.decide import SecretaryUnavailable
-from baton.agents.secretary.inbox.references import ReferenceWindow
-from baton.agents.secretary.inbox.window import InboxTooLarge
 from baton.config.secretary import load_policy
+from baton.experiments.secretary.attention.decide import SecretaryUnavailable
+from baton.experiments.secretary.inbox.references import ReferenceWindow
+from baton.experiments.secretary.inbox.window import InboxTooLarge
 
 
 def _policy(world, **changes: object) -> None:
@@ -44,7 +44,7 @@ def test_six_message_page_retries_transport_failures_without_splitting_or_notici
         model.set_timeout(KILL_TIMEOUT)
         _policy(world, max_attempts=2, max_events=10, retry_initial_seconds=1, retry_max_seconds=60)
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         sent = [
             say(world, room, "worker", f"Message {number} for the same alert page", attention=["planner"])
@@ -87,7 +87,7 @@ def test_standalone_decide_retries_failed_page_after_backoff(tmp_path, monkeypat
         model.set_timeout(KILL_TIMEOUT)
         _policy(world, retry_initial_seconds=1, retry_max_seconds=1)
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         secretary = worker.instance.secretary
         asyncio.run(secretary.activate())
         sent = say(world, room, "worker", "Retry this standalone page", attention=["planner"])
@@ -113,7 +113,7 @@ def test_standalone_oversized_first_event_recovers_after_context_bound_increases
         model.set_timeout(KILL_TIMEOUT)
         _policy(world, context_bytes=1024, retry_initial_seconds=1, retry_max_seconds=1)
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         secretary = worker.instance.secretary
         asyncio.run(secretary.activate())
         sent = say(world, room, "worker", "A sufficiently large event " + "x" * 1400, attention=["planner"])
@@ -138,7 +138,7 @@ def test_invalid_json_content_still_splits_after_content_failure_limit(tmp_path,
         model.set_timeout(KILL_TIMEOUT)
         _policy(world, max_attempts=2, max_events=10, retry_initial_seconds=1, retry_max_seconds=1)
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         sent = [
             say(world, room, "worker", f"Invalid-response split source {number}", attention=["planner"])
@@ -184,7 +184,7 @@ def test_digest_failure_notice_preserves_mode_and_prior_hold(tmp_path, monkeypat
             digest_seconds=1,
         )
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         say(world, room, "worker", "This event is held for its digest", attention=["planner"])
 
@@ -208,8 +208,8 @@ def test_digest_failure_notice_preserves_mode_and_prior_hold(tmp_path, monkeypat
 
 
 def test_terminal_notice_persist_crash_recovers_idempotently_without_model_call(tmp_path, monkeypatch) -> None:
-    from baton.agents.secretary.attention import queue as queue_module
-    from baton.integrations.secretary.worker import Worker
+    from baton.experiments.secretary.attention import queue as queue_module
+    from baton.experiments.secretary.integration.worker import Worker
 
     with make_world(tmp_path) as world:
         room = conversation(world)
@@ -217,7 +217,7 @@ def test_terminal_notice_persist_crash_recovers_idempotently_without_model_call(
         model.set_timeout(KILL_TIMEOUT)
         _policy(world, max_attempts=1, retry_initial_seconds=1, retry_max_seconds=1)
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         say(world, room, "worker", "Persist its deterministic failure notice", attention=["planner"])
 
@@ -276,7 +276,7 @@ def test_poll_uses_one_full_budget_lane_then_switches_to_other_due_lane(tmp_path
             digest_seconds=1,
         )
         now = [100.0]
-        monkeypatch.setattr("baton.agents.secretary.attention.queue.time.time", lambda: now[0])
+        monkeypatch.setattr("baton.experiments.secretary.attention.queue.time.time", lambda: now[0])
         asyncio.run(worker.instance.secretary.activate())
         held_message = say(world, room, "worker", "Hold this first page for a digest", attention=["planner"])
         asyncio.run(_step(worker))

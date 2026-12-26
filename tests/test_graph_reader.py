@@ -27,12 +27,12 @@ from baton.config import Role, StaticToken
 from baton.database import store
 from baton.database.store import connect
 from baton.errors import BatonError
-from baton.graph import compact, reader
-from baton.graph import snapshot as snapshot_module
-from baton.graph.export import export_source
-from baton.graph.operations import apply, prepare
-from baton.graph.publication import publish_graph
-from baton.graph.source import canonical, load_json, load_source
+from baton.experiments.graph import compact, reader
+from baton.experiments.graph import snapshot as snapshot_module
+from baton.experiments.graph.export import export_source
+from baton.experiments.graph.operations import apply, prepare
+from baton.experiments.graph.publication import publish_graph
+from baton.experiments.graph.source import canonical, load_json, load_source
 
 TEXTS = [post["text"] for post in snapshot()["messages"]]
 GROUP = ["orchestrator", "reviewer", "assistant"]

@@ -14,6 +14,11 @@ from urllib.parse import urlsplit
 from baton import datadir
 from baton.config import Config, ConfigError
 
+READ_DEFAULT_LIMIT = 20
+READ_MAX_LIMIT = 100
+READ_DEFAULT_BYTES = 256 * 1024
+READ_BYTES = (1024, 1024 * 1024)  # the least and most a page's max_bytes may be
+
 POLICY_VERSION = 3
 MAX_POLICY_BYTES = 16 * 1024
 INTEGRATION_VERSION = 1

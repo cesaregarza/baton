@@ -15,7 +15,7 @@ from pathlib import Path
 from secretary_support import conversation, make_world, say
 from test_secretary_delivery import _worker
 
-from baton.integrations.secretary.worker import DeliveryOffer, Worker
+from baton.experiments.secretary.integration.worker import DeliveryOffer, Worker
 
 
 async def _wait_for(predicate, *, timeout: float = 15.0) -> None:
@@ -217,7 +217,7 @@ def _secretary(capsys, *argv: str) -> dict:
     own process; all of them are put back so later tests in this process see what they set themselves. The module
     entry still runs as a real process in test_secretary_integration.
     """
-    from baton.integrations.secretary.__main__ import main
+    from baton.experiments.secretary.integration.__main__ import main
 
     loggers = [logging.getLogger(name) for name in ("", "httpx", "httpcore")]
     levels = [logger.level for logger in loggers]
@@ -238,7 +238,7 @@ def _secretary(capsys, *argv: str) -> dict:
 def test_status_heartbeat_budget_includes_slow_successful_delivery(tmp_path, capsys) -> None:
     from test_secretary_integration import _install_args
 
-    from baton.integrations.secretary.instance import Instance
+    from baton.experiments.secretary.integration.instance import Instance
 
     with make_world(tmp_path) as world:
         *_, args = _install_args(world, tmp_path, "codex")

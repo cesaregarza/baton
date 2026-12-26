@@ -13,9 +13,9 @@ from test_graph_worker import Clock, ScriptedTransport, published, quoting, run_
 from test_index_writer import converse
 
 from baton.database.store import connect
-from baton.graph import ledger
-from baton.graph.source import load_json
-from baton.graph.worker import Worker, reset
+from baton.experiments.graph import ledger
+from baton.experiments.graph.source import load_json
+from baton.experiments.graph.worker import Worker, reset
 
 
 def names(paths) -> list[str]:
