@@ -19,6 +19,7 @@ from baton.swarm.pipeline.lineage import digest, machine_id
 
 type _Summary = dict[str, Any]
 type _Replay = Callable[[int, str], Snapshot]
+type _Producers = dict[str, tuple[str, str]]  # Run to assignment identity and exact receipt digest.
 _METRICS = ("verified_units", "total_units", "human_handoffs", "planner_micros", "worker_micros")
 
 
@@ -64,6 +65,8 @@ def _history(db: Connection, workspace: str, replay: _Replay) -> tuple[list[_Sum
     latest = None
     for row in db.execute("SELECT * FROM observations ORDER BY position"):
         pin, position = row["pin"], row["position"]
+        if not receipts.FIELDS["digest"](pin) or row["applied"] not in (0, 1):
+            raise InvalidRequest("invalid observation record")
         entry: _Summary = {"position": position, "status": "superseded"}
         timeline.append(entry)
         if not row["applied"]:
@@ -137,21 +140,28 @@ def _status(row: Row, record: _Summary) -> str:
     return "matched"
 
 
-def _parent(db: Connection, details: _Summary, records: dict[str, str]) -> bool:
-    terms = details["reservation"]
-    source = terms["parent"]
-    producer = db.execute(
-        """SELECT identity FROM lineage JOIN attempts USING(run,seat) JOIN launches USING(run)
-           WHERE ref=? AND run=? AND seat=1 AND exclusion IS NULL
-             AND state='returned' AND outcome='completed' AND disputed=0""",
-        (source["ref"], source["run"]),
-    ).fetchone()
-    return (
-        producer is not None
-        and producer["identity"] == f"{source['assignment_id']}/{source['version']}"
-        and details["parents"] == [source["ref"]]
-        and records.get(source["run"]) == terms["receipt"]
-    )
+def _parents(db: Connection, row: Row, details: _Summary, records: _Producers) -> list[str] | None:
+    edges = db.execute(
+        """SELECT lineage.ref, lineage.run, lineage.seat, lineage.exclusion
+           FROM inputs LEFT JOIN lineage USING(ref) WHERE identity=?""",
+        (row["identity"],),
+    ).fetchall()
+    if any(edge["ref"] is None or edge["exclusion"] is not None for edge in edges):
+        return None
+    if sorted(details["parents"]) != sorted(edge["ref"] for edge in edges):
+        return None
+    producers = {edge["run"] for edge in edges if edge["run"] is not None}
+    if not producers <= records.keys() or any(edge["seat"] != (1 if edge["run"] else None) for edge in edges):
+        return None
+    if "reservation" in details:
+        terms = details["reservation"]
+        source = terms["parent"]
+        expected = f"{source['assignment_id']}/{source['version']}", terms["receipt"]
+        if details["parents"] != [source["ref"]] or producers != {source["run"]}:
+            return None
+        if records[source["run"]] != expected:
+            return None
+    return sorted(producers)
 
 
 def _planned(pipeline: Pipeline, row: Row, details: _Summary, path: Path) -> bool:
@@ -176,7 +186,7 @@ def _inspect(
     details: _Summary,
     path: Path,
     result: _Summary,
-    records: dict[str, str],
+    records: _Producers,
 ) -> str:
     try:
         record = receipts.inspect(path)
@@ -187,18 +197,21 @@ def _inspect(
             return "mismatch"
         (seat,) = record["seats"]
         result.update(state=seat["state"], outcome=seat["outcome"], coverage=seat["send_log"])
-        inputs = db.execute("SELECT ref FROM inputs WHERE identity=?", (row["identity"],))
-        if sorted(details["parents"]) != sorted(link["ref"] for link in inputs):
+        parents = _parents(db, row, details, records)
+        if parents is None:
             return "mismatch"
+        result["parent_runs"] = parents
         if "reservation" in details:
             if row["disputed"]:
                 return "disputed"
-            if not _planned(pipeline, row, details, path) or not _parent(db, details, records):
+            if seat["state"] != "untouched" or not _planned(pipeline, row, details, path):
                 return "mismatch"
             return "matched"
+        if "record_digest" in details or "handoff" in details:
+            return "unlinked"
         status = _status(row, record)
-        if status == "matched" and record["run"]["state"] == "finished":
-            records[row["run"]] = reservation._fingerprint(record)
+        if status == "matched" and record["run"]["state"] == "finished" and seat["outcome"] == "completed":
+            records[row["run"]] = row["identity"], reservation._fingerprint(record)
         return status
     except Exception:
         return "mismatch"
@@ -214,7 +227,9 @@ def _claim(details: _Summary, pins: list[str], latest: Snapshot | None) -> _Summ
         origin = "preceding"
     observed = None
     if latest is not None:
-        observed = latest.seen.blocked(key) or ("settled" if key in latest.seen.occupied() else "absent")
+        seen = latest.seen
+        settled = "accepted" if key in seen.accepted else "completed" if key in seen.completed else "absent"
+        observed = seen.blocked(key) or settled
     ceiling = terms["ceiling_micros"]
     if type(ceiling) is not int or ceiling < 0:
         raise InvalidRequest("invalid reservation ceiling")
@@ -241,7 +256,7 @@ def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str],
            LEFT JOIN launches l USING(run) LEFT JOIN decisions d USING(identity) ORDER BY a.rowid"""
     ).fetchall()
     keys = Counter(_key(row["identity"]) for row in attempts)
-    records: dict[str, str] = {}
+    records: _Producers = {}
     rows = []
     # A private output must have a matched, earlier producer in this same inventory.
     for row in attempts:
@@ -249,6 +264,7 @@ def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str],
         details = decisions.get(row["identity"])
         item: _Summary = dict(
             key_digest=receipts.prompt_digest(key),
+            version=int(row["identity"].split("/")[1]),
             run=row["run"] if receipts.FIELDS["run"](row["run"]) else None,
             seat=row["seat"] if type(row["seat"]) is int else None,
             disputed=bool(row["disputed"]),
@@ -264,11 +280,15 @@ def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str],
             status = _inspect(db, pipeline, row, details, paths[key], item, records)
         rows.append(item | {"receipt": status})
     launches = {row["run"] for row in db.execute("SELECT run FROM launches")}
+    unattached = len(decisions.keys() - {row["identity"] for row in attempts})
+    unused = len(launches - {row["run"] for row in attempts})
+    orphans = sorted(receipts.prompt_digest(k) for k in paths.keys() - keys.keys())
     return {
         "attempts": rows,
-        "unattached_decisions": len(decisions.keys() - {row["identity"] for row in attempts}),
-        "unattached_launches": len(launches - {row["run"] for row in attempts}),
-        "orphan_records": sorted(receipts.prompt_digest(k) for k in paths.keys() - keys.keys()),
+        "unattached_decisions": unattached,
+        "unattached_launches": unused,
+        "orphan_records": orphans,
+        "incomplete": bool(unattached or unused or orphans) or any(r["receipt"] != "matched" for r in rows),
         "reservations": claims,
         "committed_micros": sum(claim["ceiling_micros"] for claim in claims),
     }
@@ -284,6 +304,8 @@ def report(*, observer: cursor.Observer, pipeline: Pipeline, store: Path, replay
             with pipeline.transaction(read_only=True) as (lineage, _):
                 native = _inventory(lineage, pipeline, store, pins, latest)
             stopped = state["stopped_through"]
+            if stopped is not None and type(stopped) is not int:
+                raise InvalidRequest("invalid stop cutoff")
     except Exception:
         raise InvalidRequest("progress needs intact private observer, pipeline and record stores") from None
     return dict(native, observations=timeline, stopped_through=stopped, queue=_pressure())

@@ -1048,6 +1048,8 @@ def test_progress_reads_all_claims_after_restart_even_while_stopped(planned, obs
         assert saved["stopped_through"] == 5 and saved["committed_micros"] == 8
         assert saved["queue"] == dict(status="observed", limit=2, active=1, waiting=0, oldest_wait_seconds=None)
         assert [r["receipt"] for r in saved["attempts"]] == ["matched"] * 3
+        assert not saved["incomplete"]
+        assert saved["attempts"][2]["parent_runs"] == [saved["attempts"][0]["run"]]
         assert [r["state"] for r in saved["attempts"]] == ["returned", "untouched", "untouched"]
         assert not saved["orphan_records"] and not saved["unattached_decisions"] and not saved["unattached_launches"]
         older, recent = saved["reservations"]
@@ -1106,6 +1108,7 @@ def test_progress_retains_incomplete_disputed_and_orphan_claims(planned, tmp_pat
         db.execute("DELETE FROM attempts WHERE state='planned'")
         db.execute("DELETE FROM decisions WHERE identity='north/1'")
     held = report()
+    assert held["incomplete"]
     assert held["unattached_decisions"] == held["unattached_launches"] == 1
     assert held["orphan_records"] == [receipts.prompt_digest("verify")]
     assert held["attempts"][0]["receipt"] == "unlinked"
@@ -1123,6 +1126,11 @@ def test_jobs_progress_rebuilds_two_reviewed_vacancies_from_native_returns(job, 
     archive.mkdir(mode=0o700)
     cursor = tmp_path / "cursor"
     Observer.create(cursor, "north")
+    invoices = dict(planner_micros=0, worker_micros=0)
+
+    def plan(goal, seen):
+        invoices["planner_micros"] += 1
+        return jobs.propose(goal, seen)
 
     def replay(position, pin):
         raw = (archive / pin).read_text()
@@ -1131,19 +1139,20 @@ def test_jobs_progress_rebuilds_two_reviewed_vacancies_from_native_returns(job, 
 
     def capture(position, history):
         # Fictional cumulative invoices for the scripted planner and reader. The ceiling is four per job.
-        packet = dict(originals=originals, history=history, planner_micros=len(history), worker_micros=2 * len(history))
+        packet = dict(originals=originals, history=history, **invoices)
         raw = json.dumps(packet, sort_keys=True)
         pin = receipts.prompt_digest(raw)
         (archive / pin).write_text(raw)
 
         def preview(at, previous):
             current = replay(at, pin)
-            return current, feedback.tick(current, jobs.propose, previous)
+            return current, feedback.tick(current, plan, previous)
 
         return Observer(cursor, "north").advance(position, pin, preview, replay)
 
     class Reader(test_swarm_rollout.Client):
         def failure(self, returncode, stdout):
+            invoices["worker_micros"] += 2
             self.reply = stdout.decode()
             return super().failure(returncode, stdout)
 
@@ -1215,6 +1224,7 @@ def test_jobs_progress_rebuilds_two_reviewed_vacancies_from_native_returns(job, 
     )
     result = report()
     assert [row["receipt"] for row in result["attempts"]] == ["matched", "matched"]
+    assert result["attempts"][1]["parent_runs"] == [one["run"]]
     assert not result["reservations"] and result["committed_micros"] == 0
     cuts = [row["counts"] for row in result["observations"]]
     assert [row["occupied"] for row in cuts] == [0, 1, 2]
@@ -1225,3 +1235,6 @@ def test_jobs_progress_rebuilds_two_reviewed_vacancies_from_native_returns(job, 
     )
     changed = report(replay=lambda at, pin: replace(replay(at, pin), human_handoffs=1))
     assert all(row["status"] == "mismatch" and "counts" not in row for row in changed["observations"])
+    with pipeline.transaction() as (db, _):
+        db.execute("DELETE FROM outputs WHERE run=?", (one["run"],))
+    assert report()["attempts"][1]["receipt"] == "mismatch"

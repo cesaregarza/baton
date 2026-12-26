@@ -449,6 +449,62 @@ Until a separate, authorized outcome settles a reservation, it continues to coun
 limits indefinitely. Expiry, STOP and preparation never free space or spend budget. There is no automatic
 release or retry.
 
+## Read progress without waking the supervisor
+
+Use the original private observer, single-assignment pipeline and canonical dispatch record directory
+for one workspace. Keep the report private. Key digests let you match an assignment locally and may be
+guessable. The caller authenticates these stores and supplies a **read-only** archive reader that
+reconstructs the snapshot at each recorded position and pin. It must work during STOP without a grant,
+planner, board, live worker or network. Do not use a wake callback or re-enter the stores.
+
+```python
+from baton.swarm import progress
+
+saved = progress.report(observer=observer, pipeline=pipeline, store=store, replay=replay)
+```
+
+- `stopped_through` is the persisted STOP cutoff, including stops with no usable observation. Reading
+  it cannot grant a restart. `observations` lists each recorded position. A superseded redelivery
+  contributes no counts. An unavailable archive or a replay mismatch leaves that position unknown.
+  Read each successful entry as a snapshot, including repeated deliveries. Never sum the entries.
+- Each observed key counts once in `states`, in order of uncertainty, hold, pending work, acceptance
+  and completion. `awaiting_review` is an overlapping count from outcomes. `unoccupied_gaps` counts
+  observed questions before checking priority or admission. Free slots and remaining budget are the
+  values **at observation time** and may predate later reservations.
+- `attempts` has one row per pipeline attempt. Join to `reservations` with
+  `receipts.prompt_digest(assignment_id)` as `key_digest`. A matched receipt agrees with its stored
+  run, seat, launch seal and assignment. A planned reservation also requires the untouched native plan,
+  its original store and the recorded producer. `parent_runs` identifies linked producers with
+  matched receipts. Intake has no producer. `coverage` describes the send log. Even a completed
+  turn can have an unknown send. Preserve disputed, uncertain, divergent, ambiguous, missing, unreadable,
+  mismatched or unlinked records for manual reconciliation. Check `orphan_records` in this workspace's
+  filename namespace and the counts of unattached decisions and launches. `incomplete` flags gaps in
+  the native inventory. Treat recorded commitments as partial whenever set. Inspect observation and
+  queue statuses separately. Unreadable private stores raise `InvalidRequest`. No reading here proves
+  eligibility, a review or permission to publish.
+- Every saved reservation still occupies one pending slot. `committed_micros` adds the corresponding
+  ceilings once per decision, including missing receipts and previous preparations. Keep these commitments
+  separate from observed occupancy. `origin` locates the booking against distinct applied pins. An older
+  pin lies outside preparation's immediate predecessor window. Neither a current pin nor a stored binding
+  proves permission to proceed. A missing latest replay leaves the claim's `observed` state unknown.
+- `queue` samples local pressure across workspaces independently. Unconfigured or unavailable capacity
+  remains unknown. Queue tickets, reserved assignments and observation counts overlap. The SQLite reads,
+  filesystem inspection and queue sample do not form a single atomic view. A concurrent change can require
+  another reading. Never use this diagnostic report to release work, admit a worker, retry or clear STOP.
+
+An adapter can return `progress.Measured`, a `feedback.Snapshot` with optional keyword-only counts.
+Authenticate those counts in the original input and retain them for replay. The observer digest covers
+them. `owner_attested.verified_units` and `total_units` measure the adapter's population at that cut.
+Define the unit and how it is independently checked. `human_handoffs`, `planner_micros` and
+`worker_micros` are cumulative handoffs and billed costs since the start of the run. Omitted counters
+and original snapshots give nulls. Preserve the original snapshot type on historical replay.
+
+The fictional [Jobs adapter](../integrations/swarm-adapter/jobs.py) starts from one archivist notice.
+The [scripted dispatch scenario](../tests/test_swarm_dispatch.py) checks the returned date and related
+vacancy against a separate copy before deriving the next assignment. A false date blocks discovery.
+The archived observations show zero, one and then two checked vacancies. The test reopens both stores,
+compares the original receipt lineage and reports the scripted invoices without another planner turn.
+
 ## A small supervisor
 
 [`integrations/swarm-adapter/supervisor.py`](../integrations/swarm-adapter/supervisor.py) is a complete
