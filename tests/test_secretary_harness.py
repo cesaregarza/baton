@@ -146,9 +146,7 @@ def test_cancellation_during_command_tool_reaps_child_without_assessment(tmp_pat
         async def run() -> None:
             task = asyncio.create_task(harness.assess(_context(), 5))
             async with asyncio.timeout(3):
-                while not model.engine_log_path.exists():
-                    await asyncio.sleep(0.01)
-            request = model.engine_requests[0]
+                request = await model.wait_for_request(engine=True)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task

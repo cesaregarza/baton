@@ -75,11 +75,12 @@ class Model:
     def set_engine_plan(self, value: dict) -> None:
         self.engine_plan_path.write_text(json.dumps(value))
 
-    async def wait_for_request(self) -> dict:
+    async def wait_for_request(self, *, engine: bool = False) -> dict:
         """Wait for a complete record: opening the log creates it before its buffered write."""
+        path = self.engine_log_path if engine else self.log_path
         while True:
-            if self.log_path.exists():
-                lines = self.log_path.read_text().splitlines(keepends=True)
+            if path.exists():
+                lines = path.read_text().splitlines(keepends=True)
                 if lines and lines[0].endswith("\n"):
                     return json.loads(lines[0])
             await asyncio.sleep(0.01)
