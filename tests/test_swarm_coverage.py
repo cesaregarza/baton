@@ -458,6 +458,11 @@ def test_the_launcher_reads_its_clock_around_a_process_that_ran_and_no_optional_
     stopped.set()
     assert turn([sys.executable, "-c", "pass"], stopped) == {"outcome": "not_started"} and seen == []
 
+    # A sibling loses shared authority during the last clock read, after the seat's own check passed.
+    halted = threading.Event()
+    given = (Client([sys.executable, "-c", "pass"]), None, "m", "prompt", credentials, 60.0, threading.Event(), ())
+    assert launcher._turn(*given, clock=halted.set, halted=halted, ready=lambda: True) == {"outcome": "not_started"}
+
     # A property that raises is dropped like a call that raises, and the other account is still kept.
     monkeypatch.setattr(monotonic, "now", lambda: (CLOCK, 5 * SECOND))
     record = tmp_path / "run"

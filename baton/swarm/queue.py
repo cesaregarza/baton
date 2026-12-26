@@ -127,10 +127,34 @@ def _lock(fd: int, mode: int) -> bool:
     return True
 
 
-def _live(queue: Queue, directory: int, *, reap: bool) -> list[re.Match[str]]:
-    """Under the directory lock, count only tickets still held by a launcher or its child."""
+def _unchanged(queue: Queue, directory: int) -> None:
     if not datadir.same_file(queue.path, queue.identity) or _limit(directory, queue.path) != queue.limit:
         raise Unavailable("the swarm queue changed during this launch")
+
+
+def held(queue: Queue | None, descriptors: tuple[int, ...]) -> bool:
+    """After a slow admission check, is our own active ticket still in the same queue under the same limit?"""
+    if queue is None:
+        return not descriptors
+    if len(descriptors) != 1:
+        return False
+    try:
+        with _directory(queue.path) as directory:
+            _unchanged(queue, directory)
+            ticket = os.fstat(descriptors[0])
+            if ticket.st_nlink != 1 or ticket.st_size or stat.S_IMODE(ticket.st_mode) != 0o600:
+                return False
+            return any(
+                entry["state"] == "active" and datadir.same_file(queue.path / entry[0], ticket)
+                for entry in _tickets(directory)
+            )
+    except Unavailable:
+        return False
+
+
+def _live(queue: Queue, directory: int, *, reap: bool) -> list[re.Match[str]]:
+    """Under the directory lock, count only tickets still held by a launcher or its child."""
+    _unchanged(queue, directory)
     live = []
     for ticket in _tickets(directory):
         name = ticket[0]
@@ -157,12 +181,17 @@ def _register(queue: Queue, directory: int, workspace: str, lease: ExitStack) ->
 
 
 def _wait(
-    queue: Queue, workspace: str, stop: threading.Event, lease: ExitStack, entered: Callable[[str], None] | None
+    queue: Queue,
+    workspace: str,
+    stop: threading.Event,
+    lease: ExitStack,
+    entered: Callable[[str], None] | None,
+    halted: threading.Event | None,
 ) -> int | None:
     """Wait in line for capacity. `entered` is told the new ticket's ID, outside the lock, before it can turn active."""
     registered = None
     with _directory(queue.path) as directory:
-        while not stop.is_set():
+        while not stop.is_set() and not (halted and halted.is_set()):
             new = False
             if _lock(directory, fcntl.LOCK_EX):
                 try:
@@ -191,18 +220,24 @@ def _wait(
 
 @contextmanager
 def reserve(
-    queue: Queue | None, workspace: str, stop: threading.Event, entered: Callable[[str], None] | None = None
+    queue: Queue | None,
+    workspace: str,
+    stop: threading.Event,
+    entered: Callable[[str], None] | None = None,
+    *,
+    halted: threading.Event | None = None,
 ) -> Generator[tuple[int, ...] | None]:
     """Yield the descriptors to pass to one client, or None if cancelled while waiting.
 
     With a queue, `entered` is called once with the ticket's local ID when the seat starts to wait. If it
-    raises, the ticket is given up and the error is the caller's.
+    raises, the ticket is given up and the error is the caller's. A supervisor can halt admission of
+    waiting seats without cancelling the turns it has already started.
     """
     if queue is None:
         yield ()
         return
     with ExitStack() as lease:
-        fd = _wait(queue, workspace, stop, lease, entered)
+        fd = _wait(queue, workspace, stop, lease, entered, halted)
         yield None if fd is None else (fd,)
 
 

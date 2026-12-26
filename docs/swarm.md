@@ -397,8 +397,9 @@ outcomes and sends, and `swarm reconcile` still asks about them.
 
 `reason` is always a word from a fixed list. For `failed` it is one of the launcher's own reasons, or `other`
 for a category a provider adapter made up. For `refused` it is `forbidden`, `limit_exceeded`, `rate_limited`,
-`invalid_request`, `unauthorized`, `host_unreachable` or `host_error`. The printed receipts use the same
-list for `refused`, so a code a host invents is never repeated.
+`invalid_request`, `unauthorized`, `host_unreachable` or `host_error`. [Recoverable launches](swarm-resume.md)
+also keep `insufficient_scope`. The printed receipts use the same list for `refused`, so a code a host
+invents is never repeated.
 
 `run.state` is about the launcher only.
 
@@ -438,8 +439,9 @@ The refusals that count are `invalid_request`, `idempotency_conflict`, `request_
 `forbidden_field`, `conversations_disabled`, `unknown_conversation`, `not_a_participant`,
 `conversation_rate_limited`, `unknown_message`, `unknown_role`, `insufficient_scope`, `limit_exceeded` and
 `rate_limited`. A refusal counts when the answer holds its code and at most the host's `detail` text.
-`limit_exceeded` must also name its limit, `posts_per_alias` or `posts_per_credential`. Neither the detail
-nor the limit is saved. A refusal with anything else beside it, a transport failure and an unexpected error
+`limit_exceeded` must also name its limit, `posts_per_alias` or `posts_per_credential`. Only a recoverable
+launch keeps that `limit` on the refused send. The record never keeps the detail.
+A refusal with anything else beside it, a transport failure and an unexpected error
 all stay `unknown`. The bridge blanks any echo of the seat's credentials in the answer before it reads it, so
 an echo is never saved or classified.
 

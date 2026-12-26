@@ -28,14 +28,14 @@ from pathlib import Path
 from typing import Any
 
 from baton import monotonic, remote
-from baton.config import ROLE_NAME
+from baton.config import ROLE_NAME, ConfigError
 from baton.config.models import MAX_SWARM_GOAL, usable_swarm_goal
 from baton.errors import BatonError, Forbidden, InvalidRequest
-from baton.graph.failure import TransportError
+from baton.graph.failure import Category, TransportError
 from baton.graph.native import run_process
 from baton.swarm import queue, receipts
 from baton.swarm import rollout as allocation
-from baton.swarm.adapter import LaunchAdapter, Reporter, Seat
+from baton.swarm.adapter import LaunchAdapter, Recovery, Reporter, Seat, SeatPlan
 from baton.swarm.adapter import seats as adapter_seats
 from baton.swarm.assignments import Assignment, load
 from baton.swarm.providers import PROVIDERS, Provider
@@ -55,6 +55,8 @@ and the same goal. The baton tools are your access to the workspace.
 Goal:
 {goal}
 """
+Work = tuple[tuple[Assignment, Seat, dict[str, Any]], ...]
+Prompts = dict[int, tuple[str, str, dict[str, Any]]]
 
 
 def launch(
@@ -76,6 +78,7 @@ def launch(
     record_schema: int = receipts.SCHEMA,
     rollout: dict[str, Any] | None = None,
     candidate_client: Provider | None = None,
+    recovery: Recovery | None = None,
 ) -> dict[str, Any]:
     """Refuse a bad request before anything is bound, then run the seats and return one receipt for each.
 
@@ -100,6 +103,9 @@ def launch(
     `rollout` opts a recorded launch into random assignment to two workers. The ordinary worker is A.
     B may change the model, provider or additional brief, with a separate `candidate_client` only under a
     distinct provider name. The queue, assignment, policy and result form do not depend on the draw.
+
+    `recovery` opts an assigned EVIDENCE record into per-seat isolation and explicit continuation. Supply the
+    original run ID in `Recovery.resume` to run only unclaimed seats. See docs/swarm-resume.md.
     """
     if record_schema not in receipts.SCHEMAS or (record is None and record_schema != receipts.SCHEMA):
         known = ", ".join(map(str, receipts.SCHEMAS))
@@ -113,7 +119,7 @@ def launch(
         agents = len(work)
     assert agents is not None
     concurrency = _require_bounds(workspace, model, agents, goal, concurrency, timeout)
-    run = secrets.token_hex(4)
+    run = _run_id(recovery, work, record_schema, rollout)
     plan: dict[str, Any] = {"run": run, "workspace": workspace, "provider": provider, "model": model}
     workers = _workers(plan, model_client, work, agents, record, rollout, candidate_client)
     own: tuple[Seat, ...] = (Seat(),) * len(work or ())
@@ -126,22 +132,10 @@ def launch(
     bound = [one.identity() | seat.identity() for one, seat in zip(work or (), own, strict=True)]
     seated = None if work is None else tuple(zip(work, own, bound, strict=True))
     # A record's directory is claimed here, before the host or the client is asked anything.
-    recorder = receipts.Unrecorded()
-    if record is not None:
-        saved = bound
-        if record_schema in receipts.ORDERED:  # each seat's private policy and form are sealed with the plan
-            held = [_limits(seated, number, workspace) for number in range(1, len(bound) + 1)]
-            sealed = map(receipts.limits_digest, held)
-            saved = [one | {"limits": digest} for one, digest in zip(bound, sealed, strict=True)]
-        apart_from = shared.path if shared else None
-        recorder = receipts.create(
-            record, agents=agents, apart_from=apart_from, work=saved, schema=record_schema, **plan
-        )
-    reporter = Reporter(adapter, run)
+    scope = _scope(recovery, host, shared, concurrency, timeout, adapter, client)
+    recorder = _record(record, record_schema, shared, agents, plan, seated, scope)
+    reporter = Reporter(adapter, run, recovery)
     try:
-        if adapter is not None:
-            for number, one in enumerate(bound, 1):
-                reporter.tell("planned", number, **one)
         seats = _seats(
             host,
             bearer,
@@ -157,6 +151,8 @@ def launch(
             timeout,
             stop or threading.Event(),
         )
+        if recovery is not None:
+            return _recovered(recorder, reporter, plan, seats)
         recorder.note("finished")
         completed = sum(seat["outcome"] == "completed" for seat in seats)
         report = {**plan, "requested": agents, "completed": completed, "seats": seats}
@@ -164,10 +160,96 @@ def launch(
             report["arm_counts"] = allocation.counts(seats)
         return {**report, **recorder.report(), **reporter.report()}
     except BaseException:
-        recorder.note("aborted")
+        if recovery is None or recovery.resume is None:
+            recorder.note("aborted")
         raise
     finally:
         recorder.close()
+
+
+def _run_id(
+    recovery: Recovery | None,
+    work: tuple[Assignment, ...] | None,
+    schema: int,
+    rollout: dict[str, Any] | None,
+) -> str:
+    if recovery is not None:
+        if not work or schema != receipts.EVIDENCE or rollout is not None:
+            raise InvalidRequest("recovery needs assigned seats, an EVIDENCE record and a single worker")
+        if not receipts.FIELDS["assignment_id"](recovery.account) or not callable(recovery.authorize):
+            raise InvalidRequest("recovery needs an account reference and a current authority check")
+        if recovery.resume is not None:
+            if not receipts.FIELDS["run"](recovery.resume):
+                raise InvalidRequest("resume needs the original run ID")
+            return recovery.resume
+    return secrets.token_hex(4)
+
+
+def _scope(
+    recovery: Recovery | None,
+    host: str,
+    shared: queue.Queue | None,
+    concurrency: int,
+    timeout: float,
+    adapter: LaunchAdapter | None,
+    client: Provider | None,
+) -> dict[str, Any]:
+    """Seal the host, account reference and execution settings. Credentials never enter the record."""
+    if recovery is None:
+        return {}
+    capacity = None
+    if shared is not None:
+        capacity = (str(shared.path), shared.identity.st_dev, shared.identity.st_ino, shared.limit, shared.label)
+    settings = (
+        remote.mcp_url(host),
+        recovery.account,
+        capacity,
+        concurrency,
+        float(timeout),
+        adapter is not None,
+        client is not None,
+    )
+    return {"scope": receipts.prompt_digest(json.dumps(settings)), "resume": recovery.resume is not None}
+
+
+def _record(
+    record: str | None,
+    schema: int,
+    shared: queue.Queue | None,
+    agents: int,
+    plan: dict[str, Any],
+    work: Work | None,
+    scope: dict[str, Any],
+) -> receipts.Recorder:
+    if record is None:
+        return receipts.Unrecorded()
+    saved = []
+    for number, (_, _, bound) in enumerate(work or (), 1):
+        if schema in receipts.ORDERED:
+            bound = bound | {"limits": receipts.limits_digest(_limits(work, number, plan["workspace"]))}
+        saved.append(bound)
+    apart_from = shared.path if shared else None
+    return receipts.create(record, agents=agents, apart_from=apart_from, work=saved, schema=schema, **scope, **plan)
+
+
+def _recovered(
+    recorder: receipts.Recorder, reporter: Reporter, plan: dict[str, Any], attempted: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Give the durable account of all seats. An uncertain sibling leaves the aggregate unfinished."""
+    if attempted and all(one["outcome"] is not None for one in recorder.previous.values()):
+        recorder.note("finished")
+    saved = receipts.inspect(recorder.path)
+    seats = saved["seats"]
+    return {
+        **plan,
+        "requested": len(seats),
+        "completed": sum(one["outcome"] == "completed" for one in seats),
+        "state": saved["run"]["state"],
+        "states": saved["states"],
+        "seats": seats,
+        **recorder.report(),
+        **reporter.report(),
+    }
 
 
 def _client(provider: str, client: Provider | None) -> Provider:
@@ -245,7 +327,7 @@ def _seats(
     plan: dict[str, Any],
     workers: dict[str, _Worker],
     agents: int,
-    work: tuple[tuple[Assignment, Seat, dict[str, Any]], ...] | None,
+    work: Work | None,
     goal: str | None,
     concurrency: int,
     timeout: float,
@@ -256,49 +338,139 @@ def _seats(
     Neither is a step before a start that the launch adapter did not keep. What it is told after a start is
     told once, and a failure then changes nothing that happened.
     """
-    run, workspace = plan["run"], plan["workspace"]
-    seen: set[str] = set()
-    lock = threading.Lock()
+    workspace = plan["workspace"]
+    if recorder.shared_refusal:
+        reporter.halted.set()
+        return []
+    pending = [number for number in range(1, agents + 1) if number not in recorder.previous]
+    if not pending:
+        return []
 
-    def seat(number: int) -> dict[str, Any]:
-        receipt = attempt(number)
-        recorder.outcome(number, receipt)
-        _ended(recorder, reporter, number, receipt)
-        return receipt
+    def planned() -> None:
+        if work is not None and reporter.adapter is not None:
+            for number in pending:
+                reporter.tell("planned", number, **work[number - 1][2])
 
-    def attempt(number: int) -> dict[str, Any]:
-        receipt: dict[str, Any] = {"seat": number, "run": run, "workspace": workspace, **given[number][2]}
-        receipt |= {"alias": None, "code": None}
+    if reporter.recovery is None:
+        planned()
+    with tempfile.TemporaryDirectory(prefix="baton-swarm-") as made:
+        directory = Path(made)
+        began = recorder.reading()
+        prepared = _prepare(workers, directory)
+        recorder.prepare(began, recorder.reading())
+        shared_goal = PROMPT.format(agents=agents, workspace=workspace, goal=_preflight(host, bearer, workspace, goal))
+        given = _prompts(recorder, shared_goal, agents, work, plan.get("rollout"), workers)
+        if reporter.recovery is not None:
+            planned()  # no lifecycle callback on resume until the original prompts have been verified
+        dispatch = _Dispatch(
+            host,
+            bearer,
+            workspace,
+            recorder,
+            reporter,
+            shared,
+            work,
+            workers,
+            prepared,
+            given,
+            directory,
+            timeout,
+            stop,
+        )
+        with ThreadPoolExecutor(concurrency) as pool:
+            futures = [pool.submit(dispatch.seat, number) for number in pending]
+            return [future.result() for future in futures]
+
+
+@dataclass(repr=False)
+class _Dispatch:
+    """One supervisor's resources. A resumed supervisor sees the original aliases and all prompt bindings."""
+
+    host: str
+    bearer: str
+    workspace: str
+    recorder: receipts.Recorder
+    reporter: Reporter
+    shared: queue.Queue | None
+    work: Work | None
+    workers: dict[str, _Worker]
+    prepared: dict[str, Any]
+    given: Prompts
+    directory: Path
+    timeout: float
+    stop: threading.Event
+
+    def __post_init__(self) -> None:
+        self.lock = threading.Lock()
+
+    def seat(self, number: int) -> dict[str, Any]:
         try:
-            with _capacity(shared, workspace, stop, recorder, reporter, number) as descriptors:
+            receipt = self.attempt(number)
+            if not self.recorder.outcome(number, receipt):
+                self.reporter.halted.set()
+            _ended(self.recorder, self.reporter, number, receipt)
+            return receipt
+        except BaseException:
+            self.reporter.halted.set()
+            raise
+
+    def attempt(self, number: int) -> dict[str, Any]:
+        reporter, workspace, work = self.reporter, self.workspace, self.work
+        run = reporter.run
+        receipt: dict[str, Any] = {"seat": number, "run": run, "workspace": workspace, **self.given[number][2]}
+        receipt |= {"alias": None, "code": None}
+        own = SeatPlan(run, number, len(work), workspace, work[number - 1][0]) if work else None
+        try:
+            with _capacity(self.shared, workspace, self.stop, self.recorder, reporter, number, own) as descriptors:
                 if descriptors is None:
                     return {**receipt, "outcome": "not_started"}
-                return admitted(number, receipt, descriptors)
+                return self.admitted(number, receipt, descriptors)
         except (queue.Unavailable, receipts.Unavailable):
+            if number not in reporter.refused:
+                reporter.halted.set()
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
 
-    def admitted(number: int, receipt: dict[str, Any], descriptors: tuple[int, ...]) -> dict[str, Any]:
+    def ready(self, descriptors: tuple[int, ...]) -> bool:
+        """Provider setup may have taken time. Check both reservations again before creating a process."""
+        if not queue.held(self.shared, descriptors) or not self.recorder.can_start():
+            self.reporter.halted.set()
+        return not self.reporter.halted.is_set()
+
+    def admitted(self, number: int, receipt: dict[str, Any], descriptors: tuple[int, ...]) -> dict[str, Any]:
+        recorder, reporter = self.recorder, self.reporter
+        recovery = reporter.recovery
         try:
-            bound = _bind(host, bearer, workspace, f"swarm-{run}-{number}")
-            with lock:
-                if bound["alias_id"] in seen:
+            name = f"swarm-{reporter.run}-{number}"
+            bound = _bind(self.host, self.bearer, self.workspace, name, recorder.seat_refusals)
+            inspector = receipts.inspector_digest(bound["alias_id"])
+            with self.lock:
+                if inspector in recorder.inspectors:
                     raise Forbidden("this seat's alias is already another seat's")
-                seen.add(bound["alias_id"])
+                recorder.inspectors.add(inspector)
         except BatonError as error:
+            if recovery is not None and error.code in receipts.SHARED_BIND_REFUSALS:
+                reporter.halted.set()
             return {**receipt, "outcome": "refused", "reason": error.code}
         receipt |= {"alias": bound["alias"], "code": bound["code"]}
         told = {"alias": bound["alias"], "code": bound["code"]}
-        if not (recorder.identity(number, **told) and reporter.tell("bound", number, **told)):
+        kept = recorder.identity(number, **told, inspector=inspector if recovery else None)
+        if not kept or not reporter.tell("bound", number, **told):
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
-        if stop.is_set():  # the stop arrived while the host was binding, so the alias exists and gets no turn
+        if self.stop.is_set() or (recovery and reporter.halted.is_set()):
             return {**receipt, "outcome": "not_started"}
-        seat_file: dict[str, Any] = {"url": remote.mcp_url(host), "bearer": bearer, "binding": bound["binding_token"]}
+        seat_file: dict[str, Any] = {
+            "url": remote.mcp_url(self.host),
+            "bearer": self.bearer,
+            "binding": bound["binding_token"],
+        }
         seat_file |= recorder.seat_file(number, bound["alias_id"])
-        seat_file |= _limits(work, number, workspace)
-        credentials = _seat_files(directory / f"seat-{number}.json", seat_file)
-        prompt, version, _ = given[number]
+        seat_file |= _limits(self.work, number, self.workspace)
+        credentials = _seat_files(self.directory / f"seat-{number}.json", seat_file)
+        prompt, version, _ = self.given[number]
         # The adapter hears of a possible start before the marker is saved. No saved marker means no client.
         ready = credentials is not None and reporter.tell("starting", number, assignment=version)
+        if self.stop.is_set() or (recovery and reporter.halted.is_set()):
+            return {**receipt, "outcome": "not_started"}
         if credentials is None or not (ready and recorder.start(number, version)):
             return {**receipt, "outcome": "failed", "reason": "local_setup"}
         # The strict reading of the turn's end is taken once its outcome is decided, before any optional account
@@ -306,41 +478,33 @@ def _seats(
         strict: list[tuple[str, int] | None] = []
         # The ninth argument hands the record the client's optional account of the turn, and decides nothing.
         arm = allocation.worker_arm(receipt.get("arm", "A"))
-        worker = workers[arm]
-        receipt |= _turn(
-            worker.client,
-            prepared[arm],
-            worker.model,
-            prompt,
-            credentials,
-            timeout,
-            stop,
-            descriptors,
-            functools.partial(_witness, recorder, worker.client, number),
-            recorder.reading,
-            functools.partial(recorder.ran, number),
-            lambda: strict.append(monotonic.now()),
-        )
+        worker = self.workers[arm]
+        with recorder.lease(number) as lease:
+            receipt |= _turn(
+                worker.client,
+                self.prepared[arm],
+                worker.model,
+                prompt,
+                credentials,
+                self.timeout,
+                self.stop,
+                descriptors + lease,
+                functools.partial(_witness, recorder, worker.client, number),
+                recorder.reading,
+                functools.partial(recorder.ran, number),
+                lambda: strict.append(monotonic.now()),
+                reporter.halted if recovery else None,
+                lambda: self.ready(descriptors),
+            )
         recorder.settle(number, receipt["outcome"] in ("timed_out", "interrupted"), *strict)
-        if any(secret in json.dumps(receipt) for secret in (bearer, bound["binding_token"])):
+        if recorder.shared_refusal:
+            reporter.halted.set()
+        if any(secret in json.dumps(receipt) for secret in (self.bearer, bound["binding_token"])):
             receipt["reason"] = "withheld"  # an adapter's category quoted a credential
         return receipt
 
-    with tempfile.TemporaryDirectory(prefix="baton-swarm-") as made:
-        directory = Path(made)
-        began = recorder.reading()  # the provider's own preparation is the run's, before any seat is planned
-        prepared = _prepare(workers, directory)
-        recorder.prepare(began, recorder.reading())
-        shared_goal = PROMPT.format(agents=agents, workspace=workspace, goal=_preflight(host, bearer, workspace, goal))
-        given = _prompts(recorder, shared_goal, agents, work, plan.get("rollout"), workers)
-        with ThreadPoolExecutor(concurrency) as pool:
-            futures = [pool.submit(seat, number) for number in range(1, agents + 1)]
-            return [future.result() for future in futures]
 
-
-def _limits(
-    work: tuple[tuple[Assignment, Seat, dict[str, Any]], ...] | None, number: int, workspace: str
-) -> dict[str, Any]:
+def _limits(work: Work | None, number: int, workspace: str) -> dict[str, Any]:
     """What the seat's private file tells its bridge of the seat's policy and result form. No model is shown it."""
     if not work:
         return {}
@@ -366,6 +530,7 @@ def _capacity(
     recorder: receipts.Recorder,
     reporter: Reporter,
     number: int,
+    plan: SeatPlan | None,
 ) -> Generator[tuple[int, ...] | None]:
     """Hold one seat's capacity and save its admission. Yields None for a seat that was stopped before it had any.
 
@@ -380,14 +545,23 @@ def _capacity(
         if not reporter.tell("queued", number, **held):
             raise queue.Unavailable("the launch adapter did not keep this seat's queue entry")
 
-    with queue.reserve(shared, workspace, stop, entered) as descriptors:
-        if descriptors is None or stop.is_set():
+    halted = reporter.halted if reporter.recovery else None
+    with queue.reserve(shared, workspace, stop, entered, halted=halted) as descriptors:
+        ready = descriptors is not None and not stop.is_set()
+        if ready and halted is not None and descriptors is not None:
+            ready = plan is not None and recorder.saved and reporter.authorize(plan)
+            if ready and not (queue.held(shared, descriptors) and recorder.can_start()):
+                halted.set()
+        if not ready or stop.is_set() or (halted and halted.is_set()):
             reporter.tell("cancelled", number, **held)
             yield None
             return
         recorder.admit(number)
         if not reporter.tell("admitted", number, **held):
             raise queue.Unavailable("the launch adapter did not keep this seat's admission")
+        if halted and (stop.is_set() or halted.is_set()):
+            yield None
+            return
         yield descriptors
 
 
@@ -395,10 +569,10 @@ def _prompts(
     recorder: receipts.Recorder,
     shared_goal: str,
     agents: int,
-    work: tuple[tuple[Assignment, Seat, dict[str, Any]], ...] | None,
+    work: Work | None,
     draw: dict[str, Any] | None,
     workers: dict[str, _Worker],
-) -> dict[int, tuple[str, str, dict[str, Any]]]:
+) -> Prompts:
     """Each seat's prompt, the digest of that prompt and what its receipts say of its assignment.
 
     The digest of the shared prompt is saved for the run. An assigned seat's own prompt adds its assignment,
@@ -468,24 +642,26 @@ def _preflight(host: str, bearer: str, workspace: str, goal: str | None) -> str:
     return goal.strip()
 
 
-def _ask(host: str, bearer: str, tool: str, arguments: dict[str, Any]) -> Any:
+def _ask(
+    host: str, bearer: str, tool: str, arguments: dict[str, Any], allowed: frozenset[str] = receipts.SEAT_REFUSALS
+) -> Any:
     """Call the host. A refusal keeps the host's code when it is one of a fixed list, and never the host's words."""
     try:
         answer = remote.call(host, bearer, tool, arguments)
     except BatonError as error:
-        code = error.code if error.code in receipts.SEAT_REFUSALS else "host_error"
+        code = error.code if error.code in allowed else "host_error"
         raise remote.RemoteRefusal(code, f"the host refused or failed {tool}") from None
     if not isinstance(answer, dict):
         raise remote.RemoteRefusal("host_error", f"the host gave no usable answer to {tool}")
     return answer
 
 
-def _bind(host: str, bearer: str, workspace: str, name: str) -> dict[str, Any]:
+def _bind(host: str, bearer: str, workspace: str, name: str, allowed: frozenset[str]) -> dict[str, Any]:
     """A new alias for one seat, with the host's own word on who its binding is. Nobody keeps its passphrase."""
-    bound = _ask(host, bearer, "claim_alias", {"name": name, "passphrase": secrets.token_urlsafe(32)})
+    bound = _ask(host, bearer, "claim_alias", {"name": name, "passphrase": secrets.token_urlsafe(32)}, allowed)
     if not all(isinstance(bound.get(key), str) for key in ("alias_id", "alias", "code", "binding_token")):
         raise remote.RemoteRefusal("host_error", "the host gave no usable binding")
-    me = _ask(host, bearer, "whoami", {"token": bound["binding_token"]})
+    me = _ask(host, bearer, "whoami", {"token": bound["binding_token"]}, allowed)
     require_guest_seat(me, workspace)
     if me.get("alias") != name or bound["alias"] != name:
         raise Forbidden("the host did not bind this seat's own alias")
@@ -539,6 +715,8 @@ def _turn(
     clock: Callable[[], Any] | None = None,
     ran: Callable[[Any, Any], None] | None = None,
     settled: Callable[[], None] | None = None,
+    halted: threading.Event | None = None,
+    ready: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run the seat's one turn in the empty directory made beside its credentials, and say how it ended.
 
@@ -554,7 +732,15 @@ def _turn(
     output or judge it is between them, and a client that never started has no readings. Neither decides
     anything, and whatever either raises is dropped.
     """
-    turn = client.turn(prepared, model, prompt, [sys.executable, "-m", "baton.swarm.bridge", str(credentials)])
+    try:
+        turn = client.turn(prepared, model, prompt, [sys.executable, "-m", "baton.swarm.bridge", str(credentials)])
+    except Exception as error:
+        if halted is None:
+            raise
+        _provider_fault(halted, error)
+        return {"outcome": "failed", "reason": "client_not_started"}
+    if halted is not None and (halted.is_set() or ready is None or not ready()):
+        return {"outcome": "not_started"}
 
     def spare(optional: Callable[..., Any] | None, *given: Any) -> Any:
         try:
@@ -572,14 +758,17 @@ def _turn(
             timeout=timeout,
             max_stdout=MAX_OUTPUT,
             stop=stop,
+            halted=halted,
             pass_fds=descriptors,
         )
-    except TransportError:
+    except TransportError as error:
+        if halted is not None:
+            _provider_fault(halted, error)
         return {"outcome": "failed", "reason": "client_not_started"}
     ended = spare(clock)
     if result.cancelled and result.returncode is None:  # stopped before the client was started
         return {"outcome": "not_started"}
-    receipt = _outcome(client, result)
+    receipt = _outcome(client, result, halted)
     if settled is not None:  # the strict reading of the turn's end, before anything optional can take time
         settled()
     spare(ran, began, ended)
@@ -587,7 +776,14 @@ def _turn(
     return receipt
 
 
-def _outcome(client: Provider, result: Any) -> dict[str, Any]:
+def _provider_fault(halted: threading.Event, error: Exception) -> None:
+    """A provider can surface an authority, queue or storage failure. Stop admissions in that case."""
+    refused = isinstance(error, TransportError) and error.category in (Category.AUTHENTICATION, Category.RATE_LIMITED)
+    if refused or isinstance(error, (BatonError, ConfigError, OSError)):
+        halted.set()
+
+
+def _outcome(client: Provider, result: Any, halted: threading.Event | None) -> dict[str, Any]:
     """How a client that was started ended, from its process and the provider's own word on its output."""
     seconds = {"seconds": round(result.elapsed, 1)}
     if result.cancelled:
@@ -596,7 +792,20 @@ def _outcome(client: Provider, result: Any) -> dict[str, Any]:
         return {"outcome": "timed_out", **seconds}
     if result.truncated:
         return {"outcome": "failed", "reason": "output_limit", **seconds}
-    problem = client.failure(result.returncode, result.stdout)
+    try:
+        problem = client.failure(result.returncode, result.stdout)
+    except Exception as error:
+        if halted is None:
+            raise
+        _provider_fault(halted, error)
+        problem = "classification_failed"
+    if halted is not None and problem is not None:
+        if (
+            not isinstance(problem, str)
+            or problem not in receipts.FAILURES
+            or problem in ("client_not_started", "local_setup")
+        ):
+            problem = "other"
     if problem is not None:
         return {"outcome": "failed", "reason": problem, **seconds}
     return {"outcome": "completed", **seconds}

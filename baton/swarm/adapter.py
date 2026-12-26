@@ -24,6 +24,7 @@ free-form send. The form's name and version are saved beside the policy's revisi
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -55,6 +56,23 @@ class SeatPlan:
     agents: int
     workspace: str
     assignment: Assignment
+
+
+@dataclass(frozen=True)
+class Recovery:
+    """Opt an assigned launch into recovery. Set `resume` to its run ID only to continue that same record.
+
+    `account` is the supervisor's stable, non-secret account reference. `authorize` checks current authority
+    for one seat while it holds queue capacity. Only True grants a start. See docs/swarm-resume.md.
+    """
+
+    account: str
+    authorize: Callable[[SeatPlan], bool]
+    resume: str | None = None
+
+
+class SeatRefused(Exception):
+    """On a recoverable run, an explicit refusal of just this seat in `authorize` or `observe`."""
 
 
 @dataclass(frozen=True)
@@ -157,26 +175,57 @@ def seats(
 
 
 class Reporter:
-    """Tells the adapter each step, one at a time. After one event is not kept, nothing more is told.
+    """Tells the adapter each step, one at a time. By default a lost event stops delivery across seats.
 
     `tell` returns whether the adapter kept the event. The launcher takes a False before a start as a reason
     not to start. A False after a start changes nothing that already happened, and the launch reports it.
     """
 
-    def __init__(self, adapter: Any, run: str) -> None:
+    def __init__(self, adapter: Any, run: str, recovery: Recovery | None = None) -> None:
         self.adapter, self.run, self.delivered = adapter, run, True
+        self.recovery = recovery
+        self.halted = threading.Event()
+        self.refused: set[int] = set()
         self._lock = threading.Lock()
+
+    def authorize(self, plan: SeatPlan) -> bool:
+        """Serialize the supervisor's decision with its events. A missing grant closes admission."""
+        with self._lock:
+            if self.halted.is_set() or plan.seat in self.refused:
+                return False
+            try:
+                if self.recovery is not None and self.recovery.authorize(plan) is True:
+                    return True
+            except SeatRefused:
+                self.refused.add(plan.seat)
+                return False
+            except Exception:
+                pass
+            self.halted.set()
+            return False
 
     def tell(self, event: str, seat: int, **fields: Any) -> bool:
         if self.adapter is None:
             return True
         with self._lock:
-            if self.delivered:
+            if self.delivered and seat not in self.refused:
                 try:
                     self.adapter.observe({"event": event, "run": self.run, "seat": seat, **fields})
-                except Exception:  # whatever the supervisor's code raised, the event was not kept
+                except Exception as error:
+                    if self.recovery is not None and isinstance(error, SeatRefused):
+                        self.refused.add(seat)
+                        return False
                     self.delivered = False
-            return self.delivered
+                    self.halted.set()
+            return self.delivered and seat not in self.refused
 
     def report(self) -> dict[str, Any]:
+        if self.recovery is not None:
+            return {
+                "lifecycle": {
+                    "delivered": self.delivered and not self.refused,
+                    "refused": sorted(self.refused),
+                    "halted": self.halted.is_set(),
+                }
+            }
         return {} if self.adapter is None else {"lifecycle": {"delivered": self.delivered}}
