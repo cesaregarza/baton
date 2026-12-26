@@ -283,19 +283,35 @@ def _scope(
     """Seal the host, account reference and execution settings. Credentials never enter the record."""
     if recovery is None:
         return {}
-    capacity = shared.scope() if shared is not None else None
-    settings: tuple[Any, ...] = (
-        remote.mcp_url(host),
+    scope = _scope_digest(
+        host,
         recovery.account,
-        capacity,
+        shared,
         concurrency,
-        float(timeout),
-        adapter is not None,
-        client is not None,
+        timeout,
+        adapter=adapter is not None,
+        client=client is not None,
+        before_start=recovery.before_start is not None,
     )
-    if recovery.before_start is not None:
+    return {"scope": scope, "resume": recovery.resume is not None}
+
+
+def _scope_digest(
+    host: str,
+    account: str,
+    shared: queue.Queue | None,
+    concurrency: int,
+    timeout: float,
+    *,
+    adapter: bool,
+    client: bool,
+    before_start: bool,
+) -> str:
+    capacity = shared.scope() if shared is not None else None
+    settings: tuple[Any, ...] = (remote.mcp_url(host), account, capacity, concurrency, float(timeout), adapter, client)
+    if before_start:
         settings += ("before_start",)  # Refuse continuation without the final check. Preserve older seals.
-    return {"scope": receipts.prompt_digest(json.dumps(settings)), "resume": recovery.resume is not None}
+    return receipts.prompt_digest(json.dumps(settings))
 
 
 def _record(
