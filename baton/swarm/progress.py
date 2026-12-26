@@ -104,11 +104,18 @@ def _pressure() -> _Summary:
     )
 
 
-def _key(identity: str) -> str:
-    key, version = identity.split("/")
-    if not machine_id(key) or not receipts.FIELDS["assignment_version"](int(version)):
+def _assignment(identity: str) -> tuple[str, int]:
+    key, raw = identity.split("/")
+    version = int(raw)
+    if not machine_id(key) or not receipts.FIELDS["assignment_version"](version) or raw != str(version):
         raise InvalidRequest("invalid assignment identity")
-    return key
+    return key, version
+
+
+def _binding(details: _Summary) -> str:
+    if "handoff" not in details:
+        return "absent"
+    return "digest" if receipts.FIELDS["digest"](details["handoff"]) else "invalid"
 
 
 def _matches(row: Row, details: _Summary, record: _Summary, workspace: str) -> bool:
@@ -121,6 +128,7 @@ def _matches(row: Row, details: _Summary, record: _Summary, workspace: str) -> b
         and run["pipeline"] == row["seal"]
         and run["state"] != "damaged"
         and row["seat"] == seat["seat"] == 1
+        and receipts.FIELDS["assignment_version"](assignment[1])
         and assignment == (seat["assignment_id"], seat["assignment_version"])
         and row["identity"] == f"{assignment[0]}/{assignment[1]}"
         and all(details[k] == run[k] for k in ("provider", "model"))
@@ -172,6 +180,7 @@ def _planned(pipeline: Pipeline, row: Row, details: _Summary, path: Path) -> boo
     return (
         row["state"] == "planned"
         and row["outcome"] is None
+        and _binding(details) != "invalid"
         and row["seal"] == digest([*sealed, details["aliases"], terms])
         and terms["pin"] == bound["policy_revision"]
         and details["record_digest"] == record
@@ -217,9 +226,10 @@ def _inspect(
         return "mismatch"
 
 
-def _claim(details: _Summary, pins: list[str], latest: Snapshot | None) -> _Summary:
+def _claim(identity: str, details: _Summary, pins: list[str], latest: Snapshot | None) -> _Summary:
     terms = details["reservation"]
-    key, pin = details["assignment_id"], terms["pin"]
+    key, version = _assignment(identity)
+    pin = terms["pin"]
     origin = "older" if pin in pins else "unknown"
     if pins and pin == pins[-1]:
         origin = "current"
@@ -235,9 +245,10 @@ def _claim(details: _Summary, pins: list[str], latest: Snapshot | None) -> _Summ
         raise InvalidRequest("invalid reservation ceiling")
     return {
         "key_digest": receipts.prompt_digest(key),
+        "version": version,
         "origin": origin,
         "observed": observed,
-        "binding_recorded": "handoff" in details,
+        "binding": _binding(details),
         "ceiling_micros": ceiling,
     }
 
@@ -250,21 +261,25 @@ def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str],
         row["identity"]: json.loads(row["details"], object_pairs_hook=receipts.unique_keys)
         for row in db.execute("SELECT * FROM decisions ORDER BY rowid")
     }
-    claims = [_claim(d, pins, latest) for d in decisions.values() if "reservation" in d]
+    claims = [_claim(identity, d, pins, latest) for identity, d in decisions.items() if "reservation" in d]
     attempts = db.execute(
-        """SELECT a.*, l.seal, d.signature FROM attempts a
+        """SELECT a.*, l.seal, d.signature,
+                  (SELECT count(*) FROM lineage
+                   WHERE run=a.run AND seat=a.seat AND exclusion IS NOT NULL) AS excluded_outputs
+           FROM attempts a
            LEFT JOIN launches l USING(run) LEFT JOIN decisions d USING(identity) ORDER BY a.rowid"""
     ).fetchall()
-    keys = Counter(_key(row["identity"]) for row in attempts)
+    keys = Counter(_assignment(row["identity"])[0] for row in attempts)
     records: _Producers = {}
     rows = []
     # A private output must have a matched, earlier producer in this same inventory.
     for row in attempts:
-        key = _key(row["identity"])
+        key, version = _assignment(row["identity"])
         details = decisions.get(row["identity"])
         item: _Summary = dict(
             key_digest=receipts.prompt_digest(key),
-            version=int(row["identity"].split("/")[1]),
+            version=version,
+            excluded_outputs=row["excluded_outputs"],
             run=row["run"] if receipts.FIELDS["run"](row["run"]) else None,
             seat=row["seat"] if type(row["seat"]) is int else None,
             disputed=bool(row["disputed"]),

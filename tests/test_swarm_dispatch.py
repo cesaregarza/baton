@@ -1055,7 +1055,7 @@ def test_progress_reads_all_claims_after_restart_even_while_stopped(planned, obs
         older, recent = saved["reservations"]
         assert (older["origin"], recent["origin"]) == ("older", "preceding")
         assert older["observed"] == recent["observed"] == "pending"
-        assert older["binding_recorded"] and not recent["binding_recorded"]
+        assert (older["binding"], recent["binding"]) == ("digest", "absent")
         assert saved["observations"][-1] == {"position": 5, "status": "superseded"}
         counts = saved["observations"][-2]["counts"]
         assert counts["states"] == {"accepted": 1, "pending": 2} and counts["occupied"] == 3
@@ -1076,6 +1076,61 @@ def test_progress_reads_all_claims_after_restart_even_while_stopped(planned, obs
     monkeypatch.setenv(queue.DIRECTORY_ENV, str(tmp_path / "missing"))
     assert report()["queue"] == {"status": "unavailable"}
     assert not (tmp_path / "missing").exists()
+
+
+def test_progress_joins_exact_versions_and_keeps_unattached_commitments(planned, observed_job):
+    original, path, prepare = planned
+    assert prepare().status == "ready"
+    pipeline = original.selection.stage.pipeline
+    _, _, second = observed_job(2, "another", revision=3, pending=frozenset({"verify"}))
+    assert second()["status"] == "reserved"
+    report = partial(
+        progress.report,
+        observer=prepare.keywords["observer"],
+        pipeline=pipeline,
+        store=path.parent,
+        replay=second.keywords["replay"],
+    )
+    # Simulate conflicting versions in damaged stores. Only the first has a handoff.
+    with pipeline.transaction() as (db, _):
+        db.execute(
+            """UPDATE decisions SET identity='verify/3', details=json_set(details, '$.assignment_id', 'verify')
+               WHERE identity='another/3'"""
+        )
+        db.execute("UPDATE attempts SET identity='verify/3' WHERE identity='another/3'")
+        db.execute(
+            """INSERT INTO decisions SELECT 'verify/4', signature, json_set(details, '$.version', 4)
+               FROM decisions WHERE identity='verify/3'"""
+        )
+    saved = report()
+    assert saved["incomplete"] and saved["unattached_decisions"] == 1
+    assert [a["receipt"] for a in saved["attempts"]] == ["matched", "ambiguous", "ambiguous"]
+    claims = {(c["key_digest"], c["version"]): c["binding"] for c in saved["reservations"]}
+    key = receipts.prompt_digest("verify")
+    assert claims == {(key, 2): "digest", (key, 3): "absent", (key, 4): "absent"}
+    assert [claims.get((a["key_digest"], a["version"])) for a in saved["attempts"]] == [None, "digest", "absent"]
+    assert saved["committed_micros"] == 12
+    with pipeline.transaction() as (db, _):
+        db.execute("UPDATE decisions SET identity='verify/04' WHERE identity='verify/4'")
+    with pytest.raises(InvalidRequest, match="intact private"):
+        report()
+
+
+@pytest.mark.parametrize("bad", [None, "private malformed handoff"])
+def test_progress_reports_invalid_binding_without_dropping_the_claim(planned, bad):
+    original, path, prepare = planned
+    pipeline = original.selection.stage.pipeline
+    with pipeline.transaction() as (db, _):
+        db.execute("UPDATE decisions SET details=json_set(details, '$.handoff', ?) WHERE identity='verify/2'", (bad,))
+    saved = progress.report(
+        observer=prepare.keywords["observer"],
+        pipeline=pipeline,
+        store=path.parent,
+        replay=prepare.keywords["replay"],
+    )
+    (claim,) = saved["reservations"]
+    assert claim["binding"] == "invalid" and saved["incomplete"] and saved["committed_micros"] == 4
+    assert saved["attempts"][-1]["receipt"] == "mismatch" and "private malformed" not in json.dumps(saved)
 
 
 def test_progress_retains_incomplete_disputed_and_orphan_claims(planned, tmp_path):
@@ -1235,6 +1290,11 @@ def test_jobs_progress_rebuilds_two_reviewed_vacancies_from_native_returns(job, 
     )
     changed = report(replay=lambda at, pin: replace(replay(at, pin), human_handoffs=1))
     assert all(row["status"] == "mismatch" and "counts" not in row for row in changed["observations"])
+    assert result["attempts"][1]["excluded_outputs"] == 0
+    with pipeline.transaction() as (db, _):
+        db.execute("UPDATE outputs SET exclusion='unverified_reads' WHERE run=?", (two["run"],))
+    held = report()["attempts"][1]
+    assert held["receipt"] == "matched" and held["excluded_outputs"] == 1
     with pipeline.transaction() as (db, _):
         db.execute("DELETE FROM outputs WHERE run=?", (one["run"],))
     assert report()["attempts"][1]["receipt"] == "mismatch"

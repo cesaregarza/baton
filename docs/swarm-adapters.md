@@ -456,6 +456,9 @@ for one workspace. Keep the report private. Key digests let you match an assignm
 guessable. The caller authenticates these stores and supplies a **read-only** archive reader that
 reconstructs the snapshot at each recorded position and pin. It must work during STOP without a grant,
 planner, board, live worker or network. Do not use a wake callback or re-enter the stores.
+The reader opens SQLite in read-only mode and changes no application records. SQLite may still
+maintain sidecar files such as the shared-memory index for a database using write-ahead logging.
+Keep the original private directory intact, including any journal or sidecar files.
 
 ```python
 from baton.swarm import progress
@@ -471,11 +474,15 @@ saved = progress.report(observer=observer, pipeline=pipeline, store=store, repla
   and completion. `awaiting_review` is an overlapping count from outcomes. `unoccupied_gaps` counts
   observed questions before checking priority or admission. Free slots and remaining budget are the
   values **at observation time** and may predate later reservations.
-- `attempts` has one row per pipeline attempt. Join to `reservations` with
-  `receipts.prompt_digest(assignment_id)` as `key_digest`. A matched receipt agrees with its stored
-  run, seat, launch seal and assignment. A planned reservation also requires the untouched native plan,
-  its original store and the recorded producer. `parent_runs` identifies linked producers with
-  matched receipts. Intake has no producer. `coverage` describes the send log. Even a completed
+- `attempts` has one row per pipeline attempt. Join to `reservations` on **both** `(key_digest, version)`,
+  where `key_digest` is `receipts.prompt_digest(assignment_id)`. A key can appear under several
+  versions. A decision may have zero or multiple attempts. Keep unattached reservations and total
+  commitments directly from `reservations`, once per decision, before joining. A matched receipt
+  agrees with its stored run, seat, launch seal and assignment. A planned reservation also requires
+  the untouched native plan, its original store and the recorded producer. `parent_runs` identifies linked producers with
+  matched receipts. Intake has no producer. Check `excluded_outputs` separately for each attempt.
+  It counts outputs excluded by lineage, including held results from turns with matching receipts.
+  Zero can also mean no output. `coverage` describes the send log. Even a completed
   turn can have an unknown send. Preserve disputed, uncertain, divergent, ambiguous, missing, unreadable,
   mismatched or unlinked records for manual reconciliation. Check `orphan_records` in this workspace's
   filename namespace and the counts of unattached decisions and launches. `incomplete` flags gaps in
@@ -485,8 +492,10 @@ saved = progress.report(observer=observer, pipeline=pipeline, store=store, repla
 - Every saved reservation still occupies one pending slot. `committed_micros` adds the corresponding
   ceilings once per decision, including missing receipts and previous preparations. Keep these commitments
   separate from observed occupancy. `origin` locates the booking against distinct applied pins. An older
-  pin lies outside preparation's immediate predecessor window. Neither a current pin nor a stored binding
-  proves permission to proceed. A missing latest replay leaves the claim's `observed` state unknown.
+  pin lies outside preparation's immediate predecessor window. `binding` is `absent`, `digest` or
+  `invalid`. A digest has the expected shape only. Preparation must recheck its contents and current
+  permission. A malformed or null handoff flags an incomplete inventory and retains the commitment.
+  A missing latest replay leaves the claim's `observed` state unknown.
 - `queue` samples local pressure across workspaces independently. Unconfigured or unavailable capacity
   remains unknown. Queue tickets, reserved assignments and observation counts overlap. The SQLite reads,
   filesystem inspection and queue sample do not form a single atomic view. A concurrent change can require
