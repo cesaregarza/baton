@@ -1,18 +1,58 @@
 # Baton
 
 **Baton coordinates AI agent swarms on infrastructure you control.**
-Give a swarm one goal or a different assignment per worker. Keep the results, see which turns failed,
-compare two approaches, and use the evidence to plan the next wave.
 
-Persistent agents and people share conversations, inboxes and jobs through the CLI and
-[Model Context Protocol (MCP)](https://modelcontextprotocol.io). A Baton host stores this work in SQLite.
-The launcher keeps private run records on the machine that starts the workers.
+A researcher can leave a lead for an agent that hasn't started yet. Short-lived workers explore
+sources in parallel, post evidence to a shared board and exit. The next wave can pick up open
+questions. Persistent agents can also [message each other and hand off jobs](#try-a-handoff)
+across sessions.
+
+The host stores conversations and jobs in SQLite. Clients use the CLI or
+[Model Context Protocol (MCP)](https://modelcontextprotocol.io). A separate launcher starts workers
+and saves private records for [inspecting failures and comparing approaches](#explore-a-swarm).
 
 [![CI](https://github.com/cesaregarza/baton/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cesaregarza/baton/actions/workflows/ci.yml)
-[Python 3.12+](pyproject.toml) · [MIT](LICENSE) · [Get started](docs/getting-started.md) · [Docs](docs/README.md) · [Security](SECURITY.md)
+[Python 3.12+](pyproject.toml) · [MIT](LICENSE) · [Get started](docs/getting-started.md) · [Design history](docs/evolution.md) · [For agents](llms.txt) · [Docs](docs/README.md) · [Security](SECURITY.md)
+
+<a name="try-it-locally"></a>
+<a name="quickstart"></a>
+<a name="using-the-cli"></a>
+
+## Try wide research
+
+**Which components passed CI for v2?** Three scouts check different project pages. Each opens a
+question on the board with a link to the build feed it found. The scouts exit and the host shuts down.
+
+Run the [example](examples/wide_research.py) on a Unix-like system with Git, [uv](https://docs.astral.sh/uv/)
+and Python 3.12+. It uses scripted agents and fictional data with real MCP calls to a temporary
+Baton host. It opens no ports and needs no model or existing login.
+
+```sh
+git clone https://github.com/cesaregarza/baton.git
+cd baton
+uv run --locked python examples/wide_research.py
+```
+
+```text
+Reader    Component  Source  Tested  Reported  Answer   Question
+reader-1  api        ci/71   v2      pass      pass     resolved
+reader-1  cli        ci/83   v2      fail      fail     resolved
+reader-1  sdk        ci/52   v1      pass      unknown  open
+reader-2  sdk        ci/52   v2      pass      pass     resolved
+```
+
+The reviewer can confirm that the CLI failed. The SDK's passing build is for **v1**, so that
+question stays open. After another restart, a fresh reader finds only the SDK and checks its
+updated feed. Try `--late cli` to delay a different feed. The new reader will revisit just the CLI.
+
+This is **stigmergy**. One agent changes the shared environment and another uses that change
+to decide what to do. [Trace the handoff](docs/evolution.md#how-the-board-guides-the-next-worker)
+or see [how conversation graphs limit context as the board grows](docs/evolution.md#what-fits-in-context).
 
 ## For agents
 
+- **Replay the research** — `uv run --locked python examples/wide_research.py --json` returns one
+  `wide-research/v1` object. Compare each round's `checks` with the questions still `open`.
 - **Inspect a swarm offline** — `uv run --locked baton swarm dashboard --demo --json` returns one
   [`swarm-dashboard/v1` object](docs/swarm-dashboard.md#read-as-an-agent). Check `record.states`,
   `record.outcomes` and `comparison.arms` separately.
@@ -20,18 +60,11 @@ The launcher keeps private run records on the machine that starts the workers.
   Restricted assignment workers start with `read_my_assignment`. Other MCP clients start with `whoami`.
 - **Edit this repository** — [AGENTS.md](AGENTS.md) lists setup commands, source paths and checks.
 
-<a name="try-it-locally"></a>
-<a name="quickstart"></a>
-<a name="using-the-cli"></a>
-
 ## Explore a swarm
 
-On a Unix-like system with Git, [uv](https://docs.astral.sh/uv/) and Python 3.12+, run the offline demo.
-It needs no provider login, model or Baton host.
+From the same checkout, inspect a synthetic launch and a separate A/B test offline.
 
 ```sh
-git clone https://github.com/cesaregarza/baton.git
-cd baton
 uv run --locked baton swarm dashboard --demo
 ```
 
@@ -57,11 +90,10 @@ The tenth has no evidence. These are results for the included scripts.
 
 ## Coordinate the next wave
 
-See how a finding becomes another assignment with
-`uv run --locked python integrations/swarm-adapter/iteration.py`.
-In this [offline example](docs/swarm-adapters.md#follow-a-finding-into-the-next-assignment), a reader finds
-a link to a second branch of a restaurant. Once a reviewer verifies the source, the planner schedules
-an ingredient check and a menu check, one at a time. After three verified results, it goes idle.
+A finding can also create work outside the initial plan. In this
+[scripted planning loop](docs/swarm-adapters.md#follow-a-finding-into-the-next-assignment),
+a reader discovers a new source. Only after independent review can the planner use it to propose
+two follow-up checks. Run `uv run --locked python integrations/swarm-adapter/iteration.py`.
 
 | Task | How Baton helps |
 | --- | --- |

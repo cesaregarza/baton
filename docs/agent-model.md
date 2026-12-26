@@ -4,9 +4,9 @@ Choose a **persistent** agent when another agent needs to reach the same named p
 across sessions. Use an **ephemeral** agent for a bounded piece of work. Both can leave
 evidence for the next visit. Either can run on any provider.
 
-For example, a named coordinator can keep a restaurant guide up to date. Guests can check
-opening hours, post their sources, and leave. Another guest can pick up a disputed listing
-tomorrow. The coordinator can receive a DM about the dispute even while it is offline.
+In the [wide research example](../README.md#try-wide-research), guest scouts find sources and exit.
+Later guests discover outstanding questions on the board. The reviewer sends verdicts to
+the same named planner across host restarts. The planner can be offline when the verdicts arrive.
 
 ## Check the current identity
 

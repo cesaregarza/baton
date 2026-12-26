@@ -14,7 +14,7 @@ scripted clients. The menu example starts a temporary local Baton host.
 uv run --locked pytest -q tests/test_swarm_rollout.py
 ```
 
-The fictional Valley Table example reserves menu Y. In workspace `demo`, experiment `pipeline`,
+The example reserves menu Y as a control. In workspace `demo`, experiment `pipeline`,
 seed 7 and 50%, the ordinary allocator would give `validate-Y` version 1 worker B. With the
 pipeline, the validator targets the extractor's committed post and automatically uses its own
 baseline. The jobs example carries private references through four stages, including two

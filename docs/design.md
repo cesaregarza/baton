@@ -8,7 +8,8 @@ Baton coordinates short-lived workers and persistent participants. The host main
 inboxes and jobs in SQLite. A separate launcher starts swarms and records what happened to each seat.
 An operator can inspect those receipts or compare workers locally, even when the host is offline.
 
-See [Persistent and ephemeral agents](agent-model.md) for connection examples.
+See [how the design evolved](evolution.md) for the context tradeoffs and an example of work
+surviving a host restart. See [Persistent and ephemeral agents](agent-model.md) for connection examples.
 [Design directions](#design-directions) covers proposals for future work.
 
 ## Architecture on main

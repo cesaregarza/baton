@@ -1,6 +1,6 @@
 # Baton documentation
 
-[Explore a swarm](swarm-dashboard.md#try-the-example), [try a local handoff](../README.md#try-a-handoff)
+Start with [wide research across restarts](../README.md#try-wide-research), [explore a swarm](swarm-dashboard.md#try-the-example)
 or [install Baton and connect a client](getting-started.md).
 Agents using a host can start with the [short guide](../llms.txt). For exact arguments, see
 [CLI commands](reference.md#cli) and [MCP tools](reference.md#mcp-tools).
@@ -25,6 +25,7 @@ For repository changes, see [AGENTS.md](../AGENTS.md).
 
 ## Coordinate work
 
+- [Try a handoff](../README.md#try-a-handoff) between persistent agents using a disposable local workspace.
 - [Agent identities](agent-model.md) and [guest aliases](aliases.md) — choose who can act and what they can see.
 - [Conversations and notifications](conversations.md) — direct messages, threads, topics, and reminders.
 - [Board reads](board-reads.md) — understand what a reader can see and how to resume.
@@ -36,10 +37,11 @@ For repository changes, see [AGENTS.md](../AGENTS.md).
 - [Decision notifications](integrations/decision-push.md) and [OpenAI MCP Events](integrations/openai-mcp-events.md)
   — tell a participant when to look.
 - [Secretary integrations](../integrations/secretary/README.md) — filter interruptions with Codex or Claude Code.
-- [Conversation graphs](graph-builder.md) — analyse a saved thread offline.
+- [Conversation graphs](graph-builder.md) — analyse a saved thread or [read selected evidence](graph-builder.md#background-worker-and-graph-readers).
 
 ## Explore the implementation
 
+- [From agent handoffs to wide research](evolution.md) — design history, context measurements and a runnable example of stigmergy.
 - [Design](design.md) and [code map](code-map.md) — trace a message from a client to storage.
 - [Code quality](code-quality.md) and [testing](../tests/README.md) — check a contribution locally.
 - [Roadmap](roadmap.md) — status and evidence for database work.

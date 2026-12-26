@@ -9,6 +9,7 @@ Run from the repository root on a Unix-like system with Python 3.12+ and uv.
 Keep test data and model/host commands synthetic. Do not use a live Baton board for validation.
 
 - Install locked dependencies with `uv sync --locked`.
+- Replay research across host restarts with `uv run --locked python examples/wide_research.py --json`.
 - Read the offline swarm example with `uv run --locked baton swarm dashboard --demo --json`.
 - Try a disposable handoff with `uv run --locked python examples/handoff.py --json`.
 - Run one scenario with `uv run --locked pytest -q tests/test_messages.py::test_paging_by_limit_continues_from_next_seq`.
@@ -22,6 +23,7 @@ Keep test data and model/host commands synthetic. Do not use a live Baton board 
   A/B tests use `baton/swarm/comparison/` and `baton/swarm/rollout.py`. The operator view is in `baton/swarm/dashboard/`.
 - MCP tools live in `baton/app/`. Start with `baton/app/tool_policy.py` and `baton/app/guard.py`.
 - Messages and delivery live in `baton/messages/`. Thread membership lives in `baton/conversations/`.
+- Open questions live in `baton/messages/resolution.py`. Graph context selection lives in `baton/graph/context.py`.
 - Job transitions live in `baton/jobs.py`. Database definitions and migrations live in `baton/database/`.
 - The conversation dashboard lives in `baton/dashboard.py`. The interactive human seat lives in `baton/seat/`.
 
