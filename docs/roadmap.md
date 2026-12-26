@@ -2,19 +2,22 @@
 
 ## PostgreSQL backend
 
-**Status:** Complete schema, and the domain operations written for both databases. SQLite is the supported backend, and
-every workspace uses it.
+**Status:** Optional, for one named workspace at a time, with the [limitations below](#open-limitations) open. SQLite is
+the default, and a workspace stays on it until its operator moves it.
 
-Behind the optional `postgres` extra, an operator's own code can install, inspect, upgrade and open one workspace on
-PostgreSQL, and call Baton's domain operations on it. No configuration, CLI command or MCP tool selects it.
-[PostgreSQL workspaces](postgres.md) has the steps, the inventory, the differences and what each open checks.
+Behind the optional `postgres` extra, an operator can:
+
+- [install, inspect and upgrade](postgres.md) a workspace on PostgreSQL 17;
+- [route a host to it](postgres-routing.md) with `[workspace.postgres]`;
+- [move one workspace](postgres-transfer.md) offline, from SQLite or back.
 
 ### Compatibility
 
 The operations are the same functions on both databases. They share their SQL, except for search and
-[a few connection methods](postgres.md#how-operations-run-on-it). The evidence is
+[a few connection methods](postgres.md#how-operations-run-on-it). The evidence recorded here is
 [one hosted run](https://github.com/cesaregarza/baton/actions/runs/51148208184) of revision
-`b5a3ea29e729509a9f6f4855823dbd6631b6adc0`, in the two jobs of `postgres`:
+`b5a3ea29e729509a9f6f4855823dbd6631b6adc0`, in the two jobs of `postgres`. That revision is from before a host could be
+routed to PostgreSQL or a workspace moved:
 
 | Job | Server | Result |
 | --- | --- | --- |
@@ -22,7 +25,7 @@ The operations are the same functions on both databases. They share their SQL, e
 | [Python 3.13](https://github.com/cesaregarza/baton/actions/runs/51148208184/job/157961399369) | PostgreSQL 17 | 92 cases in 7 files passed, none skipped |
 
 The 92 include SQLite controls, so not every case runs on PostgreSQL or on both. The files are
-`tests/test_postgres_*.py`, named here without that prefix. The other suites run on SQLite alone.
+`tests/test_postgres_*.py`, named here without that prefix. The other suites run on SQLite alone. In that run:
 
 | Surface | Cases that reach PostgreSQL | Not exercised there |
 | --- | --- | --- |
@@ -43,9 +46,10 @@ The 92 include SQLite controls, so not every case runs on PostgreSQL or on both.
 | Install, upgrade, isolation, rights | `workspace` | |
 | Connections lost around a commit, a killed client | `contention`, `messages` | |
 
-The cases open the PostgreSQL store directly, or replace the function that opens `baton.db` in the test process. They
-prove the operations, not that a host can be routed there. The audit log and other
-[local files](postgres.md#left-out) stay local on either.
+Those cases open the PostgreSQL store directly, or replace the function that opens `baton.db` in the test process. They
+prove the operations, not that a host can be routed there. Routing and moving have their own cases in
+`tests/test_postgres_routing.py` and `tests/test_postgres_transfer.py`, which are newer than that run and not in its
+counts. The audit log and other [local files](postgres.md#left-out) stay local on either.
 
 ### Measured contention
 
@@ -73,14 +77,22 @@ the overlapping posts name their own `request_id`. With 10 posts, p95 is the lon
 
 - **Writers take turns.** One lock for each store allows one writer at a time, as in SQLite, and each write is several
   round trips to the server while it holds that lock. A distant server, more clients and sustained load are not measured.
+- **Each operation connects again.** A host opens the workspace and checks its whole schema for each tool call and each
+  background pass. The timings above are of connections that stayed open, so they leave that cost out.
 - **Search has no index**, so its cost grows with the text a caller may read.
-- **Nothing routes to PostgreSQL.** Every [part that opens its own store](postgres.md#what-opens-its-own-store) needs
-  the choice at once, and the browser seat's file lock must become a lock in the database.
-- **Some surfaces have no PostgreSQL case**, as the last column above lists.
-- **There is no migration.** An existing SQLite workspace cannot be copied across.
+- **The browser seat is refused.** Its file lock must first become a lock in the database.
+- **Nothing keeps out a second host** with another data directory. An operator must
+  [bind each directory](postgres-routing.md#bind-the-data-directory) before a host can use it, which refuses a missing
+  or empty one, but a copy of a bound directory is not told from the original. Run one host for each workspace.
+- **An error's cause is in the server's log.** Neither an MCP client nor the CLI repeats the driver's text. The CLI
+  gives only the kind of error, so a wrong password and an unreachable server can read alike.
+- **Coverage is uneven.** The last column above lists what that run did not exercise on PostgreSQL. A shared route to
+  the database is not proof of each surface.
+- **Moving a workspace takes downtime.** The operator must stop every process that uses it. Once anything has started on
+  the new store, the way back is another offline copy and not the old store.
 - **There is no way to seal a workspace again** after a server upgrade that words its catalogue differently.
 
-A workspace can select PostgreSQL only after every surface above has passing cases there and these are settled.
+Moving a live workspace is a separate decision for its operator, to be reviewed against these limits.
 
 ## Principal feedback for secretary triage
 

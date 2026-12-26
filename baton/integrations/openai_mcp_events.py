@@ -623,14 +623,14 @@ class McpEvents:
         ]
 
     def _mapped_grants(self, role: str) -> set[str]:
-        conn = connect(self.config.db_path)
+        conn = connect(self.config.store)
         try:
             return aliases.mapped_grants(conn, role)
         finally:
             conn.close()
 
     def _sweep_targets(self) -> None:
-        conn = connect(self.config.db_path)
+        conn = connect(self.config.store)
         try:
             aliases.sweep_events_targets(conn, self.config)
         finally:
@@ -655,7 +655,7 @@ class McpEvents:
         return datetime.fromtimestamp(at, UTC).isoformat()
 
     def _outcomes(self, wake_id: str) -> dict[str, str]:
-        conn = connect(self.config.db_path)
+        conn = connect(self.config.store)
         try:
             return {
                 row["subscription"]: row["outcome"]
@@ -693,7 +693,7 @@ class McpEvents:
     @contextmanager
     def _db(self) -> Generator[Connection]:
         """One transaction on the host database. Always taken inside the state lock, never around it."""
-        conn = connect(self.config.db_path)
+        conn = connect(self.config.store)
         try:
             with conn.transaction():
                 yield conn
@@ -785,7 +785,7 @@ def status(config: Config) -> dict[str, Any]:
     with datadir.opened(directory) as dir_fd:
         found = datadir.read_file(dir_fd, STATE_FILE, directory=directory)
     stored = json.loads(found[1]) if found else {}
-    conn = connect(config.db_path)
+    conn = connect(config.store)
     try:
         kept = [
             dict(row)

@@ -69,7 +69,7 @@ class WikiTools:
     def _wiki_conn(self, role: str, layer: str) -> Generator[Connection]:
         """Guard has already resolved the binding. Check its effective role before opening a shared store."""
         if layer == "workspace":
-            with connection(self._config.db_path) as conn:
+            with connection(self._config.store) as conn:
                 yield conn
             return
         workspace = self._config.workspace

@@ -227,7 +227,7 @@ class DecisionPush:
     def _claim(self, state: dict[str, Any]) -> list[str | None]:
         """Move the watermark past the role's new messages, and return the links of the decisions to push."""
         role, now = self.settings.role, self._clock()
-        conn = connect(self.config.db_path)
+        conn = connect(self.config.store)
         try:
             last = self._mailbox_end(conn)
             if state["after_seq"] is None:
@@ -256,7 +256,7 @@ class DecisionPush:
     def _mailbox_end(self, conn: Any = None) -> int:
         """The role's newest mailbox seq, or 0 before it has received anything."""
         own = conn is None
-        conn = conn or connect(self.config.db_path)
+        conn = conn or connect(self.config.store)
         try:
             row = conn.execute("SELECT last_seq FROM mailboxes WHERE recipient = ?", (self.settings.role,)).fetchone()
             return row["last_seq"] if row else 0

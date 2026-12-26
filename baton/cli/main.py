@@ -11,7 +11,8 @@ from baton import datadir, remote, wakes
 from baton.cli import conversations, identity, index, jobs, messages, secretary, swarm
 from baton.cli import remote as remote_cli
 from baton.cli.common import db, print_json
-from baton.config import ConfigError
+from baton.config import Config, ConfigError
+from baton.database.route import failed as store_failed
 from baton.errors import BatonError
 
 
@@ -36,16 +37,7 @@ def main(argv: list[str] | None = None) -> int:
         os.umask(0o077)
         datadir.check(config.data_dir)
         if hasattr(args, "role"):
-            args.role = args.role or os.environ.get("BATON_ROLE")
-            if not args.role:
-                raise ConfigError("name a role with --as or $BATON_ROLE")
-            if config.require_role(args.role).display_only:
-                raise ConfigError(f"{args.role} is display_only: it only displays, so nothing acts as it")
-            if config.require_role(args.role).human:
-                raise ConfigError(
-                    f"{args.role} is a human role: it acts only with its own token, through "
-                    f"`baton --host URL` with ${remote.TOKEN_ENV}, never with --as"
-                )
+            args.role = _acting_role(config, args.role)
         if args.command == "serve":
             from baton.app import serve  # the MCP SDK is slow to import for one-shot commands
 
@@ -60,8 +52,34 @@ def main(argv: list[str] | None = None) -> int:
     except BatonError as error:
         print_json({"error": error.code, "detail": str(error), **error.extra})
         return 1
+    except Exception as error:
+        if not store_failed(error):
+            raise
+        # Not the driver's own text, which can hold stored values.
+        detail = (
+            f"the workspace's database failed during this command ({type(error).__name__}). A write may already be "
+            "stored: repeat it only with the same request ID, or read the state first"
+        )
+        print_json({"error": "store_failed", "detail": detail})
+        return 1
     print_json(result)
     return 0
+
+
+def _acting_role(config: Config, name: str | None) -> str:
+    """The role a local command acts as, refusing one that nothing may act as from here."""
+    name = name or os.environ.get("BATON_ROLE")
+    if not name:
+        raise ConfigError("name a role with --as or $BATON_ROLE")
+    role = config.require_role(name)
+    if role.display_only:
+        raise ConfigError(f"{name} is display_only: it only displays, so nothing acts as it")
+    if role.human:
+        raise ConfigError(
+            f"{name} is a human role: it acts only with its own token, through "
+            f"`baton --host URL` with ${remote.TOKEN_ENV}, never with --as"
+        )
+    return name
 
 
 def _require_supported_mode(args: argparse.Namespace) -> None:

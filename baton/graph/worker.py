@@ -211,7 +211,7 @@ class Worker:
 
     def poll(self, ledger: Ledger) -> None:
         """Compare canonical heads with graph W in one read snapshot; an idle thread is pending once a batch is due."""
-        with connection(self.config.db_path) as conn, conn.snapshot():
+        with connection(self.config.store) as conn, conn.snapshot():
             for conversation_id in self.settings.conversations:
                 row = conn.execute("SELECT last_seq FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
                 if row is None:
@@ -246,7 +246,7 @@ class Worker:
         One publication covers at most `indexer.max_manifest_items` posts, so the summary is also published before a
         further batch would leave more unpublished posts than that.
         """
-        with connection(self.config.db_path) as conn:
+        with connection(self.config.store) as conn:
             due = self._due(conn, conversation_id, target_head, accepted)
         unpublished = accepted - published
         room = self.config.indexer.max_manifest_items - self.settings.batch_size
@@ -357,7 +357,7 @@ class Worker:
         paths = self.paths(conversation_id)
         paths.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
-            with connection(self.config.db_path) as conn:
+            with connection(self.config.store) as conn:
                 export_source(conn, self.config, conversation_id, paths.source)
         except GraphError:
             raise Blocked("unsafe_source") from None
@@ -518,7 +518,7 @@ class Worker:
             raise Blocked("publication_failed")
         ledger.update(conversation_id, attempts=record["attempts"] + 1)
         try:
-            with connection(self.config.db_path) as conn:
+            with connection(self.config.store) as conn:
                 publish_graph(
                     conn,
                     self.config,

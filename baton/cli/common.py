@@ -17,7 +17,7 @@ def with_role(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def db(config: Config, operation: Any) -> Any:
-    with connection(config.db_path) as conn:
+    with connection(config.store) as conn:
         return operation(conn)
 
 

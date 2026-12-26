@@ -80,9 +80,12 @@ upgrade, isolation and refusals. `tests/test_postgres_parity.py` runs one trace 
 both engines and compares every answer, refusal, row count and audit line. When a surface gains a tool or a refusal,
 extend its trace there. `tests/test_postgres_guard.py` holds one guarded trace to its exact audit and stored rows, and
 `tests/test_postgres_search.py` owns keyword search. `tests/test_postgres_contention.py` overlaps clients, contests
-writes and drops connections around a commit. Without a service the PostgreSQL cases skip; the SQLite ones and the check
-that every SQLite table and index is ported or named as left out still run. To run all, start a disposable service and
-name it:
+writes and drops connections around a commit. `tests/test_postgres_routing.py` owns how a host's configuration selects
+the store and when the host refuses to serve. `tests/test_postgres_transfer.py` owns moving a workspace in either
+direction, with its refusals and recovery. Rehearse only fictional workspaces there, never a copy of a real one.
+
+Without a service the PostgreSQL cases skip; the SQLite ones and the check that every SQLite table and index is ported
+or named as left out still run. To run all, start a disposable service and name it:
 
 ```sh
 docker run --rm -d --name baton-test-postgres -p 127.0.0.1:5432:5432 \

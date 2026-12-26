@@ -155,6 +155,33 @@ def usable_swarm_goal(goal: object) -> bool:
     return isinstance(goal, str) and bool(goal.strip()) and len(goal) <= MAX_SWARM_GOAL
 
 
+@dataclass(frozen=True, kw_only=True)
+class PostgresStore:
+    """Where an operator has put one workspace's rows, in place of `baton.db`. `[workspace.postgres]` gives it.
+
+    It is not a path, so no code can open a file by it, and it names the password's file and never the password.
+    Its repr leaves out both files' paths, in case an operator wrote a credential in place of one.
+    `database/route.py` opens it.
+    """
+
+    workspace: str
+    data_dir: Path
+    installation_id: str
+    host: str
+    port: int
+    database: str
+    user: str
+    schema: str
+    password_file: Path = field(repr=False)
+    # Only for a server on another machine, which is always reached over verified TLS. None is the system's roots.
+    ca_file: Path | None = field(default=None, repr=False)
+
+    @property
+    def local(self) -> bool:
+        """Whether the server is on this machine, by a loopback name or a Unix socket's directory."""
+        return self.host in ("127.0.0.1", "::1", "localhost") or self.host.startswith("/")
+
+
 @dataclass(frozen=True)
 class Workspace:
     """One host serves one workspace. Hosts under the same root share wiki layers."""
@@ -163,6 +190,8 @@ class Workspace:
     root: Path
     # The standing goal a swarm launch gives its agents when the launch names none. Guests can read it.
     swarm_goal: str | None = None
+    # Set only when the operator has put this workspace on PostgreSQL. SQLite otherwise.
+    postgres: PostgresStore | None = None
 
     @property
     def data_dir(self) -> Path:
@@ -316,12 +345,29 @@ class Config:
     assignments: Assignments = field(default_factory=Assignments)
     workspace: Workspace | None = None
 
+    def __post_init__(self) -> None:
+        if self.seat.enabled and isinstance(self.store, PostgresStore):
+            raise ConfigError(
+                "the browser seat cannot run on a PostgreSQL workspace: seat.lock keeps out a second host over one "
+                "data directory, and not one elsewhere that opens the same workspace. Set seat.enabled = false"
+            )
+
     @property
     def resource_url(self) -> str:
         return self.public_url + "/mcp"
 
     @property
+    def store(self) -> Path | PostgresStore:
+        """What `database.connect` opens for this host: the workspace's SQLite file, or its PostgreSQL store."""
+        if self.workspace is not None and self.workspace.postgres is not None:
+            return self.workspace.postgres
+        return self.db_path
+
+    @property
     def db_path(self) -> Path:
+        """The workspace's SQLite file. A workspace on PostgreSQL has none, so code that asks for it is refused."""
+        if self.workspace is not None and self.workspace.postgres is not None:
+            raise ConfigError("this workspace is on PostgreSQL and has no SQLite database: open Config.store")
         return self.data_dir / "baton.db"
 
     @property

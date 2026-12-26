@@ -1022,4 +1022,4 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         return self._config.conversations.guest_history_page_bytes if role == "guest" else None
 
     def _conn(self) -> AbstractContextManager[Connection]:
-        return connection(self._config.db_path)
+        return connection(self._config.store)

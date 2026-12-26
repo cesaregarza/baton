@@ -154,7 +154,7 @@ def _add_generation_commands(index: Any) -> None:
 
 
 def _index(config: Config, operation: Any, *, read_only: bool = False) -> Any:
-    with connection(config.db_path, read_only=read_only) as conn:
+    with connection(config.store, read_only=read_only) as conn:
         return operation(conn)
 
 

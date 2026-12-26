@@ -1,9 +1,14 @@
 # PostgreSQL workspaces
 
-**Experimental, and not a backend a host can use.** One workspace can be installed on PostgreSQL, and Baton's domain
-operations run on a connection to it. No configuration, CLI command or MCP tool selects it. Every workspace a host
-serves stays on SQLite, and nothing here reads or changes a SQLite file. The
-[roadmap](roadmap.md#postgresql-backend) says what is covered and what is left.
+**Optional, and chosen by an operator for one named workspace at a time.** SQLite is the default. A host uses PostgreSQL
+only when its own `[workspace.postgres]` names an installed workspace, and no workspace moves by itself. The
+[roadmap](roadmap.md#postgresql-backend) says what has been tested and which limits are open. Read it before choosing.
+
+This page covers installing a workspace, what each open checks and how the databases differ. Two operator guides cover
+the rest:
+
+- [Route a host to PostgreSQL](postgres-routing.md): the settings, the password file and what stops a host from serving.
+- [Move a workspace](postgres-transfer.md): the offline copy in either direction, its checks, and recovery.
 
 ## Install and open one
 
@@ -17,9 +22,9 @@ CREATE ROLE example_runtime LOGIN;
 GRANT CREATE ON DATABASE example TO example_owner;
 ```
 
-Set their passwords with `\password`. Give one to `PostgresTarget(password=...)`, whose repr hides it, or leave it out
-and let libpq find it, for example in `~/.pgpass`. The owner's settings belong with the operator, and the host needs
-only the runtime's:
+Set their passwords with `\password`. In your own code, give one to `PostgresTarget(password=...)`, whose repr hides it,
+or leave it out and let libpq find it, for example in `~/.pgpass`. A host takes its password only from the private file
+that its configuration names. The owner's settings belong with the operator, and the host needs only the runtime's:
 
 ```python
 from baton import messages
@@ -41,6 +46,10 @@ with open_workspace(runtime) as conn:
     messages.send(conn, sender="planner", recipient="worker", text="Please check this")
 ```
 
+To serve the workspace, [put the runtime's settings](postgres-routing.md) and this `installation_id` in the host's
+configuration, and [bind its data directory](postgres-routing.md#bind-the-data-directory) once with `bind_workspace`.
+The host then calls `open_workspace` itself.
+
 | Operation | Role | What it does |
 | --- | --- | --- |
 | `install_workspace` | owner | Creates the schema, which must not exist yet. Repeating it checks the workspace and returns the same record |
@@ -53,7 +62,7 @@ to 30 seconds for every open connection to close, and an open waits as long for 
 that name the same runtime role also take turns, in whichever schemas, so only the first can have it.
 
 An open connection is one server session. If that is lost, so are its checks and its lock: every later use raises, even
-after `rollback()`, and the host must call `open_workspace` again.
+after `rollback()`, and the caller must call `open_workspace` again.
 
 ## What is refused
 
@@ -130,9 +139,10 @@ FTS tables and `sqlite_master` remain in SQLite's own modules (`driver.py`, `sto
   [answer it](postgres-search.md#the-same-on-both-backends) as a name that nothing has.
 - **Numbers of events and other identity rows** can have gaps, as [below](#intentional-differences). Their order is
   still commit order.
-- **For You telemetry** that finds the store busy is queued, and a thread writes it on a connection of its own. Give
-  `Recorder` a `reopen` function for that. Without one the observation is dropped with a warning, and never goes to
-  the host's SQLite file.
+- **For You telemetry** that finds the store busy is queued, and a thread writes it on a connection of its own to the
+  store the configuration names. Code that opens a PostgreSQL workspace its configuration does not name must give
+  `Recorder` a `reopen` function. Without one the observation is dropped with a warning, and never goes to a SQLite
+  file.
 - **Errors of the database itself** have the driver's own class. Neither is a `BatonError`.
 
 ### After an uncertain outcome
@@ -142,20 +152,53 @@ raises, and the write is stored either whole or not at all. The connection refus
 the call with the same `request_id`: a stored request answers with its first receipt and `created: false`, or
 `replayed: true` for an assignment. An operation without a request ID must be read back before it is repeated.
 
-### What opens its own store
+### What a host runs on it
 
-These open `baton.db` by its path and do not take a connection, so on their own they always use SQLite. The operations
-they then call are the shared ones. Tests replace the function that opens the store for some of them, and the
-[roadmap](roadmap.md#compatibility) lists what no test has run on PostgreSQL.
+These open the workspace themselves. Each opens `Config.store`, which is the SQLite file, or the PostgreSQL workspace
+when the configuration names one:
 
-- The MCP server and its guard, the worker bearer check in `auth.py`, the dashboard, the browser seat and the CLI.
+- The MCP server and its guard, the worker bearer check in `auth.py`, the dashboard and the CLI on the host.
 - The wake dispatcher, the graph worker, decision push and MCP Events.
 - A secretary's reads of its inbox and the shared summary archive.
 
-A route to PostgreSQL has to reach every one of them. The seat's lock also needs a replacement first. `seat.lock` is a
-file in the host's data directory, and it lets one host at a time free the places of sends that a crash cut off. It
-keeps out a second host over one SQLite file, but not one with another data directory that opens the same PostgreSQL
-workspace.
+They share one route, but not the same amount of testing: see the [roadmap](roadmap.md#compatibility).
+
+Every open reads the password file and makes all of the [checks above](#what-is-refused) again. If the service or a
+check fails, that operation fails, and the next one opens anew. A host never falls back to SQLite and never writes to
+both. An MCP client is told only that the workspace's database is unavailable or failed, and that a write may already be
+stored. A CLI command also names the kind of error, and neither repeats the driver's own text.
+
+The data directory is held to one store too. `postgres.json` binds it to one installation, and only the operator writes
+that file, with `bind_workspace` while every Baton process is stopped. A host on PostgreSQL refuses, for reading and
+writing alike, a directory that is missing, has no such file or still holds `baton.db`. An empty directory in the place
+of the host's own would have no audit log and no revoked tokens. Checking a configured bearer token and
+`baton token revoke` hold the directory to the same rule, [without asking the server](postgres-routing.md#revoked-tokens).
+With the file present, a host that has lost its
+`[workspace.postgres]` is refused instead of starting an empty SQLite database. Do not move the file aside to get past
+a refusal: [the routing guide](postgres-routing.md) has the way back.
+
+**The browser seat cannot run on PostgreSQL.** The configuration is refused while `seat.enabled` is true. `seat.lock` is
+a file in the host's data directory, and it lets one host at a time free the places of sends that a crash cut off. It
+does not keep out a host with another data directory that opens the same PostgreSQL workspace. Nothing else does either,
+so run one host for each workspace.
+
+## Move an existing workspace
+
+[The transfer guide](postgres-transfer.md) has the steps. In short:
+
+- It copies one workspace offline, from SQLite to PostgreSQL or back. It takes SQLite schema 31 and an installed,
+  verified version 2 workspace on PostgreSQL 17, and the target must be empty.
+- **Stopping everything is the operator's part.** Stop every Baton process that uses the workspace, and keep it stopped
+  until the copy is verified, the data directory is bound and the host is switched. Plan for that downtime, and first
+  back up the database and every local file of the host, such as OAuth state, revoked tokens, the audit log and queues.
+- Until any host or background process starts on the new store, you can abandon the copy and start the host on its old
+  one.
+- **Once one has started, assume that it has written and that the old store is out of date**, even before any client
+  calls. Going back then takes a fresh copy in the other direction, and `postgres.json` is moved aside only once that
+  copy is verified. Starting a host on the old store instead could lose writes.
+- Work that had started is not run again, and an uncertain receipt stays uncertain.
+- The audit log, swarm records and other [state outside the database](#left-out) are not copied. They stay where they
+  are, in the same protected data directory.
 
 ## Inventory
 
@@ -196,8 +239,8 @@ really creates, by table, column, type, default, key, foreign key, number of che
 
 - **Search indexes.** `messages_fts`, `artifacts_fts` and `wiki_fts`, with their triggers and shadow tables, are
   derived from tables that are ported. A search on PostgreSQL reads those tables and has [no index](postgres-search.md).
-- **SQLite upgrade steps.** Versions 2 to 30 upgrade on SQLite as before. Copying an existing workspace to PostgreSQL
-  is separate work.
+- **SQLite upgrade steps.** Versions 2 to 30 upgrade on SQLite as before. Do that first, then
+  [move the workspace](#move-an-existing-workspace).
 - **State outside `baton.db`.** A secretary's private assessments, backlog, health and delivery files, the shared
   `general` and `operator` wiki layers, OAuth and revoked-token files, `audit.jsonl`, graph worker checkpoints and
   ledger, integration state files, swarm records, queues, the [observer's private cursor](swarm-adapters.md#keep-a-private-observer-cursor)

@@ -324,7 +324,7 @@ def respond(config: Config, method: str, target: str, host: str) -> Response:
 def _respond_page(
     config: Config, url: SplitResult, match: re.Match[str] | None, topic: str | None, pages: dict[str, int]
 ) -> Response:
-    conn = connect(config.db_path)
+    conn = connect(config.store)
     try:
         return _page_route(config, conn, url, match, topic, pages)
     finally:

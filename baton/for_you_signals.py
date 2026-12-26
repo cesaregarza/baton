@@ -12,7 +12,7 @@ from contextlib import AbstractContextManager
 from itertools import islice
 from typing import Any, NamedTuple
 
-from baton.config import Config
+from baton.config import Config, PostgresStore
 from baton.database import Connection, StoreBusy, connection
 from baton.database.postgres import PostgresConnection
 from baton.database.schema import FOR_YOU_IMPRESSIONS
@@ -59,13 +59,13 @@ _log = logging.getLogger(__name__)
 class Recorder:
     """One ordered queue per host. Only a busy writer starts a thread, which exits when caught up.
 
-    The thread needs a connection of its own to the store the callers write to. That is the host's SQLite database,
-    or what `reopen` opens. A PostgreSQL caller without `reopen` loses the observation a busy store cannot take: it
-    never goes to another store.
+    The thread needs a connection of its own to the store the callers write to. That is the one the host's config
+    names, or what `reopen` opens. A caller on a PostgreSQL connection that neither of them gives loses the
+    observation a busy store cannot take: it never goes to another store.
     """
 
     def __init__(self, config: Config, reopen: Callable[[], AbstractContextManager[Connection]] | None = None) -> None:
-        self._path = config.db_path
+        self._store = config.store
         self._reopen = reopen
         self._lock = threading.Lock()
         self._pending: deque[Callable[[Connection], None]] = deque()
@@ -83,7 +83,8 @@ class Recorder:
                 except conn.driver_error as exc:
                     _log.warning("For You telemetry unavailable (%s)", type(exc).__name__)
                     return
-            if self._reopen is None and isinstance(conn, PostgresConnection):
+            routed = self._reopen is not None or isinstance(self._store, PostgresStore)
+            if isinstance(conn, PostgresConnection) and not routed:
                 _log.warning("For You telemetry store busy, dropped one observation")
                 return
             if len(self._pending) >= _MAX_PENDING:
@@ -100,7 +101,7 @@ class Recorder:
 
     def _drain(self) -> None:
         try:
-            with self._reopen() if self._reopen else connection(self._path) as conn:
+            with self._reopen() if self._reopen else connection(self._store) as conn:
                 while True:
                     # Wait for the store without holding the queue lock. Keep each write transaction short.
                     with conn.transaction():

@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
+import anyio
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
@@ -60,7 +61,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from baton import datadir
-from baton.config import Config, ConfigError
+from baton.config import Config, ConfigError, PostgresStore
 from baton.errors import UnknownToken
 
 log = logging.getLogger("baton.auth")
@@ -142,35 +143,83 @@ def worker_token(config: Config, token: str) -> AccessToken | None:
     """Resolve a feature-scoped worker bearer without making it a configured core or guest token."""
     if not config.assignments.enabled or not token.startswith(WORKER_TOKEN_PREFIX):
         return None
-    # Import lazily: auth is part of the database/config bootstrap path.
-    from baton.database.store import connection
-
-    with connection(config.db_path, read_only=True) as conn:
-        digest = token_digest(token)
-        if any(hmac.compare_digest(entry.sha256, digest) for entry in config.tokens):
-            return None
-        row = conn.execute(
-            "SELECT member_id FROM worker_memberships WHERE proof_digest = ? AND active = 1",
-            (digest,),
-        ).fetchone()
-    if row is None:
+    digest = token_digest(token)
+    if any(hmac.compare_digest(entry.sha256, digest) for entry in config.tokens):
+        return None
+    member_id = _worker_member(config, digest)
+    if member_id is None:
         return None
     return AccessToken(
         token=token,
-        client_id=f"worker:{row['member_id']}",
+        client_id=f"worker:{member_id}",
         scopes=[SCOPE_WORKER],
         resource=config.resource_url,
-        subject=f"{WORKER_ROLE_PREFIX}{row['member_id']}",
+        subject=f"{WORKER_ROLE_PREFIX}{member_id}",
         claims={
-            "role": f"{WORKER_ROLE_PREFIX}{row['member_id']}",
-            "worker_member_id": row["member_id"],
+            "role": f"{WORKER_ROLE_PREFIX}{member_id}",
+            "worker_member_id": member_id,
             "worker_token_digest": digest,
         },
     )
 
 
+async def _verify_worker(config: Config, token: str) -> AccessToken | None:
+    """`worker_token` for the event loop, which a slow PostgreSQL server must not hold up for every other caller.
+
+    Only a worker's token on PostgreSQL costs a thread. The rest is answered here: SQLite is a local file, and any other
+    token is denied by its prefix alone.
+    """
+    if isinstance(config.store, PostgresStore) and token.startswith(WORKER_TOKEN_PREFIX):
+        return await anyio.to_thread.run_sync(worker_token, config, token)
+    return worker_token(config, token)
+
+
+def _worker_member(config: Config, digest: str) -> str | None:
+    """The member whose live proof has this digest, or None for an explicit denial.
+
+    The SDK checks a credential before the MCP guard runs, so an error here reaches the server's own log. On PostgreSQL
+    its text could name the server, its roles or stored values: only its type is logged, and a fixed text is raised. It
+    is never None, which would tell the client that a credential nobody could check was refused.
+    """
+    # Import lazily: auth is part of the database/config bootstrap path.
+    from baton.database.store import connection
+
+    try:
+        with connection(config.store, read_only=True) as conn:
+            row = conn.execute(
+                "SELECT member_id FROM worker_memberships WHERE proof_digest = ? AND active = 1",
+                (digest,),
+            ).fetchone()
+    except Exception as error:
+        if not isinstance(config.store, PostgresStore):
+            raise
+        log.error("a worker credential was not checked: the workspace's database failed (%s)", type(error).__name__)
+        raise RuntimeError(
+            "a worker credential was not checked: the workspace's database is unavailable or failed"
+        ) from None
+    return None if row is None else row["member_id"]
+
+
 # The revocation list as last read, by path: (inode, mtime, size) and its digests.
 _revoked_cache: dict[Path, tuple[tuple[int, int, int], frozenset[str]]] = {}
+
+
+@contextmanager
+def _credential_directory(directory: Path, store: Path | PostgresStore | None) -> Generator[int]:
+    """The checked data directory, for the list of revoked tokens and the OAuth state. `store` is `Config.store`.
+
+    On PostgreSQL it must be the one that the operator bound, or StoreUnavailable is raised. In a missing or another
+    directory every revoked token would work again, and a new revocation would end nothing. No server is asked.
+    """
+    if isinstance(store, PostgresStore):
+        # Import lazily, as `_worker_member` does.
+        from baton.database.route import bound_directory
+
+        with bound_directory(store) as dir_fd:
+            yield dir_fd
+    else:
+        with datadir.opened(directory) as dir_fd:
+            yield dir_fd
 
 
 def revoked_digests(config: Config) -> frozenset[str]:
@@ -178,9 +227,14 @@ def revoked_digests(config: Config) -> frozenset[str]:
 
     Checked on every call: a cheap stat notices any change, and only then is the
     file read through the checked data directory. With no revocations there is
-    nothing to read.
+    nothing to read. On PostgreSQL the directory itself is checked each time, so
+    the file is read each time too.
     """
     path = config.revoked_tokens_path
+    if isinstance(config.store, PostgresStore):
+        with _credential_directory(config.data_dir, config.store) as dir_fd:
+            found = datadir.read_file(dir_fd, path.name, directory=config.data_dir)
+        return frozenset(json.loads(found[1])["revoked"]) if found else frozenset()
     try:
         info = os.stat(path)
     except FileNotFoundError:
@@ -207,7 +261,7 @@ def revoke_token(config: Config, name: str) -> dict:
         raise ConfigError(f"auth.tokens has more than one entry named {name!r}; nothing was revoked")
     entry = matches[0]
     directory = config.data_dir
-    with datadir.opened(directory) as dir_fd:
+    with _credential_directory(directory, config.store) as dir_fd:
         lock = datadir.open_file(
             dir_fd, config.revoked_tokens_path.stem + ".lock", os.O_RDWR | os.O_CREAT, directory=directory
         )
@@ -277,7 +331,7 @@ def authority_live(config: Config, authority: dict) -> bool:
     ):
         return False
     # Parsed again only when the file changed: ended tokens stay in it, so it only grows.
-    store = _live_stores.setdefault(config.oauth_state_path, TokenStore(config.oauth_state_path))
+    store = _live_stores.setdefault(config.store, TokenStore(config.oauth_state_path, config.store))
     store.sync()
     now = time.time()
     return any(
@@ -301,7 +355,7 @@ class StaticTokenVerifier:
         self._config = config
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        return static_token(self._config, token) or worker_token(self._config, token)
+        return static_token(self._config, token) or await _verify_worker(self._config, token)
 
 
 def carries_iss(uri: str) -> bool:
@@ -359,9 +413,13 @@ class TokenStore:
     REFRESH_TTL past its end moves to the append-only ended record. A
     registration that lapses is refused and not counted from that moment
     (`lapsed`), and the next write deletes it, with its client secret.
+
+    On PostgreSQL every read and write first checks that the operator bound the
+    directory (`_credential_directory`), so nothing loaded before outlives it.
     """
 
     path: Path
+    workspace_store: Path | PostgresStore | None = None  # `Config.store`; without it the binding is not checked
     clients: dict[str, dict] = field(default_factory=dict)
     access: dict[str, dict] = field(default_factory=dict)
     refresh: dict[str, dict] = field(default_factory=dict)
@@ -369,23 +427,25 @@ class TokenStore:
     _signature: tuple[int, int, int] | None = None  # of the file as loaded; None when memory may differ from it
 
     @classmethod
-    def load(cls, path: Path) -> TokenStore:
-        store = cls(path)
+    def load(cls, path: Path, workspace_store: Path | PostgresStore | None = None) -> TokenStore:
+        store = cls(path, workspace_store)
         store.sync()
         return store
 
     def sync(self) -> None:
-        directory = self.path.parent
-        with datadir.opened(directory) as dir_fd:
-            try:
-                fd = datadir.open_file(dir_fd, self.path.name, os.O_RDONLY, directory=directory)
-            except FileNotFoundError:
-                signature, raw = NO_FILE, b"{}"
-            else:
-                with os.fdopen(fd, "rb") as state:
-                    info = os.fstat(state.fileno())
-                    signature = (info.st_ino, info.st_mtime_ns, info.st_size)
-                    raw = state.read() if signature != self._signature else b""
+        with _credential_directory(self.path.parent, self.workspace_store) as dir_fd:
+            self._read(dir_fd)
+
+    def _read(self, dir_fd: int) -> None:
+        try:
+            fd = datadir.open_file(dir_fd, self.path.name, os.O_RDONLY, directory=self.path.parent)
+        except FileNotFoundError:
+            signature, raw = NO_FILE, b"{}"
+        else:
+            with os.fdopen(fd, "rb") as state:
+                info = os.fstat(state.fileno())
+                signature = (info.st_ino, info.st_mtime_ns, info.st_size)
+                raw = state.read() if signature != self._signature else b""
         if signature == self._signature:
             return
         data = json.loads(raw)
@@ -396,12 +456,13 @@ class TokenStore:
     @contextmanager
     def mutation(self) -> Generator[TokenStore]:
         directory = self.path.parent
-        with datadir.opened(directory) as dir_fd:
+        # Read, lock and write through the one descriptor, so that all three are in the directory that was checked.
+        with _credential_directory(directory, self.workspace_store) as dir_fd:
             lock = datadir.open_file(dir_fd, self.path.stem + ".lock", os.O_RDWR | os.O_CREAT, directory=directory)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 self._signature = None
-                self.sync()
+                self._read(dir_fd)
                 self._drop_unused()
                 try:
                     yield self
@@ -409,7 +470,7 @@ class TokenStore:
                     self._save(dir_fd)
                 except BaseException:
                     self._signature = None  # if loading the file fails too, the next read loads it again
-                    self.sync()
+                    self._read(dir_fd)
                     raise
             finally:
                 os.close(lock)
@@ -461,12 +522,16 @@ class TokenStore:
         self._signature = (info.st_ino, info.st_mtime_ns, info.st_size)
 
 
-_live_stores: dict[Path, TokenStore] = {}
+_live_stores: dict[Path | PostgresStore, TokenStore] = {}  # by `Config.store`
 
 
-def revoke_all(state_path: Path) -> int:
-    """End every OAuth grant still in force; registrations stay, so a client can authorize again."""
-    store = TokenStore.load(state_path)
+def revoke_all(state_path: Path, workspace_store: Path | PostgresStore | None = None) -> int:
+    """End every OAuth grant still in force; registrations stay, so a client can authorize again.
+
+    Give a host's `Config.store` too: on PostgreSQL a directory that is not its own is then refused, where `0` would
+    leave the real grants in force.
+    """
+    store = TokenStore.load(state_path, workspace_store)
     with store.mutation():
         now = time.time()
         live = [token for token in [*store.access.values(), *store.refresh.values()] if _in_force(token, now)]
@@ -487,7 +552,7 @@ class PassphraseProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
     def __init__(self, config: Config) -> None:
         self.config = config
         self.issuer = config.public_url  # exactly the metadata's `issuer`; RFC 9207 clients compare it as a string
-        self.store = TokenStore.load(config.oauth_state_path)
+        self.store = TokenStore.load(config.oauth_state_path, config.store)
         self.codes: dict[str, tuple[AuthorizationCode, str]] = {}  # code -> (code, role)
         self.pending: dict[str, PendingLogin] = {}
         self.login_failures: list[float] = []
@@ -638,13 +703,10 @@ class PassphraseProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         # A worker bearer is an MCP-only credential. Never let an accidental
         # OAuth-state digest collision turn it into a general OAuth token.
         if token.startswith(WORKER_TOKEN_PREFIX):
-            return worker_token(self.config, token)
+            return await _verify_worker(self.config, token)
         static = static_token(self.config, token)
         if static is not None:
             return static
-        worker = worker_token(self.config, token)
-        if worker is not None:
-            return worker
         self.store.sync()
         data = self.store.access.get(token_digest(token))
         if data is None or not _in_force(data, time.time()) or data["role"] not in self.config.oauth.roles:

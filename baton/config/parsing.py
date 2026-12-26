@@ -8,6 +8,8 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
+from dataclasses import replace
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlparse
@@ -27,6 +29,7 @@ from .models import (
     Jobs,
     JobState,
     OAuth,
+    PostgresStore,
     Role,
     Search,
     Seat,
@@ -98,6 +101,7 @@ SEAT_ORIGIN = re.compile(r"https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[1-9][0
 def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
     _refuse_reserved(raw)
     host = _table(raw.get("host", {}), "host")
+    _refuse_misplaced_postgres(raw, host)
     public_url = str(host.get("public_url", "")).rstrip("/")
     if not re.fullmatch(r"https?://[^\s/?#]+(/[^\s?#]*)?", public_url):
         raise ConfigError("host.public_url must be the http(s) URL clients reach the host at, without /mcp")
@@ -183,8 +187,8 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
 
 def _workspace(value: Any, base: Path) -> Workspace:
     table = _table(value, "workspace")
-    if not {"root", "name"} <= set(table) <= {"root", "name", "swarm_goal"}:
-        raise ConfigError("[workspace] requires root and name, and takes only swarm_goal beside them")
+    if not {"root", "name"} <= set(table) <= {"root", "name", "swarm_goal", "postgres"}:
+        raise ConfigError("[workspace] requires root and name, and takes only swarm_goal and postgres beside them")
     name, root, goal = table["name"], table["root"], table.get("swarm_goal")
     if "swarm_goal" in table and not usable_swarm_goal(goal):
         raise ConfigError(f"workspace.swarm_goal must be text of 1 to {MAX_SWARM_GOAL} characters, not blank")
@@ -195,7 +199,121 @@ def _workspace(value: Any, base: Path) -> Workspace:
     directory = base / Path(root).expanduser()
     if (directory / "baton.db").exists():
         raise ConfigError("workspace.root must be separate from an existing host.data_dir")
-    return Workspace(name, directory, goal)
+    workspace = Workspace(name, directory, goal)
+    if "postgres" not in table:
+        return workspace
+    return replace(workspace, postgres=_postgres(table["postgres"], workspace, base))
+
+
+# What each setting may be. None of them can carry a URL, a list of servers or another connection option.
+POSTGRES_SETTINGS = {
+    "installation_id": re.compile(r"install_[0-9a-f]{32}"),
+    "host": re.compile(r"[A-Za-z0-9:][A-Za-z0-9.:_-]{0,252}|/[A-Za-z0-9._/-]{1,100}"),
+    "database": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,62}"),
+    "user": re.compile(r"[a-z_][a-z0-9_]{0,62}"),
+    "schema": re.compile(r"[a-z_][a-z0-9_]{0,62}"),
+}
+
+
+def _postgres(value: Any, workspace: Workspace, base: Path) -> PostgresStore:
+    """`[workspace.postgres]`: which installation holds this workspace. No error repeats a value: it may be secret."""
+    where = "workspace.postgres"
+    table = _table(value, where)
+    required = {*POSTGRES_SETTINGS, "password_file"}
+    unknown = set(table) - required - {"port", "ca_file"}
+    if unknown:
+        raise ConfigError(
+            f"{where} takes only {', '.join(sorted(required))}, port and ca_file. A password goes in the private file "
+            "that password_file names, never here or in a URL"
+        )
+    if missing := sorted(required - set(table)):
+        raise ConfigError(f"{where} needs {', '.join(missing)}")
+    for key, form in POSTGRES_SETTINGS.items():
+        if not isinstance(table[key], str) or not form.fullmatch(table[key]):
+            raise ConfigError(f"{where}.{key} must match {form.pattern}")
+    store = PostgresStore(
+        workspace=workspace.name,
+        data_dir=workspace.data_dir,
+        port=_number(table, "port", 5432, f"{where}.port", 1, 65535, integer=True),
+        password_file=_file(table["password_file"], f"{where}.password_file", base),
+        ca_file=_file(table["ca_file"], f"{where}.ca_file", base) if "ca_file" in table else None,
+        **{key: table[key] for key in POSTGRES_SETTINGS},
+    )
+    if store.local and store.ca_file is not None:
+        raise ConfigError(f"{where}.ca_file is only for a server on another machine")
+    return store
+
+
+# Tables that an operator may write for [workspace]. Nothing reads them, at the top level or in [host].
+_STORE_TABLES = ("workspace", "database", "storage", "store", "db")
+# The last word of a key that chooses a backend. No setting that Baton reads in [host] ends in one, so a host, directory
+# or label that happens to be called postgres is never taken for a choice.
+_BACKEND_KEYS = frozenset(
+    ("backend", "engine", "driver", "dialect", "type", "kind", "provider", "database", "db", "storage", "store")
+)
+_POSTGRES_NAME = re.compile(r"postgres(ql)?(\+\w+)?", re.IGNORECASE)
+_POSTGRES_URL = re.compile(r"postgres(ql)?(\+\w+)?://", re.IGNORECASE)
+
+
+def _refuse_misplaced_postgres(raw: Mapping[str, Any], host: Mapping[str, Any]) -> None:
+    """Refuse PostgreSQL settings where nothing reads them, since the host would then start on SQLite.
+
+    It looks at the top level, in [host] and in a table there named like `_STORE_TABLES`. Every other unknown key is
+    ignored as before, and `_workspace` refuses its own. The error repeats no key or value: either may hold a password.
+    """
+    places: list[Mapping[str, Any]] = [{key: value for key, value in raw.items() if key != "workspace"}, host]
+    for place in tuple(places):
+        places += [
+            value for key, value in place.items() if isinstance(value, Mapping) and _close(key.lower(), _STORE_TABLES)
+        ]
+    if any(_means_postgres(key, value) for place in places for key, value in place.items()):
+        raise ConfigError(
+            "a PostgreSQL setting at the top level, in [host] or in a misnamed table is not read, so this host could "
+            "start on SQLite. Move it to [workspace.postgres], or remove it"
+        )
+
+
+def _means_postgres(key: str, value: Any) -> bool:
+    """Whether the key names PostgreSQL or a setting of its own, the value is its URL, or a backend key chooses it."""
+    words = re.findall(r"[a-z0-9]+", key.lower())
+    name = "".join(words)
+    if (
+        "postgres" in name
+        or _close(name, ("installationid", "passwordfile"))
+        or any(word in ("pg", "pgsql", "psql") or _close(word, ("postgres", "postgresql")) for word in words)
+    ):
+        return True
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    if _POSTGRES_URL.match(value):
+        return True
+    return bool(words) and words[-1] in _BACKEND_KEYS and _POSTGRES_NAME.fullmatch(value) is not None
+
+
+def _close(name: str, known: tuple[str, ...]) -> bool:
+    """Whether `name` is one of these, or a misspelling by about one letter."""
+    return bool(get_close_matches(name, known, n=1, cutoff=0.85))
+
+
+def _file(value: Any, where: str, base: Path) -> Path:
+    """A path to a credential's file. Without ':' and '=' it can be no URL, `user:password@host` or conninfo string.
+
+    The error never repeats the value, which may be the credential itself."""
+    if (
+        isinstance(value, str)
+        and value.strip()
+        and value.isprintable()
+        and not set(value) & set(":=")
+        and ".." not in Path(value).parts
+    ):
+        try:
+            return base / Path(value).expanduser()
+        except RuntimeError:  # `~name` for a user that does not exist.
+            pass
+    raise ConfigError(
+        f"{where} must be a path to a file, without '..', ':' or '='. It takes no URL, connection string or password"
+    )
 
 
 def _assignments(value: Any, roles: dict[str, Role]) -> Assignments:

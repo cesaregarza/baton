@@ -204,6 +204,12 @@ and database device and inode after SQLite opens them, but a file swapped and sw
 and that check could still be used. That requires write access to the private directory, which is within
 the host-user trust boundary above.
 
+An operator can [put a workspace's rows on PostgreSQL](docs/postgres-routing.md) instead of `baton.db`. The password
+then stays in a private file of its own, which gets the directory and file checks above at every open. The config names
+that file and has no setting for a password or a URL. A server on another machine is reached only over verified TLS.
+The host holds the runtime role, which cannot change the schema or reach another workspace. Keep the owner role off the
+host.
+
 This revision uses database schema 22. Schemas 2–21 upgrade in one transaction; unsupported versions are
 refused before journal-mode or schema changes. Back up the data before upgrading.
 

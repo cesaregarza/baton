@@ -4,8 +4,9 @@ A trace goes through the real MCP app, its guard and its tools, or through the o
 answer and refusal, then the number of rows in every table and the audit log. Random IDs are named by their first
 appearance and times are left out, so two equal transcripts mean the same answers, order, links and stored rows.
 
-Baton has no route to PostgreSQL. `route` makes one inside this process, for the workspace database alone. Keyword
-search has its own cases in tests/test_postgres_search.py. Everything here is fictional.
+`route` replaces the functions that open `baton.db` inside this process, so the host's configuration stays the same on
+both. Hosts that their configuration puts on PostgreSQL are in tests/test_postgres_routing.py, and keyword search is in
+tests/test_postgres_search.py. Everything here is fictional.
 """
 
 from __future__ import annotations

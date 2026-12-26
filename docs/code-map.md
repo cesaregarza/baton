@@ -18,7 +18,7 @@ baton/
   wiki/                The shared wiki: pages, their revisions and restores, listing and search
   revisions.py         Append-only revision rules shared by reference documents and wiki pages
   jobs.py              Job creation, transitions, revisions and events
-  database/            Connection driver, checked files, schema and migrations
+  database/            Connection driver, checked files, schema and migrations; the optional PostgreSQL store, its route and transfer
   derived/             Index generations, batches, artifacts and vectors
   graph/               Source-bound graph producer, background worker, canonical snapshot publication and readers
   integrations/        Outbound service integrations
@@ -88,11 +88,13 @@ import from those canonical modules. The separate Python API exports `Secretary`
 | Change job transitions | `jobs.py` | `Job.move()` owns revision checks, retries and atomic event recording |
 | Change connection mechanics | `database/driver.py` | `files.py` checks private database files. A method here that names SQLite's own syntax has its counterpart in `database/postgres.py` |
 | Write or change SQL on workspace data | The feature's own module | It runs on SQLite and PostgreSQL, so use what both take: `ON CONFLICT (key)` and not `INSERT OR`, a comparison and not an integer as a condition, `CASE` and not `MAX(a, b)`. Give each value as a `?` or `:name` parameter. What cannot be written once is a method of `Connection`. The forms already replaced are in `docs/postgres.md` |
-| Change the experimental PostgreSQL connection | `database/postgres.py` | Nothing selects it. `_placed` turns a `?` into the driver's placeholder and changes nothing else, `_value` binds a value as SQLite's driver would, and `execute` and `executemany` both use them. `_MESSAGE_TABLES` is version 1 of the PostgreSQL schema and never changes. Cases live in the `tests/test_postgres_*.py` files; when the direct-message path gains a column, move `test_postgres_messages.py` to an installed workspace |
+| Change how a host's configuration selects PostgreSQL, or what stops it from serving | `config/parsing.py` (`_postgres`), `config/models.py` (`PostgresStore`, `Config.store`), `database/route.py` | Code that opens the workspace passes `Config.store` to `database/store.py`, never `Config.db_path`, which raises for a workspace on PostgreSQL. `route.py` reads the password file, refuses libpq's environment variables and a leftover `baton.db`, and opens nothing in a data directory without its `postgres.json`. Only `bind_workspace` writes that file, for an operator and never for an open. `_reported` replaces the driver's text in every refusal to open. `cli/main.py` does so for a command that fails later. `store._refuse_moved` refuses SQLite where that file is. `auth.py` reaches the list of revoked tokens through `route.bound_directory`, which asks no server. `app/guard.py` keeps the driver's text from MCP clients. The guide is `docs/postgres-routing.md` and cases live in `tests/test_postgres_routing.py`, with those about the data directory's one store in `tests/test_postgres_binding.py` |
+| Change how a workspace is copied between SQLite and PostgreSQL, or how a copy is verified | `database/transfer.py`, `database/transfer_sqlite.py` | Offline and for operators only. No host uses it while serving. `transfer.py` owns the checkpoint, the rows and both targets. `transfer_sqlite.py` says what a SQLite file in a transfer may hold (`check_known` for a source, `check_made` for a file made here) and rebuilds and checks its search indexes. `_publish` names a new `baton.db` under `store.first_open`, the lock that a host's first open and `route.bind_workspace` take, so keep slow work out of it. The guide is `docs/postgres-transfer.md`. Moves between the two databases live in `tests/test_postgres_transfer.py`, numbers and foreign inspections in `tests/test_postgres_watermarks.py`, a host's whole move and return in `tests/test_postgres_cutover.py`, and the SQLite file that a return makes in `tests/test_postgres_checkpoint.py`, which needs no server |
+| Change the PostgreSQL connection | `database/postgres.py` | A host reaches it only through `route.py`. `_placed` turns a `?` into the driver's placeholder and changes nothing else, `_value` binds a value as SQLite's driver would, and `execute` and `executemany` both use them. `_MESSAGE_TABLES` is version 1 of the PostgreSQL schema and never changes. Cases live in the `tests/test_postgres_*.py` files; when the direct-message path gains a column, move `test_postgres_messages.py` to an installed workspace |
 | Change keyword matching, ranking or snippets on PostgreSQL | `database/postgres_search.py` | `search.py` and `wiki/search.py` call it under their own access conditions. The guide is `docs/postgres-search.md` and cases live in `tests/test_postgres_search.py` |
 | Prove a surface on both databases, or measure contention | `tests/test_postgres_parity.py` (`TRACES`, `route`) | A trace runs on each engine and every answer is compared. `test_postgres_guard.py` holds the exact audit. `test_postgres_consumers.py` reruns SQLite's scenarios for MCP Events and the browser seat, and covers For You telemetry and attention signals. `test_postgres_contention.py` overlaps clients, contests writes and drops connections. Results and gaps are in `docs/roadmap.md` |
-| Change how an operator installs, inspects, upgrades or opens a PostgreSQL workspace | `database/postgres_workspace.py` | No route, tool, command or configuration reaches it. `catalogue` is the shape that `_record` seals and every use compares, `_check_login`, `_check_role` and `_check_rights` hold the two roles to theirs, and `_check_log_meta` requires the rows of `_seed`. `_as_owner` locks the schema and then the runtime role. The guide is `docs/postgres.md` and cases live in `tests/test_postgres_workspace.py` |
-| Change the authoritative schema | `database/schema.py`, `database/migrations.py` | `database/store.py` opens and initializes the database. Make the same change in `database/postgres_schema.py`, raise both versions there and add the upgrade step to `database/postgres_workspace.py`; `tests/test_postgres_workspace.py` fails until the two schemas agree |
+| Change how an operator installs, inspects, upgrades or opens a PostgreSQL workspace | `database/postgres_workspace.py` | A serving host uses only `open_workspace`, through `route.py`. The rest needs the owner role, which stays off the host. `catalogue` is the shape that `_record` seals and every use compares, `_check_login`, `_check_role` and `_check_rights` hold the two roles to theirs, and `_check_log_meta` requires the rows of `_seed`. `_as_owner` locks the schema and then the runtime role. The guide is `docs/postgres.md` and cases live in `tests/test_postgres_workspace.py` |
+| Change the authoritative schema | `database/schema.py`, `database/migrations.py` | `database/store.py` opens and initializes the database. Make the same change in `database/postgres_schema.py`, raise both versions there and add the upgrade step to `database/postgres_workspace.py`; `tests/test_postgres_workspace.py` fails until the two schemas agree. Check that `database/transfer.py` carries the change both ways, and that `database/transfer_sqlite.py` knows a new view, trigger or search index |
 | Change secretary policy validation or installed-instance configuration | `config/secretary.py` | Owns `Policy`, `load_policy`, `fingerprint`, and `IntegrationConfig`; the Baton host TOML format is unchanged |
 | Change offline graph extraction, validation, local persistence or provider calls | `graph/contract.py`, `graph/operations.py`, `graph/validation.py` | `graph/source.py`, `graph/storage.py`, `graph/provider.py`; `python -m baton.graph` and `baton-graph` share `graph/cli.py` |
 | Change graph preflight, evidence selection or local statement labels | `graph/operations.py` (`preflight`, `select_evidence`), `graph/validation.py` (`assign_statement_ids`) | Preflight runs `validation.build_patch` with inexact quotes collected, so a rule added there reaches both it and `apply`. Raise `PREFLIGHT_VERSION` in `graph/contract.py` when the interface changes. The guide is `docs/graph-builder.md` and cases live in `tests/test_graph_builder.py` |
@@ -177,7 +179,7 @@ History, search and graph export read `posts` directly.
 from baton.database import connection
 from baton.agents import Agent
 
-with connection(config.db_path) as db:
+with connection(config.store) as db:
     planner = Agent(db, config, "planner")
     worker = Agent(db, config, "worker")
     receipt = planner.send("Please check this", to="worker")
@@ -193,7 +195,7 @@ For a host configured with conversations and an `open` to `working` job transiti
 ```python
 from baton.jobs import Job
 
-with connection(config.db_path) as db:
+with connection(config.store) as db:
     planner = Agent(db, config, "planner")
     worker = Agent(db, config, "worker")
     created = planner.create_thread("Release", participants=["planner", "worker"])
@@ -284,7 +286,7 @@ Python import paths have moved with the implementation. CLI command names, MCP s
 payloads stay the same. New code should import `Agent`, `Permissions` and `Capability` from `baton.agents`, message objects from
 `baton.messages`, `Conversation` from `baton.conversations`, and connection APIs from `baton.database`.
 
-SQLite is the supported backend. An operator's own code can install a workspace on PostgreSQL and run the domain
-operations there, but no workspace a host serves can select it. [PostgreSQL workspaces](postgres.md) has the inventory,
-the differences and the operator's steps, and the [roadmap](roadmap.md#postgresql-backend) has the CI evidence and the
-remaining work.
+SQLite is the default backend. An operator can choose PostgreSQL for one named workspace.
+[PostgreSQL workspaces](postgres.md) has the inventory, the differences and the installation, and links the operator's
+guides to [routing](postgres-routing.md) and [transfer](postgres-transfer.md). The
+[roadmap](roadmap.md#postgresql-backend) has the CI evidence and the open limitations.

@@ -18,7 +18,7 @@ def trigger_position(config: Config, principal: str, trigger: str | None) -> int
     if trigger is None or trigger == "conversation":
         return None
     parts = trigger.split(":")
-    with connect_read_only(config.db_path) as baton, baton.snapshot():
+    with connect_read_only(config.store) as baton, baton.snapshot():
         if parts[0] == "message":
             row = baton.execute(
                 "SELECT pos FROM events WHERE kind='message' AND seq=? AND audience=? ORDER BY pos LIMIT 1",

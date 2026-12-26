@@ -57,6 +57,7 @@ from .guard import Guard as Guard
 from .guard import _call_context as _call_context
 from .guard import _tool_signature as _tool_signature
 from .guard import get_access_token as get_access_token
+from .guard import hide_store_failure as hide_store_failure
 from .guard import worker_protocol_guard as worker_protocol_guard
 from .tools import MAX_WAIT_SECONDS as MAX_WAIT_SECONDS
 from .tools import Tools as Tools
@@ -70,9 +71,9 @@ GRAPH_WORKER_SHUTDOWN_SECONDS = 60
 def create_app(config: Config, integrations: dict[str, Integration] | None = None) -> ASGIApp:
     """Build the ASGI app. Enabled integrations add their MCP methods here (loaded from config if not given)."""
     datadir.check(config.data_dir)
-    connect(config.db_path).close()
+    connect(config.store).close()
     if config.assignments.enabled:
-        assignment_db = connect(config.db_path)
+        assignment_db = connect(config.store)
         try:
             assignments.ensure_schema(assignment_db)
             if config.assignments.peer_questions:
@@ -82,7 +83,7 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
         finally:
             assignment_db.close()
     if config.for_you.enabled:
-        for_you_db = connect(config.db_path)
+        for_you_db = connect(config.store)
         try:
             for_you.ensure_schema(for_you_db, telemetry_days=config.for_you.telemetry_days)
         finally:
@@ -103,7 +104,7 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
         version=__version__,
         instructions=FOR_YOU_INSTRUCTIONS if config.for_you.enabled else INSTRUCTIONS,
         auth=settings,
-        middleware=[worker_protocol_guard(config), *middleware],
+        middleware=[hide_store_failure, worker_protocol_guard(config), *middleware],
         auth_server_provider=provider,
         token_verifier=auth.StaticTokenVerifier(config) if provider is None else None,
     )

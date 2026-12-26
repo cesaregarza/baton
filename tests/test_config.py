@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from baton.config import DEFAULT_JOB_STATES, ConfigError, parse
+from baton.config import DEFAULT_JOB_STATES, ConfigError, PostgresStore, parse
 
 BASE = {"host": {"public_url": "https://baton.example.test/"}, "roles": {"planner": {}, "worker": {}}}
 
@@ -44,6 +44,82 @@ def test_workspace_owns_the_whole_host_state_directory(tmp_path):
     ):
         with pytest.raises(ConfigError, match="workspace"):
             parse({**BASE, "workspace": section}, base=tmp_path)
+
+
+def test_a_misplaced_postgresql_setting_never_leaves_the_host_on_sqlite(tmp_path):
+    secret = "hunter-hunter-hunter"
+    url = f"postgresql://example:{secret}@db.example.test/example"
+    settings = {
+        "installation_id": "install_" + "0" * 32,
+        "host": "127.0.0.1",
+        "database": "example",
+        "user": "example_runtime",
+        "schema": "baton_example",
+        "password_file": "secrets/runtime",
+    }
+    workspace = {"root": "lab", "name": "one"}
+    host = BASE["host"]
+    placed = {**BASE, "workspace": {**workspace, "postgres": settings}}
+    assert isinstance(parse(placed, base=tmp_path).store, PostgresStore)
+
+    for misplaced in (
+        {"postgres": settings},
+        {"postgres": {}},
+        {"postgres": False},
+        {"Postgres": settings},
+        {"postgresql": settings},
+        {"postgress": settings},
+        {"postgers": settings},
+        {"post-gres": settings},
+        {"pg": settings},
+        {"workspace_postgres": settings},
+        {"password_file": secret},
+        {"pasword_file": secret},
+        {"installation-id": settings["installation_id"]},
+        {"database_url": url},
+        {url: True},
+        {"backend": "postgres"},
+        {"database": "PostgreSQL"},
+        {"db_engine": " postgresql+psycopg "},
+        {"storage": {"type": "postgres"}},
+        {"data_dir": url},
+        {"listen_host": url},
+        {"workspaces": {**workspace, "postgres": settings}},
+        {"Workspace": {"postgres": settings}},
+        {"database": {**settings, "password": secret}},
+        {"storage": {"url": url}},
+    ):
+        for raw in (
+            {**BASE, **misplaced},
+            {**BASE, "host": {**host, **misplaced}},
+            {**BASE, "workspace": workspace, **misplaced},
+            {**placed, "host": {**host, **misplaced}},
+        ):
+            with pytest.raises(ConfigError, match=r"\[workspace\.postgres\]") as error:
+                parse(raw, base=tmp_path)
+            assert secret not in str(error.value), misplaced
+    with pytest.raises(ConfigError, match="takes only swarm_goal and postgres") as error:
+        parse({**BASE, "workspace": {**workspace, "postgress": {"password": secret}}}, base=tmp_path)
+    assert secret not in str(error.value)
+
+    # The word is a fair name elsewhere, and any other key that nothing reads is still ignored.
+    unrelated = {
+        **BASE,
+        "host": {**host, "data_dir": "data", "port": 1, "label": "postgres"},
+        "roles": {**BASE["roles"], "postgres": {"description": "Looks after postgres"}},
+        "integrations": {"postgres": {"enabled": False, "password_file": "elsewhere"}},
+        "progress": {"note": "postgres"},
+        "storage": {"note": "postgres"},
+        "store_label": "postgres",
+    }
+    assert parse(unrelated, base=tmp_path).store == tmp_path / "data" / "baton.db"
+
+    # So is it for what a SQLite host already reads: its address, its directory and its workspace.
+    for name in ("postgres", "postgresql"):
+        served = parse({**BASE, "host": {**host, "listen_host": name, "data_dir": name}}, base=tmp_path)
+        assert (served.listen_host, served.store) == (name, tmp_path / name / "baton.db")
+        named = {**BASE, "host": {**host, "listen_host": name}, "workspace": {"root": name, "name": name}}
+        assert parse(named, base=tmp_path).store == tmp_path / name / "workspaces" / name / "baton.db"
 
 
 def test_a_minimal_config_gets_the_default_job_graph() -> None:

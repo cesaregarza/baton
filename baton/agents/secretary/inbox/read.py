@@ -40,7 +40,7 @@ def read(
 ) -> dict:
     """One page for the policy's principal: after an event position, or for the given message ids."""
     _check(after, ids, limit, max_bytes)
-    baton = store.connect_read_only(config.db_path)
+    baton = store.connect_read_only(config.store)
     try:
         with store.snapshot(baton):
             principal = policy_module.load_policy(config, policy_path).principal
