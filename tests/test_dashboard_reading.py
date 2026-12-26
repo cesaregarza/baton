@@ -462,12 +462,14 @@ def test_a_thread_page_shows_a_tracked_posts_state_and_links_the_reply_behind_it
         lead = send("reviewer", "source found, page two fails", resolution="open")
         send("reviewer", "an ordinary post")
         opened = text(get(config, f"/c/{thread}"))
-        assert meta(opened, 1).endswith("#1 · open") and meta(opened, 2).endswith("#2")
+        assert re.search(r'#1 · <span [^>]*data-state="open">open</span>$', meta(opened, 1))
+        assert meta(opened, 2).endswith("#2")
         send("orchestrator", "checked against the mirror", reply_to=lead, resolution="resolve")
     finally:
         conn.close()
     page = text(get(config, f"/c/{thread}"))
-    assert meta(page, 1).endswith(f'#1 · resolved by orchestrator in <a href="/c/{thread}?after_seq=2#m-3">#3</a>')
+    assert re.search(r'#1 · <span [^>]*data-state="resolved">', meta(page, 1))
+    assert f'resolved by orchestrator in <a href="/c/{thread}?after_seq=2#m-3">#3</a>' in meta(page, 1)
     assert meta(page, 3).endswith("#3 · resolved the post it answers") and meta(page, 2).endswith("#2")
     copied = get(config, f"/c/{thread}/text").body.decode()
     assert "reviewer · resolved by orchestrator in #3\nsource found, page two fails" in copied

@@ -95,28 +95,39 @@ STYLE = """\
 /* tokens: one palette, so the dark one only restates the values */
 :root {
   color-scheme: light dark;
-  --bg: #ffffff; --surface: #f4f6f8; --text: #1b1f24; --muted: #565e68;
-  --link: #0b57d0; --link-hover: #083f9c; --link-line: #8fb0ea; --focus: #0b57d0;
-  --line: #e1e5ea; --line-strong: #c3c9d1;
-  --accent-bg: #e6eefc; --accent-text: #0a4aa6; --accent-line: #a9c2ee; --target-bg: #e6eefc;
+  --bg: #f5f8fa; --panel: #ffffff; --surface: #eff3f7; --text: #17273b; --muted: #536479;
+  --link: #06695e; --link-hover: #004b43; --link-line: #7eb4b0; --focus: #0863b4;
+  --line: #dce4eb; --line-strong: #bdcad6;
+  --accent-bg: #def6f0; --accent-text: #07594f; --accent-line: #96d5ca; --target-bg: #dcf3ff;
+  --pending-bg: #fff0cc; --pending-text: #814400;
   --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #14171b; --surface: #1d2127; --text: #e7e9ec; --muted: #a4acb6;
-    --link: #8ab4f8; --link-hover: #b9d2fc; --link-line: #4d6a9c; --focus: #8ab4f8;
-    --line: #2b3038; --line-strong: #434a54;
-    --accent-bg: #1d2e4a; --accent-text: #b4cdfa; --accent-line: #3f5a8a; --target-bg: #1d2e4a;
+    --bg: #101820; --panel: #172330; --surface: #233445; --text: #edf4fb; --muted: #acbfd0;
+    --link: #71decd; --link-hover: #aaf9e9; --link-line: #508e8b; --focus: #90c9ff;
+    --line: #304154; --line-strong: #496077;
+    --accent-bg: #16403e; --accent-text: #95ecdc; --accent-line: #377b72; --target-bg: #19415c;
+    --pending-bg: #513714; --pending-text: #ffdc96;
   }
 }
-/* base: 16px text, a 42rem column, and a type scale of 13, 14, 16, 18, 24 and 28px */
+/* A single reading column, including on wide screens. */
 *, ::before, ::after { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
-body { font: 1rem/1.55 var(--font); margin: 0 auto; max-width: 42rem; padding: 1rem 1rem 3rem;
+body { font: 1rem/1.55 var(--font); margin: 0 auto; max-width: 48rem; padding: 1rem 1rem 3rem;
        background: var(--bg); color: var(--text); }
+header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem;
+         color: var(--muted); font-size: .875rem; border-bottom: 1px solid var(--line); padding-bottom: .75rem;
+         margin-bottom: .9rem; }
+.brand { display: inline-flex; align-items: center; gap: .65rem; font-size: 1.25rem; font-weight: 750;
+         letter-spacing: -.04em; color: var(--text); text-decoration: none; min-height: 2.75rem; }
+/* The two halves of the baton share one axis. */
+.brand::before { content: ""; width: .65rem; height: 1.9rem; margin: 0 .36rem; border-radius: .3rem;
+                 transform: rotate(33deg);
+                 background: linear-gradient(var(--link) 45%, transparent 45% 55%, var(--text) 55%); }
 h1, h2, h3 { line-height: 1.25; text-wrap: balance; }
-h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: -.01em; margin: .25rem 0 .5rem; }
+h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: -.035em; margin: .6rem 0 1rem; }
 h2 { font-size: 1.125rem; font-weight: 600; margin: 2rem 0 .25rem; }
 h3 { font-size: 1rem; font-weight: 600; margin: 1.25rem 0 .25rem; }
 p { margin: .6rem 0; }
@@ -134,18 +145,27 @@ li { min-width: 0; }
 .meta, .notice, .source, .muted, .reply-to { color: var(--muted); }
 .meta, .notice, .source, .reply-to { font-size: .8125rem; }
 .muted { font-size: .875rem; }
-.role { font-weight: 600; color: var(--text); }
+.role { font-size: .9375rem; font-weight: 650; color: var(--text); }
 .badge { display: inline-block; border: 1px solid var(--line-strong); border-radius: 999px; padding: 0 .45rem;
          margin-left: .35rem; font-size: .75rem; line-height: 1.5; color: var(--muted); vertical-align: 1px; }
 .badge.human { background: var(--accent-bg); border-color: var(--accent-line); color: var(--accent-text); }
-.text { white-space: pre-wrap; margin: .25rem 0 .1rem; }
+.text { white-space: pre-wrap; margin: .4rem 0 .1rem; }
+.thread { background: var(--panel); border: 1px solid var(--line); border-radius: .85rem; padding: 0 1.25rem; }
+.thread > li { padding: 1.1rem 0; }
+.resolution { display: inline-block; max-width: 100%; border-radius: .35rem; padding: .05rem .45rem;
+              background: var(--accent-bg); color: var(--accent-text); font-weight: 600; }
+.resolution[data-state="open"] { background: var(--pending-bg); color: var(--pending-text); }
+.resolution a { color: inherit; text-decoration-color: currentColor; }
 .relayed { border-left: 3px solid var(--line-strong); background: var(--surface); border-radius: 0 .375rem .375rem 0;
            margin: .6rem 0; padding: .5rem .8rem; }
 .relayed .source { margin: 0 0 .2rem; }
 .relayed-text { white-space: pre-wrap; margin: 0; }
 .notice { font-style: italic; }
 p.notice { background: var(--surface); border-radius: .375rem; padding: .5rem .8rem; margin: .75rem 0; }
-.replies { margin: .6rem 0 0 .25rem; border-left: 2px solid var(--line); padding-left: .85rem; }
+.replies { margin: .9rem 0 0 .25rem; border-left: 2px solid var(--accent-line); padding-left: .85rem; }
+.replies > li:first-child { padding-top: 0; }
+/* Bound the indent so a deep chain still has room for its text. */
+.replies .replies .replies { margin-left: 0; padding-left: 0; border-left: 0; }
 .replies > li { padding: .6rem 0 0; }
 .reply-to { margin: .1rem 0; }
 .message { scroll-margin-top: 1rem; }
@@ -204,6 +224,7 @@ li:has(> a:first-child), li:has(> .meta > a:first-child) { padding-top: 0; }
 @media (max-width: 480px) {
   .id { display: inline-block; max-width: 9ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         vertical-align: bottom; }
+  .thread { padding: 0 .85rem; }
   .replies { margin-left: 0; padding-left: .6rem; }
   /* on narrow screens the bar's action row is a row of its own: two 44 CSS px targets under the bar's text. A control
      keeps its width and its words, so a word never breaks; the row wraps when both controls don't fit side by side.
@@ -218,14 +239,15 @@ li:has(> a:first-child), li:has(> .meta > a:first-child) { padding-top: 0; }
 }
 @media (min-width: 40rem) {
   body { padding: 1.5rem 1.5rem 4rem; }
-  h1 { font-size: 1.75rem; }
+  h1 { font-size: 1.875rem; }
   .replies { margin-left: .5rem; padding-left: 1rem; }
 }
-/* a thread page's top row: the way back, then Copy at the right, and below them a line saying how the copy went */
+/* A thread page offers a full transcript even without clipboard access or JavaScript. */
 .top { display: flex; flex-wrap: wrap; align-items: center; column-gap: .75rem; }
 .top .crumbs { margin-right: auto; }
+.transcript { font-size: .875rem; padding: .7rem 0; }
 .copy { font: inherit; font-weight: 600; min-height: 2.75rem; padding: 0 1.1rem; color: var(--link);
-        background: var(--surface); border: 1px solid var(--line-strong); border-radius: .5rem; cursor: pointer; }
+        background: var(--accent-bg); border: 1px solid var(--accent-line); border-radius: .5rem; cursor: pointer; }
 .copy:hover { color: var(--link-hover); border-color: var(--link-line); }
 .copy:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .copy-note { flex-basis: 100%; margin: 0; color: var(--muted); font-size: .875rem; }
@@ -280,6 +302,7 @@ SCRIPT = """\
       words.then(show, function () { note.textContent = "The thread could not be read."; });
     });
   });
+  button.hidden = false;
 })();
 """
 
@@ -671,20 +694,12 @@ def _needs(config: Config, conn: Any, topic: str | None, pages: dict[str, int]) 
         + (f' · <a href="/needs">{needs}</a>' if topic else "")
         + "</p>"
     )
-    if projected:
-        head = (
-            f'<h1>{needs}{where}</h1><p class="muted">{needs}, read-only view, as visible to {_e(viewer)}. '
-            f"{count}{other_count}{job_count}.</p>"
-            f'<p class="muted">Each message is a retained signal: it asked for {_e(you)}, or for a decision, when '
-            f'it was sent. "{_e(you)} replied" only means {_e(you)} sent a reply to it, which approves nothing. '
-            "A post tracked as open shows its state in its thread. Viewing changes nothing.</p>"
-        )
-    else:
-        head = (
-            f'<h1>{needs}{where}</h1><p class="muted">As {_e(viewer)}. {count}{other_count}{job_count}.</p>'
-            '<p class="muted">Each message is a retained signal: it asked for you, or for a decision, when it was '
-            'sent. "you replied" only means you sent a reply to it, and viewing changes nothing.</p>'
-        )
+    scope = f"{needs}, read-only view, as visible to {_e(viewer)}" if projected else f"As {_e(viewer)}"
+    head = (
+        f'<h1>{needs}{where}</h1><p class="muted">{scope}. {count}{other_count}{job_count}.</p>'
+        '<p class="muted">Requests stay here after a reply. A reply grants no approval. '
+        "Open the thread to check a tracked post’s current state. Viewing changes nothing.</p>"
+    )
     for_you = f"For {_e(you)}"
     return (
         f"{crumbs}{head}"
@@ -849,21 +864,22 @@ def _conversation(config: Config, conn: Any, conversation_id: str, after: int) -
         if after > 0
         else ""
     )
+    transcript = f"/c/{_e(conversation_id)}/text"
     return _page(
         200,
         title,
-        scripts=True,
-        body=_thread_top(conversation_id) + f"<h1>{_e(title)}</h1>{earlier}{missing}"
-        f"<ul>{items or '<li class=muted>No messages yet.</li>'}</ul>{measure}{more}",
+        transcript=transcript,
+        body=_thread_top(transcript) + f"<h1>{_e(title)}</h1>{earlier}{missing}"
+        f'<ul class="thread">{items or "<li class=muted>No messages yet.</li>"}</ul>{measure}{more}',
     )
 
 
-def _thread_top(conversation_id: str) -> str:
-    """A thread page's top row: the way back, the Copy button, and the line that says how the copy went. The
-    button is wired by `/copy.js`, the one script any page loads, and fetches the thread's text from `data-src`."""
+def _thread_top(transcript: str) -> str:
+    """The link and Copy button use the same complete, viewer-scoped transcript."""
     return (
         '<div class="top"><p class="crumbs"><a href="/">All conversations</a></p>'
-        f'<button type="button" id="copy" class="copy" data-src="/c/{_e(conversation_id)}/text" '
+        f'<a class="transcript" href="{transcript}">Plain text</a>'
+        f'<button type="button" id="copy" class="copy" hidden data-src="{transcript}" '
         'title="Copy the whole thread as plain text">Copy</button>'
         '<p id="copy-note" class="copy-note" role="status"></p></div>'
         '<script src="/copy.js" defer></script>'
@@ -975,11 +991,15 @@ def _resolution_mark(resolution: dict[str, Any] | None, conversation_id: str = "
     """The same words for a thread page's meta line, with the reply that moved the post linked as the evidence."""
     if not resolution:
         return ""
-    by = resolution.get("by")
-    if not by or not conversation_id:
+    if "state" not in resolution:
         return f" · {_e(_resolution_words(resolution))}"
-    seq = int(by["seq"])
-    return f' · {_e(_moved(resolution))} in <a href="{_e(message_path(conversation_id, seq))}">#{seq}</a>'
+    by = resolution.get("by")
+    if by and conversation_id:
+        seq = int(by["seq"])
+        words = f'{_e(_moved(resolution))} in <a href="{_e(message_path(conversation_id, seq))}">#{seq}</a>'
+    else:
+        words = _e(_resolution_words(resolution))
+    return f' · <span class="resolution" data-state="{_e(resolution["state"])}">{words}</span>'
 
 
 REFERENCED = {"review": "reviewed in", "correction": "corrected in"}
@@ -1077,15 +1097,17 @@ def _notice_line(item: dict[str, Any]) -> str:
     return item["text"]
 
 
-def _page(status: int, title: str, body: str, scripts: bool = False) -> Response:
-    """An HTML page. `scripts` is for a thread page alone, whose policy also lets it run the Copy button's script."""
+def _page(status: int, title: str, body: str, *, transcript: str | None = None) -> Response:
+    """Only readable threads advertise a transcript and run the Copy button's script."""
+    alternate = f'<link rel="alternate" type="text/plain" href="{transcript}">' if transcript else ""
     document = (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f'<title>{_e(title)} · baton</title><link rel="stylesheet" href="/style.css"></head>'
-        f"<body>{body}</body></html>"
+        f'<title>{_e(title)} · baton</title><link rel="stylesheet" href="/style.css">{alternate}</head>'
+        '<body><header><a class="brand" href="/">Baton</a><span>Read-only dashboard</span></header>'
+        f"<main>{body}</main></body></html>"
     )
-    policy = COPY_POLICY if scripts else HEADERS["Content-Security-Policy"]
+    policy = COPY_POLICY if transcript else HEADERS["Content-Security-Policy"]
     return Response(
         status,
         document.encode(),

@@ -160,6 +160,8 @@ def test_a_thread_page_has_a_copy_button_at_the_top_and_loads_only_its_own_scrip
     button = re.search(r'<button type="button" id="copy"[^>]*>Copy</button>', body)
     assert button, "no button labelled Copy"
     assert f'data-src="/c/{cid}/text"' in button.group(0)
+    assert f'<link rel="alternate" type="text/plain" href="/c/{cid}/text">' in body.partition("</head>")[0]
+    assert f'href="/c/{cid}/text">Plain text</a>' in body
     assert body.index(button.group(0)) < body.index("<h1>") < body.index('class="message"')
     assert body.count("<script") == 1 and COPY_SCRIPT in body  # the dashboard's own file, nothing inline
     assert not re.search(r"\son[a-z]+\s*=", body) and "javascript:" not in body  # no inline handler
@@ -354,7 +356,9 @@ def test_a_message_the_viewer_cannot_see_is_never_in_the_copy(tmp_path) -> None:
     assert "in reply to" not in copied, "a parent the viewer cannot see is not named"
     for target in (side, "nosuchthread"):  # the copy answers exactly as the page does, and says nothing of the thread
         refused = get(config, f"/c/{target}/text")
-        assert refused.status == get(config, f"/c/{target}").status == 404
+        denied_page = get(config, f"/c/{target}")
+        assert refused.status == denied_page.status == 404
+        assert 'rel="alternate"' not in text(denied_page) and f"/c/{target}/text" not in text(denied_page)
         assert "Private side thread" not in text(refused) and "side thread words" not in text(refused)
     flagged = page_config(tmp_path, view_all=True)  # the copy follows the page's rule, not a rule of its own
     assert "words from before the join" in copy_of(flagged, late)
