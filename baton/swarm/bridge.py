@@ -346,11 +346,12 @@ async def assigned_read(
 ) -> types.CallToolResult:
     """Forward one `get_message` on a run that orders attempts, and save what came back for an assigned target.
 
-    The answer is passed on as `relay` gives it. When the call named one post by its ID, the answer is that
+    When the call named one post by its ID, the answer is that
     post and no error, and the run's record names the post among this seat's targets, the log keeps its ID,
     its place and a digest of its text, and nothing else. A post a policy pins outside the assignment, an
-    answer that is anything else and a read by conversation and place leave no line. A line that cannot be
-    saved still passes the answer on. This is a read and never an inspection.
+    answer that is anything else and a read by conversation and place leave no line. Ordinary launches pass
+    the answer through even without a saved line. Pipeline seats receive only the target's ID, sequence and
+    text after a saved line. This is a read and never an inspection.
     """
     result = await relay(host, "get_message", arguments, secrets)
     answer = receipts.answer_of(result)

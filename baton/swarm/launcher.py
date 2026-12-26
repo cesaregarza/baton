@@ -22,7 +22,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -116,27 +116,28 @@ def launch(
         known = ", ".join(map(str, receipts.SCHEMAS))
         raise InvalidRequest(f"record_schema is one of {known}, and any but {receipts.SCHEMA} needs a record")
     model_client = _client(provider, client)
-    work = None
-    if (agents is None) == (assignments is None):
-        raise InvalidRequest("give either --agents or --assignments, and not both")
-    if assignments is not None:  # read and checked whole, before a record is made or the host is asked anything
-        work = load(assignments, workspace)
-        agents = len(work)
-    assert agents is not None
+    agents, work = _workload(workspace, agents, assignments)
     concurrency = _require_bounds(workspace, model, agents, goal, concurrency, timeout)
     run = _run_id(recovery, work, record_schema, rollout, stage)
     plan: dict[str, Any] = {"run": run, "workspace": workspace, "provider": provider, "model": model}
+    if stage is None:
+        # Preserve ordinary launch ordering. Validate and freeze the draw before adapter callbacks.
+        draw = _ordinary_draw(plan, work, agents, record, rollout)
+        workers = _workers(plan, model_client, draw, candidate_client)
     seated = _assigned(work, adapter, plan, record, record_schema, stage)
     shared = queue.configured()
     scope = _scope(recovery, host, shared, concurrency, timeout, adapter, client)
-    selection = _selection(stage, plan, seated, agents, record, host, goal, rollout, scope)
-    with selection as draw:
-        candidate = candidate_client if draw or rollout is None else None
-        workers = _workers(plan, model_client, draw, candidate)
-        recorder = _record(record, record_schema, shared, agents, plan, seated, scope)
-    reporter = Reporter(adapter, run, recovery)
+    recorder = None
     report: dict[str, Any]
     try:
+        # A pipeline commits after creating the record. Release its supervisor lock even if commit fails.
+        with ExitStack() as reservation:
+            if stage is not None:
+                draw = reservation.enter_context(_selection(stage, plan, seated, host, goal, rollout, scope))
+                candidate = candidate_client if draw or rollout is None else None
+                workers = _workers(plan, model_client, draw, candidate)
+            recorder = _record(record, record_schema, shared, agents, plan, seated, scope)
+        reporter = Reporter(adapter, run, recovery)
         seats = _seats(
             host,
             bearer,
@@ -160,7 +161,7 @@ def launch(
             report = {**plan, "requested": agents, "completed": completed, "seats": seats}
             report.update(recorder.report(), **reporter.report())
     except BaseException:
-        if recovery is None or recovery.resume is None:
+        if recorder is not None and (recovery is None or recovery.resume is None):
             recorder.note("aborted")
         raise
     else:
@@ -170,7 +171,20 @@ def launch(
             report["arm_counts"] = allocation.counts(report["seats"])
         return report
     finally:
-        recorder.close()
+        if recorder is not None:
+            recorder.close()
+
+
+def _workload(
+    workspace: str, agents: int | None, assignments: str | Path | None
+) -> tuple[int, tuple[Assignment, ...] | None]:
+    """Check all assigned work before making a record or contacting the host."""
+    if agents is not None and assignments is None:
+        return agents, None
+    if agents is None and assignments is not None:
+        work = load(assignments, workspace)
+        return len(work), work
+    raise InvalidRequest("give either --agents or --assignments, and not both")
 
 
 def _run_id(
@@ -216,34 +230,38 @@ def _assigned(
     return tuple((task, seat, task.identity() | seat.identity()) for task, seat in zip(work, own, strict=True))
 
 
-def _selection(
-    stage: Stage | None,
+def _ordinary_draw(
     plan: dict[str, Any],
-    work: Work | None,
+    work: tuple[Assignment, ...] | None,
     agents: int,
     record: str | None,
+    spec: dict[str, Any] | None,
+) -> Selection:
+    if spec is None:
+        return None
+    if record is None:
+        raise InvalidRequest("--rollout needs --record")
+    keys = [(one.id, one.version) for one in work] if work else None
+    return allocation.resolve(spec, plan["workspace"], plan["provider"], plan["model"], keys, agents)
+
+
+def _selection(
+    stage: Stage,
+    plan: dict[str, Any],
+    work: Work | None,
     host: str,
     goal: str | None,
     spec: dict[str, Any] | None,
     scope: dict[str, Any],
 ) -> AbstractContextManager[Selection]:
-    if stage is not None:
-        if not work or not goal:
-            raise InvalidRequest("a pipeline needs assigned seats and an explicit stage goal")
-        bindings = [
-            receipts.limits_digest(
-                {"identity": identity, "brief": seat.prompt(), **_limits(work, n, plan["workspace"])}
-            )
-            for n, (_, seat, identity) in enumerate(work, 1)
-        ]
-        tasks = tuple(task for task, _, _ in work)
-        return stage.reserve(plan, tasks, bindings, remote.mcp_url(host), goal, spec, scope.get("resume", False))
-    if spec is None:
-        return nullcontext(None)
-    if record is None:
-        raise InvalidRequest("--rollout needs --record")
-    keys = [(one.id, one.version) for one, _, _ in work] if work else None
-    return nullcontext(allocation.resolve(spec, plan["workspace"], plan["provider"], plan["model"], keys, agents))
+    if not work or not goal:
+        raise InvalidRequest("a pipeline needs assigned seats and an explicit stage goal")
+    bindings = [
+        receipts.limits_digest({"identity": identity, "brief": seat.prompt(), **_limits(work, n, plan["workspace"])})
+        for n, (_, seat, identity) in enumerate(work, 1)
+    ]
+    tasks = tuple(task for task, _, _ in work)
+    return stage.reserve(plan, tasks, bindings, remote.mcp_url(host), goal, spec, scope.get("resume", False))
 
 
 def _scope(

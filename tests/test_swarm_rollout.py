@@ -4,6 +4,7 @@ import json
 import multiprocessing
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import anyio
@@ -296,9 +297,7 @@ def test_only_eligible_assignments_count_even_when_the_queue_stops_after_one_tur
 
     client = Worker()
     rollout = SPEC | {"percent": 100, "eligible": ["bread", "fruit"], "candidate": {"model": "new", "brief": BRIEF}}
-    report = launcher.launch(
-        HOST,
-        LOGIN,
+    options = dict(
         workspace="north",
         provider="first",
         client=client,
@@ -310,8 +309,11 @@ def test_only_eligible_assignments_count_even_when_the_queue_stops_after_one_tur
         stop=stop,
         record=str(record),
         record_schema=receipts.EVIDENCE,
-        rollout=rollout,
     )
+    with pytest.raises(InvalidRequest):
+        launcher.launch(HOST, LOGIN, **options, rollout=rollout | {"eligible": ["unknown"]})
+    assert not supervisor.plans and not record.exists()
+    report = launcher.launch(HOST, LOGIN, **options, rollout=rollout)
     saved = receipts.inspect(record)
     assert saved["run"]["state"] == "finished" and saved["run"]["record_schema"] == receipts.EVIDENCE
     assert saved["run"]["rollout"] == report["rollout"]
@@ -539,8 +541,8 @@ def test_a_mixed_branch_or_unknown_input_cannot_acquire_a_clean_descendant(host,
     assert pipeline.report()["descendants"] == 2
 
 
-@pytest.mark.parametrize("acknowledged", [True, False])
-def test_reconciliation_before_the_end_of_a_turn_survives_a_delayed_or_lost_ack(host, tmp_path, acknowledged):
+@pytest.mark.parametrize("status", ["confirmed", "unknown", "refused"])
+def test_reconciliation_before_the_end_of_a_turn_checks_the_final_receipt(host, tmp_path, status):
     jobs = Pipeline.create(tmp_path / "history", "north", "jobs")
     jobs.intake("one", "private:original", protected=True)
     record = tmp_path / "post"
@@ -551,11 +553,14 @@ def test_reconciliation_before_the_end_of_a_turn_survives_a_delayed_or_lost_ack(
             seat = json.loads(Path(mcp_server[-1]).read_text())
             log = receipts.SendLog(seat["record"], {"policy": seat["policy"]})
             sent, send = log.intent(test_swarm.POST | {"conversation_id": thread})
-            reply = anyio.run(test_swarm.RecordedHost(test_swarm.stored).call_tool, "send_message", sent)
+            server = test_swarm.RecordedHost(
+                test_swarm.stored if status != "refused" else lambda args: {"error": "forbidden"}
+            )
+            reply = anyio.run(server.call_tool, "send_message", sent)
             proof = test_swarm_evidence.reconciled(record, message_id=test_swarm.NEW, seq=1, conversation_id=thread)
             assert jobs.collect(record, reconciled=[proof]) == []
             assert jobs.report()["outputs"][test_swarm.NEW]["exclusion"] == "pending"
-            log.result(send, reply if acknowledged else None, sent)
+            assert log.result(send, None if status == "unknown" else reply, sent) == status
             log.close()
             return super().turn(prepared, model, prompt, mcp_server)
 
@@ -563,8 +568,10 @@ def test_reconciliation_before_the_end_of_a_turn_survives_a_delayed_or_lost_ack(
     private_launch(
         record, Stage(jobs, "post", "v1"), {"answer": ("private:original",)}, client=Delayed(), adapter=supervisor
     )
-    assert jobs.collect(record) == []
-    assert jobs.report()["outputs"][test_swarm.NEW]["clean_control"]
+    assert jobs.collect(record) == ([1] if status == "refused" else [])
+    post = jobs.report()["outputs"][test_swarm.NEW]
+    assert post["clean_control"] == (status != "refused")
+    assert post["exclusion"] == ("proof_conflict" if status == "refused" else None)
 
 
 @pytest.mark.parametrize("conflict", ["together", "different_id", "different_place", "different_seat"])
@@ -689,6 +696,19 @@ def test_recovery_reuses_the_original_mixed_draw_after_supervisor_death(workspac
     options.update(adapter=supervisor, client=client, recovery=Recovery("pool", authorize, before["run"]["id"]))
     with pytest.raises(InvalidRequest):
         launcher.launch(*guests, **(options | {"rollout": SPEC}))
+
+    class Interrupted(Pipeline):
+        @contextmanager
+        def transaction(self, *, read_only=False):
+            with super().transaction(read_only=read_only) as store:
+                yield store
+                raise OSError("simulated commit failure")
+
+    # The reservation fails with the native record already locked. A second resume must still acquire it.
+    interrupted = Interrupted(pipeline.directory, "north", "recovery")
+    with pytest.raises(OSError, match="simulated commit failure"):
+        launcher.launch(*guests, **(options | {"stage": Stage(interrupted, "check", "v1", inputs)}))
+    assert not checked
     report = launcher.launch(*guests, **options)
     assert report["rollout"] == before["run"]["rollout"] and report["completed"] == 2
     assert report["seats"][:2] == before["seats"][:2] and report["seats"][2]["model"] == "new"

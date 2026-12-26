@@ -236,8 +236,12 @@ def _collect_seat(db: Connection, seat: dict[str, Any]) -> dict[str, Any]:
         _remember(db, key, post)
     if not db.execute("SELECT disputed FROM attempts WHERE run=? AND seat=?", key).one()["disputed"]:
         # A previous collection may have settled an intent while the local reply was still pending.
+        refused = {intent["send"] for intent in seat["intents"] if intent["local"] == "refused"}
         proven: dict[str, set[str]] = {}
         for row in db.execute("SELECT ref, send FROM sends WHERE run=? AND seat=?", key):
+            if row["send"] in refused:
+                _quarantine(db, key)
+                return details
             proven.setdefault(row["ref"], set()).add(row["send"])
         for ref, sends in proven.items():
             early = bool(sends.intersection(seat.get("early_sends", ())))
