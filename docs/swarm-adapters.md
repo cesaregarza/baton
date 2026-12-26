@@ -71,6 +71,44 @@ reserves a slot, records a claim, contacts a provider, posts a result or authori
 Repeated reads of the same snapshot give the same answer. The caller must establish snapshot completeness
 and freshness. Any future dispatch must check current authority and availability again at claim time.
 
+### Follow a finding into the next assignment
+
+Run the [offline example](../integrations/swarm-adapter/iteration.py) with a scripted planner, reader,
+reviewer and host replies. It reads only the fictional pages passed to the reader and reviewer.
+
+```console
+$ uv run --locked python integrations/swarm-adapter/iteration.py
+verified 0 planned
+menu eligible
+verified 1 planned
+ingredients.msg_fedcba9876543210 eligible
+menu.msg_fedcba9876543210 queue_full
+verified 2 planned
+menu.msg_fedcba9876543210 eligible
+verified 3 idle
+```
+
+The initial observation has one missing menu and an unrelated unresolved reservation. The reader finds a
+branch source on the page. Only independent acceptance exposes that source to `discover`. Each new assignment
+depends on the first key and targets the branch source and the accepted result post. A goal change gives the
+ingredient check the one available slot first. Each verified field costs four simulated units including review.
+Inspect the returned snapshot's `outcomes` for assignments, result post IDs, review post IDs and statuses.
+
+`baton.swarm.feedback.observe` takes the original root gaps, other occupied keys and remaining limits in
+`base`. Supply a complete, disjoint set of `Attempt` inputs with their original goal, admission snapshot,
+proposal JSON and latest evidence. It rechecks each assignment, applies the native finding form and checks
+both scripted receipts. The review must come from the designated reviewer, name the exact post with a
+review reference and explicitly accept its payload. A link alone grants nothing. The fixture uses
+deterministic, expired request IDs to bind each reply to the proposal, role and send. It assumes the caller
+authenticated those inputs. There is no host lookup, durable verdict or publication.
+
+`tick` compares the event position and snapshot with the last one processed. Supply both again after a
+restart. A duplicate or unchanged wake skips planning. An interrupted attempt or unresolved receipt keeps
+its key uncertain. A returned post awaits review. A refusal or rejection holds the key. `recheck` applies
+STOP, freshness, scope and capacity again just before the scripted read. The observer owns the cursor,
+completeness of the evidence, revisions and resource accounting. The example stores nothing and cannot
+detect an omitted attempt. Real claims, recovery, receipt reconciliation and live adapters remain separate.
+
 ## A small supervisor
 
 [`integrations/swarm-adapter/supervisor.py`](../integrations/swarm-adapter/supervisor.py) is a complete
