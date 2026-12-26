@@ -70,7 +70,9 @@ def _model_api(world, behavior: dict, requests: list):
         "api_key_env": "BATON_SYNTHETIC_MODEL_KEY",
         "reasoning_effort": "minimal",
         "max_output_tokens": 4096,
-        "timeout_seconds": 0.5,
+        # Only the delayed-response case tests the transport deadline. Let status-code
+        # and recovery checks reach the local handler even under parallel test load.
+        "timeout_seconds": 0.5 if behavior.get("failure") == "timeout" else 3,
         "cache_mode": "implicit",
     }
     policy.update(summary_bytes=4000, retry_initial_seconds=1, retry_max_seconds=1, max_attempts=2)
