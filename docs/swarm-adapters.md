@@ -283,9 +283,13 @@ directories. Use the same three directories for every writer and keep the frozen
    including after a lost preview reply. Use that exact pin as the child policy revision.
 2. Authenticate the completed producer and independent review. From its accepted `Outcome`, derive
    `ref = reservation.parent_ref(outcome)`. Register the retained answer with
-   `pipeline.collect(parent_record, private=[parent])` where `parent` is a
+   `pipeline.collect(parent_record, private=[parent], guard=guard)` where `parent` is a
    [PrivateOutput](swarm-pipeline.md#private-answers-recovery-and-results) naming the producer run,
-   assignment, version and `ref`. Intake alone cannot prove production.
+   assignment, version and `ref`. Intake alone cannot prove production. Supply a local `guard(parent)`
+   that rechecks the exact live receipt, current authority, expiry and STOP. It runs under the pipeline
+   write lock immediately before each new private link. Only literal `True` permits the insert. A denial or
+   exception rolls back the collection. A confirmed link needs no second insert or guard call. Never
+   re-enter the pipeline or observer from the guard.
 3. Supply a local, deterministic `select(current, previous)` that rebuilds the winner from the current
    verified snapshot, even on an identical redelivery. Return `None` for no eligible child. Otherwise
    return `reservation.Offer(selection=choice, parent=parent, receipt=receipt)`. The receipt is SHA-256 of

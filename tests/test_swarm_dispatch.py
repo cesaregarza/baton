@@ -371,6 +371,61 @@ def test_dispatch_never_retries_an_interruption_or_infers_success_from_a_return(
     assert len(job["client"].turns) == (0 if failure == "setup" else 1)
 
 
+def test_private_link_rechecks_permission_after_a_competing_writer_and_rolls_back_the_batch(job, host, monkeypatch):
+    choice = job["select"]()
+    pipeline = choice.stage.pipeline
+    run = offer(job)
+    record = job["store"] / run["record"]
+    first = PrivateOutput(run["run"], choice.key, choice.seen.revision, "private:first")
+    second = replace(first, ref="private:second")
+    stopped = threading.Event()
+    waiting = threading.Event()
+    checked = []
+    transaction = Pipeline.transaction
+
+    def contend(self):
+        waiting.set()
+        return transaction(self)
+
+    def guard(item):
+        checked.append(item)
+        return not stopped.is_set()
+
+    with ThreadPoolExecutor(1) as pool:
+        with pipeline.transaction(), monkeypatch.context() as patch:
+            patch.setattr(Pipeline, "transaction", contend)
+            future = pool.submit(pipeline.collect, record, private=[first], guard=guard)
+            assert waiting.wait(timeout=10) and not checked
+            stopped.set()
+        with pytest.raises(InvalidRequest, match="guard denied"):
+            future.result(timeout=10)
+    assert checked == [first] and not pipeline.report()["descendants"]
+
+    def unavailable(item):
+        if item == second:
+            raise OSError
+        return True
+
+    with pytest.raises(OSError):
+        pipeline.collect(record, private=[first, second], guard=unavailable)
+    with pytest.raises(InvalidRequest, match="guard denied"):
+        pipeline.collect(record, private=[first], guard=lambda item: 1)
+    with pytest.raises(InvalidRequest, match="cannot re-enter"):
+        pipeline.collect(record, private=[first], guard=lambda item: bool(pipeline.report()))
+    assert not pipeline.report()["descendants"]
+
+    def batch():
+        yield from (first, first, second)
+        assert not checked
+
+    stopped.clear()
+    checked.clear()
+    assert not pipeline.collect(record, private=batch(), guard=guard)
+    stopped.set()
+    assert not pipeline.collect(record, private=[first, second], guard=guard)
+    assert checked == [first, second] and pipeline.report()["descendants"] == 2
+
+
 @pytest.fixture
 def observed_job(job, host, tmp_path, monkeypatch):
     """The existing scripted producer returns once. Nothing in the subsequent handoff can launch."""
