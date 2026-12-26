@@ -1,5 +1,6 @@
 """A start consumes its place before dispatch, including across process death and retries."""
 
+import json
 import multiprocessing
 import stat
 import tempfile
@@ -11,7 +12,7 @@ import pytest
 from test_comparison_plan import Catalog, spec
 
 from baton import datadir
-from baton.swarm.comparison import launch, load
+from baton.swarm.comparison import launch, load, report
 
 
 def request():
@@ -63,6 +64,41 @@ def test_retries_share_the_exact_start_and_spend_caps_and_receive_fresh_inputs(t
         assert assignment == expected[seat["id"]] | {key: data[key] for key in ("role", "task", "output")}
     assert load(record) == launch(data, adapter, record, resume=True) == (plan, rows)
     assert len(adapter.calls) == 8
+
+
+def test_claim_before_dispatch_spends_capacity_without_claiming_execution(tmp_path, monkeypatch):
+    data = request() | {"mode": "split"}
+    data["assignments"] = spec()["assignments"][:3]
+    adapter = Script()
+    record = tmp_path / "claims"
+    save = datadir.replace_file
+
+    def stop_after_second_claim(directory, name, raw):
+        result = save(directory, name, raw)
+        if name == "count.json":
+            counter = json.loads(raw)["value"]
+            if counter["count"] == 2 and counter["pending"] is not None:
+                raise InterruptedError
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(datadir, "replace_file", stop_after_second_claim)
+        with pytest.raises(ValueError):
+            launch(data, adapter, record)
+
+    plan, rows = load(record)
+    assert len(adapter.calls) == 1
+    assert [row["client_started"] for row in rows] == [True, None]
+    view = report(plan, rows)
+    totals = {
+        k: sum(arm[k] for arm in view["arms"].values())
+        for k in ("assigned", "claimed", "confirmed_started", "may_have_started", "missing")
+    }
+    assert totals == {"assigned": 3, "claimed": 2, "confirmed_started": 1, "may_have_started": 1, "missing": 1}
+    assert view["resumable_seats"] == 1
+    resumed, final = launch(data, adapter, record, resume=True)
+    assert resumed == plan and len(final) == 3 and final[:2] == rows
+    assert [assignment["id"] for _, assignment in adapter.calls] == [plan["order"][i]["id"] for i in (0, 2)]
 
 
 def _hold_second_worker(record, started):
@@ -140,8 +176,8 @@ def test_saved_answer_survives_interruption_before_clearing_its_claim(tmp_path, 
 
 def test_only_explicit_error_retries_and_invalid_telemetry_stays_unknown(tmp_path):
     adapter = Script(
-        {"status": "timeout"},
-        {"status": "uncertain"},
+        {"status": "timeout", "client_started": True},
+        {"status": "uncertain", "client_started": False},
         RuntimeError("private client detail"),
         {"status": "error"},
         {"input_tokens": 2, "cached_input_tokens": 3, "output_tokens": -1, "cost_micros": True},
@@ -150,6 +186,9 @@ def test_only_explicit_error_retries_and_invalid_telemetry_stays_unknown(tmp_pat
     plan, rows = launch(data, adapter, record)
     assert [row["status"] for row in rows] == ["timeout", "uncertain", "uncertain", "error", "completed"]
     assert [row["attempt"] for row in rows] == [1, 1, 1, 1, 2]
+    arms = report(plan, rows)["arms"].values()
+    assert sum(a["confirmed_started"] for a in arms) == 2
+    assert sum(a["never_started"] for a in arms) == sum(a["may_have_started"] for a in arms) == 1
     assert all(row["halt_reason"] is None for row in rows)
     assert rows[-1]["input_tokens"] == 2
     assert all(rows[-1][key] is None for key in ("cached_input_tokens", "output_tokens", "cost_micros"))

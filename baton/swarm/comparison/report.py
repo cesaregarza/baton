@@ -55,18 +55,35 @@ def _final(plan: dict[str, Any], attempts: list[dict[str, Any]]) -> dict[tuple[s
     return seats
 
 
+def _execution(attempts: list[dict[str, Any]]) -> dict[str, int]:
+    """A later retry can prove execution for a seat while an earlier attempt is still unknown."""
+    seats: dict[str, set[bool | None]] = {}
+    for row in attempts:
+        observed = True if row["status"] == "completed" else row.get("client_started")
+        seats.setdefault(row["id"], set()).add(observed)
+    return {
+        "claimed": len(seats),
+        "confirmed_started": sum(True in states for states in seats.values()),
+        "may_have_started": sum(True not in states and None in states for states in seats.values()),
+        "never_started": sum(states == {False} for states in seats.values()),
+        "confirmed_attempt_starts": sum(
+            row["status"] == "completed" or row.get("client_started") is True for row in attempts
+        ),
+    }
+
+
 def _metrics(
     attempts: list[dict[str, Any]], outcomes: list[dict[str, Any]], scored: bool
 ) -> tuple[dict[str, Any], dict[str, int]]:
     statuses = Counter(item["status"] for item in attempts)
     verdicts = Counter(item["verdict"] for item in outcomes)
-    started = sum(item["status"] != "missing" for item in outcomes)
+    execution = _execution(attempts)
     metrics: dict[str, Any] = {
         "assigned": len(outcomes),
-        "started": started,
-        "missing": len(outcomes) - started,
+        **execution,
+        "missing": len(outcomes) - execution["claimed"],
         "attempts": len(attempts),
-        "retries": len(attempts) - started,
+        "retries": len(attempts) - execution["claimed"],
         "completed": statuses["completed"],
         "errors": statuses["error"],
         "timeouts": statuses["timeout"],

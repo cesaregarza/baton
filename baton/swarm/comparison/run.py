@@ -20,7 +20,7 @@ from baton.swarm.comparison.plan import check_plan, check_worker, prepare
 type Results = tuple[dict[str, Any], list[dict[str, Any]]]
 
 _TELEMETRY = ("input_tokens", "cached_input_tokens", "output_tokens", "cost_micros")
-_REPLY = {"status", "actual", "answer", *_TELEMETRY}
+_REPLY = {"status", "actual", "answer", "client_started", *_TELEMETRY}
 _INVALID = "Invalid comparison record"
 
 
@@ -50,6 +50,18 @@ def _read(directory: int, record: Path, name: str, plan: dict[str, Any] | None =
     return value
 
 
+def _start_evidence(result: dict[str, Any]) -> bool | None:
+    """A reservation, a delay or the name of the selected worker cannot prove execution."""
+    value = result.get("client_started")
+    if value is not None and type(value) is not bool:
+        raise ValueError
+    if result["status"] == "completed":
+        if value is False:
+            raise ValueError
+        return True
+    return value
+
+
 def _outcome(result: dict[str, Any], worker: dict[str, Any], ceiling: int | None) -> dict[str, Any]:
     """An invalid receipt, component substitution or broken price guarantee stops further dispatch."""
     if not isinstance(result, dict) or result.keys() - _REPLY or "answer" not in result:
@@ -58,6 +70,7 @@ def _outcome(result: dict[str, Any], worker: dict[str, Any], ceiling: int | None
         raise ValueError
     check_worker(result["actual"])
     result = result.copy()
+    result["client_started"] = _start_evidence(result)
     for key in _TELEMETRY:
         count = result.get(key)
         if type(count) is not int or count < 0:
@@ -128,6 +141,7 @@ class _Run:
             "attempt": self.number,
             "status": "uncertain",
             "halt_reason": None,
+            "client_started": None,
             "actual": None,
             "answer": None,
             "latency_ms": None,

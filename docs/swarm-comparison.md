@@ -31,6 +31,13 @@ those units. Both approve five genuinely eligible items, at costs of 2 and 6 per
 item. The normalization-only baseline also gets all nine scorable decisions right at
 zero worker starts. These figures describe the scripts only.
 
+The report counts a seat as `claimed` when its first reservation is durable. Among
+claimed seats, `confirmed_started` requires completion or explicit client start evidence.
+`may_have_started` includes claims interrupted before the adapter could return evidence.
+`never_started` requires explicit evidence that no attempt started a client. The separate
+`missing` count covers untouched seats. `attempts` includes every reservation, including
+retries, and `confirmed_attempt_starts` counts only starts supported by evidence.
+
 The [operator key](../integrations/swarm-comparison/reference.json) binds one verdict per
 assignment ID to the rubric and the SHA-256 of the assignments, including their order.
 Use `scripted.fingerprint(assignments)` to identify new inputs. Freeze and retain the key
@@ -115,7 +122,8 @@ The runner never passes an arm, previous answers or a scoring key. The trusted a
 must isolate client memory, processes, files and tool access. A temporary folder alone
 cannot sandbox arbitrary code. The included clients are pure local functions.
 
-Return `status`, `actual` (the actual resolved worker fields) and `answer`. Status can be
+Return `status`, `actual` (the actual resolved worker fields) and `answer`. On a failure,
+set `client_started` to true or false only when known. Otherwise omit it. Status can be
 `completed`, `error` (safe to retry), `timeout` or `uncertain`. Report only observed counts
 for `input_tokens` (including cached input), `cached_input_tokens`, `output_tokens` and
 `cost_micros`. Leave unavailable measurements null. The scorer receives just the assignment
