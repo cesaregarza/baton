@@ -28,6 +28,7 @@ underscore, can change without notice.
 | `baton.swarm.adapter.INTERFACE` | The revision of this interface. It is 1. See [Interface revision](#interface-revision). |
 | `baton.swarm.policy.Policy` | One seat's limits. |
 | `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
+| `baton.swarm.observer` | `Observer.create`, `Observer.advance` and `Result` for a [private cursor](#keep-a-private-observer-cursor) over verified `feedback.Snapshot` inputs. |
 | `baton.swarm.dispatch` | `one`, `Selection`, `Request` and `record_path` for [one reserved assignment](#dispatch-one-selected-assignment). |
 | `baton.swarm.results.ResultForm` | The one result a seat may post. See [One validated result](#one-validated-result). |
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
@@ -207,6 +208,62 @@ review send (`review_refused`). A missing or malformed review receipt stays unce
 `recheck` applies STOP, freshness, scope and capacity again just before the scripted read. The observer owns the cursor,
 completeness of the evidence, revisions and resource accounting. The example stores nothing and cannot
 detect an omitted attempt. Real claims, recovery, receipt reconciliation and live adapters remain separate.
+
+## Keep a private observer cursor
+
+Use one trusted supervisor host and one private local directory per workspace. Initialize it **once** with
+`Observer.create(directory, workspace)`. Reopen the same directory on each event or scheduled reconciliation.
+The supervisor owns the schedule, authenticates owner controls and supplies a monotonically increasing
+event position. A position may skip ahead because every observation must include the complete history.
+
+```python
+from baton.swarm import feedback
+from baton.swarm.observer import Observer
+
+
+def wake(directory, workspace, position, pin, replay, planner, *, stopped, grant=None):
+    def preview(at, previous):
+        current = replay(at, pin)
+        return current, feedback.tick(current, planner, previous)
+
+    observer = Observer(directory, workspace)
+    return observer.advance(position, pin, preview, replay, stopped=stopped, grant=grant)
+```
+
+The adapter retains immutable inputs under independently authenticated SHA-256 pins. Its local
+`replay(position, pin)` must reopen and verify that exact input, including receipt references,
+all referenced evidence and the original assessment time, and reconstruct the snapshot without planning.
+Use `feedback.observe` for the scripted receipts above. Verify freshness and completeness of each new input
+independently. No cursor can discover a missing first observation, unauthenticated role or omitted private
+record. Both callbacks must be deterministic, local and free of external effects.
+
+The private SQLite store records positions, pins, snapshot digests and STOP state. A writer checks the
+previous snapshot against its saved digest, including adapter dataclass fields. A missing archive, a
+conflicting position, a backwards revision, a dropped occupied key or a changed confirmed review blocks
+advance. Preserve original assignment proposals and update their evidence as uncertainty clears.
+Advance the goal revision when steering and the assignment version when changing the instruction.
+
+Inspect `Result.status` and `Result.position`, the last committed observation position or `None`.
+
+| Status | Effect |
+|---|---|
+| `advanced` | Committed a material change. Inspect `snapshot` and the adapter's `report`, including any idle or refusal reason. |
+| `unchanged` | Committed a newer position with the same snapshot. No preview or report. |
+| `duplicate_event` | Verified an already recorded position. No cursor change, preview or report. |
+| `stopped` | Blocked previews and retained the last observation position. No snapshot or report returned. |
+
+Pass `stopped=True` as soon as STOP is known, including on a repeated or older event. This works even
+when evidence is unavailable. A stopped snapshot also blocks the observer. Ordinary events cannot release
+STOP. To resume, supply an explicit owner grant bound to a **new** event by passing its position as
+`grant`. It must exceed the cursor and every position seen while stopped. Only a successful verified
+advance clears the stop. Never infer a grant from an incoming wake.
+
+SQLite serializes previews and commits before returning. A crash before commit leaves the previous
+cursor. A crash after commit can lose the reply, and replay suppresses a second offer. Reconcile against
+the [native launch records](swarm-resume.md) before deciding what happened. Preserve the directory and
+archives on failure. Recreating or rolling back the store can lose STOP and duplicate previews.
+The observer makes no claim, retry, start or publication. A separate [dispatch](#dispatch-one-selected-assignment)
+must recheck current authority and STOP independently.
 
 ## A small supervisor
 

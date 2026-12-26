@@ -200,7 +200,8 @@ really creates, by table, column, type, default, key, foreign key, number of che
   is separate work.
 - **State outside `baton.db`.** A secretary's private assessments, backlog, health and delivery files, the shared
   `general` and `operator` wiki layers, OAuth and revoked-token files, `audit.jsonl`, graph worker checkpoints and
-  ledger, integration state files, swarm records, queues and the [pipeline supervisor's private
+  ledger, integration state files, swarm records, queues, the [observer's private cursor](swarm-adapters.md#keep-a-private-observer-cursor)
+  and the [pipeline supervisor's private
   lineage store](swarm-pipeline.md) all stay in files of their own. Those that are databases stay on SQLite
   and keep its syntax. The graph builder's search tables are in memory only.
 - **MCP Events subscriptions.** Callback URLs, secrets and expiry times stay in `openai-mcp-events.json` in the host's

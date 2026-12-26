@@ -15,7 +15,8 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,7 @@ from baton.errors import InvalidRequest
 from baton.swarm import adapter, assignments, bridge, feedback, launcher, planning, policy, queue, receipts, results
 from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan
 from baton.swarm.evidence import view
+from baton.swarm.observer import Observer
 from baton.swarm.policy import Policy
 from baton.swarm.providers import ENVIRONMENT, Turn
 from baton.swarm.results import AssignedForm, ResultForm
@@ -858,6 +860,160 @@ def test_only_independent_acceptance_wakes_the_next_assignment_once_across_resta
     restarted = observe(6, approved, child)
     assert feedback.recheck(restarted, chosen) == "completed"
     assert restarted.seen.accepted == {"menu", f"ingredients.{SEEN}"}
+
+
+def test_private_cursor_replays_exact_feedback_and_refuses_incomplete_or_conflicting_history(tmp_path, monkeypatch):
+    offline_planning(tmp_path, monkeypatch)
+    demo = load_example("iteration.py")
+    workspace = demo.GOAL.workspace
+    directory = tmp_path / "cursor"
+    Observer.create(directory, workspace)
+    archive, planned = {}, []
+
+    @dataclass(frozen=True)
+    class Cut(feedback.Snapshot):
+        material: str
+
+    def replay(position, pin):
+        return replace(archive[pin], position=position)
+
+    def wake(position, label, current):
+        pin = receipts.prompt_digest(label)
+        archive[pin] = Cut(**vars(current), material=label)
+
+        def preview(at, previous):
+            now = replay(at, pin)
+            planned.append((at, previous.material if previous else None))
+            return now, feedback.tick(now, demo.propose, previous)
+
+        return Observer(directory, workspace).advance(position, pin, preview, replay)
+
+    def observe(revision, *attempts):
+        base = replace(demo.BASE, revision=revision)
+        return feedback.observe(0, demo.GOAL, base, attempts, demo.FORM, demo.discover)
+
+    initial = observe(1)
+    first = wake(1, "initial", initial)
+    assert first.status == "advanced"
+    phase, (choice,) = first.report
+    assert phase == "planned" and choice.reason == "eligible"
+    pages = {demo.ROOT: {"menu": "Rice", "branch": SEEN}}
+    posted = demo.read(first.snapshot, choice, pages)
+    unknown = observe(2, replace(posted, receipt=None))
+    assert wake(2, "lost", unknown).report == ("idle", ())
+    pending = observe(2, posted)
+    assert wake(3, "posted", pending).snapshot.seen.pending == {"menu"}
+    with pytest.raises(InvalidRequest, match="occupied"):
+        wake(4, "omission", observe(3))
+    accepted = observe(3, demo.review(posted, pages))
+    old = archive.pop(receipts.prompt_digest("posted"))
+    with pytest.raises(KeyError):
+        wake(4, "review", accepted)
+    archive[receipts.prompt_digest("posted")] = replace(old, material="changed")
+    with pytest.raises(InvalidRequest, match="saved observation"):
+        wake(4, "review", accepted)
+    archive[receipts.prompt_digest("posted")] = old
+    second = wake(4, "review", accepted)
+    assert second.report[1][0].proposal.dependencies == ("menu",)
+    assert second.report[1][0].reason == "eligible"
+    assert wake(5, "review", accepted).status == "unchanged"
+    assert wake(2, "lost", unknown).status == "duplicate_event"
+    with pytest.raises(InvalidRequest, match="conflicting past"):
+        wake(2, "posted", pending)
+    with pytest.raises(InvalidRequest, match="stale"):
+        wake(6, "posted", pending)
+    changed = replace(accepted.outcomes[0], review=ASKED)
+    with pytest.raises(InvalidRequest, match="receipt"):
+        wake(6, "changed-review", replace(accepted, outcomes=(changed,)))
+    assert planned == [(1, None), (2, "initial"), (3, "lost"), (4, "posted")]
+    assert all(not path.stat().st_mode & 0o077 for path in (directory, *directory.iterdir()))
+    with pytest.raises(InvalidRequest, match="workspace"):
+        Observer(directory, "elsewhere").advance(6, "x", pytest.fail, pytest.fail, stopped=True)
+    directory.rename(tmp_path / "moved")
+    with pytest.raises(FileNotFoundError):
+        Observer(directory, workspace).advance(6, "x", pytest.fail, pytest.fail)
+
+
+def test_observer_stop_outlives_old_wakes_and_failed_or_stale_grants(tmp_path, monkeypatch):
+    offline_planning(tmp_path, monkeypatch)
+    demo = load_example("plan.py")
+    directory = tmp_path / "watch"
+    Observer.create(directory, demo.GOAL.workspace)
+
+    def advance(position, *, grant=None, stopped=False, cut_stop=False, fail=False):
+        def replay(at, pin):
+            seen = replace(demo.SEEN, revision=at)
+            return feedback.Snapshot(at, demo.GOAL, seen, (), cut_stop)
+
+        def preview(at, previous):
+            if fail:
+                raise InterruptedError
+            now = replay(at, pin)
+            return now, feedback.tick(now, demo.propose, previous)
+
+        pin = receipts.prompt_digest(str(position))
+        observer = Observer(directory, demo.GOAL.workspace)
+        return observer.advance(position, pin, preview, replay, stopped=stopped, grant=grant)
+
+    assert advance(4).status == "advanced"
+    observer = Observer(directory, demo.GOAL.workspace)
+    stopped = observer.advance(4, "unavailable", pytest.fail, pytest.fail, stopped=True)
+    assert (stopped.status, stopped.position, stopped.report, stopped.snapshot) == ("stopped", 4, None, None)
+    assert advance(4, grant=4).status == "stopped"
+    assert advance(5).status == "stopped"
+    assert advance(5, grant=5).status == "stopped"
+    with pytest.raises(InterruptedError):
+        advance(6, grant=6, fail=True)
+    assert advance(7).status == "stopped"
+    assert advance(8, grant=8).status == "advanced"
+    assert advance(3, stopped=True, grant=3).position == 8
+    assert advance(9, grant=8).status == "stopped"
+    assert advance(10, grant=10, cut_stop=True).status == "stopped"
+    assert advance(11).status == "stopped"
+    assert advance(12, grant=12).status == "advanced"
+
+
+def _observe_atlas(directory, crash=False):
+    demo = load_example("plan.py")
+
+    def replay(position, pin):
+        return feedback.Snapshot(position, demo.GOAL, demo.SEEN, (), False)
+
+    def preview(position, previous):
+        snapshot = replay(position, pin)
+        report = feedback.tick(snapshot, demo.propose, previous)
+        if crash:
+            os._exit(31)  # Process dies with the write lock, before returning the preview.
+        return snapshot, report
+
+    pin = receipts.prompt_digest("map")
+    return Observer(directory, "atlas").advance(1, pin, preview, replay)
+
+
+def test_observer_crash_then_racing_supervisors_return_one_atlas_preview(tmp_path):
+    directory = tmp_path / "atlas"
+    Observer.create(directory, "atlas")
+    writer = multiprocessing.get_context("spawn").Process(target=_observe_atlas, args=(directory, True))
+    writer.start()
+    writer.join(30)
+    if writer.is_alive():
+        writer.kill()
+        writer.join(10)
+    assert writer.exitcode == 31
+    start = threading.Barrier(2)
+
+    def race():
+        start.wait(10)
+        return _observe_atlas(directory)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(race) for _ in range(2)]
+        results = [job.result() for job in futures]
+    assert sorted(result.status for result in results) == ["advanced", "duplicate_event"]
+    (report,) = [result.report for result in results if result.report]
+    assert [(d.proposal.assignment.id, d.reason) for d in report[1]] == [("east", "held"), ("north", "eligible")]
+    # Losing the reply after commit cannot deliver it again.
+    assert _observe_atlas(directory).report is None
 
 
 SENDER = types.Tool(name="send_message", input_schema={"type": "object", "properties": {}})
