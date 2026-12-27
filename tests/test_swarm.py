@@ -38,7 +38,7 @@ from baton.clients.native import CODEX_CATALOG_CLEARED
 from baton.database import connection
 from baton.errors import BatonError, Forbidden
 from baton.messages import content as message_content
-from baton.swarm import assignments, bridge, launcher, queue, receipts, recovery
+from baton.swarm import assignments, bridge, journal, launcher, queue, receipts, recovery
 from baton.swarm.providers import PROVIDERS, Codex, Turn
 
 # A stand-in for the Codex CLI. It lists a model catalog whose entries add tools, as the real client's do. For
@@ -1753,13 +1753,13 @@ def test_a_bridge_sends_only_into_the_open_log_of_its_own_seat_and_a_lost_answer
 
     # The log is removed while the bridge waits for its lock. The file is judged after the wait, so nothing is sent.
     recorder, log = started_run(tmp_path / "waited", seats=1)
-    lock = receipts._lock
+    lock = journal._lock
 
     def removed_meanwhile(fd, mode, wait=None):
         (tmp_path / "waited" / "sends-1.jsonl").unlink(missing_ok=True)
         return lock(fd, mode)
 
-    monkeypatch.setattr(receipts, "_lock", removed_meanwhile)
+    monkeypatch.setattr(journal, "_lock", removed_meanwhile)
     assert unsent(log)
     monkeypatch.undo()
     recorder.settle(1, False)
@@ -1767,7 +1767,7 @@ def test_a_bridge_sends_only_into_the_open_log_of_its_own_seat_and_a_lost_answer
 
     # The bridge alone could not open its log, or could not save an intent. It sent nothing, and the client then
     # finished a quiet turn. Neither is closed as a clean, complete log.
-    append, opening = receipts._append, datadir.open_file
+    append, opening = journal._append, datadir.open_file
 
     def full_disk(fd, line):
         if line["event"] in failing:
@@ -1788,7 +1788,7 @@ def test_a_bridge_sends_only_into_the_open_log_of_its_own_seat_and_a_lost_answer
 
     recorder, log = started_run(tmp_path / "unsaved", seats=1)
     failing = ["intent"]
-    monkeypatch.setattr(receipts, "_append", full_disk)
+    monkeypatch.setattr(journal, "_append", full_disk)
     assert unsent(log)
     monkeypatch.undo()
     assert unsent(bridge(recorder))  # another bridge of the same seat sends nothing after the failure either
@@ -1802,7 +1802,7 @@ def test_a_bridge_sends_only_into_the_open_log_of_its_own_seat_and_a_lost_answer
     def stuck(name, **where):
         raise OSError("input/output error")
 
-    monkeypatch.setattr(receipts, "_append", full_disk)
+    monkeypatch.setattr(journal, "_append", full_disk)
     monkeypatch.setattr(os, "unlink", stuck)
     assert "Do not send this again" in bridge_send(RecordedHost(stored), log).content[0].text
     monkeypatch.undo()
@@ -1860,7 +1860,7 @@ def test_a_record_that_cannot_be_saved_starts_no_client_and_is_never_reported_as
     double = Scripted(tmp_path / "runs", "ok", "ok", "ok", "ok")
     monkeypatch.setitem(PROVIDERS, "double", double)
     monkeypatch.setenv(remote.TOKEN_ENV, north.tokens["guest"])
-    append, fails_at, forwarded = receipts._append, ["starting"], []
+    append, fails_at, forwarded = journal._append, ["starting"], []
 
     def seat_bridge(directory: Path) -> None:
         """One send by the seat's own bridge, made here while the launcher is starting the seat's client."""
@@ -1891,7 +1891,7 @@ def test_a_record_that_cannot_be_saved_starts_no_client_and_is_never_reported_as
         )
         return report, receipts.inspect(tmp_path / name)
 
-    monkeypatch.setattr(receipts, "_append", full_disk)
+    monkeypatch.setattr(journal, "_append", full_disk)
     # The marker before a start cannot be saved, so no client starts, for this seat or the next.
     report, saved = launch("unmarked", 2)
     assert [(seat["outcome"], seat["reason"]) for seat in report["seats"]] == [("failed", "local_setup")] * 2
@@ -2699,8 +2699,8 @@ def test_an_interrupted_assigned_run_keeps_every_planned_seat_on_record_with_its
 
 
 def test_a_damaged_assignment_costs_one_seat_its_identity_and_no_other_seat_its_evidence(tmp_path, monkeypatch, capsys):
-    record, append, writes = tmp_path / "run", receipts._append, []
-    monkeypatch.setattr(receipts, "_append", lambda fd, *lines: writes.append(len(lines)) or append(fd, *lines))
+    record, append, writes = tmp_path / "run", journal._append, []
+    monkeypatch.setattr(journal, "_append", lambda fd, *lines: writes.append(len(lines)) or append(fd, *lines))
     work = identities([{"id": f"part-{seat}", "version": seat} for seat in (1, 2, 3, 4)])
     work[0]["targets"] = [SEEN, ASKED]
     recorder = receipts.create(record, agents=4, work=work, **PLAN)

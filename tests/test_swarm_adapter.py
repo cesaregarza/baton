@@ -46,7 +46,19 @@ from baton import monotonic, remote
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import InvalidRequest
-from baton.swarm import adapter, assignments, bridge, feedback, launcher, planning, policy, queue, receipts, results
+from baton.swarm import (
+    adapter,
+    assignments,
+    bridge,
+    feedback,
+    journal,
+    launcher,
+    planning,
+    policy,
+    queue,
+    receipts,
+    results,
+)
 from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan
 from baton.swarm.evidence import view
 from baton.swarm.observer import Observer
@@ -1499,7 +1511,7 @@ def test_a_result_is_sent_only_whole_in_its_form_and_within_its_corrections(tmp_
         anyio.run(bridge.submit, host, log, once, {"result": whole}, SENDER, "the-binding", ())
     assert submitted(host, log, once, FOUND) == bridge.SPENT and len(host.calls) == 2
     # A rejection or an accepted form that cannot be saved ends the submitting, and the host is not called.
-    append = receipts._append
+    append = journal._append
 
     def full_disk(fd: int, *lines: dict) -> None:
         if lines[0]["event"] in ("rejected", "intent"):
@@ -1510,7 +1522,7 @@ def test_a_result_is_sent_only_whole_in_its_form_and_within_its_corrections(tmp_
         unsaved, unsaved_log = started_run(tmp_path / f"unsaved-{number}", seats=1)
         quiet = RecordedHost(stored)
         with monkeypatch.context() as patch:
-            patch.setattr(receipts, "_append", full_disk)
+            patch.setattr(journal, "_append", full_disk)
             assert submitted(quiet, unsaved_log, form, result) == bridge.NOT_SAVED
         again = receipts.SendLog(unsaved.seat_file(1, "synthetic-alias-id")["record"])
         assert submitted(quiet, again, form, FOUND) == bridge.NOT_SAVED and quiet.calls == []

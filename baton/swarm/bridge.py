@@ -9,8 +9,8 @@ model sent, and goes through the host's ordinary checks, which decide what a bou
 tool the host has switched off is not offered.
 
 When the launcher records the run, the seat file also names the seat's send log. Each `send_message` is then
-saved there before it goes to the host, and the host's answer after it. `baton.send_proof` decides what is
-saved and what an answer proves. This module only forwards, and tells the model what the log found.
+saved there before it goes to the host, and the host's answer after it. The journal saves the events.
+`baton.send_proof` judges the answer. This module forwards calls and tells the model what the log found.
 
 A `send_message` whose reply is lost or proves nothing may have been stored, on a recorded run or not. The model
 is told so in fixed words and told to stop, since a second call without its own request ID would be a new request.
