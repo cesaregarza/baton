@@ -106,7 +106,16 @@ def _proposal_order(row: Any) -> tuple[datetime, str]:
     return (_at(row["proposed_at"]), row["id"])
 
 
-def _render(row: Any, now: datetime) -> dict[str, Any]:
+def _owner_fields(row: Row, now: datetime) -> tuple[list[str], str]:
+    # Decode even a revoked grant before checking its state. A malformed history must still fail a listing.
+    return json.loads(row["capabilities"]), _state(row, now)
+
+
+def _render(row: Row, now: datetime) -> dict[str, Any]:
+    return _display(row, *_owner_fields(row, now))
+
+
+def _display(row: Row, capabilities: list[str], state: str) -> dict[str, Any]:
     """A grant as the owner reads it, with its state. Never the proof digest or the nonce."""
     return {
         "id": row["id"],
@@ -115,7 +124,7 @@ def _render(row: Any, now: datetime) -> dict[str, Any]:
         "alias_code": row["alias_code_seen"],
         "topic_id": row["topic_id"],
         "topic_path": row["topic_path_seen"],
-        "capabilities": json.loads(row["capabilities"]),
+        "capabilities": capabilities,
         "inherit": row["inherit"],
         "proposed_by": row["proposed_by"],
         "proposed_at": row["proposed_at"],
@@ -127,7 +136,7 @@ def _render(row: Any, now: datetime) -> dict[str, Any]:
         "revoked_by": row["revoked_by"],
         "revoked_at": row["revoked_at"],
         "revoke_reason": row["revoke_reason"],
-        "state": _state(row, now),
+        "state": state,
     }
 
 
@@ -293,9 +302,12 @@ def revoke(conn: Connection, grant_id: str, reason: Any) -> dict[str, Any]:
 def list_grants(conn: Connection, include_all: bool = False) -> list[dict[str, Any]]:
     """The grants, oldest proposal first. By default only those still pending or active, which an owner may act on."""
     now = _now()
-    rows = sorted(conn.execute("SELECT * FROM topic_grants").fetchall(), key=_proposal_order)
-    listed = [_render(row, now) for row in rows]
-    return listed if include_all else [one for one in listed if one["state"] in ("pending", "active")]
+    listed = []
+    for row in sorted(conn.execute("SELECT * FROM topic_grants"), key=_proposal_order):
+        capabilities, state = _owner_fields(row, now)
+        if include_all or state in ("pending", "active"):
+            listed.append(_display(row, capabilities, state))
+    return listed
 
 
 def active_grant_ids(conn: Connection, alias_name: str) -> list[str]:
