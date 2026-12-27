@@ -5,9 +5,11 @@ Synthetic and offline, with generic roles.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
+import pytest
 from test_dashboard import text
 from test_dashboard_pages import MINE, get, made, needs_items, page_config
 
@@ -98,6 +100,26 @@ def test_signals_past_the_first_page_are_reachable_once_and_counted(tmp_path, mo
     assert len(seen) == len(set(seen))
     assert needs_items(first) == ["ask 003", "ask 002"]
     assert "4 messages asked for you" in first and "showing the newest 2 of 4" in first
+
+
+def test_paging_does_not_hide_broken_history_from_the_reader(tmp_path, monkeypatch) -> None:
+    config = page_config(tmp_path)
+    monkeypatch.setattr(dashboard, "MAX_NEEDS", 1)
+    conn = connect(config.db_path)
+    try:
+        thread = made(conn, config, "Ferry", MINE)
+        for title in ("Older", "Newer"):
+            conversations.send(
+                conn, config, sender="reviewer", conversation_id=thread, text=title, attention=["operator"]
+            )
+        assert needs_items(text(get(config, "/needs"))) == ["Newer"]
+        for field in ("relayed", "notice", "attention"):
+            conn.execute(f"UPDATE posts SET {field} = ? WHERE text = 'Older'", ("[",))
+            with pytest.raises(json.JSONDecodeError):
+                get(config, "/needs")
+            conn.execute(f"UPDATE posts SET {field} = NULL WHERE text = 'Older'")
+    finally:
+        conn.close()
 
 
 def test_jobs_past_the_first_page_are_reachable_once_and_counted(tmp_path, monkeypatch) -> None:

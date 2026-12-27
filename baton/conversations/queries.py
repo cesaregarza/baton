@@ -295,6 +295,15 @@ def _details(conn: Connection, config: Config, viewer: str, selected: list[str],
     return details
 
 
+def _addressed(row: Row, subject: str) -> bool:
+    # The full reader decoded every visible candidate before classifying it. Keep failures in that
+    # order even for filtered and off-page rows, without loading their bodies or retaining the metadata.
+    for column in ("relayed", "notice"):
+        if row[column]:
+            json.loads(row[column])
+    return bool(row["attention"]) and subject in (json.loads(row["attention"]) or [])
+
+
 def attention_page(
     conn: Connection,
     config: Config,
@@ -323,13 +332,13 @@ def attention_page(
     others = _Selection((others_page - 1) * (limit or 0), limit)
     with conn.snapshot():
         rows = conn.execute(
-            f"SELECT m.id, m.attention, m.needs_decision{source}"
+            f"SELECT m.id, m.relayed, m.notice, m.attention, m.needs_decision{source}"
             " AND m.sender NOT IN (:reader, :subject) AND (m.needs_decision <> 0 OR m.attention IS NOT NULL)"
             " ORDER BY m.at DESC, m.conversation_seq DESC, m.post_key DESC",
             params,
         )
         for row in rows:
-            if row["attention"] and subject in (json.loads(row["attention"]) or []):
+            if _addressed(row, subject):
                 mine.add(row["id"])
             elif row["needs_decision"]:
                 others.add(row["id"])
