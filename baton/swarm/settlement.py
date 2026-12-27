@@ -7,9 +7,10 @@ from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from baton.database import Connection, Row
+from baton.errors import InvalidRequest
 from baton.swarm import receipts
 from baton.swarm.dispatch import _occupied, _require, _store, record_path
 from baton.swarm.pipeline import Pipeline
@@ -35,6 +36,16 @@ class Claim:
         return digest(["handoff/v1", asdict(self), store, scope, prompt])
 
 
+@dataclass(frozen=True, repr=False)
+class ClaimEvidence:
+    """One private observation. A consumed claim may still lack a confirmed return."""
+
+    status: Literal["planned", "bound", "consumed", "returned", "not_started"]
+    receipt: str
+    binding: str | None
+    output: str | None = None
+
+
 @dataclass(frozen=True, kw_only=True, repr=False)
 class Cancellation:
     """Exact native non-start proof for an independent local decision to release pending capacity."""
@@ -57,6 +68,30 @@ def supervise(store: Path, workspace: str, claim: Claim, binding: str) -> Genera
         recorder.supervise(binding, recoverable=False)
         _require(origin(path, receipts._snapshot(path)[1]) == claim.receipt)
         yield recorder
+
+
+def store_identity(path: Path) -> tuple[int, int]:
+    info = _store(path)
+    return info.st_dev, info.st_ino
+
+
+def require_plan(
+    names: set[str], records: list[dict], saved: dict[str, Any], *, phase: str = "reserve", prompt: str | None = None
+) -> None:
+    """Require the exact journal prefix for this check. Later phases cannot reopen an earlier one."""
+    run = saved["run"]
+    _require(run["state"] == "unfinished")
+    expected = ["plan", "bound"]
+    files = {receipts.RUN_LOG}
+    if phase != "reserve":
+        expected.append("assigned")
+        _require(records[2]["assignments"] == [prompt])
+    if phase == "start":
+        expected.extend(["admitted", "identity", "starting"])
+        files.update({"intact-1", "sends-1.jsonl"})
+        (seat,) = saved["seats"]
+        _require(seat["send_log"] == "incomplete" and not (seat["sends"] or seat["attempts"] or seat["reads"]))
+    _require(names == files and [r["event"] for r in records] == expected)
 
 
 def origin(path: Path, lines: list[dict]) -> str:
@@ -123,12 +158,33 @@ def _parent(db: Connection, identity: str, path: Path, workspace: str, terms: di
         _require(details["execution"] == terms["receipt"] and details["record_digest"] == origin(parent, lines))
 
 
-def _seal(pipeline: Pipeline, row: Row, details: dict[str, Any], run: dict[str, Any]) -> None:
+def matches(row: Row, details: dict[str, Any], record: dict[str, Any], workspace: str) -> bool:
+    run = record["run"]
+    (seat,) = record["seats"]
+    assignment = details["assignment_id"], details["version"]
+    return (
+        run["workspace"] == workspace
+        and run["id"] == row["run"]
+        and run["pipeline"] == row["seal"]
+        and run["state"] != "damaged"
+        and row["seat"] == seat["seat"] == 1
+        and receipts.FIELDS["assignment_version"](assignment[1])
+        and assignment == (seat["assignment_id"], seat["assignment_version"])
+        and row["identity"] == f"{assignment[0]}/{assignment[1]}"
+        and all(details[k] == run[k] for k in ("provider", "model"))
+    )
+
+
+def launch_seal(pipeline: Pipeline, row: Row, details: dict[str, Any], run: dict[str, Any]) -> str:
     plan = {k: run[k] for k in ("workspace", "provider", "model")} | {"run": run["id"]}
-    _require(plan["workspace"] == pipeline.workspace and plan["run"] == row["run"])
-    _require(all(plan[k] == details[k] for k in ("provider", "model")))
     sealed = [pipeline.run, plan, details["stage"], details["baseline"], [row["signature"]], None]
-    _require(row["seal"] == run["pipeline"] == digest([*sealed, details["aliases"], details["reservation"]]))
+    return digest([*sealed, details["aliases"], details["reservation"]])
+
+
+def _seal(pipeline: Pipeline, row: Row, details: dict[str, Any], run: dict[str, Any]) -> None:
+    _require(run["workspace"] == pipeline.workspace and run["id"] == row["run"])
+    _require(all(run[k] == details[k] for k in ("provider", "model")))
+    _require(row["seal"] == run["pipeline"] == launch_seal(pipeline, row, details, run))
 
 
 def _nonstart(seat: dict[str, Any]) -> None:
@@ -144,26 +200,21 @@ def _nonstart(seat: dict[str, Any]) -> None:
     _require(all(mark["phase"] in receipts.LAUNCH_MARKS[:-2] for mark in evidence.get("marks", ())))
 
 
-def _record(path: Path, claim: Claim, binding: str, details: dict[str, Any]) -> dict[str, Any]:
-    names, lines, record = receipts._snapshot(path)
+def _original(path: Path, claim: Claim, details: dict[str, Any], lines: list[dict], record: dict[str, Any]) -> None:
     _require(record["run"]["state"] in ("unfinished", "aborted", "finished"))
     _require(origin(path, lines) == details["record_digest"] == claim.receipt)
     (seat,) = record["seats"]
     identity = (seat["assignment_id"], seat["assignment_version"], seat["policy_revision"])
     _require(identity == (claim.key, claim.version, claim.plan))
-    effects = ("sends", "targets", "attempts", "reads", "blocked_writes", "inspections")
-    _require(not any(seat.get(k) for k in effects))
-    if seat["assignment"] is None:
-        _require(names == {receipts.RUN_LOG} and seat["send_log"] is None)
-    else:
-        _require(names == {receipts.RUN_LOG, "intact-1", "sends-1.jsonl"} and seat["send_log"] == "complete")
-    if seat["outcome"] == "completed":
-        _require(record["run"]["state"] == "finished" and seat["assignment"] is not None)
-    else:
-        _nonstart(seat)
-    root = _store(path.parent)
-    store = (root.st_dev, root.st_ino)
+
+
+def _location(path: Path, details: dict[str, Any]) -> tuple[int, int]:
+    store = store_identity(path.parent)
     _require(details["reservation"]["store"] == list(store))
+    return store
+
+
+def _consumed(claim: Claim, binding: str, store: tuple[int, int], details: dict[str, Any], lines: list[dict]) -> None:
     if len(lines) > 2 and lines[2]["event"] == "assigned":
         (prompt,) = lines[2]["assignments"]
         _require(details.get("prompt", prompt) == prompt)
@@ -175,12 +226,27 @@ def _record(path: Path, claim: Claim, binding: str, details: dict[str, Any]) -> 
     _require(receipts.FIELDS["digest"](details["scope"]))
     _require(claim.binding(store, details["scope"], prompt) == binding)
     _require(details["consumed"] == details["handoff"] == binding)
+
+
+def _record(path: Path, claim: Claim, binding: str, details: dict[str, Any]) -> dict[str, Any]:
+    names, lines, record = receipts._snapshot(path)
+    _original(path, claim, details, lines, record)
+    (seat,) = record["seats"]
+    effects = ("sends", "targets", "attempts", "reads", "blocked_writes", "inspections")
+    _require(not any(seat.get(k) for k in effects))
+    if seat["assignment"] is None:
+        _require(names == {receipts.RUN_LOG} and seat["send_log"] is None)
+    else:
+        _require(names == {receipts.RUN_LOG, "intact-1", "sends-1.jsonl"} and seat["send_log"] == "complete")
+    if seat["outcome"] == "completed":
+        _require(record["run"]["state"] == "finished" and seat["assignment"] is not None)
+    else:
+        _nonstart(seat)
+    _consumed(claim, binding, _location(path, details), details, lines)
     return record
 
 
-def _proof(
-    db: Connection, pipeline: Pipeline, store: Path, claim: Claim, binding: str
-) -> tuple[Row, dict[str, Any], dict[str, Any]]:
+def _source(db: Connection, pipeline: Pipeline, store: Path, claim: Claim) -> tuple[Row, dict[str, Any], Path]:
     _require(type(claim) is Claim and type(claim.version) is int)
     row, details = decision(db, claim.identity)
     terms = details["reservation"]
@@ -191,10 +257,23 @@ def _proof(
     for alias in details["aliases"]:
         _require(alias == claim.key or not _occupied(record_path(store, pipeline.workspace, alias)))
     _parent(db, claim.identity, path, pipeline.workspace, terms)
+    return row, details, path
+
+
+def _proof(
+    db: Connection, pipeline: Pipeline, store: Path, claim: Claim, binding: str
+) -> tuple[Row, dict[str, Any], dict[str, Any]]:
+    row, details, path = _source(db, pipeline, store, claim)
+    return row, details, _complete(pipeline, claim, binding, row, details, path)
+
+
+def _complete(
+    pipeline: Pipeline, claim: Claim, binding: str, row: Row, details: dict[str, Any], path: Path
+) -> dict[str, Any]:
     record = _record(path, claim, binding, details)
     _seal(pipeline, row, details, record["run"])
     (seat,) = record["seats"]
-    result = dict(
+    return dict(
         starts=0,
         reviewed=False,
         key=claim.key,
@@ -208,7 +287,6 @@ def _proof(
         binding=binding,
         receipt=receipts.fingerprint(record),
     )
-    return row, details, result
 
 
 def _unstarted(db: Connection, details: dict[str, Any], result: dict[str, Any]) -> None:
@@ -272,7 +350,17 @@ def verify(
     db: Connection, pipeline: Pipeline, store: Path, claim: Claim, binding: str, *, reconcile: bool = False
 ) -> dict[str, Any]:
     """Read a verified final decision. Only reconcile may finish an interrupted success transaction."""
-    row, details, result = _proof(db, pipeline, store, claim, binding)
+    return _verified(db, *_proof(db, pipeline, store, claim, binding), reconcile=reconcile)
+
+
+def _output(details: dict[str, Any], binding: str) -> None:
+    _require(receipts.FIELDS["digest"](details["output"]))
+    _require(details["output_proof"] == digest([binding, details["output"]]))
+
+
+def _verified(
+    db: Connection, row: Row, details: dict[str, Any], result: dict[str, Any], *, reconcile: bool
+) -> dict[str, Any]:
     fingerprint = result["receipt"]
     if "not_started" in details:
         _unstarted(db, details, result)
@@ -281,18 +369,61 @@ def verify(
         return result | {"status": "not_started"}
     _require(result["state"] == "returned" and result["outcome"] == "completed")
     _require(type(details["clearance"]) is int and details["clearance"] == 1)
-    _require(receipts.FIELDS["digest"](details["output"]))
-    _require(details["output_proof"] == digest([binding, details["output"]]))
+    _output(details, result["binding"])
     if reconcile and "execution" not in details:
         _require(row["state"] == "planned" and row["outcome"] is None)
-        db.execute("UPDATE attempts SET state='returned', outcome='completed' WHERE identity=?", (claim.identity,))
+        db.execute("UPDATE attempts SET state='returned', outcome='completed' WHERE identity=?", (row["identity"],))
         db.execute(
             "UPDATE decisions SET details=json_insert(details, '$.execution', ?) WHERE identity=?",
-            (fingerprint, claim.identity),
+            (fingerprint, row["identity"]),
         )
     else:
         _require(row["state"] == "returned" and row["outcome"] == "completed" and details["execution"] == fingerprint)
     return result | {"status": "replayed", "output": details["output"]}
+
+
+def _pending(row: Row, details: dict[str, Any], path: Path, pipeline: Pipeline, claim: Claim) -> ClaimEvidence:
+    """Keep an in-flight observation separate from the complete proof required for settlement."""
+    _require(row["state"] == "planned" and row["outcome"] is None)
+    names, lines, record = receipts._snapshot(path)
+    _require(matches(row, details, record, pipeline.workspace))
+    _require(row["seal"] == launch_seal(pipeline, row, details, record["run"]))
+    _original(path, claim, details, lines, record)
+    store = _location(path, details)
+    receipt = receipts.fingerprint(record)
+    binding = details.get("handoff")
+    if "handoff" in details:
+        _require(receipts.FIELDS["digest"](binding))
+    if "consumed" not in details:
+        require_plan(names, lines, record)
+        _require(not details.keys() & {"output", "output_proof", "clearance", "scope", "prompt"})
+        return ClaimEvidence("bound" if binding else "planned", receipt, binding)
+    if binding is None:
+        raise InvalidRequest("missing handoff")
+    _consumed(claim, binding, store, details, lines)
+    if "output" in details or "output_proof" in details:
+        _output(details, binding)
+    return ClaimEvidence("consumed", receipt, binding, details.get("output"))
+
+
+def inspect_claim(*, pipeline: Pipeline, store: Path, claim: Claim) -> ClaimEvidence:
+    """Read the original claim against both stores. Never reconcile a lost reply or release capacity."""
+    try:
+        with pipeline.transaction(read_only=True) as (db, _):
+            row, details, path = _source(db, pipeline, store, claim)
+            if not details.keys() & {"execution", "not_started"}:
+                return _pending(row, details, path, pipeline, claim)
+            # A terminal label requires the same proof as receipt(), never a diagnostic match.
+            complete = _complete(pipeline, claim, details["handoff"], row, details, path)
+            result = _verified(db, row, details, complete, reconcile=False)
+            return ClaimEvidence(
+                "returned" if result["status"] == "replayed" else "not_started",
+                result["receipt"],
+                result["binding"],
+                result.get("output"),
+            )
+    except Exception:
+        raise InvalidRequest("cannot confirm the original reservation") from None
 
 
 def confirmed(db: Connection, pipeline: Pipeline, store: Path, identity: str, details: dict[str, Any]) -> bool:

@@ -15,7 +15,7 @@ from baton.swarm import observer as cursor
 from baton.swarm import queue, receipts, reservation, settlement
 from baton.swarm.feedback import Snapshot
 from baton.swarm.pipeline import Pipeline
-from baton.swarm.pipeline.lineage import digest, machine_id
+from baton.swarm.pipeline.lineage import machine_id
 
 type _Summary = dict[str, Any]
 type _Replay = Callable[[int, str], Snapshot]
@@ -118,23 +118,6 @@ def _binding(details: _Summary) -> str:
     return "digest" if receipts.FIELDS["digest"](details["handoff"]) else "invalid"
 
 
-def _matches(row: Row, details: _Summary, record: _Summary, workspace: str) -> bool:
-    run = record["run"]
-    (seat,) = record["seats"]
-    assignment = details["assignment_id"], details["version"]
-    return (
-        run["workspace"] == workspace
-        and run["id"] == row["run"]
-        and run["pipeline"] == row["seal"]
-        and run["state"] != "damaged"
-        and row["seat"] == seat["seat"] == 1
-        and receipts.FIELDS["assignment_version"](assignment[1])
-        and assignment == (seat["assignment_id"], seat["assignment_version"])
-        and row["identity"] == f"{assignment[0]}/{assignment[1]}"
-        and all(details[k] == run[k] for k in ("provider", "model"))
-    )
-
-
 def _status(row: Row, record: _Summary) -> str:
     (seat,) = record["seats"]
     if row["disputed"]:
@@ -175,16 +158,14 @@ def _parents(db: Connection, row: Row, details: _Summary, records: _Producers) -
 def _planned(pipeline: Pipeline, row: Row, details: _Summary, path: Path) -> bool:
     run, bound, record = reservation._plan(path)
     terms = details["reservation"]
-    plan = {k: run[k] for k in ("workspace", "provider", "model")} | {"run": run["id"]}
-    sealed = [pipeline.run, plan, details["stage"], details["baseline"], [row["signature"]], None]
     return (
         row["state"] == "planned"
         and row["outcome"] is None
         and _binding(details) != "invalid"
-        and row["seal"] == digest([*sealed, details["aliases"], terms])
+        and row["seal"] == settlement.launch_seal(pipeline, row, details, run)
         and terms["pin"] == bound["policy_revision"]
         and details["record_digest"] == record
-        and terms["store"] == list(reservation._identity(path.parent))
+        and terms["store"] == list(settlement.store_identity(path.parent))
     )
 
 
@@ -202,7 +183,7 @@ def _inspect(
     except Exception:
         return "unreadable"
     try:
-        if not _matches(row, details, record, pipeline.workspace):
+        if not settlement.matches(row, details, record, pipeline.workspace):
             return "mismatch"
         (seat,) = record["seats"]
         result.update(state=seat["state"], outcome=seat["outcome"], coverage=seat["send_log"])
@@ -259,7 +240,7 @@ def _claim(identity: str, details: _Summary, pins: list[str], latest: Snapshot |
 
 
 def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str], latest: Snapshot | None) -> _Summary:
-    reservation._identity(store)
+    settlement.store_identity(store)
     prefix = pipeline.workspace + "."
     paths = {p.name.removeprefix(prefix): p for p in store.iterdir() if p.name.startswith(prefix)}
     decisions = {
