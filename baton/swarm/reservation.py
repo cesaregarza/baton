@@ -23,7 +23,6 @@ from baton.swarm.feedback import Outcome, Snapshot
 from baton.swarm.observer import HandoffStopped, Observer
 from baton.swarm.pipeline import PrivateOutput
 from baton.swarm.pipeline.lineage import digest
-from baton.swarm.pipeline.routing import restrict
 from baton.swarm.settlement import Claim as Claim
 
 
@@ -372,6 +371,21 @@ class Preparation:
     account: str
     queue: queue.Queue
 
+    def _launch(self) -> launcher._PreparedSeat:
+        choice = self.request.offer.selection
+        return launcher._PreparedSeat(
+            host=self.host,
+            account=self.account,
+            shared=self.queue,
+            workspace=choice.goal.workspace,
+            goal=choice.goal.objective,
+            provider=self.request.provider,
+            model=self.request.model,
+            stage=choice.stage,
+            assignment=choice.proposal.assignment,
+            seat=choice._seat(),
+        )
+
 
 @dataclass(frozen=True, repr=False)
 class Prepared:
@@ -439,23 +453,12 @@ def _route(candidate: Preparation) -> tuple[str, str]:
     """Compute the native single-seat prompt and execution scope with no host, client, ticket or journal."""
     request = candidate.request
     choice = request.offer.selection
-    goal, task = choice.goal, choice.proposal.assignment
     _require(request.provider not in launcher.PROVIDERS and receipts.FIELDS["assignment_id"](candidate.account))
     _require(choice.brief is None or len(choice.brief) <= MAX_BRIEF)
     endpoint = urlsplit(candidate.host)
     _require(endpoint.scheme in ("http", "https") and bool(endpoint.hostname))
     _require(not endpoint.query and not endpoint.fragment and endpoint.username is None)
-    timeout = launcher.DEFAULT_TIMEOUT
-    launcher._require_bounds(goal.workspace, request.model, 1, goal.objective, 1, timeout)
-    seat = restrict(task, Seat(brief=choice.brief, policy=goal.policy, selection="assigned"))
-    _require(seat.policy == goal.policy)
-    work = ((task, seat, task.identity() | seat.identity()),)
-    shared = launcher.PROMPT.format(agents=1, workspace=goal.workspace, goal=goal.objective.strip())
-    prompt = launcher._prompts(receipts.Unrecorded(), shared, 1, work, None, {})[1][1]
-    scope = launcher._scope_digest(
-        candidate.host, candidate.account, candidate.queue, 1, timeout, adapter=True, client=True, before_start=True
-    )
-    return scope, prompt
+    return candidate._launch().route()
 
 
 def _binding(candidate: Preparation) -> str:

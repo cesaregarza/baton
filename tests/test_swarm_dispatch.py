@@ -1387,7 +1387,7 @@ def test_one_prepared_vacancy_consumes_its_original_attempt_and_replays_only_the
     assert result["status"] == "returned" and result["starts"] == 1 and result["reviewed"] is False
     identity = result["key"], result["version"], result["run"], result["pipeline"]
     assert identity == ("verify", 2, claim.run, claim.pipeline)
-    assert {r.phase for r, _ in phases} == {"reserve", "admit", "start"}
+    assert [r.phase for r, _ in phases] == ["reserve", "reserve", "admit", "admit", "start", "start"]
     for request, tickets in phases:
         assert request.assignment.claim == claim and request.binding == result["binding"]
         assert request.assignment.current.seen.pending == {claim.key} and request.assignment.request.offer == original
