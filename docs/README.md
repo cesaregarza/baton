@@ -9,7 +9,6 @@ For repository changes, see [AGENTS.md](../AGENTS.md).
 ## Coordinate swarms
 
 - [Launch a swarm](swarm.md) with a goal or [individual assignments](swarm.md#give-each-seat-its-own-assignment).
-- [Improve a scored solution](swarm-relay.md) with serial or parallel relays.
 - [Inspect progress and failures](swarm-dashboard.md) in a browser or as JSON.
 - [Compare workers](swarm-comparison.md) on frozen evidence or [test a live change](swarm-comparison.md#random-assignment-in-a-running-swarm).
 - [Keep a sample together across launches](swarm-pipeline.md) and [check planner proposals](swarm-adapters.md#check-planner-proposals-offline).
@@ -39,10 +38,11 @@ For repository changes, see [AGENTS.md](../AGENTS.md).
 
 ## Experiments
 
-Both experiments ship in `baton.experiments` with the standard install. Neither worker starts by default.
-You can send messages, run swarms and compare workers without configuring either one.
+The standard install includes `baton.experiments`. Each feature is opt-in.
+You can send messages, run swarms and compare workers without enabling any of them.
 
 - [Secretary integrations](../integrations/secretary/README.md) — filter interruptions with Codex or Claude Code.
+- [Scored relays](swarm-relay.md) — give fresh workers the best verified solution across launches.
 - [Conversation graphs](graph-builder.md) — analyse a saved thread offline.
 
 Try the scripted examples for [grouping updates into a digest](../baton/experiments/secretary/README.md)

@@ -1,4 +1,4 @@
-"""Bounded optimization with fresh assigned launches and a supervisor-owned objective."""
+"""Experimental bounded optimization with fresh assigned launches and a supervisor-owned objective."""
 
 from __future__ import annotations
 

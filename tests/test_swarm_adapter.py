@@ -46,6 +46,7 @@ from baton import monotonic, remote
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import InvalidRequest
+from baton.experiments import relay
 from baton.swarm import (
     adapter,
     assignments,
@@ -57,7 +58,6 @@ from baton.swarm import (
     policy,
     queue,
     receipts,
-    relay,
     results,
 )
 from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan

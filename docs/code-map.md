@@ -22,6 +22,7 @@ baton/
   derived/             Index generations, batches, artifacts and vectors
   experiments/         Optional features bundled with Baton
     graph/             Source-bound graph producer, background worker, snapshot publication and readers
+    relay.py           Fresh launches with a supervisor-scored solution handoff
     secretary/         Inbox triage, attention decisions and summary delivery
       integration/     Persistent worker, installation and product hooks
   integrations/        Outbound service integrations
@@ -54,6 +55,7 @@ in `clients/native.py` directly.
 | Feature | Import for new code | Compatible import | Command |
 | --- | --- | --- | --- |
 | Conversation graph | `baton.experiments.graph` | `baton.graph` | `baton-graph` or `python -m baton.experiments.graph` |
+| Scored relays | `baton.experiments.relay` | — | Python API only |
 | Inbox triage | `baton.experiments.secretary` | `baton.agents.secretary` | `baton secretary` |
 | Worker and hooks | `baton.experiments.secretary.integration` | `baton.integrations.secretary` | `python -m baton.experiments.secretary.integration` |
 
@@ -122,7 +124,7 @@ host configuration and stored data need no migration.
 | Change the background graph worker's scheduling, budgets or recovery | `experiments/graph/worker.py`, `experiments/graph/ledger.py` | `config/graph_worker.py` validates `[graph_worker]`; `baton serve` starts it; `baton index graph-worker status\|reset` administers it |
 | Change a producer transport or native client isolation | `experiments/graph/transport.py`, `experiments/graph/native.py` | `clients/failure.py` defines the categories. `experiments/graph/failure.py` classifies refusals. `experiments/graph/provider.py` sends the HTTP call. `experiments/graph/isolation.py` checks the Codex loopback probe and session record |
 | Change graph reads served to roles and guests | `experiments/graph/reader.py` | `app/graph_tools.py` is the MCP adapter; `search.served_summaries`/`summary_winner` select the same summary as `read_context` |
-| Improve a scored solution across launches | `swarm/relay.py` runs fresh assigned seats, checks their recorded submissions and selects the next solution. See [relays](swarm-relay.md) and `tests/test_swarm_adapter.py`. |
+| Improve a scored solution across launches | `experiments/relay.py` runs fresh assigned seats, checks their recorded submissions and selects the next solution. See [relays](swarm-relay.md) and `tests/test_swarm_adapter.py`. |
 | Change the local swarm dashboard | `swarm/dashboard/` | `cli/swarm.py` selects local sources. The snapshot reads `receipts.summary` and the same report as `swarm compare report`. The [example](../examples/swarm.py) regenerates `demo.json`. Tests live in `tests/test_swarm.py` and `tests/test_swarm_compare.py`. |
 | Inspect a native client catalog | `clients/native.py` | `prepare_catalog` runs the supplied command's model inspection and writes the one-model catalog. Providers and experiments still choose flags, permissions, model, effort and error handling. |
 | Compare capacity against a limit | `swarm/capacity.py` | `project` totals amounts in one unit. The caller supplies the boundary and treats unknown use separately. Reservation still owns refusal order. |

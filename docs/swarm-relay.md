@@ -1,5 +1,6 @@
 # Improve a solution across fresh launches
 
+The [relay experiment](../baton/experiments/relay.py) is an opt-in Python API.
 Use a relay when a short solution can be checked cheaply and ranked by a repeatable score.
 A trusted Python supervisor starts fresh seats, scores their submissions and gives the best
 solution to the next round. Set `width=1` for a serial relay or increase it to explore several
@@ -35,7 +36,7 @@ The supervisor can verify the solution without believing any claim about its len
 ```python
 from pathlib import Path
 
-from baton.swarm import relay
+from baton.experiments import relay
 
 LABELS = ("stone", "one", "nest", "step", "epic")
 
