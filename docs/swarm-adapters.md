@@ -33,6 +33,7 @@ underscore, can change without notice.
 | `baton.swarm.dispatch` | `one`, `Selection`, `Request` and `record_path` for [one reserved assignment](#dispatch-one-selected-assignment). |
 | `baton.swarm.results.ResultForm` | The one result a seat may post. See [One validated result](#one-validated-result). |
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
+| `baton.swarm.capacity.project` | Compare measured use, outstanding commitments and a proposed amount to one limit in a single unit. |
 | `baton.swarm.queue.tickets()` | Each live reservation in the [shared local queue](swarm.md#share-capacity-across-local-launches), by its local ID. |
 | `baton.swarm.receipts.inspect` and `summary` | The offline reads behind `swarm inspect` and `swarm status`. |
 | `launch(..., record_schema=receipts.ATTEMPTS)` | Opt-in schema 2 of the record. It saves each `submit_result` when it arrives, each read by ID of an assigned target, and a digest of each seat's policy and form that its bridge must match. Upgrade every reader first. See [Ordered attempts and exact reads](swarm.md#ordered-attempts-and-exact-reads). |
@@ -271,6 +272,15 @@ the [native launch records](swarm-resume.md) before deciding what happened. Pres
 archives on failure. Recreating or rolling back the store can lose STOP and duplicate previews.
 The observer makes no claim, retry, start or publication. A separate [dispatch](#dispatch-one-selected-assignment)
 must recheck current authority and STOP independently.
+
+## Compare a proposed amount to a limit
+
+`capacity.project(unit="micros", used=0, outstanding=4, requested=4, limit=8, inclusive=True)`
+returns a projection with `total=8` and `fits=True`. With an exclusive limit, equality would fail.
+Supply the same unit for every amount in one call. A missing amount (`None`) gives unknown
+`total` and `fits`. Use zero only when the amount is known to be zero or already counted.
+The supervisor decides which readings are current, which commitments remain outstanding and
+which limits to check first. Calculating a total neither reserves nor releases capacity.
 
 ## Reserve without starting a worker
 
