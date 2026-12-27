@@ -66,7 +66,7 @@ if command == ["--version"]:
 if command == ["debug", "models"]:
     slugs = ["other"] if mode == "no_model_entry" else ["m", "other"]
     entries = [{"slug": s, "base_instructions": "Built-in.", **TOOL_FIELDS, **EFFORT_FIELDS} for s in slugs]
-    print(json.dumps({"models": entries}))
+    print("{" if mode == "malformed_catalog" else json.dumps({"models": entries}))
     sys.exit(0)
 
 stdin = sys.stdin.buffer.read().decode("utf-8")

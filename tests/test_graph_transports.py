@@ -331,7 +331,11 @@ def test_a_launch_whose_request_offers_a_tool_is_refused_before_any_call(tmp_pat
     with monkeypatch.context() as patch:
         patch.setattr("baton.clients.native.CODEX_CATALOG_CLEARED", {})
         assert refusal(transport, REQUEST, LIMITS) == "unverified_client" and not (dump / "call.json").exists()
-    for mode, detail in (("probe_credential", "a request carrying a credential"), ("no_model_entry", "no entry")):
+    for mode, detail in (
+        ("probe_credential", "a request carrying a credential"),
+        ("no_model_entry", "no entry"),
+        ("malformed_catalog", "no entry"),
+    ):
         (dump / "mode").write_text(mode)
         with pytest.raises(TransportError, match=detail) as refused:
             transport.produce(REQUEST, SCHEMA, LIMITS)
