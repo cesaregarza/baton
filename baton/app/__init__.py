@@ -57,7 +57,15 @@ from .guard import _tool_signature as _tool_signature
 from .guard import get_access_token as get_access_token
 from .guard import worker_protocol_guard as worker_protocol_guard
 from .lifecycle import GRAPH_WORKER_SHUTDOWN_SECONDS as GRAPH_WORKER_SHUTDOWN_SECONDS
+from .lifecycle import Dispatcher as Dispatcher
+from .lifecycle import IntegrationUnavailable as IntegrationUnavailable
 from .lifecycle import _prepared as _prepared
+from .lifecycle import dashboard as dashboard
+from .lifecycle import log as log
+from .lifecycle import logging as logging
+from .lifecycle import seat as seat
+from .lifecycle import threading as threading
+from .lifecycle import uvicorn as uvicorn
 from .tools import MAX_WAIT_SECONDS as MAX_WAIT_SECONDS
 from .tools import Tools as Tools
 from .tools import _conversation_cursor as _conversation_cursor
