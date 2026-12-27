@@ -18,7 +18,7 @@ from test_dashboard import snapshot, text
 from topic_backing import back_topics
 
 from baton import config as config_module
-from baton import conversations, jobs
+from baton import conversations, jobs, seat
 from baton.config import Config, ConfigError
 from baton.database.store import connect
 
@@ -231,10 +231,12 @@ next = ["done"]
 """
 
 
-def test_seat_needs_lists_what_asks_for_the_seat_role_and_moves_nothing(tmp_path) -> None:
+def test_seat_needs_lists_what_asks_for_the_seat_role_and_moves_nothing(tmp_path, monkeypatch) -> None:
     host = make_seat_host(tmp_path, seat_extra=SEAT_JOBS)
     mine = conversation(host, ("orchestrator", "reviewer", "operator"), title="Ours")
     theirs = conversation(host, ("orchestrator", "reviewer"), title="Not ours")
+    monkeypatch.setattr(seat, "NEEDS_SHOWN", 1)
+    agent_says(host, mine, "earlier request", needs_decision=True)
     agent_says(host, mine, "Alex, pick a date", attention=["operator"], needs_decision=True)
     agent_says(host, mine, "reviewer, check the copy", attention=["reviewer"], needs_decision=True)
     agent_says(host, theirs, "operator should see this?", attention=["reviewer"], needs_decision=True)
@@ -250,7 +252,9 @@ def test_seat_needs_lists_what_asks_for_the_seat_role_and_moves_nothing(tmp_path
     assert response.status == 200
     head = section(body, "<h1>", 'id="decisions"')
     assert "Alex, pick a date" in head
-    assert "reviewer, check the copy" not in head
+    assert "reviewer, check the copy" not in head and "reviewer, check the copy" in body
+    assert "earlier request" not in body
+    assert "Decisions not addressed to you (2)" in body and "Showing the newest 1 of 2." in body
     assert "operator should see this?" not in body, "the seat reads only what its own role may"
     assert "Countersign the order" in body
     assert mailbox(host) == before, "viewing the seat's Needs page acknowledged something"

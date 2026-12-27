@@ -11,7 +11,7 @@ from typing import Any
 from test_dashboard import text
 from test_dashboard_pages import MINE, get, made, needs_items, page_config
 
-from baton import conversations, dashboard, jobs
+from baton import conversations, dashboard, jobs, messages
 from baton.database.store import connect
 
 
@@ -83,7 +83,17 @@ def test_signals_past_the_first_page_are_reachable_once_and_counted(tmp_path, mo
                 conversations.send(conn, config, sender="reviewer", conversation_id=mine, text=f"noise {index:03d}")
     finally:
         conn.close()
+    # A traversal should build each message only on its own page, even though each visit counts all rows.
+    rendered = []
+    as_dict = messages.as_dict
+
+    def record(row, reference):
+        rendered.append(row["text"])
+        return as_dict(row, reference)
+
+    monkeypatch.setattr(messages, "as_dict", record)
     seen, first = walk(config, "/needs", r'<p class="text">([^<]*)</p>', "page=")
+    assert sorted(rendered) == sorted(seen)
     assert sorted(seen) == [f"ask {index:03d}" for index in range(4)]
     assert len(seen) == len(set(seen))
     assert needs_items(first) == ["ask 003", "ask 002"]

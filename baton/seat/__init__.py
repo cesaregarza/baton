@@ -411,7 +411,9 @@ def _needs(config: Config, conn: Connection, session: _Session) -> Response:
     no cursor, no read state. "you replied" means you sent a reply. A plain reply does not approve or resolve
     anything. Only a reply sent with an explicit resolution moves an open post."""
     role = session.role
-    mine, others, replied = conversations.attention_signals(conn, config, role, role, human_replies_only=True)
+    (mine_count, mine), (other_count, others), replied = conversations.attention_page(
+        conn, config, role, role, human_replies_only=True, limit=NEEDS_SHOWN
+    )
 
     def item(conversation: dict[str, Any], entry: dict[str, Any]) -> str:
         attention = entry.get("attention") or []
@@ -431,13 +433,12 @@ def _needs(config: Config, conn: Connection, session: _Session) -> Response:
         )
         return _message(entry, session, where)
 
-    def counted(pairs: list[tuple[dict[str, Any], dict[str, Any]]]) -> tuple[str, str]:
-        shown = pairs[:NEEDS_SHOWN]
-        more = f"Showing the newest {len(shown)} of {len(pairs)}." if len(pairs) > len(shown) else ""
+    def counted(shown: list[tuple[dict[str, Any], dict[str, Any]]], total: int) -> tuple[str, str]:
+        more = f"Showing the newest {len(shown)} of {total}." if total > len(shown) else ""
         return "".join(item(c, e) for c, e in shown) or "<li class=muted>None.</li>", more
 
-    mine_items, mine_more = counted(mine)
-    other_items, other_more = counted(others)
+    mine_items, mine_more = counted(mine, mine_count)
+    other_items, other_more = counted(others, other_count)
     waiting = jobs.list_jobs(conn, waiting_on=role, limit=NEEDS_JOBS)
     total = jobs.count_jobs(conn, waiting_on=role)
     job_items = (
@@ -447,13 +448,13 @@ def _needs(config: Config, conn: Connection, session: _Session) -> Response:
     job_more = f"Showing {len(waiting)} of {total}." if total > len(waiting) else ""
     body = (
         f"{_nav(session)}<h1>Needs you</h1>"
-        f'<p class="muted">{len(mine)} asked for you · {len(others)} decisions not addressed to you · '
+        f'<p class="muted">{mine_count} asked for you · {other_count} decisions not addressed to you · '
         f"{total} job{' is' if total == 1 else 's are'} waiting on you. Each message asked for you, or for a "
         'decision, when it was sent. "you replied" means you sent a reply to it. A plain reply does not '
         "approve or resolve anything. Looking here marks nothing as seen.</p>"
         f'<h2 id="for-you">For you</h2>{f"<p class=muted>{mine_more}</p>" if mine_more else ""}'
         f'<ul class="history">{mine_items}</ul>'
-        f'<details id="decisions"><summary>Decisions not addressed to you ({len(others)})</summary>'
+        f'<details id="decisions"><summary>Decisions not addressed to you ({other_count})</summary>'
         f"{f'<p class=muted>{other_more}</p>' if other_more else ''}"
         f'<ul class="history">{other_items}</ul></details>'
         f'<h2 id="jobs">Jobs waiting on you</h2>{f"<p class=muted>{job_more}</p>" if job_more else ""}'
