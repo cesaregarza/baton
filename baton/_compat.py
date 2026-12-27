@@ -16,3 +16,10 @@ def aliases(old: str, package: ModuleType, names: tuple[str, ...]) -> None:
         sys.modules[f"{old}.{name}"] = module
         if "." not in name:
             setattr(sys.modules[old], name, module)
+
+
+def forward(old: str, implementation: ModuleType) -> None:
+    """An executable alias must wait for its wrapper to load, so python -m can still find it."""
+    if old == "__main__":
+        raise SystemExit(implementation.main())
+    sys.modules[old] = implementation

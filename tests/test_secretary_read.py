@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -259,6 +260,31 @@ def test_the_read_path_opens_baton_read_only_and_writes_nothing(tmp_path, capsys
         assert opened == [(world.config.db_path, 1), (world.config.db_path, 1)]
         assert table_hashes(world.baton) == before and messages.unread(world.baton, "planner") == unread
         assert not world.state_path.exists()
+
+
+def test_existing_scripts_share_secretary_types_and_module_state() -> None:
+    from baton.agents import secretary as legacy
+    from baton.experiments import secretary
+
+    assert legacy.Secretary is secretary.Secretary and legacy.Policy is secretary.Policy
+    for path in ("attention.decide", "attention.state", "harness.run", "inbox.read", "connections.model"):
+        assert import_module(f"baton.agents.secretary.{path}") is import_module(f"baton.experiments.secretary.{path}")
+    for path in ("__main__", "hooks", "worker"):
+        assert import_module(f"baton.integrations.secretary.{path}") is import_module(
+            f"baton.experiments.secretary.integration.{path}"
+        )
+
+
+def test_existing_decision_and_worker_commands_still_reach_the_parser() -> None:
+    for module, option in (
+        ("baton.secretary_decide", "--state"),
+        ("baton.agents.secretary.attention.decide", "--state"),
+        ("baton.experiments.secretary.attention.decide", "--state"),
+        ("baton.integrations.secretary", "--instance"),
+        ("baton.experiments.secretary.integration", "--instance"),
+    ):
+        result = subprocess.run([sys.executable, "-m", module, "--help"], capture_output=True, text=True, check=True)
+        assert option in result.stdout and "RuntimeWarning" not in result.stderr, module
 
 
 def test_the_standalone_entry_prints_the_same_page_and_exit_status_as_the_subcommand(tmp_path, capsys) -> None:
