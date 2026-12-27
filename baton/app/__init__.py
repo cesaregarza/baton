@@ -52,6 +52,7 @@ from .catalog import SEARCH_TOOLS as SEARCH_TOOLS
 from .catalog import TOKEN_ARGUMENT as TOKEN_ARGUMENT
 from .catalog import TOOLS as TOOLS
 from .catalog import WIKI_TOOLS as WIKI_TOOLS
+from .catalog import enabled_tools
 from .guard import HOURLY_LIMITS as HOURLY_LIMITS
 from .guard import Guard as Guard
 from .guard import _call_context as _call_context
@@ -109,16 +110,7 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
     )
     if provider is not None:
         auth.register_login_routes(server, provider)
-    for name, scope, read_only in (
-        TOOLS
-        + (CONVERSATION_TOOLS if config.conversations.enabled else ())
-        + (SEARCH_TOOLS + ARTIFACT_TOOLS + GRAPH_TOOLS if config.search.enabled else ())
-        + (WIKI_TOOLS if config.wiki.enabled else ())
-        + (FOR_YOU_TOOLS if config.for_you.enabled else ())
-        + (ASSIGNMENT_TOOLS if config.assignments.enabled else ())
-        + (ASSIGNMENT_PEER_TOOLS if config.assignments.enabled and config.assignments.peer_questions else ())
-        + (ASSIGNMENT_RESULT_TOOLS if config.assignments.enabled and config.assignments.result_review else ())
-    ):
+    for name, scope, read_only in enabled_tools(config):
         server.add_tool(
             guard.wrap(name, scope, getattr(tools, name)),
             name=name,

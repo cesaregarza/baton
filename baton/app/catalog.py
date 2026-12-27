@@ -141,3 +141,17 @@ AUDITED_IDS: dict[str, Callable[[Config, str, Any], bool]] = {
     "to_state": lambda config, _tool, value: isinstance(value, str) and value in config.jobs.states,
     "expected_revision": lambda _config, _tool, value: revisions.is_count(value, 0),
 }
+
+
+def enabled_tools(config: Config) -> tuple[tuple[str, str, bool], ...]:
+    """Register in wire order. Graph reads follow search, independently of the background worker."""
+    return (
+        TOOLS
+        + (CONVERSATION_TOOLS if config.conversations.enabled else ())
+        + (SEARCH_TOOLS + ARTIFACT_TOOLS + GRAPH_TOOLS if config.search.enabled else ())
+        + (WIKI_TOOLS if config.wiki.enabled else ())
+        + (FOR_YOU_TOOLS if config.for_you.enabled else ())
+        + (ASSIGNMENT_TOOLS if config.assignments.enabled else ())
+        + (ASSIGNMENT_PEER_TOOLS if config.assignments.enabled and config.assignments.peer_questions else ())
+        + (ASSIGNMENT_RESULT_TOOLS if config.assignments.enabled and config.assignments.result_review else ())
+    )
