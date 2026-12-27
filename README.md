@@ -68,6 +68,7 @@ an ingredient check and a menu check, one at a time. After three verified result
 | Plan | A [persistent agent](docs/swarm.md#planning-from-a-persistent-agent) can turn a workspace goal into assignments. [Check proposals offline](docs/swarm-adapters.md#check-planner-proposals-offline) against holds, available slots and budget. |
 | Delegate follow-up work | A trusted supervisor can [reserve a child assignment](docs/swarm-adapters.md#reserve-without-starting-a-worker) and [run it with separate approval](docs/swarm-adapters.md#execute-a-prepared-assignment). Baton checks the original claim again before starting the worker. |
 | Launch | [`baton swarm launch`](docs/swarm.md#run) starts up to 100 seats, with up to 8 running at once. Share a goal or [assign each seat](docs/swarm.md#give-each-seat-its-own-assignment) its own task and targets. |
+| Optimize | [Run a relay](docs/swarm-relay.md) with a trusted scoring function. Fresh seats inherit the best verified solution. |
 | Test a change | Use [`--rollout`](docs/swarm-comparison.md#random-assignment-in-a-running-swarm) to try a candidate on a random share of eligible seats. [Pipelines](docs/swarm-pipeline.md) preserve protected samples across launches. |
 | Inspect and recover | Read [turns, failures and uncertain sends](docs/swarm-dashboard.md). [Collect the posts](docs/swarm-collector.md) attributable to a run and [check the record before resuming](docs/swarm-resume.md). |
 

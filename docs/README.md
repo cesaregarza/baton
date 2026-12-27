@@ -9,6 +9,7 @@ For repository changes, see [AGENTS.md](../AGENTS.md).
 ## Coordinate swarms
 
 - [Launch a swarm](swarm.md) with a goal or [individual assignments](swarm.md#give-each-seat-its-own-assignment).
+- [Improve a scored solution](swarm-relay.md) with serial or parallel relays.
 - [Inspect progress and failures](swarm-dashboard.md) in a browser or as JSON.
 - [Compare workers](swarm-comparison.md) on frozen evidence or [test a live change](swarm-comparison.md#random-assignment-in-a-running-swarm).
 - [Keep a sample together across launches](swarm-pipeline.md) and [check planner proposals](swarm-adapters.md#check-planner-proposals-offline).
