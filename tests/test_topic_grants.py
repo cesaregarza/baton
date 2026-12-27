@@ -18,7 +18,7 @@ import hashlib
 import json
 import logging
 import re
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 import pytest
 import topic_grant_support as support
@@ -529,6 +529,12 @@ def test_the_default_listing_holds_only_pending_and_active_grants(build_world):
     everything = {one["id"]: one["state"] for one in w.tg.list_grants(w.db, include_all=True)}
     assert everything == {ids[name]: name for name in ids}
 
+    # Filtering a row from the default view must not hide corrupt data.
+    w.edit(ids["revoked"], capabilities="[")
+    for include_all in (False, True):
+        with pytest.raises(json.JSONDecodeError):
+            w.tg.list_grants(w.db, include_all=include_all)
+
 
 def test_a_listing_reads_the_clock_each_time(build_world):
     w = build_world()
@@ -574,7 +580,10 @@ def test_listing_orders_by_proposal_time_then_id(build_world):
     assert [one["id"] for one in w.tg.list_grants(w.db)] == [early, middle, late]
     w.clock.now = START + timedelta(hours=5)
     tied = [w.reid(w.propose(), f"tgr_000000000000000{number}")["id"] for number in (4, 3, 2, 1)]
-    assert [one["id"] for one in w.tg.list_grants(w.db, include_all=True)][3:] == sorted(tied)
+    same_time = w.clock.now.astimezone(timezone(timedelta(hours=8)))
+    w.edit(tied[-1], proposed_at=same_time.isoformat())
+    for include_all in (False, True):
+        assert [one["id"] for one in w.tg.list_grants(w.db, include_all=include_all)][3:] == sorted(tied)
 
 
 def test_listing_writes_nothing(build_world):
