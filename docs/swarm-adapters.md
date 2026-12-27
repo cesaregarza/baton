@@ -450,6 +450,13 @@ release or retry.
 
 ## Execute a prepared assignment
 
+The launcher derives the prompt and scope without calling an adapter or contacting a host.
+After `execution.one` verifies the claim and consumes the key, the launcher runs that seat in
+the locked original record. Execution retains the independent grants at reservation, admission
+and final start, captures output and verifies settlement. Direct dispatch still calls
+`launcher.launch` with a fresh record. Both paths use guest seats. A host-issued worker
+credential belongs to a different assignment and cannot substitute for a guest login.
+
 This is an opt-in trusted Python API. No scheduler, command or service enables it. For offline checks
 use a scripted host and process boundary, as in `tests/test_swarm_dispatch.py`. Any actual host or
 client use requires separate approval. Keep the original claim and binding, verified inputs and

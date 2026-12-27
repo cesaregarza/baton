@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from baton.database import Connection, Row
 from baton.swarm import launcher, queue, receipts, reservation, settlement
-from baton.swarm.adapter import LaunchAdapter, Recovery, Reporter, Seat, SeatPlan
+from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan
 from baton.swarm.dispatch import _require
 from baton.swarm.feedback import Snapshot
 from baton.swarm.observer import HandoffStopped, Observer
@@ -107,7 +107,7 @@ class _Guard(LaunchAdapter):
     def seat(self, plan: SeatPlan) -> Seat:
         choice = self.booking.offer.selection
         _require(plan == SeatPlan(self.candidate.claim.run, 1, 1, choice.goal.workspace, choice.proposal.assignment))
-        return Seat(brief=choice.brief, policy=choice.goal.policy, selection="assigned")
+        return choice._seat()
 
     def observe(self, event: dict[str, Any]) -> None:
         _require(event["run"] == self.candidate.claim.run and event["seat"] == 1)
@@ -222,40 +222,18 @@ class _Capture:
 def _run(guard: _Guard, bearer: str, client: Provider, recorder: receipts.Recorder) -> dict[str, Any]:
     candidate = guard.candidate
     request, claim = candidate.request, candidate.claim
-    choice = request.offer.selection
-    plan = dict(
-        run=claim.run,
-        workspace=choice.goal.workspace,
-        provider=request.provider,
-        model=request.model,
-        pipeline=claim.pipeline,
-    )
-    recovery = Recovery(
-        candidate.account,
-        lambda seat: guard.active(seat, "admit"),
-        before_start=lambda seat: guard.active(seat, "start"),
-    )
-    reporter = Reporter(guard, claim.run, recovery)
-    work = launcher._assigned(
-        (choice.proposal.assignment,), guard, plan, str(recorder.path), receipts.EVIDENCE, choice.stage
-    )
-    _require(guard.booking.ready() and recorder.can_start())
-    seats = launcher._seats(
-        candidate.host,
-        bearer,
+    report = candidate._launch().execute(
         recorder,
-        reporter,
-        candidate.queue,
-        plan,
-        launcher._workers(plan, _Capture(guard, client), None, None),
-        1,
-        work,
-        choice.goal.objective,
-        1,
-        launcher.DEFAULT_TIMEOUT,
-        guard.booking.stop,
+        run=claim.run,
+        pipeline=claim.pipeline,
+        bearer=bearer,
+        adapter=guard,
+        client=_Capture(guard, client),
+        ready=guard.booking.ready,
+        admit=lambda seat: guard.active(seat, "admit"),
+        before_start=lambda seat: guard.active(seat, "start"),
+        stop=guard.booking.stop,
     )
-    report = launcher._recovered(recorder, reporter, plan, seats)
     (seat,) = report["seats"]
     if seat["state"] == "may_have_started":
         guard.starts = None

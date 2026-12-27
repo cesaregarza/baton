@@ -233,8 +233,81 @@ def _assigned(
             raise InvalidRequest("a pipeline needs an EVIDENCE record")
         if datadir.canonical(record).is_relative_to(datadir.canonical(stage.pipeline.directory)):
             raise InvalidRequest("keep launch records outside the private pipeline directory")
+    return _work(work, own, stage)
+
+
+def _work(work: tuple[Assignment, ...], own: tuple[Seat, ...], stage: Stage | None) -> Work:
+    """Apply pipeline restrictions and derive the same identities for preview and launch."""
+    if stage is not None:
         own = tuple(restrict(task, seat) for task, seat in zip(work, own, strict=True))
     return tuple((task, seat, task.identity() | seat.identity()) for task, seat in zip(work, own, strict=True))
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class _PreparedSeat:
+    """The one private seat whose route is sealed before execution. Carries no authority."""
+
+    host: str
+    account: str
+    shared: queue.Queue
+    workspace: str
+    goal: str
+    provider: str
+    model: str
+    stage: Stage
+    assignment: Assignment
+    seat: Seat
+
+    def route(self) -> tuple[str, str]:
+        """Compute the execution scope and prompt without a host, client, adapter callback or record."""
+        _require_bounds(self.workspace, self.model, 1, self.goal, 1, DEFAULT_TIMEOUT)
+        work = _work((self.assignment,), (self.seat,), self.stage)
+        if work[0][1].policy != self.seat.policy:
+            raise InvalidRequest("a prepared seat needs the exact pipeline policy")
+        shared_goal = PROMPT.format(agents=1, workspace=self.workspace, goal=self.goal.strip())
+        prompt = _prompts(receipts.Unrecorded(), shared_goal, 1, work, None, {})[1][1]
+        scope = _scope_digest(
+            self.host, self.account, self.shared, 1, DEFAULT_TIMEOUT, adapter=True, client=True, before_start=True
+        )
+        return scope, prompt
+
+    def execute(
+        self,
+        recorder: receipts.Recorder,
+        *,
+        run: str,
+        pipeline: str,
+        bearer: str,
+        adapter: LaunchAdapter,
+        client: Provider,
+        ready: Callable[[], bool],
+        admit: Callable[[SeatPlan], bool],
+        before_start: Callable[[SeatPlan], bool],
+        stop: threading.Event,
+    ) -> dict[str, Any]:
+        """Use only the supervised original record, after the caller commits consumption of this key."""
+        plan = dict(run=run, workspace=self.workspace, provider=self.provider, model=self.model, pipeline=pipeline)
+        recovery = Recovery(self.account, admit, before_start=before_start)
+        reporter = Reporter(adapter, run, recovery)
+        work = _assigned((self.assignment,), adapter, plan, str(recorder.path), receipts.EVIDENCE, self.stage)
+        if not ready() or not recorder.can_start():
+            raise InvalidRequest("cannot confirm assignment dispatch")
+        seats = _seats(
+            self.host,
+            bearer,
+            recorder,
+            reporter,
+            self.shared,
+            plan,
+            _workers(plan, client, None, None),
+            1,
+            work,
+            self.goal,
+            1,
+            DEFAULT_TIMEOUT,
+            stop,
+        )
+        return _recovered(recorder, reporter, plan, seats)
 
 
 def _ordinary_draw(

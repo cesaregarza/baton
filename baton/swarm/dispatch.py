@@ -42,6 +42,9 @@ class Selection:
     def key(self) -> str:
         return self.proposal.assignment.id
 
+    def _seat(self) -> Seat:
+        return Seat(brief=self.brief, policy=self.goal.policy, selection="assigned")
+
 
 @dataclass(frozen=True, kw_only=True, repr=False)
 class Request:
@@ -127,7 +130,7 @@ class _Guard(LaunchAdapter):
         _require(plan.seat == plan.agents == 1 and plan.workspace == choice.goal.workspace)
         _require(plan.assignment == choice.proposal.assignment)
         self.plan = replace(plan, provider=self.request.provider, model=self.request.model)
-        return Seat(brief=choice.brief, policy=choice.goal.policy, selection="assigned")
+        return choice._seat()
 
     def observe(self, event: dict[str, Any]) -> None:
         _require(event["run"] == self.plan.run and event["seat"] == 1)
