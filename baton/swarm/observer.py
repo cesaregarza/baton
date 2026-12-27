@@ -40,6 +40,15 @@ class Result[T]:
     report: T | None = None
 
 
+@dataclass(frozen=True, repr=False)
+class Cursor:
+    """The last applied input, if any, and the independent persisted STOP cutoff."""
+
+    position: int | None
+    pin: str | None
+    stopped_through: int | None
+
+
 class HandoffStopped(Exception):
     """A failed callback coincided with STOP, and the observer committed the stop."""
 
@@ -204,6 +213,22 @@ class Observer:
                     if (row["workspace"], row["device"], row["inode"]) != (self.workspace, info.st_dev, info.st_ino):
                         raise InvalidRequest("observer store does not match this workspace or file")
                     yield db, row
+
+    @contextmanager
+    def cursor(self) -> Generator[Cursor]:
+        """Read one snapshot through a local check. Never replay, preview, grant or change STOP."""
+        with self._transaction(read_only=True) as (db, state):
+            through = state["stopped_through"]
+            if through is not None and (type(through) is not int or through < 0):
+                raise InvalidRequest("invalid stop cutoff")
+            latest = _latest(db)
+            if latest is None:
+                yield Cursor(None, None, through)
+                return
+            position, pin = latest["position"], latest["pin"]
+            if type(position) is not int or position < 0 or not receipts.FIELDS["digest"](pin):
+                raise InvalidRequest("invalid applied observation")
+            yield Cursor(position, pin, through)
 
     @contextmanager
     def current(
