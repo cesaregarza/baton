@@ -29,7 +29,7 @@ underscore, can change without notice.
 | `baton.swarm.policy.Policy` | One seat's limits. |
 | `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
 | `baton.swarm.observer` | `Observer.create`, `Observer.advance` and `Result` for a [private cursor](#keep-a-private-observer-cursor) over verified `feedback.Snapshot` inputs. |
-| `baton.swarm.reservation` | [Book one private child](#reserve-without-starting-a-worker) with `one`, `Offer`, `Request` and `parent_ref`. [Prepare the reserved assignment](#prepare-a-reserved-assignment) with `prepare`, `record_digest`, `Claim`, `Preparation` and `Prepared`. |
+| `baton.swarm.reservation` | [Book one private child](#reserve-without-starting-a-worker) with `one`, `Offer`, `Request` and `parent_ref`. [Prepare the reserved assignment](#prepare-a-reserved-assignment) with `prepare`, `record_digest`, `Claim`, `Preparation` and `Prepared`. Check it with `inspect_claim` and `ClaimEvidence`. |
 | `baton.swarm.dispatch` | `one`, `Selection`, `Request` and `record_path` for [one reserved assignment](#dispatch-one-selected-assignment). |
 | `baton.swarm.results.ResultForm` | The one result a seat may post. See [One validated result](#one-validated-result). |
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
@@ -397,6 +397,15 @@ result = reservation.prepare(
     now=now,
 )
 ```
+
+Outside a grant or pipeline transaction, call
+`reservation.inspect_claim(pipeline=pipeline, store=store, claim=claim)` to check both stores.
+Compare its `receipt` to the fingerprint of the complete inspected record and its `binding` to
+the independently retained handoff digest. A `planned` claim has no binding. A `bound` claim has
+a saved digest, but only fresh preparation can check it against a proposed route.
+A `consumed` claim can already have an `output` digest while terminal confirmation is still missing.
+Only `returned` and `not_started` report a verified settlement. Hold on `InvalidRequest`.
+This read cannot authorize, settle, release capacity or establish review.
 
 Use the latest committed observation for `position` and `pin`. The original pin stays in `claim.plan`.
 The trusted `select(snapshot, own)` must reopen verified inputs and return the deterministic winning

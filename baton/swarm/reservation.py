@@ -18,12 +18,14 @@ from baton.database import Connection, Row
 from baton.errors import InvalidRequest
 from baton.swarm import dispatch, launcher, queue, receipts, settlement
 from baton.swarm.adapter import MAX_BRIEF, Seat
-from baton.swarm.dispatch import _occupied, _require, _store, _utc, record_path
+from baton.swarm.dispatch import _occupied, _require, _utc, record_path
 from baton.swarm.feedback import Outcome, Snapshot
 from baton.swarm.observer import HandoffStopped, Observer
 from baton.swarm.pipeline import PrivateOutput
 from baton.swarm.pipeline.lineage import digest
 from baton.swarm.settlement import Claim as Claim
+from baton.swarm.settlement import ClaimEvidence as ClaimEvidence
+from baton.swarm.settlement import inspect_claim as inspect_claim
 
 
 @dataclass(frozen=True, kw_only=True, repr=False)
@@ -47,28 +49,12 @@ class Request:
     max_pending_micros: int
 
 
-def _identity(path: Path) -> tuple[int, int]:
-    info = _store(path)
-    return info.st_dev, info.st_ino
-
-
 def _plan(
     path: Path, *, phase: str = "reserve", prompt: str | None = None
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     names, records, saved = receipts._snapshot(path)
+    settlement.require_plan(names, records, saved, phase=phase, prompt=prompt)
     run = saved["run"]
-    _require(run["state"] == "unfinished")
-    expected = ["plan", "bound"]
-    files = {receipts.RUN_LOG}
-    if phase != "reserve":
-        expected.append("assigned")
-        _require(records[2]["assignments"] == [prompt])
-    if phase == "start":
-        expected.extend(["admitted", "identity", "starting"])
-        files.update({"intact-1", "sends-1.jsonl"})
-        (seat,) = saved["seats"]
-        _require(seat["send_log"] == "incomplete" and not (seat["sends"] or seat["attempts"] or seat["reads"]))
-    _require(names == files and [r["event"] for r in records] == expected)
     return run, records[1], settlement.origin(path, records)
 
 
@@ -166,7 +152,7 @@ class _Booking:
         return self.request.offer
 
     def ready(self) -> bool:
-        _require(_identity(self.request.store) == self.request.store_identity)
+        _require(settlement.store_identity(self.request.store) == self.request.store_identity)
         _require(_utc(self.now()) < self.offer.selection.expires)
         return not self.stop.is_set()
 
@@ -321,7 +307,7 @@ def one(
             if pair is None or stop.is_set():
                 return {"status": "stopped", "starts": 0}
             _options(provider, model, max_pending, max_pending_micros)
-            root = _identity(store)
+            root = settlement.store_identity(store)
             current, previous = pair
             initial = select(current, previous)
             if initial is None:
@@ -537,7 +523,7 @@ def _candidate(
     if original is None or current.goal.policy.revision != pin:
         raise InvalidRequest("missing original or current evidence")
     _options(provider, model, max_pending, max_pending_micros)
-    root = _identity(store)
+    root = settlement.store_identity(store)
     selected = select(original, None)
     if selected is None:
         raise InvalidRequest("no original winner")

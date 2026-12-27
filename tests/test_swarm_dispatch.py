@@ -1149,6 +1149,28 @@ def test_progress_reports_invalid_binding_without_dropping_the_claim(planned, ba
     assert saved["attempts"][-1]["receipt"] == "mismatch" and "private malformed" not in json.dumps(saved)
 
 
+def test_claim_read_matches_only_the_original_plan_and_binding(planned, tmp_path):
+    original, path, prepare = planned
+    pipeline, claim = original.selection.stage.pipeline, prepare.keywords["claim"]
+    read = partial(reservation.inspect_claim, pipeline=pipeline, store=path.parent, claim=claim)
+    before = test_swarm.unchanged(path)
+    receipt = receipts.fingerprint(receipts.inspect(path))
+    assert read() == reservation.ClaimEvidence("planned", receipt, None)
+    prepared = prepare()
+    assert prepared.status == "ready" and prepared.binding
+    history = tables(pipeline.transaction(read_only=True))
+    assert read() == reservation.ClaimEvidence("bound", receipt, prepared.binding)
+    for changed in (dict(version=3), dict(plan="0" * 64), dict(receipt="0" * 64), dict(run=original.parent.run)):
+        with pytest.raises(InvalidRequest):
+            read(claim=replace(claim, **changed))
+    assert before == test_swarm.unchanged(path) and not queue.tickets()
+    assert history == tables(pipeline.transaction(read_only=True))
+    moved = path.rename(tmp_path / "original")
+    shutil.copytree(moved, path)
+    with pytest.raises(InvalidRequest):
+        read()
+
+
 def test_progress_retains_incomplete_disputed_and_orphan_claims(planned, tmp_path):
     original, path, prepare = planned
     pipeline = original.selection.stage.pipeline
@@ -1159,6 +1181,7 @@ def test_progress_retains_incomplete_disputed_and_orphan_claims(planned, tmp_pat
         store=path.parent,
         replay=prepare.keywords["replay"],
     )
+    read = partial(reservation.inspect_claim, pipeline=pipeline, store=path.parent, claim=prepare.keywords["claim"])
     parent = path.parent / "north.north"
     alias = path.parent / "north.former"
     path.rename(alias)
@@ -1175,6 +1198,8 @@ def test_progress_retains_incomplete_disputed_and_orphan_claims(planned, tmp_pat
     with pipeline.transaction() as (db, _):
         db.execute("UPDATE attempts SET disputed=1 WHERE run=?", (original.parent.run,))
     assert [r["receipt"] for r in report()["attempts"]] == ["disputed", "mismatch"]
+    with pytest.raises(InvalidRequest):
+        read()
     with pipeline.transaction() as (db, _):
         db.execute("DELETE FROM attempts WHERE state='planned'")
         db.execute("DELETE FROM decisions WHERE identity='north/1'")
@@ -1182,6 +1207,8 @@ def test_progress_retains_incomplete_disputed_and_orphan_claims(planned, tmp_pat
     assert held["incomplete"]
     assert held["unattached_decisions"] == held["unattached_launches"] == 1
     assert held["orphan_records"] == [receipts.prompt_digest("verify")]
+    with pytest.raises(InvalidRequest):
+        read()
     assert held["attempts"][0]["receipt"] == "unlinked"
     assert held["committed_micros"] == 4 and len(held["reservations"]) == 1
     with pytest.raises(InvalidRequest, match="intact private"):
@@ -1461,9 +1488,16 @@ def test_lost_terminal_reply_recovers_only_the_original_complete_execution(produ
         lost = run()
     assert lost["status"] == "held" and lost["starts"] == 1
     assert receipts.inspect(path)["run"]["state"] == "finished" and execution.receipt(**proof)["status"] == "held"
+    read = partial(reservation.inspect_claim, pipeline=pipeline, store=path.parent, claim=proof["claim"])
+    history = tables(pipeline.transaction(read_only=True))
+    pending = read()
+    assert pending.status == "consumed" and pending.binding == proof["binding"]
+    assert pending.receipt == receipts.fingerprint(receipts.inspect(path))
+    assert tables(pipeline.transaction(read_only=True)) == history and execution.receipt(**proof)["status"] == "held"
     assert execution.recover(**(proof | {"binding": "0" * 64}))["status"] == "held"
     first = execution.recover(**proof)
     assert first["status"] == "replayed" and first["starts"] == 0 and execution.receipt(**proof) == first
+    assert read() == replace(pending, status="returned") and pending.output == first["output"]
     assert run() == first and host.count("start") == 2
     (path / "intact-1").unlink()
     assert execution.recover(**proof)["status"] == run()["status"] == "held"
@@ -1537,6 +1571,7 @@ def test_settlement_cannot_collect_a_copy_or_accept_a_changed_output_or_another_
     result = run()
     assert result["status"] == "returned"
     pipeline = original.selection.stage.pipeline
+    read = partial(reservation.inspect_claim, pipeline=pipeline, store=path.parent, claim=prepare.keywords["claim"])
     copy = shutil.copytree(path, tmp_path / "copy")
     with pytest.raises(InvalidRequest, match="settled reservation"):
         pipeline.collect(copy)
@@ -1545,6 +1580,8 @@ def test_settlement_cannot_collect_a_copy_or_accept_a_changed_output_or_another_
             "UPDATE decisions SET details=json_set(details, '$.output', ?) WHERE identity='verify/2'",
             ("0" * 64,),
         )
+    with pytest.raises(InvalidRequest):
+        read()
     assert run()["status"] == "held"
     with pytest.raises(InvalidRequest, match="settled reservation"):
         pipeline.collect(path)
@@ -1557,6 +1594,8 @@ def test_settlement_cannot_collect_a_copy_or_accept_a_changed_output_or_another_
             """INSERT INTO decisions SELECT 'former/3', signature, json_set(details, '$.assignment_id', 'former')
                FROM decisions WHERE identity='verify/2'"""
         )
+    with pytest.raises(InvalidRequest):
+        read()
     assert run()["status"] == "held"
     with pytest.raises(InvalidRequest, match="settled reservation"):
         pipeline.collect(path)
@@ -1601,6 +1640,8 @@ def test_proven_nonstart_frees_capacity_only_under_its_own_grant(producer, host,
     assert saved["run"]["state"] == "finished" and saved["seats"][0]["outcome"] == "not_started"
     assert host.count("start") == host.count("claim_alias") == 1 and not queue.tickets()
     assert execution.recover(**proof)["status"] == "held" and report()["committed_micros"] == 4
+    read = partial(reservation.inspect_claim, pipeline=pipeline, store=path.parent, claim=claim)
+    assert read().status == "consumed"
     assert execution.settle_not_started(**proof, authorize=lambda _: 1)["status"] == "held"
     assert report()["committed_micros"] == 4
     grants = []
@@ -1612,6 +1653,7 @@ def test_proven_nonstart_frees_capacity_only_under_its_own_grant(producer, host,
     final = execution.settle_not_started(**proof, authorize=authorize)
     assert len(grants) == 1 and final["status"] == "not_started" and final["starts"] == 0
     assert final["state"] == ("untouched" if window == "unchanged_wake" else "admitted")
+    assert read() == reservation.ClaimEvidence("not_started", final["receipt"], binding)
     assert "output" not in final and not final["reviewed"]
     assert execution.receipt(**proof) == execution.recover(**proof) == final
     assert execution.settle_not_started(**proof, authorize=pytest.fail) == final
@@ -1716,6 +1758,8 @@ def test_refusal_before_start_releases_only_pending_capacity_with_a_grant(produc
     else:
         assert seat["reason"] == failure and seat["outcome"] == ("failed" if failure == "local_setup" else "refused")
     assert execution.settle_not_started(**proof, authorize=lambda _: False)["status"] == "held"
+    read = partial(reservation.inspect_claim, pipeline=pipeline, store=path.parent, claim=claim)
+    assert read().status == "consumed"
     assert execution.settle_not_started(**proof, authorize=lambda _: 1)["status"] == "held"
     assert report()["committed_micros"] == 4
     released = execution.settle_not_started(**proof, authorize=lambda request: request.outcome == seat["outcome"])
