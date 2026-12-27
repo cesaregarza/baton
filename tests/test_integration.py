@@ -126,3 +126,86 @@ def test_the_mcp_endpoint_refuses_a_foreign_host_header(start_host) -> None:
         "Accept": "application/json, text/event-stream",
     }
     assert httpx.post(host.mcp_url, json={}, headers=headers).status_code == 421
+
+
+def test_host_prepares_before_start_and_stops_workers_and_views_even_on_server_failure(monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from baton import app
+    from baton.app import lifecycle
+    from baton.experiments.graph import worker
+
+    log = []
+
+    class Thread:
+        def __init__(self, *, target, args, daemon, name):
+            assert daemon and args[-1] is stop
+            self.name = name
+
+        def start(self):
+            log.append(("start", self.name))
+
+        def join(self, timeout):
+            log.append(("join", self.name, timeout))
+
+    def broken():
+        log.append("failed")
+        raise ValueError("synthetic failure")
+
+    def view(name):
+        log.append(name)
+        return SimpleNamespace(
+            shutdown=lambda: log.append(("shutdown", name)), server_close=lambda: log.append(("close", name))
+        )
+
+    def server(*args, **kwargs):
+        log.append("serve")
+        if fails:
+            raise RuntimeError("synthetic server failure")
+
+    def dispatcher(config, integrations):
+        log.append(("dispatcher", tuple(integrations)))
+        return SimpleNamespace(run=None)
+
+    stop = SimpleNamespace(set=lambda: log.append("stop"))
+    monkeypatch.setattr(app.os, "umask", lambda mask: None)
+    monkeypatch.setattr(app, "load_enabled", lambda config: integrations)
+    monkeypatch.setattr(app, "create_app", lambda config, items: log.append(("register", tuple(items))))
+    monkeypatch.setattr(lifecycle, "Dispatcher", dispatcher)
+    monkeypatch.setattr(lifecycle, "threading", SimpleNamespace(Event=lambda: stop, Thread=Thread))
+    monkeypatch.setattr(lifecycle.uvicorn, "run", server)
+    monkeypatch.setattr(lifecycle.dashboard, "start", lambda c: view("dashboard"))
+    monkeypatch.setattr(lifecycle.seat, "start", lambda c: view("seat"))
+    monkeypatch.setattr(worker, "serve", lambda *_: None)
+
+    for fails in (False, True):
+        log.clear()
+        config = SimpleNamespace(listen_host="localhost", listen_port=0, graph_worker=SimpleNamespace(enabled=fails))
+        integrations = {}
+        if fails:
+            integrations = {
+                "offline": SimpleNamespace(prepare=broken, run=lambda _: None),
+                "working": SimpleNamespace(prepare=lambda: log.append("ready"), run=lambda _: None),
+            }
+            with pytest.raises(RuntimeError, match="synthetic server failure"):
+                app.serve(config)
+        else:
+            app.serve(config)
+        assert log == [
+            ("register", tuple(integrations)),
+            *(["failed", "ready"] if fails else []),
+            ("dispatcher", ("working",) if fails else ()),
+            ("start", "wakes"),
+            *([("start", "working"), ("start", "graph-worker")] if fails else []),
+            "dashboard",
+            "seat",
+            "serve",
+            "stop",
+            *([("join", "graph-worker", 60)] if fails else []),
+            ("shutdown", "dashboard"),
+            ("close", "dashboard"),
+            ("shutdown", "seat"),
+            ("close", "seat"),
+        ]
