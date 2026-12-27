@@ -40,6 +40,7 @@ from baton.errors import BatonError, Forbidden
 from baton.messages import content as message_content
 from baton.swarm import assignments, bridge, journal, launcher, queue, receipts, recovery
 from baton.swarm.providers import PROVIDERS, Codex, Turn
+from baton.swarm.readings import Readings
 
 # A stand-in for the Codex CLI. It lists a model catalog whose entries add tools, as the real client's do. For
 # `exec` it reads its catalog and MCP server from the same `-c` overrides the real client takes, does what the
@@ -2264,7 +2265,21 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
     def forbidden(*args, **kwargs):
         pytest.fail("a page with nothing to ask about reached for the host or a token")
 
+    readings = Readings()
+    saved, files = readings.inspect(record), saved_bytes(record)
+
+    def repeat(expected, connect):
+        # Reusing a reading saves exactly one inspection and never reuses the host's answer.
+        calls = list(asked_of_host)
+        asked_of_host.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(receipts, "inspect", lambda path: pytest.fail("duplicate inspection"))
+            shared = recovery.reconcile(record, connect, expected["page"]["offset"], readings=readings)
+        assert shared == expected and shared["released"] == 0 and asked_of_host == calls
+        assert readings.inspect(record) == saved and saved_bytes(record) == files
+
     report = recovery.reconcile(record, host(good))
+    repeat(report, host(good))
     assert hosts(report) == [committed, explicit, committed, committed]
     assert not set(receipts.WORK) & set(report["seats"][0])  # a run with no assignments reports none
     assert report["host"] == {"asked": 3, "failure": None}
@@ -2339,13 +2354,25 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
 
     for second, word in failing:
         opened.clear()
+        asked_of_host.clear()
         report = recovery.reconcile(record, then(second))
         assert report["host"] == {"asked": 2, "failure": word} and "the-secret" not in json.dumps(report)
         assert len(opened) == 1  # one connection for the page, and none opened again after the failure
         assert hosts(report) == [committed, explicit, {"status": "unknown", "reason": word}]
         # The page says where to ask again: at the send that got no answer, with it and one more still to go.
         assert report["page"] == {"offset": 0, "unknown_sends": 4, "next_offset": 2, "remaining": 2}
+        repeat(report, then(second))
+        assert len(opened) == 2
     assert hosts(recovery.reconcile(record, host(good), 2)) == [committed, committed]
+
+    # A bare unknown is a complete answer, so the other lookups still happen.
+    def unknown_answer(asked: dict) -> dict:
+        return {"status": "unknown"}
+
+    asked_of_host.clear()
+    unanswered = recovery.reconcile(record, host(unknown_answer))
+    repeat(unanswered, host(unknown_answer))
+    assert unanswered["host"] == {"asked": 3, "failure": None}
 
     # A connection that cannot be opened, as to a host without the tool, is the first lookup's failure.
     @asynccontextmanager
@@ -2395,6 +2422,7 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
         while offset is not None:
             asked_of_host.clear()
             pages.append(recovery.reconcile(record, host(good), offset))
+            repeat(pages[-1], host(good))
             assert len(asked_of_host) == pages[-1]["host"]["asked"]
             offset = pages[-1]["page"]["next_offset"]
         patch.setattr(recovery, "PAGE", 1)
@@ -2426,6 +2454,8 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
     with open(record / "sends-1.jsonl", "ab") as file:
         file.write(json.dumps(forged).encode() + b'\n{"at":"2026')
     asked_of_host.clear()
+    with pytest.raises(OSError):
+        recovery.reconcile(record, forbidden, readings=readings)
     torn = recovery.reconcile(record, host(good))
     assert (torn["seats"][0]["send_log"], torn["host"]["asked"], len(hosts(torn))) == ("damaged", 3, 4)
     assert forged["request_id"] not in json.dumps([torn, asked_of_host])
@@ -2435,9 +2465,13 @@ def test_a_reconcile_trusts_only_a_whole_matching_answer_and_asks_nothing_it_can
     bridge_send(RecordedHost(), log)
     assert recorder.outcome(1, {"outcome": "failed", "reason": "client_not_started"})
     recorder.close()
-    assert hosts(recovery.reconcile(tmp_path / "never", forbidden)) == [
-        {"status": "unknown", "reason": "unusable_record"}
-    ]
+    never = recovery.reconcile(tmp_path / "never", forbidden)
+    assert hosts(never) == [{"status": "unknown", "reason": "unusable_record"}]
+    assert recovery.reconcile(tmp_path / "never", forbidden, readings=readings) == never
+    quiet = tmp_path / "quiet"
+    receipts.create(quiet, agents=1, **PLAN).close()
+    empty = recovery.reconcile(quiet, forbidden, readings=readings)
+    assert empty == recovery.reconcile(quiet, forbidden) and empty["page"]["unknown_sends"] == 0
     # A seat whose saved alias is not this run's own has no identity to ask about, so no host or token is used.
     other = tmp_path / "other"
     recorder = receipts.create(other, agents=1, **PLAN)

@@ -21,7 +21,7 @@ from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 
-from baton import board_read
+from baton import board_read, send_proof
 from baton.config import Config
 from baton.database import Connection, Row
 from baton.errors import Forbidden, InvalidRequest
@@ -29,6 +29,7 @@ from baton.messages import references as post_references
 from baton.messages import resolution as post_resolution
 from baton.remote import RemoteRefusal
 from baton.swarm import receipts
+from baton.swarm.readings import Readings
 
 TOOL = "reconcile_send"
 # The saved evidence of one send. The host repeats it in a positive answer, so the answer is tied to the question.
@@ -107,7 +108,7 @@ def _stored_digests(conn: Connection, post: Row) -> tuple[str, ...]:
     }
     before = post_resolution.seen_before(conn, post["id"]) if step else None
     return tuple(
-        receipts.send_digest(post["alias_id"], sent | {"resolution_seen": seen})
+        send_proof.send_digest(post["alias_id"], sent | {"resolution_seen": seen})
         for seen in dict.fromkeys((None, before))
     )
 
@@ -124,15 +125,15 @@ def whole(result: Any) -> Any:
     if result.is_error is not False or len(blocks) != 1 or getattr(blocks[0], "type", None) != "text":
         return None
     try:
-        answer = json.loads(blocks[0].text, object_pairs_hook=receipts.unique_keys)
+        answer = json.loads(blocks[0].text, object_pairs_hook=send_proof.unique_keys)
     except (ValueError, RecursionError):  # not JSON, or nested too deep to read
         return None
     if not isinstance(answer, dict) or not isinstance(result.structured_content, dict):
         return None
     # Compared as written, since Python holds 1, 1.0 and true to be equal and they are not the same answer.
     # A copy that cannot be written matches nothing, the other copy included.
-    written = receipts.written(answer)
-    if written is None or receipts.written(result.structured_content) != written:
+    written = send_proof.written(answer)
+    if written is None or send_proof.written(result.structured_content) != written:
         return None
     if "error" in answer:
         if answer.keys() != {"error", "detail"} or not all(isinstance(value, str) for value in answer.values()):
@@ -151,7 +152,7 @@ def proven(answer: Any, asked: dict[str, str]) -> dict[str, Any]:
     if answer["status"] != "committed" or any(answer[name] != asked[name] for name in ASKED):
         return malformed
     message_id, conversation_id, seq = (answer[name] for name in FOUND)
-    if not isinstance(message_id, str) or not receipts.MESSAGE_ID.fullmatch(message_id):
+    if not isinstance(message_id, str) or not send_proof.MESSAGE_ID.fullmatch(message_id):
         return malformed
     if not isinstance(conversation_id, str) or not CONVERSATION_ID.fullmatch(conversation_id):
         return malformed
@@ -167,7 +168,7 @@ def usable(seat: dict[str, Any], send: dict[str, Any], asked: dict[str, Any]) ->
     names. The launcher's own lines must also allow a send: a start marker, and no word that no client ran.
     A started seat with no outcome, or one that was interrupted, keeps its sends.
     """
-    keyed = _well_shaped(asked) and receipts.request_hash(send["request_id"]) == send["request"]
+    keyed = _well_shaped(asked) and send_proof.request_hash(send["request_id"]) == send["request"]
     started = seat["assignment"] is not None
     return keyed and started and (seat["outcome"], seat.get("reason")) not in receipts.NEVER_RAN
 
@@ -217,12 +218,15 @@ def _lookups(connect: Connect, questions: list[dict[str, str]]) -> tuple[list[di
     return hosts, len(hosts)
 
 
-def reconcile(value: str | Path, connect: Connect, offset: int = 0) -> dict[str, Any]:
+def reconcile(
+    value: str | Path, connect: Connect, offset: int = 0, *, readings: Readings | None = None
+) -> dict[str, Any]:
     """Read a saved run and ask the host about one page of the sends it left `unknown`, through `connect`.
 
     The run's unknown sends are taken in the record's order, by seat and then by send. The page is the `PAGE`
     of them from `offset`, and `page.next_offset` is where the next page starts, or null at the end. Sends
-    before `offset` are skipped without a call.
+    before `offset` are skipped without a call. With `readings`, all pages can use one decision's
+    inspection. A record changed since that inspection raises OSError before a lookup is tried.
 
     `connect()` is an async context that opens one connection for the page and gives `ask`. `ask` sends one
     question and returns the host's answer, or raises `RemoteRefusal`, as `connect` does when the connection
@@ -240,7 +244,12 @@ def reconcile(value: str | Path, connect: Connect, offset: int = 0) -> dict[str,
     """
     if type(offset) is not int or offset < 0:
         raise InvalidRequest("--offset is a whole number, 0 or more")
-    saved = receipts.inspect(value)
+    saved = receipts.inspect(value) if readings is None else readings.inspect(value)
+    return _page(saved, connect, offset)
+
+
+def _page(saved: dict[str, Any], connect: Connect, offset: int) -> dict[str, Any]:
+    """Reconcile a page from one checked inspection. Each invocation asks its own host questions."""
     run = saved["run"]
     unknown = [(seat, send) for seat in saved["seats"] for send in seat["sends"] if send["status"] == "unknown"]
     page: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]] = []
