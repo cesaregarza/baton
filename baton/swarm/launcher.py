@@ -263,7 +263,7 @@ class _PreparedSeat:
         _require_bounds(self.workspace, self.model, 1, self.goal, 1, DEFAULT_TIMEOUT)
         work = _work((self.assignment,), (self.seat,), self.stage)
         if work[0][1].policy != self.seat.policy:
-            raise InvalidRequest("a prepared seat needs the exact pipeline policy")
+            raise InvalidRequest("cannot confirm assignment dispatch")
         shared_goal = PROMPT.format(agents=1, workspace=self.workspace, goal=self.goal.strip())
         prompt = _prompts(receipts.Unrecorded(), shared_goal, 1, work, None, {})[1][1]
         scope = _scope_digest(
