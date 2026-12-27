@@ -225,6 +225,16 @@ def introspect(argv: list[str], executable: str, env: dict[str, str], max_stdout
     return result.stdout.decode("utf-8", "replace")
 
 
+def prepare_catalog(command: list[str], executable: str, env: dict[str, str], path: str, model: str) -> frozenset[str]:
+    """Inspect the already resolved client once and write its restricted one-model catalog.
+
+    Keep the caller's command prefix and environment intact. Return the advertised efforts for the
+    caller's own checks, without choosing one or inferring a fallback.
+    """
+    listing = introspect([*command, "debug", "models"], executable, env, CODEX_CATALOG_OUTPUT)
+    return write_catalog(path, model, listing)
+
+
 def write_catalog(path: str, model: str, listing: str) -> frozenset[str]:
     """A one-model catalog: the client's own entry for `model`, with the fields that add tools cleared.
 
@@ -238,10 +248,10 @@ def write_catalog(path: str, model: str, listing: str) -> frozenset[str]:
             Category.UNVERIFIED_CLIENT, "the client's model catalog has no entry for the model"
         ) from None
     Path(path).write_text(json.dumps({"models": [{**entry, **CODEX_CATALOG_CLEARED}]}), encoding="utf-8")
-    return _advertised_efforts(entry)
+    return advertised_efforts(entry)
 
 
-def _advertised_efforts(entry: dict[str, Any]) -> frozenset[str]:
+def advertised_efforts(entry: dict[str, Any]) -> frozenset[str]:
     """The reasoning efforts a model's catalog entry names: each supported level's effort and the default.
 
     An entry that names none advertises none, so no reasoning setting passes the checks.
@@ -250,3 +260,7 @@ def _advertised_efforts(entry: dict[str, Any]) -> frozenset[str]:
     named = [level.get("effort") for level in levels if isinstance(level, dict)] if isinstance(levels, list) else []
     named.append(entry.get("default_reasoning_level"))
     return frozenset(effort for effort in named if isinstance(effort, str) and effort)
+
+
+# Retain the original helper import for callers already inspecting a prepared catalog.
+_advertised_efforts = advertised_efforts

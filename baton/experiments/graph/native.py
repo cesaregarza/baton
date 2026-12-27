@@ -34,19 +34,20 @@ from pathlib import Path
 from typing import Any
 
 from baton.clients.native import CODEX_CATALOG_CLEARED as CODEX_CATALOG_CLEARED
+from baton.clients.native import CODEX_CATALOG_OUTPUT as CODEX_CATALOG_OUTPUT
 from baton.clients.native import (
-    CODEX_CATALOG_OUTPUT,
     CODEX_FEATURES,
     CODEX_OVERRIDES,
     VERIFY_OUTPUT,
     ProcessResult,
     child_environment,
     introspect,
+    prepare_catalog,
     resolve_executable,
     run_process,
-    write_catalog,
 )
 from baton.clients.native import ENV_ALLOWLIST as ENV_ALLOWLIST
+from baton.clients.native import write_catalog as write_catalog
 
 from .failure import REFUSALS, Category, TransportError, status_category
 from .isolation import LoopbackStub, record_gaps, record_problems
@@ -317,11 +318,7 @@ class CodexTransport(NativeClient):
         os.mkdir(cwd, 0o700)
         with LoopbackStub() as stub:
             env = {**self.environment(home), **_proxied_to(stub.url)}
-            efforts = write_catalog(
-                files.catalog,
-                self.model,
-                introspect([*self.command, "debug", "models"], executable, env, CODEX_CATALOG_OUTPUT),
-            )
+            efforts = prepare_catalog(self.command, executable, env, files.catalog, self.model)
             done = threading.Event()
             relay = threading.Thread(target=_first_of, args=(done, stub.captured, stop), daemon=True)
             relay.start()

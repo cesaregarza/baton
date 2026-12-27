@@ -93,9 +93,9 @@ class Codex:
         env = self._environment()
         catalog = scratch / "codex-catalog.json"
         try:
-            executable = native.resolve_executable(["codex"], env)
-            listing = native.introspect(["codex", "debug", "models"], executable, env, native.CODEX_CATALOG_OUTPUT)
-            native.write_catalog(str(catalog), model, listing)
+            command = ["codex"]
+            executable = native.resolve_executable(command, env)
+            native.prepare_catalog(command, executable, env, str(catalog), model)
         except TransportError:
             raise ConfigError(
                 "the codex provider needs the `codex` command on PATH and an entry for the model in "
