@@ -12,6 +12,8 @@ Codex is the first provider. Only the Codex adapter needs the Codex CLI.
 To inspect a saved launch, run [`baton swarm dashboard RUN_DIR`](swarm-dashboard.md).
 Add `--json` to read a single snapshot. Try `baton swarm dashboard --demo` without launching any workers.
 
+For a goal with a cheap, repeatable score, [try the relay experiment](swarm-relay.md) to pass only the best verified solution to fresh seats.
+
 To [compare two worker configurations offline](swarm-comparison.md), use `baton swarm compare`.
 Its scripted clients need neither a host nor a provider login.
 To try a candidate on a random share of the seats in a normal recorded launch, use

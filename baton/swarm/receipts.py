@@ -536,6 +536,11 @@ def _shared_refusal(sends: list[dict]) -> bool:
     )
 
 
+def shared_refusal(seat: dict) -> bool:
+    """Whether this inspected seat records a binding or send refusal that can affect other seats."""
+    return seat.get("reason") in SHARED_BIND_REFUSALS or _shared_refusal(seat["sends"])
+
+
 class Recorder(_Log):
     """The launcher's side of one run's record. Its lock orders every step, so none uses a closed record."""
 
@@ -979,7 +984,7 @@ def _restore(recorder: Recorder, plan: dict[str, Any]) -> None:
     expected = {RUN_LOG}
     for seat in saved["seats"]:
         number = seat["seat"]
-        recorder.shared_refusal |= seat.get("reason") in SHARED_BIND_REFUSALS or _shared_refusal(seat["sends"])
+        recorder.shared_refusal |= shared_refusal(seat)
         if seat["assignment"] is not None:
             expected.update((f"intact-{number}", f"sends-{number}.jsonl"))
             if seat["send_log"] not in ("complete", "incomplete"):

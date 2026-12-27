@@ -46,6 +46,7 @@ from baton import monotonic, remote
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import InvalidRequest
+from baton.experiments import relay
 from baton.swarm import (
     adapter,
     assignments,
@@ -102,7 +103,11 @@ async def work():
         listed = (await baton.list_tools()).tools
         tools = {tool.name: tool.input_schema for tool in listed}
         hints = {tool.name: tool.model_dump(by_alias=True, exclude_none=True).get("annotations") for tool in listed}
-        alias = said(await baton.call_tool("whoami", {}))["alias"]
+        if "whoami" in tools:
+            alias = said(await baton.call_tool("whoami", {}))["alias"]
+        else:
+            task = prompt.split("Your assignment ")[1].split(":")[0]
+            alias = task.replace(", version ", ".")
         answers = {}
         for name, (tool, arguments) in plan[alias.rsplit("-", 1)[1]].items():
             answers[name] = said(await baton.call_tool(tool, arguments))
@@ -2302,3 +2307,172 @@ def test_a_shared_failure_stops_the_next_process_before_the_first_seat_settles(w
     assert report["lifecycle"]["halted"] and report["record"]["saved"] == (failure != "journal")
     assert report["seats"][0]["send_log"] == ("failed" if failure == "journal" else "complete")
     assert (client.directory / "0").exists() and not (client.directory / "1").exists()
+
+
+def test_relay_shares_only_the_best_confirmed_solution_across_fresh_launches(workspace, tmp_path):
+    north = workspace("north")
+    thread = board_thread(north)
+    root = as_role(north, "planner", "send_message", conversation_id=thread, text="private discussion")["message_id"]
+
+    def submit(solution):
+        value = {"version": 1, "kind": "finding", "subject": root, "fields": {"solution": solution}}
+        return {"submit": ("submit_result", {"result": json.dumps(value)})}
+
+    calls = {
+        "1.1": submit("longest"),
+        "2.1": submit("best"),
+        "1.2": submit("tied"),
+        "2.2": submit("x"),
+        "1.3": {},
+        "2.3": submit("win"),
+    }
+    probe = Probe(tmp_path / "notes", calls)
+    record = tmp_path / "relay"
+    checked = []
+
+    def judge(solution):
+        checked.append(solution)
+        return None if solution == "x" else len(solution)
+
+    report = relay.run(
+        north.base,
+        north.tokens["guest"],
+        reader=north.tokens["planner"],
+        workspace="north",
+        conversation=thread,
+        subject=root,
+        goal="Find a short word.",
+        model="m",
+        provider="probe",
+        client=probe,
+        record=record,
+        plan=relay.Plan(budget=8, width=2, target=3, patience=2, aspirations=(3, 2)),
+        judge=judge,
+    )
+    assert report.reason == "target"
+    assert report.best == relay.Winner("win", 3, report.attempts[-1].message_id)
+    assert checked == ["longest", "best", "tied", "x", "win"]
+    assert [item.status for item in report.attempts] == [
+        "scored",
+        "scored",
+        "scored",
+        "invalid",
+        "unconfirmed",
+        "scored",
+    ]
+    for name in calls:
+        note = probe.note("relay-" + name)
+        assert set(note["tools"]) == {"submit_result"}
+        prompt = note["prompt"]
+        assert "private discussion" not in prompt and "longest" not in prompt and "tied" not in prompt
+        assert ('"best"' in prompt) == (name in {"1.2", "2.2", "1.3"})
+    assert "Aim for 3" in probe.note("relay-1.1")["prompt"]
+    assert "Aim for 2" in probe.note("relay-2.1")["prompt"]
+    summary = json.loads((record / "relay.json").read_text())
+    assert summary["best"] == {"score": 3, "message_id": report.best.message_id}
+    assert not (record / "round-4").exists()
+    assert b"longest" not in saved_bytes(*record.glob("round-*")) + (record / "relay.json").read_bytes()
+
+    # Even the winning post must match the saved author and exact bytes before reaching the judge.
+    seat = receipts.inspect(record / "round-3")["seats"][1]
+    post = as_role(north, "planner", "get_message", message_id=report.best.message_id)
+    limits = Policy("relay-v1", tools=frozenset(), conversation=thread)
+    for changed in ({"text": post["text"] + " "}, {"code": "other"}, {"message_id": root}):
+        with pytest.raises(InvalidRequest, match="receipt"):
+            relay._candidate(seat, post | changed, limits, "north")
+
+
+def test_relay_stops_before_contact_and_refuses_invalid_limits_and_scores(tmp_path):
+    for options in (
+        {"budget": True},
+        {"budget": 0},
+        {"width": 3},
+        {"width": False},
+        {"patience": 0},
+        {"direction": "largest"},
+        {"target": float("nan")},
+        {"aspirations": (1, 2)},
+    ):
+        with pytest.raises(InvalidRequest):
+            relay.Plan(**({"budget": 2} | options))
+    args = dict(
+        reader="unused",
+        workspace="north",
+        conversation=THREAD,
+        subject=ASKED,
+        goal="A longer word",
+        model="m",
+        record=tmp_path / "relay",
+        plan=relay.Plan(budget=2, direction="max", target=4),
+        seed="first",
+    )
+    for bad in (True, float("nan"), float("inf"), "9", None):
+        with pytest.raises(InvalidRequest):
+            relay.run("unused", "unused", judge=lambda text, score=bad: score, **args)
+        assert not args["record"].exists()
+    reached = relay.run("unused", "unused", judge=len, **args)
+    assert reached.reason == "target" and reached.best == relay.Winner("first", 5, None) and not reached.attempts
+    stop = threading.Event()
+    stop.set()
+    cancelled = relay.run(
+        "unused", "unused", judge=len, stop=stop, **(args | {"record": tmp_path / "stop", "seed": None})
+    )
+    assert cancelled.reason == "cancelled" and not cancelled.attempts
+
+
+def test_relay_counts_unsuccessful_seats_and_keeps_the_original_on_ties(workspace, tmp_path):
+    north = workspace("north")
+    thread = board_thread(north)
+    root = as_role(north, "planner", "send_message", conversation_id=thread, text="seed")["message_id"]
+    value = {"version": 1, "kind": "finding", "subject": root, "fields": {"solution": "tied"}}
+    calls = {"1.1": {}, "2.1": {}, "1.2": {"submit": ("submit_result", {"result": json.dumps(value)})}}
+    args = dict(
+        reader=north.tokens["planner"],
+        workspace="north",
+        conversation=thread,
+        subject=root,
+        goal="Find a longer word.",
+        model="m",
+        provider="probe",
+        judge=len,
+        seed="seed",
+    )
+    for budget, patience, reason in [(3, None, "budget"), (4, 1, "plateau")]:
+        probe = Probe(tmp_path / f"notes-{budget}", calls)
+        report = relay.run(
+            north.base,
+            north.tokens["guest"],
+            record=tmp_path / reason,
+            client=probe,
+            plan=relay.Plan(budget=budget, width=2, patience=patience, direction="max"),
+            **args,
+        )
+        assert report.reason == reason and report.best == relay.Winner("seed", 4, None)
+        assert [a.status for a in report.attempts] == ["unconfirmed"] * 2 + (["scored"] if budget == 3 else [])
+
+
+def test_relay_stops_on_a_shared_claim_limit(workspace, tmp_path):
+    north = workspace("north", max_claims_per_credential_per_hour=1)
+    thread = board_thread(north)
+    root = as_role(north, "planner", "send_message", conversation_id=thread, text="seed")["message_id"]
+    value = {"version": 1, "kind": "finding", "subject": root, "fields": {"solution": "longer"}}
+    probe = Probe(tmp_path / "notes", {"1.1": {"submit": ("submit_result", {"result": json.dumps(value)})}})
+    report = relay.run(
+        north.base,
+        north.tokens["guest"],
+        reader=north.tokens["planner"],
+        workspace="north",
+        conversation=thread,
+        subject=root,
+        goal="Find a longer word.",
+        model="m",
+        provider="probe",
+        client=probe,
+        plan=relay.Plan(budget=4, direction="max"),
+        seed="seed",
+        judge=len,
+        record=tmp_path / "relay",
+    )
+    assert report.reason == "shared_refusal" and len(report.attempts) == 2
+    assert report.best.solution == "longer"
+    assert not (tmp_path / "relay" / "round-3").exists()
