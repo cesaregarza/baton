@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from baton import board_read, changes, events, messages, topics
@@ -26,6 +27,16 @@ from baton.messages import limits as message_limits
 from baton.messages import references as post_references
 from baton.messages import resolution as post_resolution
 from baton.topics.paths import check_topic
+
+
+def _check_fresh_send(conn: Connection, job_id: str | None, before_send: Callable[[Connection], bool] | None) -> None:
+    """Final checks under the writer lock, before even a rate-limit escalation."""
+    if job_id is not None:
+        from baton import jobs  # lazily: jobs imports messages, which this module imports
+
+        jobs.require_exists(conn, job_id)
+    if before_send is not None and before_send(conn) is not True:
+        raise Forbidden("the host declined this send")
 
 
 def _carried(step: dict[str, str] | None, links: list[dict[str, str]] | None) -> dict[str, Any]:
@@ -317,6 +328,7 @@ class Conversation:
         resolution: Any = None,
         references: Any = None,
         resolution_seen: Any = None,
+        before_send: Callable[[Connection], bool] | None = None,
     ) -> dict[str, Any]:
         """Post to the board for every participant at once; `seqs` gives each mailbox delivery's seq. A retry replays.
 
@@ -337,6 +349,10 @@ class Conversation:
         sender can read and that this post reviews or corrects. The links are stored with the post or not at
         all, and the receipt names them. They are independent of `reply_to` and of `resolution`, and add no
         delivery, wake, access or approval.
+
+        Trusted local code may supply a synchronous, read-only `before_send(conn)` check. It runs for a
+        fresh request under the writer lock and must return `True`. Exceptions abort the send and propagate.
+        The check is outside the request digest. An authorized replay skips it.
 
         A failed authorization or an hourly conversation limit refuses the whole send.
         Hitting the limit wakes the escalation role at most once an hour.
@@ -409,10 +425,7 @@ class Conversation:
             access._check_reply_to(conn, config, conversation_id, sender, reply_to)
             # Checked under this transaction's write lock, so two replies cannot both take the same step.
             place = post_resolution.admit(conn, config, conversation_id, sender, action, reply_to, seen)
-            if job_id is not None:
-                from baton import jobs  # lazily: jobs imports messages, which this module imports
-
-                jobs.require_exists(conn, job_id)
+            _check_fresh_send(conn, job_id, before_send)
             limited = delivery._sent_within_window(conn, conversation_id) >= settings.max_messages_per_hour
             if limited and not guest:
                 delivery._escalate(conn, settings, conversation, sender)

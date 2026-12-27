@@ -18,6 +18,7 @@ from test_open_posts import LEAD, open_ids, shown, steps
 
 from baton import conversations, events, messages
 from baton.config import Config
+from baton.database import Connection, StoreBusy
 from baton.database.store import connect
 from baton.errors import BatonError
 
@@ -151,11 +152,38 @@ def test_a_step_based_on_a_stale_read_is_refused_whole_and_the_current_step_can_
         assert "resolution_seen" in detail and again not in detail and "assistant" not in detail, seen
         assert stored(db) == before, seen
 
-    # After reading again, the reviewer names the step it now sees and the close is taken.
+    # A correction between reading and sending leaves the resolution step unchanged.
     state = shown(db, config, "reviewer", conversation_id, lead)["resolution"]
     assert (state["state"], state["by"]["message_id"]) == ("open", again)
     current = {**answer, "resolution_seen": again, "request_id": rid("current")}
-    settled = say(db, config, "reviewer", conversation_id, "closing what I read", **current)
+    thread = conversations.Conversation(db, conversation_id)
+    request = {"sender": "reviewer", "text": "closing what I read", **current}
+    reviewed = conversations.readable_summary(db, config, "reviewer", conversation_id)
+
+    def unavailable(conn: Connection) -> bool:
+        raise LookupError("cannot check this request")
+
+    refused("not_a_participant", thread.send, config, sender="outsider", text="closing", before_send=unavailable)
+    with connect(config.db_path) as other:
+        correction = [{"kind": "correction", "message_id": lead}]
+        say(other, config, "assistant", conversation_id, "one correction", references=correction)
+        before = stored(db)
+
+        def unchanged(conn: Connection) -> bool:
+            assert conn is db
+            with pytest.raises(StoreBusy), other.transaction(wait=False):
+                pytest.fail("another writer could still change the board")
+            return conversations.readable_summary(conn, config, "reviewer", conversation_id) == reviewed
+
+        refused("forbidden", thread.send, config, before_send=unchanged, **request)
+        refused("forbidden", thread.send, config, before_send=lambda conn: 1, **request)
+        with pytest.raises(LookupError):
+            thread.send(config, before_send=unavailable, **request)
+        assert stored(db) == before
+
+        # After reviewing the correction, the same request can succeed.
+        reviewed = conversations.readable_summary(db, config, "reviewer", conversation_id)
+        settled = thread.send(config, before_send=unchanged, **request)
     assert settled["resolution"] == {"action": "resolve", "message_id": lead, "seen": again}
     back = say(
         db,
@@ -171,8 +199,9 @@ def test_a_step_based_on_a_stale_read_is_refused_whole_and_the_current_step_can_
 
     # The post has moved on. The same request still replays its first answer and writes nothing.
     recorded = stored(db)
-    replay = say(db, config, "reviewer", conversation_id, "closing what I read", **current)
+    replay = thread.send(config, before_send=unavailable, **request)
     assert {**replay, "created": True} == settled and replay["created"] is False
+    assert say(db, config, "reviewer", conversation_id, "closing what I read", **current) == replay
     # The same request ID under another condition, or under none, is a different request.
     for changed in ({"resolution_seen": lead}, {"resolution_seen": None}):
         refused(
@@ -208,7 +237,7 @@ def test_a_step_based_on_a_stale_read_is_refused_whole_and_the_current_step_can_
 
     # A replay is answered only to a sender who may still send here.
     conversations.remove(db, config, conversation_id, "reviewer", actor="orchestrator")
-    refused("not_a_participant", say, db, config, "reviewer", conversation_id, "closing what I read", **current)
+    refused("not_a_participant", thread.send, config, before_send=unavailable, **request)
 
 
 def test_a_condition_goes_only_with_a_resolve_or_reopen_and_never_reveals_a_hidden_step(db, config) -> None:

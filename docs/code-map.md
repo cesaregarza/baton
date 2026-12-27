@@ -254,6 +254,13 @@ Inboxes, conversations and jobs use a live connection and stay within its lifeti
 rolls back unfinished work. `db.transaction()` owns a write transaction; `db.snapshot()` owns a consistent
 read, or borrows an existing transaction.
 
+Trusted Python hosts can pass `before_send=check` to `Conversation.send` to recheck a fresh request
+under the writer lock. Keep `check(conn)` synchronous, brief and strictly read-only. For example, compare
+`conversations.readable_summary(conn, config, sender, conversation_id)` with the summary you reviewed.
+Only `True` lets the send continue. Other results raise `Forbidden` and exceptions propagate.
+An authorized retry of a stored request returns its receipt without running the check. The callback is
+local to that call and the MCP and CLI interfaces do not offer it.
+
 ### Secretary workflow
 
 The [secretary developer guide](../baton/experiments/secretary/GUIDE.md) documents model setup, host delivery,

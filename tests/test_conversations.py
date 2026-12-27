@@ -346,6 +346,11 @@ def test_8_past_the_hourly_limit_sends_are_refused_and_the_escalation_role_is_wo
     woken(config)
     stored = count(db, "posts")
 
+    # A local refusal comes before even the first escalation. Plain sends below still reach the limit.
+    thread = conversations.Conversation(db, conversation_id)
+    refused("forbidden", thread.send, config, sender="reviewer", text="one more", before_send=lambda conn: False)
+    assert woken(config) == []
+
     for sender in ("reviewer", "assistant", "reviewer"):
         refused("conversation_rate_limited", say, db, config, sender, conversation_id, "one more")
     assert count(db, "posts") == stored
