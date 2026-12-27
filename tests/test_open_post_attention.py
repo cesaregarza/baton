@@ -36,6 +36,7 @@ from baton.swarm import adapter, assignments, attention, bridge, launcher, polic
 from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan
 from baton.swarm.policy import Policy
 from baton.swarm.providers import Turn
+from baton.swarm.readings import Readings
 from baton.swarm.results import ResultForm
 
 workspace = test_swarm.workspace
@@ -249,6 +250,10 @@ def test_a_step_its_reader_cannot_see_is_refused_in_the_words_of_any_other_and_n
         assert refused("invalid_request", inspect, config, "assistant", board.target, unseen) == inspections.NOT_OPEN
     db = connect(config.db_path)
     try:
+        batch = attention.rounds(db, config, board.thread, [board.target, board.claim])
+        single = attention.report(db, config, board.thread, message_id=board.target)
+        assert batch["rounds"] == {board.target: single["rounds"]}
+        assert all(mid not in json.dumps(batch) for mid in board.hidden)
         assert count(db, "post_inspections") == 0
     finally:
         db.close()
@@ -429,6 +434,26 @@ def test_a_page_that_finds_no_open_question_still_says_to_go_on_and_the_walk_mee
         assert [one["message_id"] for one in walked] == questions[4:]
         assert [one["inspectors"] for one in walked] == [0, 1, 0]
         assert all(one["snapshot"] == pages[0]["snapshot"] for one in pages)
+
+        # Reading the host cannot mix a newly readable run into an existing decision.
+        gone = tmp_path / "gone"
+        shared = Readings()
+        batch = attention.rounds(db, config, thread, [], records=[gone], readings=shared)
+        assert batch["rounds"] == {} and batch["run_coverage"]["records"][0]["gap"] == "unreadable_record"
+        original = inspections.page
+
+        def changed(*args, **kwargs):
+            if not gone.exists():
+                recorder, log = started_run(gone)
+                log.close()
+                recorder.close()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(inspections, "page", changed)
+        with pytest.raises(InvalidRequest, match="a record changed"):
+            attention.rounds(db, config, thread, questions, records=[gone], readings=shared)
+        with pytest.raises(InvalidRequest, match="a record changed"):
+            attention.rounds(db, config, thread, questions, records=[gone], readings=shared)
     finally:
         db.close()
 
@@ -638,6 +663,28 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
 
     def rounds(*records: Path, **options: Any) -> dict[str, dict[str, Any]]:
         return {one["message_id"]: one for one in report(*records, **options)["rounds"]}
+
+    def compare_batch(paths, questions, submission=None):
+        expected = {mid: report(*paths, message_id=mid, submission=submission) for mid in questions}
+        original = receipts.inspect
+        read = []
+
+        def counted(path):
+            read.append(path)
+            return original(path)
+
+        with connection(north.config.db_path, read_only=True) as db, monkeypatch.context() as patch:
+            patch.setattr(receipts, "inspect", counted)
+            shared = Readings()
+            batch = attention.rounds(
+                db, north.config, thread, questions, records=paths, readings=shared, submission=submission
+            )
+            assert read == list(paths)  # one parse per distinct record for the entire walk
+            for mid, single in expected.items():
+                assert batch["rounds"][mid] == single["rounds"]
+                assert batch["run_coverage"] == single["run_coverage"]
+                assert batch["snapshot"] == single["snapshot"]
+                assert batch.get("eligibility") == single.get("eligibility")
 
     def observed() -> int:
         with connection(north.config.db_path, read_only=True) as db:
@@ -876,6 +923,8 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
     elsewhere = report(foreign, record_rest, record_c)
     assert elsewhere["run_coverage"]["records"][0]["gap"] == "another_workspace"
     assert rounds(foreign, record_rest, record_c)[asked]["possible_passes"] == 0
+    for paths in (records, (record_b, copied, record_rest), (foreign, record_rest), (torn, tmp_path / "missing")):
+        compare_batch(paths, [asked, second, sibling], submission={})
 
     # The report names no inspector, alias, text or path, and reading it observed nothing.
     printed = json.dumps([whole, without, damaged, elsewhere])
@@ -968,6 +1017,7 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
     unread = report(older, record_rest, record_c, message_id=asked)["rounds"][0]
     assert (groups(unread), passes(unread)) == ((4, 1, 2, 1), (0, 0, 1))
     assert passes(closed_round(None)) == (0, 0, 1)
+    compare_batch((older, record_rest, record_c), [asked, second])
 
     # Four seats choose the open sibling. One holds only reads, one may reply only to another post and name no
     # post in `references`, one may reply to it, looks twice and says nothing, and one replies to it. Each is
@@ -1105,6 +1155,7 @@ def test_four_inspectors_of_one_question_are_a_responder_two_quiet_turns_and_an_
     seen[3]["approvals"], seen[2]["workspace"] = "failed", "south"
     told = {"evidence": list(seen.values())}
     whole = report(*every, submission=told)
+    compare_batch(every, [asked, second, fourth, fifth], submission=told)
     assert whole["eligibility"] == {"version": "pass-eligibility/v1", "evidence": 10}
     four = {one["message_id"]: one for one in whole["rounds"]}[fourth]
     # The report beside it counts as it always did: both replies are linked, the dead client's too, and every
