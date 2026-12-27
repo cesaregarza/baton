@@ -73,6 +73,7 @@ from baton.swarm import (
 from baton.swarm.adapter import LaunchAdapter, Seat
 from baton.swarm.policy import Policy
 from baton.swarm.providers import Turn
+from baton.swarm.readings import Readings
 from baton.swarm.results import AssignedForm
 
 workspace = test_swarm.workspace  # the fixture that starts a real host for one named workspace
@@ -138,6 +139,84 @@ def changed(given: dict, edit) -> dict:
 def first(report: dict) -> dict:
     """The first send a reconcile report lists."""
     return report["seats"][0]["sends"][0]
+
+
+def test_one_decision_never_mixes_two_readings_of_a_run(tmp_path, monkeypatch):
+    # One unfinished launch per workload. A reading is evidence only in the decision that selected it.
+    charts, parcels = tmp_path / "charts", tmp_path / "parcels"
+    original = receipts.inspect
+    calls = []
+
+    def counted(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(receipts, "inspect", counted)
+    reads = Readings()
+    for _ in range(2):
+        with pytest.raises(receipts.Unavailable):
+            reads.inspect(charts)
+    assert calls == [charts]
+
+    for path, workspace, prompt in ((charts, "sky", "Map a constellation"), (parcels, "rail", "Trace a shipment")):
+        recorder = receipts.create(path, agents=1, **(PLAN | {"workspace": workspace}))
+        version = recorder.assign(prompt)
+        recorder.admit(1)
+        assert recorder.identity(1, "swarm-0a1b2c3d-1", "a41c") and recorder.start(1, version)
+        recorder.close()
+    with pytest.raises(OSError):
+        reads.inspect(charts)  # newly readable, so even a missing record cannot be silently replaced
+    reads.decide()
+    for path in (charts, parcels):
+        changed_copy = reads.inspect(path)
+        changed_copy["seats"][0].clear()
+        assert reads.inspect(str(path)) == original(path)
+    assert calls == [charts, charts, parcels]
+    assert Readings().inspect(charts) == original(charts) and calls[-2:] == [parcels, charts]
+
+    # Even an identical replacement must invalidate the reading, including an empty intact marker.
+    for name in ("intact-1", "sends-1.jsonl", "run.jsonl"):
+        replacement = tmp_path / name
+        shutil.copy2(charts / name, replacement)
+        replacement.replace(charts / name)
+        assert not reads.steady([charts, parcels])
+        with pytest.raises(OSError):
+            reads.inspect(charts)
+        reads.decide()
+        assert reads.inspect(charts) == original(charts)
+        assert reads.inspect(parcels) == original(parcels)
+        assert reads.steady([charts, parcels])
+    assert calls.count(parcels) == 1 and calls.count(charts) == 6
+
+    charts.rename(tmp_path / "old")
+    shutil.copytree(tmp_path / "old", charts)
+    with pytest.raises(OSError):
+        reads.inspect(charts)
+    reads.decide()
+    assert reads.inspect(charts) == original(charts)
+    charts.chmod(0o750)
+    with pytest.raises(OSError):
+        reads.inspect(charts)
+    reads.decide()
+    with pytest.raises(receipts.Unavailable):
+        reads.inspect(charts)
+    charts.chmod(0o700)
+    assert not reads.steady([charts])
+
+    def append_during_read(path):
+        saved = original(path)
+        with (path / "run.jsonl").open("ab") as stream:
+            stream.write(b"{torn")
+        return saved
+
+    reads.decide()
+    monkeypatch.setattr(receipts, "inspect", append_during_read)
+    with pytest.raises(OSError, match="while it was read"):
+        reads.inspect(charts)
+    monkeypatch.setattr(receipts, "inspect", counted)
+    reads.decide()
+    damaged = reads.inspect(charts)
+    assert damaged == original(charts) and damaged["run"]["state"] == "damaged"
 
 
 def test_a_mixed_run_keeps_each_seats_execution_apart_from_its_posts_before_and_after_host_proof(
