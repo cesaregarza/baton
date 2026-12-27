@@ -28,7 +28,7 @@ underscore, can change without notice.
 | `baton.swarm.adapter.INTERFACE` | The revision of this interface. It is 1. See [Interface revision](#interface-revision). |
 | `baton.swarm.policy.Policy` | One seat's limits. |
 | `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
-| `baton.swarm.observer` | `Observer.create`, `Observer.advance` and `Result` for a [private cursor](#keep-a-private-observer-cursor) over verified `feedback.Snapshot` inputs. |
+| `baton.swarm.observer` | `Observer.create`, `Observer.advance`, `Observer.cursor`, `Cursor` and `Result` for a [private cursor](#keep-a-private-observer-cursor) over verified `feedback.Snapshot` inputs. |
 | `baton.swarm.reservation` | [Book one private child](#reserve-without-starting-a-worker) with `one`, `Offer`, `Request` and `parent_ref`. [Prepare the reserved assignment](#prepare-a-reserved-assignment) with `prepare`, `record_digest`, `Claim`, `Preparation` and `Prepared`. |
 | `baton.swarm.dispatch` | `one`, `Selection`, `Request` and `record_path` for [one reserved assignment](#dispatch-one-selected-assignment). |
 | `baton.swarm.results.ResultForm` | The one result a seat may post. See [One validated result](#one-validated-result). |
@@ -244,6 +244,13 @@ conflicting position, a backwards revision, a dropped occupied key or a changed 
 advance. The first accepted finding stays bound to its assignment by digest even if a later hold hides
 the finding. Preserve original proposals and update their evidence as uncertainty clears. Advance the
 goal revision when steering and the assignment version when changing the instruction.
+
+Use `with observer.cursor() as cursor:` to inspect one read-only snapshot while checking a
+local condition. Compare both `cursor.position` and `cursor.pin` with the expected input.
+Both are `None` before the first applied observation. A newer unchanged wake still advances
+the position. Any non-null `cursor.stopped_through` means STOP, even with an exact match.
+Hold work on missing, stale or unreadable evidence. Leave the context promptly and repeat
+checks at each decision. This read never previews, replays, grants authority or changes STOP.
 
 Inspect `Result.status` and `Result.position`, the last committed observation position or `None`.
 
