@@ -172,6 +172,36 @@ def start(seq, posted=1):
     return (seq, seq, "", posted)
 
 
+def test_listing_work_grows_with_pages_instead_of_threads(host):
+    with store.connection(host.config.db_path) as conn:
+        created = []
+        for count in (10, 100, 210):
+            while len(created) < count:
+                created.append(
+                    conversations.create(
+                        conn,
+                        host.config,
+                        actor="planner",
+                        title=f"Project {len(created)}",
+                        participants=["planner", "worker"],
+                    )
+                )
+            statements = []
+            conn.set_trace_callback(statements.append)
+            try:
+                listed = for_you._readable(conn, host.config, "guest", None, None)
+            finally:
+                conn.set_trace_callback(None)
+            expected = sorted(created, key=conversations.page_cursor, reverse=True)
+            assert [r["conversation_id"] for r in listed] == [r["conversation_id"] for r in expected]
+            selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+            assert len(selects) <= 1 + count // conversations.MAX_LISTED, (count, len(selects))
+        assert conversations.list_readable(conn, host.config, "guest", limit=1)[0]["participants"] == [
+            "planner",
+            "worker",
+        ]
+
+
 def test_an_alias_that_comes_back_is_served_only_what_is_new_to_it(host, monkeypatch):
     host.config = replace(host.config, search=replace(host.config.search, enabled=True))
 
