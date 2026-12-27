@@ -616,6 +616,27 @@ def test_lost_preview_and_lost_reservation_reply_share_one_untouched_assignment(
     assert len(pipeline.report()["attempts"]) == 2
 
 
+def test_projected_capacity_preserves_units_precision_and_unknown_use():
+    from baton.swarm import capacity
+
+    # The studio admits the last reel at the limit, retaining all pending work at its ceiling.
+    limit = 2**60
+    reels = partial(capacity.project, unit="micros", used=limit - 8, outstanding=4, limit=limit, inclusive=True)
+    assert reels(requested=4) == capacity.Projection("micros", limit, True)
+    assert reels(requested=5) == capacity.Projection("micros", limit + 1, False)
+    assert reels(requested=5, outstanding=0).fits  # The earlier reel was proven never to have started.
+    # The observatory stops at its threshold, including scans in progress since the last reading.
+    scans = partial(
+        capacity.project, unit="percent", used=88.5, outstanding=1, requested=0.5, limit=90, inclusive=False
+    )
+    assert scans() == capacity.Projection("percent", 90, False)
+    assert scans(used=88.49).fits and not scans(used=88.51).fits
+    for missing in ("used", "outstanding", "requested"):
+        assert scans(**{missing: None}) == capacity.Projection("percent", None, None)
+    with pytest.raises(ValueError):
+        scans(used=float("nan"))
+
+
 def test_booking_rechecks_authority_parent_and_pending_limits_and_retains_aliases(observed_job, job, monkeypatch):
     _, candidate, book = observed_job(1, aliases=frozenset({"original"}))
     store = job["store"]

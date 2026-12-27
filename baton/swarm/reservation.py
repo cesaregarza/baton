@@ -16,7 +16,7 @@ from baton import remote
 from baton.config import ROLE_NAME
 from baton.database import Connection, Row
 from baton.errors import InvalidRequest
-from baton.swarm import dispatch, launcher, queue, receipts, settlement
+from baton.swarm import capacity, dispatch, launcher, queue, receipts, settlement
 from baton.swarm.adapter import MAX_BRIEF, Seat
 from baton.swarm.dispatch import _occupied, _require, _store, _utc, record_path
 from baton.swarm.feedback import Outcome, Snapshot
@@ -146,9 +146,15 @@ def _capacity(db: Connection, request: Request, cost: int | None = None) -> str 
             committed += ceiling
     slots, budget = request.max_pending, request.max_pending_micros
     # A preparation checks the totals with its own reservation already included.
-    if count > slots or (count == slots and cost is not None):
+    seats = capacity.project(
+        unit="slots", used=0, outstanding=count, requested=int(cost is not None), limit=slots, inclusive=True
+    )
+    if not seats.fits:
         return "queue_full"
-    if committed + (cost or 0) > budget:
+    spend = capacity.project(
+        unit="micros", used=0, outstanding=committed, requested=cost or 0, limit=budget, inclusive=True
+    )
+    if not spend.fits:
         return "budget_exhausted"
     return None
 
