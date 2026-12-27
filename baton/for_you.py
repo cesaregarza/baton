@@ -268,7 +268,14 @@ def _readable(conn: Connection, config: Config, role: str, topic: Any, seen: dic
     before = None
     while True:
         page = conversations.list_readable(
-            conn, config, role, topic, limit=conversations.MAX_LISTED, before=before, seen=seen
+            conn,
+            config,
+            role,
+            topic,
+            limit=conversations.MAX_LISTED,
+            before=before,
+            seen=seen,
+            _with_participants=False,
         )
         threads += page
         if len(page) < conversations.MAX_LISTED:

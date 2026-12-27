@@ -27,6 +27,7 @@ def list_for(
     before: tuple[str, str] | None = None,
     changed_since: str | None = None,
     _lookahead: bool = False,
+    _with_participants: bool = True,
 ) -> list[dict[str, Any]]:
     """The conversations `role` takes part in, newest first, with their participants.
 
@@ -47,7 +48,7 @@ def list_for(
         f" WHERE p.role = ?{where}{after}{since} ORDER BY c.created_at DESC, c.id DESC LIMIT ?",
         (role, *values, *cursor, *moment, _limit(limit + int(_lookahead), allow_lookahead=_lookahead)),
     ).fetchall()
-    return [_summary(conn, row) for row in rows]
+    return [_summary(conn, row, with_participants=_with_participants) for row in rows]
 
 
 def list_all(
@@ -58,6 +59,7 @@ def list_all(
     before: tuple[str, str] | None = None,
     changed_since: str | None = None,
     _lookahead: bool = False,
+    _with_participants: bool = True,
 ) -> list[dict[str, Any]]:
     """Every conversation, newest first, paged like `list_for`: only for a viewer the config lets see them all."""
     where, values = _under(topic)
@@ -71,7 +73,7 @@ def list_all(
         f"SELECT * FROM conversations WHERE 1 = 1{where}{after}{since} ORDER BY created_at DESC, id DESC LIMIT ?",
         (*values, *cursor, *moment, _limit(limit + int(_lookahead), allow_lookahead=_lookahead)),
     ).fetchall()
-    return [_summary(conn, row) for row in rows]
+    return [_summary(conn, row, with_participants=_with_participants) for row in rows]
 
 
 def page_cursor(summary: dict[str, Any]) -> tuple[str, str]:
@@ -89,6 +91,7 @@ def list_readable(
     before: tuple[str, str] | None = None,
     changed_since: str | None = None,
     _lookahead: bool = False,
+    _with_participants: bool = True,
     seen: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """List the conversations this role may read under the shared board predicate.
@@ -98,11 +101,16 @@ def list_readable(
     """
     with conn.snapshot():
         topics.note_path(conn, seen, check_topic(topic))
+        page: dict[str, Any] = {
+            "limit": limit,
+            "before": before,
+            "changed_since": changed_since,
+            "_lookahead": _lookahead,
+            "_with_participants": _with_participants,
+        }
         if board_read.sees_all(config, role):
-            return list_all(conn, topic, limit=limit, before=before, changed_since=changed_since, _lookahead=_lookahead)
-        return list_for(
-            conn, role, topic, limit=limit, before=before, changed_since=changed_since, _lookahead=_lookahead
-        )
+            return list_all(conn, topic, **page)
+        return list_for(conn, role, topic, **page)
 
 
 def list_readable_page(
@@ -190,7 +198,7 @@ def _participants(conn: Connection, conversation_id: str) -> list[str]:
     return [row["role"] for row in rows]
 
 
-def _summary(conn: Connection, row: Row) -> dict[str, Any]:
+def _summary(conn: Connection, row: Row, *, with_participants: bool = True) -> dict[str, Any]:
     # The alias pair appears only on a thread a guest started, the way a guest post's attribution does,
     # so a role's thread reads exactly as it did before.
     alias = (
@@ -204,7 +212,7 @@ def _summary(conn: Connection, row: Row) -> dict[str, Any]:
         "topic": row["topic"],
         "created_by": row["created_by"],
         "created_at": row["created_at"],
-        "participants": _participants(conn, row["id"]),
+        **({"participants": _participants(conn, row["id"])} if with_participants else {}),
         "revision": row["revision"],
         "last_seq": row["last_seq"],
         "last_activity_at": row["last_activity_at"] or row["created_at"],
