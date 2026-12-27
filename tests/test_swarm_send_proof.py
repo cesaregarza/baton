@@ -16,7 +16,7 @@ import pytest
 import test_swarm as swarm
 from mcp import types
 
-from baton import remote
+from baton import remote, send_proof
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import InvalidRequest
@@ -162,6 +162,9 @@ def test_either_spelling_of_a_references_list_is_one_send_from_the_wire_to_recov
         warned = through(lossy, log, settling)
         assert warned.is_error and WARNING in warned.content[0].text, name
         assert lossy.sent[-1]["references"] == links, name
+        assert send_proof.send_digest(bound["alias_id"], lossy.sent[-1]) == receipts.send_digest(
+            bound["alias_id"], settling | {"references": links}
+        ), name
     stored = [receipts.answer_of(result) for result in lossy.results]
     for answer, parent in zip(stored, opened, strict=True):
         assert (answer["created"], answer["references"]) == (True, links)

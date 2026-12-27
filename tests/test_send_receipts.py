@@ -147,6 +147,8 @@ def test_the_cli_and_the_bridge_take_the_same_replies_as_proof_and_no_others(mes
         "a created that is a number": (whole | {"created": 1}, unsure),
         "a place that is a truth value": (whole | {"seqs": {"worker": True}}, unsure),
         "a place that is a float": (whole | {"seqs": {"worker": 3.0}}, unsure),
+        "no request ID": (without("request_id"), unsure),
+        "no message ID": (without("message_id"), unsure),
         "another conversation": (whole | {"conversation_id": "conv_2"}, unsure),
         "another request": (whole | {"request_id": "20261220T000000Z-ba9876543210"}, unsure),
         "a malformed message ID": (whole | {"message_id": "free words"}, unsure),
@@ -267,11 +269,11 @@ def senders(source: str) -> set[str]:
 
 
 def test_every_function_that_sends_is_declared_and_a_reader_need_not_be():
-    """A new send client fails here until its replies are judged by `receipts.verdict` or by rules tested here.
+    """A new send client fails here until its replies are judged by `send_proof.verdict` or by rules tested here.
 
     The host's own side, `app/`, is left out.
     """
-    declared = {  # each is judged by receipts.verdict, and tested above
+    declared = {  # each is judged by send_proof.verdict, and tested above
         "cli/remote.py": {"send_message"},
         "swarm/bridge.py": {"relay", "recorded_send"},
     }
