@@ -23,7 +23,7 @@ from baton.agents.permissions import Permissions
 from baton.app.reference_tools import LiteralArguments
 from baton.app.tool_policy import BY_NAME, ToolPolicy
 from baton.config import Config
-from baton.database.store import connect
+from baton.database.store import connection
 from baton.errors import BatonError, Forbidden, InvalidRequest
 from baton.wiki import pages as wiki_pages
 
@@ -236,11 +236,8 @@ class Guard:
         """A present token selects the alias, and the alias's mapping the role the call runs as."""
         if call["credential_role"] != "guest":
             raise Forbidden("a binding token is accepted only on a guest credential")
-        conn = connect(self._config.db_path)
-        try:
+        with connection(self._config.db_path) as conn:
             call["identity"] = aliases.resolve_binding(conn, proof)
-        finally:
-            conn.close()
         role = call["identity"]["effective_role"]
         if self._config.agent_kind(role) is None:
             raise Forbidden("this alias is no longer mapped to a configured agent")
@@ -266,11 +263,8 @@ class Guard:
     def _admit_post(self, principal: Any, call: dict[str, Any]) -> None:
         if call["identity"] is None:
             raise Forbidden("alias binding is missing, invalid or expired")
-        conn = connect(self._config.db_path)
-        try:
+        with connection(self._config.db_path) as conn:
             aliases.admit_post(conn, self._config, principal, call["identity"])
-        finally:
-            conn.close()
 
     async def refuse_author_fields(self, ctx: Any, call_next: Any) -> Any:
         """Server middleware: refuse a tool call that names an author, before its arguments are validated.

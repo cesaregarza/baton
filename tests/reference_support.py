@@ -32,7 +32,6 @@ from topic_grant_tools_support import Grantee, Scene, build_host, tool
 
 from baton import aliases
 from baton import app as app_module
-from baton.app import guard
 from baton.database import Connection, store
 from baton.errors import BatonError
 
@@ -487,7 +486,7 @@ class Staging:
                 conn.set_trace_callback(lambda sql: staging._trace(sql, conn))
                 return conn
 
-            for module in (app_module, guard, store):
+            for module in (app_module, store):
                 monkeypatch.setattr(module, "connect", traced_connect)
             return
 

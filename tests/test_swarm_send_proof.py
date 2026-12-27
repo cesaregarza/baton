@@ -16,12 +16,12 @@ import pytest
 import test_swarm as swarm
 from mcp import types
 
-from baton import remote
+from baton import remote, send_proof
 from baton.cli.main import main
 from baton.database import connection
 from baton.errors import InvalidRequest
 from baton.messages.content import new_request_id
-from baton.swarm import attention, bridge, policy, receipts, recovery, results
+from baton.swarm import attention, bridge, journal, policy, receipts, recovery, results
 
 workspace = swarm.workspace  # the fixture that starts a real host for one named workspace
 
@@ -162,6 +162,9 @@ def test_either_spelling_of_a_references_list_is_one_send_from_the_wire_to_recov
         warned = through(lossy, log, settling)
         assert warned.is_error and WARNING in warned.content[0].text, name
         assert lossy.sent[-1]["references"] == links, name
+        assert send_proof.send_digest(bound["alias_id"], lossy.sent[-1]) == receipts.send_digest(
+            bound["alias_id"], settling | {"references": links}
+        ), name
     stored = [receipts.answer_of(result) for result in lossy.results]
     for answer, parent in zip(stored, opened, strict=True):
         assert (answer["created"], answer["references"]) == (True, links)
@@ -411,7 +414,7 @@ def test_a_settling_answer_counts_only_with_its_saved_line_and_an_older_log_read
     # The `saved` line cannot be written at all. The model still gets the result, and the record does not
     # count an answer with no `saved` line, so the send is one a supervisor is asked about.
     recorder, log = swarm.started_run(tmp_path / "unmarked", seats=1)
-    append = receipts._append
+    append = journal._append
 
     def no_saved_line(fd: int, *records: dict) -> None:
         if records[0]["event"] == "saved":
@@ -419,7 +422,7 @@ def test_a_settling_answer_counts_only_with_its_saved_line_and_an_older_log_read
         append(fd, *records)
 
     with monkeypatch.context() as patch:
-        patch.setattr(receipts, "_append", no_saved_line)
+        patch.setattr(journal, "_append", no_saved_line)
         assert not sent(log).is_error
     assert read(tmp_path / "unmarked") == ("failed", [("unknown", "result_unsaved")]) and unsent(log)
     recorder.settle(1, False)

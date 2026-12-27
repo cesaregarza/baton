@@ -63,6 +63,7 @@ from baton.swarm import (
     bridge,
     collector,
     evidence,
+    journal,
     launcher,
     policy,
     receipts,
@@ -73,6 +74,7 @@ from baton.swarm import (
 from baton.swarm.adapter import LaunchAdapter, Seat
 from baton.swarm.policy import Policy
 from baton.swarm.providers import Turn
+from baton.swarm.readings import Readings
 from baton.swarm.results import AssignedForm
 
 workspace = test_swarm.workspace  # the fixture that starts a real host for one named workspace
@@ -138,6 +140,84 @@ def changed(given: dict, edit) -> dict:
 def first(report: dict) -> dict:
     """The first send a reconcile report lists."""
     return report["seats"][0]["sends"][0]
+
+
+def test_one_decision_never_mixes_two_readings_of_a_run(tmp_path, monkeypatch):
+    # One unfinished launch per workload. A reading is evidence only in the decision that selected it.
+    charts, parcels = tmp_path / "charts", tmp_path / "parcels"
+    original = receipts.inspect
+    calls = []
+
+    def counted(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(receipts, "inspect", counted)
+    reads = Readings()
+    for _ in range(2):
+        with pytest.raises(receipts.Unavailable):
+            reads.inspect(charts)
+    assert calls == [charts]
+
+    for path, workspace, prompt in ((charts, "sky", "Map a constellation"), (parcels, "rail", "Trace a shipment")):
+        recorder = receipts.create(path, agents=1, **(PLAN | {"workspace": workspace}))
+        version = recorder.assign(prompt)
+        recorder.admit(1)
+        assert recorder.identity(1, "swarm-0a1b2c3d-1", "a41c") and recorder.start(1, version)
+        recorder.close()
+    with pytest.raises(OSError):
+        reads.inspect(charts)  # newly readable, so even a missing record cannot be silently replaced
+    reads.decide()
+    for path in (charts, parcels):
+        changed_copy = reads.inspect(path)
+        changed_copy["seats"][0].clear()
+        assert reads.inspect(str(path)) == original(path)
+    assert calls == [charts, charts, parcels]
+    assert Readings().inspect(charts) == original(charts) and calls[-2:] == [parcels, charts]
+
+    # Even an identical replacement must invalidate the reading, including an empty intact marker.
+    for name in ("intact-1", "sends-1.jsonl", "run.jsonl"):
+        replacement = tmp_path / name
+        shutil.copy2(charts / name, replacement)
+        replacement.replace(charts / name)
+        assert not reads.steady([charts, parcels])
+        with pytest.raises(OSError):
+            reads.inspect(charts)
+        reads.decide()
+        assert reads.inspect(charts) == original(charts)
+        assert reads.inspect(parcels) == original(parcels)
+        assert reads.steady([charts, parcels])
+    assert calls.count(parcels) == 1 and calls.count(charts) == 6
+
+    charts.rename(tmp_path / "old")
+    shutil.copytree(tmp_path / "old", charts)
+    with pytest.raises(OSError):
+        reads.inspect(charts)
+    reads.decide()
+    assert reads.inspect(charts) == original(charts)
+    charts.chmod(0o750)
+    with pytest.raises(OSError):
+        reads.inspect(charts)
+    reads.decide()
+    with pytest.raises(receipts.Unavailable):
+        reads.inspect(charts)
+    charts.chmod(0o700)
+    assert not reads.steady([charts])
+
+    def append_during_read(path):
+        saved = original(path)
+        with (path / "run.jsonl").open("ab") as stream:
+            stream.write(b"{torn")
+        return saved
+
+    reads.decide()
+    monkeypatch.setattr(receipts, "inspect", append_during_read)
+    with pytest.raises(OSError, match="while it was read"):
+        reads.inspect(charts)
+    monkeypatch.setattr(receipts, "inspect", counted)
+    reads.decide()
+    damaged = reads.inspect(charts)
+    assert damaged == original(charts) and damaged["run"]["state"] == "damaged"
 
 
 def test_a_mixed_run_keeps_each_seats_execution_apart_from_its_posts_before_and_after_host_proof(
@@ -284,7 +364,7 @@ def test_a_mixed_run_keeps_each_seats_execution_apart_from_its_posts_before_and_
         assert private not in printed, private
 
 
-def test_host_proof_settles_only_the_send_it_was_asked_about_and_every_gap_is_named(tmp_path):
+def test_host_proof_settles_only_the_send_it_was_asked_about_and_every_gap_is_named(tmp_path, monkeypatch):
     record = tmp_path / "run"
     recorder, log = started_run(record)  # a launch with no assignments, whose launcher saved no outcome
     for host, post in ((RecordedHost(), POST), (RecordedHost(), CHOSEN), (RecordedHost(stored), POST)):
@@ -308,8 +388,20 @@ def test_host_proof_settles_only_the_send_it_was_asked_about_and_every_gap_is_na
     assert (one["uncertain"], one["alias_only"], one["conflicts"]) == (unsettled, [], [])
     unasked = unsettled[1] | {"host": "explicit_request_id"}  # the host is never asked about a chosen request ID
 
+    reads = Readings()
+    saved = reads.inspect(record)
+
+    def compare(**proofs):
+        fresh = evidence.view(record, **proofs)
+        with monkeypatch.context() as patch:
+            patch.setattr(receipts, "inspect", lambda path: pytest.fail("the record was inspected twice"))
+            seen = evidence.view(record, readings=reads, **proofs)
+        assert json.dumps(seen) == json.dumps(fresh) and seen["released"] == 0
+        assert reads.inspect(record) == saved
+        return seen
+
     def read(*reports) -> tuple[dict, list]:
-        seen = evidence.view(record, reconciled=reports)
+        seen = compare(reconciled=reports)
         return seen["seats"][0], seen["provenance"]["reconciled"]
 
     # Exact proof, with the request ID the bridge made, settles its one send however often it is repeated.
@@ -405,7 +497,7 @@ def test_host_proof_settles_only_the_send_it_was_asked_about_and_every_gap_is_na
     assert (seen["seats"][0]["posts"], len(seen["seats"][0]["uncertain"])) == ([], 1)
 
     def pages(*given, proofs=()) -> tuple[dict, list]:
-        seen = evidence.view(record, reconciled=proofs, collected=given)
+        seen = compare(reconciled=proofs, collected=given)
         return seen["seats"][0], seen["provenance"]["collected"]
 
     # A post that is the seat's by alias and code alone is listed once, apart, and settles no request.
@@ -509,8 +601,11 @@ def test_host_proof_settles_only_the_send_it_was_asked_about_and_every_gap_is_na
     damaged = evidence.view(logs)
     assert damaged["run"]["state"] == "damaged"
     assert all(seat["gaps"][0] == "record_damaged" for seat in damaged["seats"])
-    with pytest.raises(receipts.Unavailable):
+    with pytest.raises(receipts.Unavailable) as fresh:
         evidence.view(tmp_path / "missing")
+    with pytest.raises(receipts.Unavailable) as shared:
+        evidence.view(tmp_path / "missing", readings=reads)
+    assert str(shared.value) == str(fresh.value)
 
     # An assigned run that lost one seat's binding gives that seat no assignment and no start, and says so.
     part = tmp_path / "part"
@@ -720,7 +815,7 @@ def test_an_ordered_record_saves_each_attempt_before_it_is_validated_and_no_gap_
     # A refusal whose own line could not be saved is an attempt with no end, and nothing reached the host.
     record = tmp_path / "lost-refusal"
     recorder, log = ordered_run(record, form)
-    append = receipts._append
+    append = journal._append
 
     def full_disk(fd: int, *saved: dict) -> None:
         if saved[0]["event"] == "rejected":
@@ -728,7 +823,7 @@ def test_an_ordered_record_saves_each_attempt_before_it_is_validated_and_no_gap_
         append(fd, *saved)
 
     with monkeypatch.context() as patch:
-        patch.setattr(receipts, "_append", full_disk)
+        patch.setattr(journal, "_append", full_disk)
         assert submitted(host, log, form, CUT_OFF) == bridge.NOT_SAVED
     assert (seat_of(record)["send_log"], ends(record), host.calls) == ("failed", ["interrupted"], [])
     recorder.close()
@@ -1512,7 +1607,9 @@ def test_a_private_conclusion_is_kept_once_for_a_post_the_seat_read_and_changes_
     # Without its optional lines the log is the same whole account, and what they held is unknown.
     absent = none | {"state": "absent"}
     rewrite(record, [line for line in whole if line["event"] not in receipts.OPTIONAL])
-    [stripped, _] = evidence.view(record)["seats"]
+    stripped_view = evidence.view(record, readings=Readings())
+    assert stripped_view == evidence.view(record)
+    [stripped, _] = stripped_view["seats"]
     assert without(stripped) == without(one) and stripped["conclusion"] == absent | {"refused": 0}
     assert (stripped["startup"]["clock"], any(stripped["startup"]["counts"].values())) == ("none", False)
     # One that is not whole is left out and damages nothing. Nothing of it is read back.

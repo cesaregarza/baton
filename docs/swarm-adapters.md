@@ -28,11 +28,12 @@ underscore, can change without notice.
 | `baton.swarm.adapter.INTERFACE` | The revision of this interface. It is 1. See [Interface revision](#interface-revision). |
 | `baton.swarm.policy.Policy` | One seat's limits. |
 | `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
-| `baton.swarm.observer` | `Observer.create`, `Observer.advance` and `Result` for a [private cursor](#keep-a-private-observer-cursor) over verified `feedback.Snapshot` inputs. |
+| `baton.swarm.observer` | `Observer.create`, `Observer.advance`, `Observer.cursor`, `Cursor` and `Result` for a [private cursor](#keep-a-private-observer-cursor) over verified `feedback.Snapshot` inputs. |
 | `baton.swarm.reservation` | [Book one private child](#reserve-without-starting-a-worker) with `one`, `Offer`, `Request` and `parent_ref`. [Prepare the reserved assignment](#prepare-a-reserved-assignment) with `prepare`, `record_digest`, `Claim`, `Preparation` and `Prepared`. Check it with `inspect_claim` and `ClaimEvidence`. |
 | `baton.swarm.dispatch` | `one`, `Selection`, `Request` and `record_path` for [one reserved assignment](#dispatch-one-selected-assignment). |
 | `baton.swarm.results.ResultForm` | The one result a seat may post. See [One validated result](#one-validated-result). |
 | `baton.swarm.providers.Provider` and `Turn` | The three methods of a model client. See [Adding a second provider](swarm.md#adding-a-second-provider). |
+| `baton.swarm.capacity.project` | Compare measured use, outstanding commitments and a proposed amount to one limit in a single unit. |
 | `baton.swarm.queue.tickets()` | Each live reservation in the [shared local queue](swarm.md#share-capacity-across-local-launches), by its local ID. |
 | `baton.swarm.receipts.inspect` and `summary` | The offline reads behind `swarm inspect` and `swarm status`. |
 | `launch(..., record_schema=receipts.ATTEMPTS)` | Opt-in schema 2 of the record. It saves each `submit_result` when it arrives, each read by ID of an assigned target, and a digest of each seat's policy and form that its bridge must match. Upgrade every reader first. See [Ordered attempts and exact reads](swarm.md#ordered-attempts-and-exact-reads). |
@@ -245,6 +246,13 @@ advance. The first accepted finding stays bound to its assignment by digest even
 the finding. Preserve original proposals and update their evidence as uncertainty clears. Advance the
 goal revision when steering and the assignment version when changing the instruction.
 
+Use `with observer.cursor() as cursor:` to inspect one read-only snapshot while checking a
+local condition. Compare both `cursor.position` and `cursor.pin` with the expected input.
+Both are `None` before the first applied observation. A newer unchanged wake still advances
+the position. Any non-null `cursor.stopped_through` means STOP, even with an exact match.
+Hold work on missing, stale or unreadable evidence. Leave the context promptly and repeat
+checks at each decision. This read never previews, replays, grants authority or changes STOP.
+
 Inspect `Result.status` and `Result.position`, the last committed observation position or `None`.
 
 | Status | Effect |
@@ -271,6 +279,15 @@ the [native launch records](swarm-resume.md) before deciding what happened. Pres
 archives on failure. Recreating or rolling back the store can lose STOP and duplicate previews.
 The observer makes no claim, retry, start or publication. A separate [dispatch](#dispatch-one-selected-assignment)
 must recheck current authority and STOP independently.
+
+## Compare a proposed amount to a limit
+
+`capacity.project(unit="micros", used=0, outstanding=4, requested=4, limit=8, inclusive=True)`
+returns a projection with `total=8` and `fits=True`. With an exclusive limit, equality would fail.
+Supply the same unit for every amount in one call. A missing amount (`None`) gives unknown
+`total` and `fits`. Use zero only when the amount is known to be zero or already counted.
+The supervisor decides which readings are current, which commitments remain outstanding and
+which limits to check first. Calculating a total neither reserves nor releases capacity.
 
 ## Reserve without starting a worker
 

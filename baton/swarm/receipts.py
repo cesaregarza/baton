@@ -57,7 +57,6 @@ or error text.
 
 from __future__ import annotations
 
-import fcntl
 import functools
 import hashlib
 import json
@@ -65,18 +64,40 @@ import os
 import re
 import secrets
 import stat
-import threading
-import time
 from collections.abc import Generator
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from baton import datadir, events, monotonic
-from baton.config import ROLE_NAME, ConfigError
+from baton import datadir, monotonic
+from baton.config import ROLE_NAME
 from baton.messages.content import new_request_id
+from baton.send_proof import DIRECT_RECEIPT as DIRECT_RECEIPT
+from baton.send_proof import MESSAGE_ID as MESSAGE_ID
+from baton.send_proof import POST_LIMITS as POST_LIMITS
+from baton.send_proof import RECEIPT as RECEIPT
+from baton.send_proof import REQUEST_ID as REQUEST_ID
+from baton.send_proof import RESOLUTIONS as RESOLUTIONS
+from baton.send_proof import SEND_REFUSALS as SEND_REFUSALS
+from baton.send_proof import RepeatedKey as RepeatedKey
+from baton.send_proof import _matches, _whole
+from baton.send_proof import answer_of as answer_of
+from baton.send_proof import as_sent as as_sent
+from baton.send_proof import plain_error as plain_error
+from baton.send_proof import request_hash as request_hash
+from baton.send_proof import send_digest as send_digest
+from baton.send_proof import unique_keys as unique_keys
+from baton.send_proof import unrecorded as unrecorded
+from baton.send_proof import verdict as verdict
+from baton.send_proof import written as written
+from baton.swarm import journal
 from baton.swarm import rollout as allocation
+from baton.swarm.journal import LOCK_WAIT as LOCK_WAIT
+from baton.swarm.journal import MAX_LOG as MAX_LOG
+from baton.swarm.journal import SPARE_LEAD as SPARE_LEAD
+from baton.swarm.journal import SPARE_WAIT as SPARE_WAIT
+from baton.swarm.journal import Unavailable as Unavailable
+from baton.swarm.journal import _marked
 from baton.swarm.policy import CONVERSATION_ID, REVISION
 
 SCHEMA = 1
@@ -98,7 +119,6 @@ DETAILED = (DIAGNOSTICS, EVIDENCE)
 RUN_LOG = "run.jsonl"
 SEND_LOG = re.compile(r"sends-([1-9][0-9]{0,2})\.jsonl")
 MARKER = re.compile(r"intact-([1-9][0-9]{0,2})")
-MAX_LOG = 64 * 1024 * 1024
 MAX_SEATS = allocation.MAX_SEATS
 OUTCOMES = ("completed", "failed", "timed_out", "interrupted", "not_started", "refused")
 SEND_STATUSES = ("confirmed", "replayed", "refused", "unknown")
@@ -124,36 +144,6 @@ SEAT_REFUSALS = frozenset(
 )
 RECOVERY_REFUSALS = SEAT_REFUSALS | {"insufficient_scope"}
 SHARED_BIND_REFUSALS = frozenset({"unauthorized", "forbidden", "limit_exceeded", "rate_limited", "insufficient_scope"})
-# The host's refusals of `send_message` that mean it stored nothing.
-SEND_REFUSALS = frozenset(
-    {
-        "invalid_request",
-        "idempotency_conflict",
-        "request_too_old",
-        "forbidden",
-        "forbidden_field",
-        "conversations_disabled",
-        "unknown_conversation",
-        "not_a_participant",
-        "conversation_rate_limited",
-        "unknown_message",
-        "unknown_role",
-        "insufficient_scope",
-        "limit_exceeded",
-        "rate_limited",
-    }
-)
-# The limits a guest post can hit. The host names which beside `limit_exceeded`.
-POST_LIMITS = ("posts_per_alias", "posts_per_credential")
-# What a newer host's `resolution` argument may ask for.
-RESOLUTIONS = ("open", "resolve", "reopen")
-MESSAGE_ID = re.compile(r"msg_[a-f0-9]{16}")
-REQUEST_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}")  # the format of a request ID the host or a bridge makes
-# Every key the host's receipt for a stored conversation post may hold.
-RECEIPT = frozenset({"message_id", "conversation_id", "seqs", "request_id", "created", "resolution", "references"})
-# Every key of the host's receipt for a stored direct message, all of them always there.
-DIRECT_RECEIPT = frozenset({"message_id", "seq", "request_id", "created"})
-LOCK_WAIT = 5.0  # seconds a writer waits for another writer's one line before it gives up
 # One seat's own work on an assigned run, under the names every report uses. The supervisor chooses the ID.
 WORK = ("assignment_id", "assignment_version", "targets")
 # The names a launch adapter's supervisor gave the rules and the result form one seat ran under. Each is saved
@@ -248,24 +238,11 @@ MAX_MARKS = 64  # the most `mark` lines the bridges of one seat write, however o
 MAX_REFUSED = 8  # the most refused conclusions one seat's log notes
 # The send log's lines that no count or seal covers, which only an `EVIDENCE` log holds.
 OPTIONAL = ("concluded", "observed", "mark", "span")
-SPARE_WAIT = 1.0  # seconds an optional line waits for the log's lock before it is given up
-# What every `OPTIONAL` line is written after. No other line starts with it, so what is left of an optional line
-# that was cut short is told from a mandatory one by its first byte and is left out like any other optional
-# line that is not whole. JSON reads past it.
-SPARE_LEAD = b" "
 ASSIGNMENT_ID = allocation.ASSIGNMENT_ID
 MAX_VERSION = allocation.MAX_VERSION
 MAX_TARGETS = 20
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _MODEL = allocation.MODEL
-
-
-def _matches(pattern: re.Pattern[str], *, optional: bool = False) -> Any:
-    return lambda value: (optional and value is None) or (isinstance(value, str) and bool(pattern.fullmatch(value)))
-
-
-def _whole(low: int, high: int) -> Any:
-    return lambda value: type(value) is int and low <= value <= high
 
 
 def _one_of(words: Any) -> Any:
@@ -429,10 +406,6 @@ ENDS = {"completed": {3}, "timed_out": {3}, "interrupted": {3}, "not_started": {
 NEVER_RAN = (("not_started", None), ("failed", "client_not_started"))
 
 
-class Unavailable(ConfigError):
-    """The run's record cannot be made, or read, safely."""
-
-
 def _valid(record: Any) -> bool:
     if not isinstance(record, dict) or not FIELDS["event"](record.get("event")):
         return False
@@ -512,58 +485,6 @@ def _coherent(record: dict[str, Any]) -> bool:
     return True
 
 
-def request_hash(request_id: str) -> str:
-    """What a record saves as `request` for a request ID. A made ID is trusted only beside this hash of itself."""
-    return hashlib.sha256(request_id.encode()).hexdigest()
-
-
-class RepeatedKey(ValueError):
-    """A JSON object gives a key twice, so it has no one reading."""
-
-
-def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """A JSON object's pairs as a dict. A key given twice is refused, where the stock parser keeps the last."""
-    made = dict(pairs)
-    if len(made) != len(pairs):
-        raise RepeatedKey("an object gives a key twice")
-    return made
-
-
-def written(value: Any) -> str | None:
-    """One spelling of a JSON value, with each number and truth value kept as its own kind. None if it has none."""
-    try:
-        return json.dumps(value, sort_keys=True, allow_nan=False)
-    except (TypeError, ValueError, RecursionError):
-        return None
-
-
-def _lock(fd: int, mode: int, wait: float = LOCK_WAIT) -> bool:
-    """Take the file's lock, or give up after `wait` seconds. A stuck writer never blocks another for good."""
-    deadline = time.monotonic() + wait
-    while True:
-        try:
-            fcntl.flock(fd, mode | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.01)
-
-
-def _append(fd: int, *records: dict[str, Any], lead: bytes = b"") -> None:
-    """Write whole lines at once and sync once, under the file's lock. A line torn by an earlier death is closed off.
-
-    `lead` goes before each line. Only an `OPTIONAL` line has one, `SPARE_LEAD`.
-    """
-    line = b"".join(lead + json.dumps(record, separators=(",", ":")).encode() + b"\n" for record in records)
-    size = os.fstat(fd).st_size
-    if size and os.pread(fd, 1, size - 1) != b"\n":
-        line = b"\n" + line
-    if os.write(fd, line) != len(line):
-        raise OSError("short write")
-    os.fsync(fd)
-
-
 def _parsed(fd: int) -> tuple[list[dict], int]:
     """A log's well-formed records in order, and how many of its lines are damaged.
 
@@ -576,7 +497,7 @@ def _parsed(fd: int) -> tuple[list[dict], int]:
     the lead is never read as any other event. One that is a whole line of a mandatory event is damage,
     since no writer makes one, so nothing written as optional can act as a send, a result or a close.
     """
-    raw = os.pread(fd, MAX_LOG + 1, 0)
+    raw = journal.raw(fd)
     lines = raw[:MAX_LOG].split(b"\n")
     damaged = int(len(raw) > MAX_LOG)
     last = lines.pop()  # what follows the last newline is a line that was never finished
@@ -601,128 +522,9 @@ def _parsed(fd: int) -> tuple[list[dict], int]:
     return records, damaged + len(lines) - len(records) - spared
 
 
-def _marked(directory: int | None, seat: int, made: tuple[int, int] | None = None) -> bool:
-    """Whether the seat's marker is still an empty private file of one name, and the one `made` if that is known."""
-    try:
-        if directory is None:
-            return False
-        found = os.stat(f"intact-{seat}", dir_fd=directory, follow_symlinks=False)
-    except OSError:
-        return False
-    private = stat.S_ISREG(found.st_mode) and stat.S_IMODE(found.st_mode) == 0o600 and found.st_uid == os.geteuid()
-    ours = private and found.st_nlink == 1 and found.st_size == 0
-    return ours and made in (None, (found.st_dev, found.st_ino))
-
-
-class _Log:
-    """One append-only file of a record. After any failed write it saves nothing more.
-
-    Every write first checks that the open file is still the one its name gives in the record's directory,
-    private and with one name, and that the directory is still the private one at the record's path.
-    """
-
-    def __init__(self, path: Path, name: str, run: str, making: int = 0) -> None:
-        self.path, self.name, self.run = path, name, run
-        self._lock = threading.RLock()
-        self._fd: int | None = None
-        self._directory: int | None = None
-        try:
-            with datadir.opened(path, create=False) as directory:
-                self._fd = datadir.open_file(directory, name, os.O_RDWR | os.O_APPEND | making, directory=path)
-                self._directory = os.dup(directory)
-                os.fsync(directory)
-        except (OSError, datadir.UnsafeDataDir):
-            self.close()
-
-    @property
-    def saved(self) -> bool:
-        return self._fd is not None
-
-    def note(self, event: str, **fields: Any) -> bool:
-        """Save one event before the caller acts on it. False means it is not saved and the caller must not act."""
-        return self._save(event, fields)
-
-    def _save(self, event: str, fields: dict[str, Any] | list[dict[str, Any]], given: Any = None) -> bool:
-        """Append one line. `given` reads the log under the same lock as the append and so decides with it.
-
-        It returns more fields for the line, or None to leave the line unwritten with the log still good.
-        An error from it, like any failed write, ends this writer. A list of `fields` is saved as that many
-        lines of the one event, in one write with one sync, and all of them or none.
-        """
-        rows = fields if isinstance(fields, list) else [fields]
-        with self._lock:
-            try:
-                fd = self._fd
-                if fd is None or not _lock(fd, fcntl.LOCK_EX):
-                    raise OSError("the log is closed, or another writer holds it")
-                try:
-                    self._checked()  # after the wait for the lock, so the file is judged as it is now
-                    more = {} if given is None else given(fd)
-                    if more is None:
-                        return False
-                    stamp = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
-                    records = [{"at": stamp, "run": self.run, "event": event, **row, **more} for row in rows]
-                    if not all(map(_valid, records)):
-                        raise ValueError(event)
-                    _append(fd, *records)
-                    self._checked()  # and again after the write and sync, before the caller acts on the line
-                finally:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            except (OSError, ValueError):
-                self.failed()
-                self.close()
-                return False
-            return True
-
-    def _checked(self) -> int:
-        fd, directory = self._fd, self._directory
-        if fd is None or directory is None:
-            raise OSError("closed")
-        held, folder = os.fstat(fd), os.fstat(directory)
-        named = os.stat(self.name, dir_fd=directory, follow_symlinks=False)
-        private = stat.S_ISREG(held.st_mode) and stat.S_IMODE(held.st_mode) == 0o600 and held.st_uid == os.geteuid()
-        in_place = os.path.samestat(held, named) and held.st_nlink == 1 and datadir.same_file(self.path, folder)
-        if not (private and in_place and stat.S_IMODE(folder.st_mode) == 0o700):
-            raise OSError("the record is no longer the private file its writer opened")
-        return fd
-
-    def failed(self) -> None:
-        """What a writer does, besides stopping, when a line cannot be saved."""
-
-    def spare(self, event: str, rows: list[dict[str, Any]], given: Any = None) -> bool:
-        """Append the lines of one `OPTIONAL` event, or leave the log and this writer exactly as they were.
-
-        `given` decides under the log's lock, as in `_save`, and None from it leaves the lines unwritten. A
-        lock that is not free in `SPARE_WAIT` seconds, a line that is not valid and a write that fails all
-        give False and nothing else: the writer is not stopped, the seat's marker is not touched and no
-        caller may act on the answer. So nothing optional can cost a seat a line it must save.
-        """
-        with self._lock:
-            fd = self._fd
-            if fd is None or event not in OPTIONAL or not rows or not _lock(fd, fcntl.LOCK_EX, SPARE_WAIT):
-                return False
-            try:
-                self._checked()
-                more = {} if given is None else given(fd)
-                if more is None:
-                    return False
-                stamp = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
-                records = [{"at": stamp, "run": self.run, "event": event, **row, **more} for row in rows]
-                if not all(map(_valid, records)):
-                    return False
-                _append(fd, *records, lead=SPARE_LEAD)  # so a write cut short here is never read as damage
-            except (OSError, ValueError, TypeError):
-                return False
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            return True
-
-    def close(self) -> None:
-        with self._lock:
-            for fd in (self._fd, self._directory):
-                if fd is not None:
-                    os.close(fd)
-            self._fd = self._directory = None
+class _Log(journal.Log):
+    optional = OPTIONAL
+    _valid = staticmethod(_valid)
 
 
 def _shared_refusal(sends: list[dict]) -> bool:
@@ -757,15 +559,11 @@ class Recorder(_Log):
     def supervise(self, scope: str, *, recoverable: bool = True) -> str:
         """Lock the original directory until close. A copy cannot serve as a second writable record."""
         try:
-            self._checked()
-            if self._directory is not None and _lock(self._directory, fcntl.LOCK_EX, 0):
-                info = os.fstat(self._directory)
-                # A one-shot reservation takes the same lock but has no resume scope in its original plan.
-                self.recoverable = recoverable
-                return prompt_digest(f"{scope}/{info.st_dev}/{info.st_ino}")
+            info = self.lock_directory()
+            self.recoverable = recoverable
+            return prompt_digest(f"{scope}/{info.st_dev}/{info.st_ino}")
         except OSError:
-            pass
-        self.close()
+            self.close()
         raise Unavailable("the launch record is unavailable or another supervisor holds it")
 
     @contextmanager
@@ -778,28 +576,12 @@ class Recorder(_Log):
         if not self.recoverable:
             yield ()
             return
-        try:
-            with self._lock:
-                if self._directory is None:
-                    raise OSError
-                fd = datadir.open_file(
-                    self._directory, f"intact-{seat}", os.O_RDONLY | os.O_NONBLOCK, directory=self.path
-                )
-        except (OSError, datadir.UnsafeDataDir):
-            self.close()
-            raise Unavailable("cannot open the seat's private marker") from None
-        try:
-            with self._lock:
-                info = os.fstat(fd)
-                key = info.st_dev, info.st_ino
-                expected = self._markers.get(seat) == key if previous is None else previous == prompt_digest(str(key))
-                if not expected or not _marked(self._directory, seat, key) or not _lock(fd, fcntl.LOCK_EX, 0):
-                    self.close()
-                    raise Unavailable("a client still holds a seat or its marker changed")
-                self._markers[seat] = key
-            yield (fd,)
-        finally:
-            os.close(fd)  # no LOCK_UN on a descriptor shared with the client
+
+        def accepts(key: tuple[int, int]) -> bool:
+            return self._markers.get(seat) == key if previous is None else previous == prompt_digest(str(key))
+
+        with self.marker_lease(seat, accepts, self._markers) as lease:
+            yield lease
 
     def _check_active(self, seat: int) -> None:
         """A running sibling may already have a saved refusal. Read under the same lock as the bridge."""
@@ -945,14 +727,10 @@ class Recorder(_Log):
     def start(self, seat: int, assignment: str) -> bool:
         """Make the seat's `intact` marker and send log, then save that its client may start. False means do not."""
         with self._lock:
-            making = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if self._directory is None:
+                return False
             try:
-                if self._directory is None:
-                    return False
-                fd = datadir.open_file(self._directory, f"intact-{seat}", making, directory=self.path)
-                made = os.fstat(fd)
-                os.close(fd)
-                self._markers[seat] = (made.st_dev, made.st_ino)
+                self._markers[seat] = self.make_marker(seat)
             except (OSError, datadir.UnsafeDataDir):
                 self.close()
                 return False
@@ -1255,136 +1033,6 @@ def _same(place: Path, other: Path) -> bool:
         return False
 
 
-def as_sent(arguments: dict[str, Any]) -> dict[str, Any]:
-    """The arguments as the host reads them: a `references` string that spells a JSON list is that list.
-
-    The host's `send_message` takes the list in either spelling, and stores, digests and answers with the
-    list. So the list is what a bridge saves a digest of, forwards and compares the answer with. Any other
-    string stays the string it was sent as, for the host to refuse. Nothing is checked, dropped or repaired.
-
-    A string that gives a key twice raises `RepeatedKey`. The stock parser would keep the last of the two and
-    make a list the caller never plainly named, so the bridge sends nothing for it.
-    """
-    given = arguments.get("references")
-    if not isinstance(given, str):
-        return arguments
-    try:
-        spelled = json.loads(given, object_pairs_hook=unique_keys)
-    except RepeatedKey:
-        raise
-    except (ValueError, RecursionError):
-        return arguments
-    return {**arguments, "references": spelled} if isinstance(spelled, list) else arguments
-
-
-def answer_of(reply: Any) -> Any:
-    """The host's one JSON answer in an MCP tool result. None unless the whole result says one thing.
-
-    A host gives its answer as one text block of JSON, as structured content, or as both. Given both, they
-    must hold the same answer, value for value and kind for kind. A second block, a block that is not text,
-    text that is not JSON or that gives a key twice, and two parts that differ are all None. So no one part
-    of a mixed result is ever read alone.
-
-    Structured content may wrap the answer as `{"result": answer}` and nothing else. Beside text it must be
-    the text's answer, bare or wrapped so. An object that holds `result` beside any other key is no envelope
-    and no answer, since it could be read either way, and is None wherever it appears.
-    """
-    blocks, structured = reply.content, reply.structured_content
-    if len(blocks) > 1 or not (structured is None or isinstance(structured, dict)):
-        return None
-    if not blocks:
-        wrapped = structured is not None and structured.keys() == {"result"}
-        answer = structured["result"] if wrapped else structured
-    elif getattr(blocks[0], "type", None) != "text":
-        return None
-    else:
-        try:
-            answer = json.loads(blocks[0].text, object_pairs_hook=unique_keys)
-        except (ValueError, RecursionError):  # not JSON, or nested too deep to read
-            return None
-        if structured is not None:
-            same = written(answer)
-            if same is None or written(structured) not in (same, written({"result": answer})):
-                return None
-    return None if isinstance(answer, dict) and "result" in answer else answer
-
-
-def plain_error(reply: Any) -> bool:
-    """Whether a reply is an error in plain words, as one flagged text block with nothing beside it.
-
-    JSON, whole or cut short, is no plain words. The MCP SDK answers in words when it refuses arguments, and
-    also when a tool fails partway. So they are no evidence of whether anything was stored. They can quote
-    the arguments, so they are never given to a caller to print.
-    """
-    blocks = reply.content
-    alone = reply.is_error and reply.structured_content is None and len(blocks) == 1
-    if not alone or getattr(blocks[0], "type", None) != "text":
-        return False
-    text = blocks[0].text.strip()
-    if not text or text[0] in '{["':
-        return False
-    try:
-        json.loads(text)
-    except ValueError:
-        return True
-    return False
-
-
-def send_digest(alias_id: str, arguments: dict[str, Any]) -> str:
-    """The digest the host keeps in `message_requests` for this guest post, from the same fields.
-
-    `resolution_seen` is a condition, so it is kept whenever it was supplied, whatever its value. Only None is
-    the same as leaving it out. The host stores a conditional step only under a real message ID, so an empty
-    or malformed condition has a digest no stored post can have. A host from before the argument drops it and
-    stores an unconditional step, and that step's digest is then never the one saved here.
-    """
-    attention = arguments.get("attention")
-    if isinstance(attention, list) and all(isinstance(role, str) for role in attention):
-        attention = list(dict.fromkeys(attention))
-    optional = {name: arguments.get(name) for name in ("relayed", "reply_to", "references", "resolution")}
-    optional["attention"] = attention
-    seen = arguments.get("resolution_seen")
-    body = {
-        "sender": "guest",
-        "conversation_id": arguments.get("conversation_id"),
-        "text": arguments.get("text"),
-        "alias_id": alias_id,
-        "job_id": arguments.get("job_id"),
-        **{name: value for name, value in optional.items() if value},
-        **({"needs_decision": True} if arguments.get("needs_decision") else {}),
-        **({} if seen is None else {"resolution_seen": seen}),
-    }
-    return events.request_digest("send", body)
-
-
-def verdict(
-    answer: Any,
-    is_error: bool,
-    sent: dict[str, Any],
-    *,
-    direct: bool = False,
-    refusals: frozenset[str] = SEND_REFUSALS,
-) -> dict[str, str]:
-    """What the host's answer to one send proves. Only a whole, matching answer is evidence either way.
-
-    A stored post is the host's receipt for this send and nothing else (`_receipt`). A refusal is one of the
-    listed codes in the host's fixed shape (`_refusal`). Everything else is `unknown`: the post may or may
-    not be on the board.
-
-    A seat's bridge uses the defaults. The remote CLI also sends direct messages, whose receipt has a shape of
-    its own (`_direct_receipt`), and names its own `refusals`, since a role can get one a guest cannot.
-    `SEND_REFUSALS` is also what a saved record may hold, so it is not widened for the CLI.
-    """
-    if not isinstance(answer, dict):
-        return {"status": "unknown"}
-    if "error" in answer:
-        refusal = _refusal(answer, refusals)
-        return {"status": "refused", "refusal": refusal} if refusal else {"status": "unknown"}
-    if is_error or not (_direct_receipt if direct else _receipt)(answer, sent):
-        return {"status": "unknown"}
-    return {"status": "confirmed" if answer["created"] else "replayed", "message_id": answer["message_id"]}
-
-
 def exact_read(answer: Any, is_error: bool, sent: dict[str, Any]) -> dict[str, Any] | None:
     """What the host's answer to one `get_message` by ID returned, as a record saves it. None unless it is that post.
 
@@ -1434,107 +1082,6 @@ def inspection(answer: Any, is_error: bool, sent: dict[str, Any]) -> dict[str, s
     if not placed or post.get("message_id") != message_id or not isinstance(post.get("text"), str) or opening != seen:
         return None
     return {"observation": observation, "message_id": message_id, "opening": seen}
-
-
-def unrecorded(answer: Any, is_error: bool, sent: dict[str, Any]) -> tuple[str, str] | None:
-    """The requested effect an otherwise whole conversation receipt fails to prove, and the stored post's ID.
-
-    The effect is `resolution`, which covers its target and its condition, or `references`. None when the
-    receipt is no proof of the post itself, or when nothing was requested that it could have missed.
-    """
-    if not isinstance(answer, dict):
-        return None
-
-    def found(*left_out: str) -> str | None:
-        bare, asked = ({k: v for k, v in part.items() if k not in left_out} for part in (answer, sent))
-        return verdict(bare, is_error, asked).get("message_id")
-
-    stored = found("resolution", "resolution_seen", "references")
-    if stored is None:
-        return None
-    effect = "resolution" if found("references") is None else "references"
-    return None if sent.get(effect) is None else (effect, stored)
-
-
-def _request_key(answer: dict[str, Any], sent: dict[str, Any]) -> str | None:
-    """The request ID a receipt must hold. With none sent it is the host's own, in the format the host makes."""
-    key = sent.get("request_id") or answer.get("request_id")
-    made = bool(sent.get("request_id")) or _matches(REQUEST_ID)(key)
-    return key if made and isinstance(key, str) else None
-
-
-def _direct_receipt(answer: dict[str, Any], sent: dict[str, Any]) -> bool:
-    """Whether an answer is exactly the host's receipt for this direct message.
-
-    It holds the message, its whole-number place in the mailbox, the request ID and `created`. It does not
-    name the recipient, so it cannot prove one. The host refuses what only a conversation send carries. A
-    receipt for a direct message that asked for any of it comes from a host that dropped it, and is no proof.
-    """
-    only_in_threads = ("reply_to", "attention", "resolution", "references", "resolution_seen")
-    if sent.get("needs_decision") or any(sent.get(name) is not None for name in only_in_threads):
-        return False
-    if answer.keys() != DIRECT_RECEIPT or type(answer["created"]) is not bool:
-        return False
-    key = _request_key(answer, sent)
-    placed = _matches(MESSAGE_ID)(answer["message_id"]) and _whole(1, 2**63 - 1)(answer["seq"])
-    return placed and key is not None and answer["request_id"] == key
-
-
-def _receipt(answer: dict[str, Any], sent: dict[str, Any]) -> bool:
-    """Whether a success-shaped answer is exactly the host's receipt for this send.
-
-    The receipt holds `message_id`, `created`, `request_id` and `conversation_id`, and may hold `seqs`, each
-    mailbox recipient's whole-number seq. Any other key, such as a status or an error's detail, makes it no
-    receipt. The conversation is the one sent. The request ID is the one sent, or with none sent it is one in
-    the format the host makes. `references` is there only if a list was sent, and is that list. `resolution`
-    is there only if one was sent, and names that action and its target: the new post for `open`, the post
-    replied to for `resolve` and `reopen`.
-
-    A `resolution_seen` that was sent, whatever its value, must come back as the resolution's `seen`, and a
-    `seen` comes back only then. The host takes a condition only on a resolve or reopen and only when it is
-    the message ID of the post's latest step. So a condition of any other kind or shape, or one beside `open`
-    or no action, has no receipt. Neither has an answer without `seen`: a host from before the argument
-    drops it and takes the step whatever the post's latest step is.
-    """
-    message_id, seqs = answer.get("message_id"), answer.get("seqs", {})
-    if not answer.keys() <= RECEIPT or type(answer.get("created")) is not bool:
-        return False
-    if not _matches(MESSAGE_ID)(message_id):
-        return False
-    if not isinstance(seqs, dict) or not all(type(seq) is int and seq >= 0 for seq in seqs.values()):
-        return False
-    key = _request_key(answer, sent)
-    if key is None or not isinstance(sent.get("conversation_id"), str):
-        return False
-    resolution, seen, step = sent.get("resolution"), sent.get("resolution_seen"), None
-    if resolution or seen is not None:
-        target = message_id if resolution == "open" else sent.get("reply_to")
-        if not (isinstance(resolution, str) and resolution in RESOLUTIONS and isinstance(target, str)):
-            return False
-        step = {"action": resolution, "message_id": target}
-        if seen is not None:
-            if resolution == "open" or not _matches(MESSAGE_ID)(seen):
-                return False
-            step["seen"] = seen
-    expected: dict[str, Any] = {"conversation_id": sent["conversation_id"], "request_id": key}
-    expected |= {"references": sent.get("references") or None, "resolution": step}
-    present = all((name in answer) == (value is not None) for name, value in expected.items())
-    return present and all(answer.get(name) == value for name, value in expected.items())
-
-
-def _refusal(answer: dict[str, Any], refusals: frozenset[str]) -> str | None:
-    """The listed code of a refusal in the host's fixed shape. `limit_exceeded` names one of the post limits.
-
-    The shape is `error` and at most a `detail` of text. A detail that is anything else, such as an object
-    that could be a receipt, makes it no refusal.
-    """
-    error = answer["error"]
-    if not isinstance(error, str) or error not in refusals or not isinstance(answer.get("detail", ""), str):
-        return None
-    beside = {name: value for name, value in answer.items() if name not in ("error", "detail")}
-    if error == "limit_exceeded":
-        return error if beside.keys() == {"limit"} and beside["limit"] in POST_LIMITS else None
-    return None if beside else error
 
 
 def _sealed(records: list[dict]) -> bool:
@@ -1892,23 +1439,7 @@ class SendLog(_Log):
         super().__init__(Path(record["path"]), f"sends-{self.seat}.jsonl", str(record["run"]))
 
     def failed(self) -> None:
-        """Remove the seat's `intact` marker, which needs no room on the disk. Nothing else is ever touched.
-
-        Only that name in the run's own directory is removed, and only while it is the empty private file the
-        launcher made. The launcher then does not close the log as clean and the reader calls it `failed`.
-        """
-        try:
-            if self._directory is not None:
-                self._unmark(self._directory)
-            else:  # the log was never opened, or was closed. The directory may still be reached
-                with datadir.opened(self.path, create=False) as directory:
-                    self._unmark(directory)
-        except (OSError, datadir.UnsafeDataDir):
-            pass  # a send left without an answer in the log is then what tells the launcher
-
-    def _unmark(self, directory: int) -> None:
-        if _marked(directory, self.seat):
-            os.unlink(f"intact-{self.seat}", dir_fd=directory)
+        self.remove_marker(self.seat)
 
     def _open(self, fd: int) -> dict[str, Any] | None:
         """Read under the log's lock. Only the undamaged, unfailed log the launcher opened for this seat takes a line.
@@ -2249,17 +1780,8 @@ class SendLog(_Log):
 
 
 def _read(directory: int, name: str, path: Path, *, strict: bool = False) -> tuple[list[dict], int]:
-    """A log's well-formed records in order, and how many of its lines are damaged."""
-    fd = datadir.open_file(directory, name, os.O_RDONLY | os.O_NONBLOCK, directory=path)
-    try:
-        if os.fstat(fd).st_nlink != 1:
-            raise Unavailable("the run's record holds a file with more than one name")
-        # Offline inspection may read past a stuck writer. A decision to start work needs a locked read.
-        if not _lock(fd, fcntl.LOCK_SH, LOCK_WAIT if strict else 1.0) and strict:
-            raise Unavailable("another writer holds the seat's send log")
+    with journal.reading(directory, name, path, strict=strict) as fd:
         return _parsed(fd)
-    finally:
-        os.close(fd)
 
 
 def inspect(value: str | Path) -> dict[str, Any]:

@@ -20,7 +20,7 @@ import test_swarm_rollout
 
 from baton.errors import InvalidRequest
 from baton.swarm import dispatch, execution, feedback, launcher, planning, progress, queue, receipts, reservation
-from baton.swarm.observer import Observer
+from baton.swarm.observer import Cursor, Observer
 from baton.swarm.pipeline import Pipeline, PrivateOutput, Stage
 from baton.swarm.policy import Policy
 from baton.swarm.queue import reserve
@@ -524,6 +524,46 @@ def observed_job(producer, monkeypatch):
     return producer
 
 
+def test_cursor_holds_one_read_through_a_local_check_and_preserves_stop(observed_job, tmp_path):
+    directory = tmp_path / "cursor"
+
+    def read():
+        before = test_swarm.unchanged(directory)
+        with Observer(directory, "north").cursor() as cursor:
+            pass
+        assert test_swarm.unchanged(directory) == before
+        return cursor
+
+    assert read() == Cursor(None, None, None)
+    _, _, first = observed_job(1)
+    pin = first.keywords["pin"]
+    assert observed_job(1)[0].status == "duplicate_event"
+    assert read() == Cursor(1, pin, None)
+    observer = first.keywords["observer"]
+    entered = threading.Event()
+
+    def replay(position, digest):
+        entered.set()
+        return first.keywords["replay"](position, digest)
+
+    with ThreadPoolExecutor(1) as pool:
+        with observer.cursor() as current:
+            writer = pool.submit(observer.advance, 2, pin, pytest.fail, replay)
+            assert entered.wait(timeout=10)
+            assert not writer.done() and current == Cursor(1, pin, None)
+        assert writer.result(timeout=10).status == "unchanged"
+    assert read() == Cursor(2, pin, None)
+    assert first(authorize=pytest.fail)["status"] == "refused"
+    observer.advance(1, "", pytest.fail, pytest.fail, stopped=True)
+    assert read() == Cursor(2, pin, 2)
+    assert observed_job(3, grant=3)[0].status == "unchanged"
+    assert read() == Cursor(3, pin, None)
+    directory.rename(tmp_path / "unavailable")
+    with pytest.raises(FileNotFoundError), observer.cursor():
+        pytest.fail("an unavailable store cannot confirm a cursor")
+    assert not directory.exists() and not queue.tickets()
+
+
 def test_lost_preview_and_lost_reservation_reply_share_one_untouched_assignment(observed_job, job, tmp_path):
     first, _, delayed = observed_job(1)
     assert first.report[1][0].reason == "eligible"
@@ -574,6 +614,27 @@ def test_lost_preview_and_lost_reservation_reply_share_one_untouched_assignment(
     path.rename(tmp_path / "missing")
     assert book()["status"] == "held" and not path.exists()
     assert len(pipeline.report()["attempts"]) == 2
+
+
+def test_projected_capacity_preserves_units_precision_and_unknown_use():
+    from baton.swarm import capacity
+
+    # The studio admits the last reel at the limit, retaining all pending work at its ceiling.
+    limit = 2**60
+    reels = partial(capacity.project, unit="micros", used=limit - 8, outstanding=4, limit=limit, inclusive=True)
+    assert reels(requested=4) == capacity.Projection("micros", limit, True)
+    assert reels(requested=5) == capacity.Projection("micros", limit + 1, False)
+    assert reels(requested=5, outstanding=0).fits  # The earlier reel was proven never to have started.
+    # The observatory stops at its threshold, including scans in progress since the last reading.
+    scans = partial(
+        capacity.project, unit="percent", used=88.5, outstanding=1, requested=0.5, limit=90, inclusive=False
+    )
+    assert scans() == capacity.Projection("percent", 90, False)
+    assert scans(used=88.49).fits and not scans(used=88.51).fits
+    for missing in ("used", "outstanding", "requested"):
+        assert scans(**{missing: None}) == capacity.Projection("percent", None, None)
+    with pytest.raises(ValueError):
+        scans(used=float("nan"))
 
 
 def test_booking_rechecks_authority_parent_and_pending_limits_and_retains_aliases(observed_job, job, monkeypatch):

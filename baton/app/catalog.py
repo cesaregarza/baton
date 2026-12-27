@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from baton import messages, revisions, topics
+from baton import messages, revisions, send_proof, topics
 from baton.app.tool_policy import ARTIFACT_TOOLS as ARTIFACT_TOOLS
 from baton.app.tool_policy import ASSIGNMENT_PEER_TOOLS as ASSIGNMENT_PEER_TOOLS
 from baton.app.tool_policy import ASSIGNMENT_RESULT_TOOLS as ASSIGNMENT_RESULT_TOOLS
@@ -26,7 +26,6 @@ from baton.app.tool_policy import TOOLS as TOOLS
 from baton.app.tool_policy import WIKI_TOOLS as WIKI_TOOLS
 from baton.config import ROLE_NAME, Config
 from baton.derived.constants import STATEMENT_ID, STRAND_ID
-from baton.swarm import receipts
 
 _INSTRUCTIONS = """baton relays messages and job state between agents. You act as one role, fixed by your credential.
 Call whoami to see your role and the others. send_message to a role, or to a conversation you take part in;
@@ -117,7 +116,7 @@ def _request_id(_config: Config, tool: str, value: Any) -> bool:
     if not isinstance(value, str):
         return False
     if tool == "reconcile_send":
-        return receipts.REQUEST_ID.fullmatch(value) is not None
+        return send_proof.REQUEST_ID.fullmatch(value) is not None
     stamped = messages.REQUEST_ID.fullmatch(value)
     if stamped is not None:
         return _label(value[stamped.end(1) + 1 :])  # the time's own characters are no part of a run
@@ -142,3 +141,17 @@ AUDITED_IDS: dict[str, Callable[[Config, str, Any], bool]] = {
     "to_state": lambda config, _tool, value: isinstance(value, str) and value in config.jobs.states,
     "expected_revision": lambda _config, _tool, value: revisions.is_count(value, 0),
 }
+
+
+def enabled_tools(config: Config) -> tuple[tuple[str, str, bool], ...]:
+    """Register in wire order. Graph reads follow search, independently of the background worker."""
+    return (
+        TOOLS
+        + (CONVERSATION_TOOLS if config.conversations.enabled else ())
+        + (SEARCH_TOOLS + ARTIFACT_TOOLS + GRAPH_TOOLS if config.search.enabled else ())
+        + (WIKI_TOOLS if config.wiki.enabled else ())
+        + (FOR_YOU_TOOLS if config.for_you.enabled else ())
+        + (ASSIGNMENT_TOOLS if config.assignments.enabled else ())
+        + (ASSIGNMENT_PEER_TOOLS if config.assignments.enabled and config.assignments.peer_questions else ())
+        + (ASSIGNMENT_RESULT_TOOLS if config.assignments.enabled and config.assignments.result_review else ())
+    )

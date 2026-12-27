@@ -25,7 +25,6 @@ from baton.database.store import connection
 from baton.errors import Forbidden, InvalidRequest
 from baton.jobs import Job
 from baton.messages import inspections
-from baton.swarm import recovery
 
 MAX_WAIT_SECONDS = 30
 
@@ -713,6 +712,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         conversation_id and board seq. It needs every argument to match one stored guest post you can read now.
         Anything else is `{"status": "unknown"}`, which does not mean no post exists. Nothing is resent.
         """
+        from baton.swarm import recovery
+
         with self._conn() as conn:
             return recovery.observe(
                 conn,

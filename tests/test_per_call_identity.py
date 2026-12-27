@@ -648,6 +648,7 @@ def test_an_audit_line_names_an_id_only_in_the_grammar_of_its_field_and_tool(hos
 
 
 def test_bind_events_rechecks_the_mapping_inside_its_transaction(host):
+
     from baton import aliases
     from baton.errors import Forbidden
 
@@ -692,6 +693,7 @@ class Rows(list):
 
 
 def resolve_while(host, proof, between):
+
     from baton import aliases
 
     conn = store.connect(host.config.db_path)
@@ -719,3 +721,35 @@ def test_an_unmap_landing_mid_resolution_never_downgrades_a_mapped_proof(host):
         assert resolved["effective_role"] == "hilary", "resolved from the state in which the proof was live"
 
     dispatch(host, scenario)
+
+
+def test_each_guard_phase_closes_its_own_connection_even_on_database_failure(host, monkeypatch):
+    from sqlalchemy.exc import ResourceClosedError
+
+    from baton import aliases
+
+    opened = []
+    connect = store.connect
+
+    def track(path):
+        conn = connect(path)
+        opened.append(conn)
+        return conn
+
+    def fail(conn, *_):
+        assert conn is opened[-1]
+        raise sqlite3.OperationalError("synthetic failure")
+
+    monkeypatch.setattr(store, "connect", track)
+    monkeypatch.setattr(aliases, "resolve_binding", fail)
+    monkeypatch.setattr(aliases, "admit_post", fail)
+    check = guard.Guard(host.config)
+    context = {"credential_role": "guest", "identity": {"alias_id": "synthetic"}}
+    for count, phase in enumerate(
+        (lambda: check._resolve(context, SECRET), lambda: check._admit_post(None, context)), 1
+    ):
+        with pytest.raises(sqlite3.OperationalError, match="synthetic failure"):
+            phase()
+        assert len(opened) == count
+        with pytest.raises(ResourceClosedError, match="closed"):
+            opened[-1].execute("SELECT 1")

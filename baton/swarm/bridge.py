@@ -9,8 +9,8 @@ model sent, and goes through the host's ordinary checks, which decide what a bou
 tool the host has switched off is not offered.
 
 When the launcher records the run, the seat file also names the seat's send log. Each `send_message` is then
-saved there before it goes to the host, and the host's answer after it. `baton.swarm.receipts` decides what is
-saved and what an answer proves. This module only forwards, and tells the model what the log found.
+saved there before it goes to the host, and the host's answer after it. The journal saves the events.
+`baton.send_proof` judges the answer. This module forwards calls and tells the model what the log found.
 
 A `send_message` whose reply is lost or proves nothing may have been stored, on a recorded run or not. The model
 is told so in fixed words and told to stop, since a second call without its own request ID would be a new request.
@@ -64,6 +64,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
+from baton import send_proof
 from baton.errors import InvalidRequest
 from baton.swarm import policy, receipts, results
 
@@ -210,14 +211,14 @@ async def relay(host: Any, name: str, arguments: dict[str, Any], secrets: tuple[
     """
     send = name == "send_message"
     try:
-        sent = receipts.as_sent(arguments) if send else arguments
-    except receipts.RepeatedKey:
+        sent = send_proof.as_sent(arguments) if send else arguments
+    except send_proof.RepeatedKey:
         return _refusal(UNREADABLE)
     try:
         result = scrubbed(await host.call_tool(name, arguments), secrets)
     except Exception as error:
         return _refusal(LOST if send else f"the host call failed ({type(error).__name__})")
-    if send and receipts.verdict(receipts.answer_of(result), bool(result.is_error), sent)["status"] == "unknown":
+    if send and send_proof.verdict(send_proof.answer_of(result), bool(result.is_error), sent)["status"] == "unknown":
         return _refusal(UNPROVEN)
     return result
 
@@ -303,7 +304,7 @@ async def inspect(
         result = scrubbed(await host.call_tool(policy.INSPECT, arguments), secrets)
     except Exception:
         return _refusal(INSPECTION_LOST)
-    answer = receipts.answer_of(result)
+    answer = send_proof.answer_of(result)
     receipt = receipts.inspection(answer, bool(result.is_error), arguments)
     if receipt is None:
         refused = isinstance(answer, dict) and isinstance(answer.get("error"), str) and "post" not in answer
@@ -335,7 +336,7 @@ async def unrecorded_write(
     refused the write or nothing shows it was made, and `noting` saves that as a refused write is saved.
     """
     result = await relay(host, name, arguments, secrets)
-    answer = receipts.answer_of(result)
+    answer = send_proof.answer_of(result)
     if result.is_error or not isinstance(answer, dict) or "error" in answer:
         note_blocked(noting, name)
     return result
@@ -354,7 +355,7 @@ async def assigned_read(
     text after a saved line. This is a read and never an inspection.
     """
     result = await relay(host, "get_message", arguments, secrets)
-    answer = receipts.answer_of(result)
+    answer = send_proof.answer_of(result)
     receipt = receipts.exact_read(answer, bool(result.is_error), arguments)
     saved = receipt is not None and log.read_exact(receipt)
     if saved:
@@ -395,7 +396,7 @@ async def recorded_send(
     """
     try:
         arguments, send = log.intent(arguments, payload, attempt, allowed)
-    except receipts.RepeatedKey:  # before any intent is saved or anything is sent
+    except send_proof.RepeatedKey:  # before any intent is saved or anything is sent
         note_blocked(noting, policy.SEND)
         return _refusal(UNREADABLE)
     if send is None:
@@ -487,7 +488,7 @@ async def submit(
 def _record_of(log: receipts.SendLog, form: results.AssignedForm) -> dict[str, Any] | None:
     """The record's binding of this seat, only while `form` is the one in the limits the log checks it by."""
     held, pinned = log.limits.get("form"), (log.limits.get("policy") or {}).get("conversation")
-    same = receipts.written(held) == receipts.written(form.seat_file()) and pinned == form.conversation
+    same = send_proof.written(held) == send_proof.written(form.seat_file()) and pinned == form.conversation
     return log.bound() if same else None
 
 
@@ -520,7 +521,7 @@ async def seated(host: Any, log: receipts.SendLog | None, binding: str) -> None:
         answer = await host.call_tool("whoami", {"token": binding})
     except Exception:
         answer = None
-    if answer is None or answer.is_error or not log.seated(receipts.answer_of(answer)):
+    if answer is None or answer.is_error or not log.seated(send_proof.answer_of(answer)):
         raise InvalidRequest("the host does not confirm the seat file's credentials as this run's seat")
     log.mark("identity_confirmed")
 

@@ -34,7 +34,6 @@ from test_wakes import Recorder
 from baton import aliases, app, auth, changes, conversations, derived, jobs, messages, wakes
 from baton import config as config_module
 from baton.agents import Agent
-from baton.app import guard
 from baton.config import Role
 from baton.database import Connection, store
 from baton.database.postgres_schema import TABLES
@@ -108,7 +107,7 @@ def route(patch: pytest.MonkeyPatch, runtime: WorkspaceRuntime) -> None:
     def instead_of(original: Callable[..., Connection]) -> Callable[..., Connection]:
         return lambda path: open_workspace(runtime) if path.name == "baton.db" else original(path)
 
-    for module in (store, app, guard, wakes, archive):
+    for module in (store, app, wakes, archive):
         patch.setattr(module, "connect", instead_of(module.connect))
     for module in (store, archive):
         patch.setattr(module, "connect_read_only", instead_of(module.connect_read_only))
