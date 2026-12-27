@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import batched
 from typing import Any
@@ -236,52 +239,138 @@ def utc_iso(moment: str, name: str) -> str:
     return parsed.astimezone(UTC).isoformat()
 
 
-def attention_signals(
-    conn: Connection, config: Config, viewer: str, subject: str, topic: Any = None, *, human_replies_only: bool = False
-) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[tuple[dict[str, Any], dict[str, Any]]], set[str]]:
-    """Collect and classify retained attention/decision messages readable by `viewer`.
+_Signal = tuple[dict[str, Any], dict[str, Any]]
 
-    `subject` filters signals but never grants access. A projected role's replies can be limited to
-    person-authored messages; a human seat always requests that restriction for its own replies.
-    Both lists are newest first. Posts of one time and position, in different threads, are latest stored first.
+
+@dataclass
+class _Selection:
+    """Count the entire visible list, retaining only the requested positions."""
+
+    offset: int
+    limit: int | None
+    total: int = 0
+    ids: list[str] = field(default_factory=list)
+
+    def add(self, message_id: str) -> None:
+        if self.total >= self.offset and (self.limit is None or len(self.ids) < self.limit):
+            self.ids.append(message_id)
+        self.total += 1
+
+
+def _parents(
+    conn: Connection, config: Config, viewer: str, rows: Iterable[Row]
+) -> Iterator[tuple[Row, dict[str, Any] | None]]:
+    """Apply the same parent visibility rules to both signals and replies."""
+    for batch in batched(rows, messages.MAX_PAGE_MESSAGES):
+        posts = list(batch)
+        refs = messages.reply_references(conn, viewer, posts, config)
+        carried = messages.resolution.for_reader(conn, viewer, posts, config)
+        unnamed = messages.references.for_reader(conn, viewer, posts, config)[1]
+        for row in posts:
+            parent = refs.get((row["conversation_id"], row["reply_to"]))
+            yield (
+                row,
+                None if row["id"] in unnamed else messages.rendering.shown_reference(parent, row["id"] in carried),
+            )
+
+
+def _details(conn: Connection, config: Config, viewer: str, selected: list[str], *, full: bool) -> dict[str, _Signal]:
+    """Fetch bodies only for ids chosen under the caller's snapshot. Both views need just title and id."""
+    summaries = {}
+    details = {}
+    for ids in batched(selected, messages.MAX_PAGE_MESSAGES):
+        rows = conn.execute(
+            "SELECT m.*, m.conversation_seq AS seq, c.title AS thread_title"
+            " FROM posts m JOIN conversations c ON c.id = m.conversation_id"
+            f" WHERE m.id IN ({', '.join('?' for _ in ids)})",
+            ids,
+        )
+        for row, reference in _parents(conn, config, viewer, rows):
+            cid = row["conversation_id"]
+            if cid not in summaries:
+                summaries[cid] = (
+                    _summary(conn, _load(conn, cid)) if full else {"conversation_id": cid, "title": row["thread_title"]}
+                )
+            details[row["id"]] = (summaries[cid], messages.as_dict(row, reference))
+    return details
+
+
+def _addressed(row: Row, subject: str) -> bool:
+    # The full reader decoded every visible candidate before classifying it. Keep failures in that
+    # order even for filtered and off-page rows, without loading their bodies or retaining the metadata.
+    for column in ("relayed", "notice"):
+        if row[column]:
+            json.loads(row[column])
+    return bool(row["attention"]) and subject in (json.loads(row["attention"]) or [])
+
+
+def attention_page(
+    conn: Connection,
+    config: Config,
+    viewer: str,
+    subject: str,
+    topic: Any = None,
+    *,
+    human_replies_only: bool = False,
+    limit: int | None,
+    page: int = 1,
+    others_page: int = 1,
+) -> tuple[tuple[int, list[_Signal]], tuple[int, list[_Signal]], set[str]]:
+    """Count both lists and load their requested pages and reply marks in one snapshot.
+
+    Only the full-list interface (limit=None) needs complete conversation summaries and replies to
+    posts outside the lists. Neither the subject role nor a stored reply widens the viewer's access.
     """
     visible, params = board_read.message_condition(config, viewer)
     params["subject"] = subject
-    under, topic = "", check_topic(topic)
+    source = f" FROM posts m JOIN conversations c ON c.id = m.conversation_id WHERE {visible}"
+    topic = check_topic(topic)
     if topic is not None:
-        under = " AND (c.topic = :topic OR c.topic LIKE :topic || '/%')"
+        source += " AND (c.topic = :topic OR c.topic LIKE :topic || '/%')"
         params["topic"] = topic
-    mine, others, replied = [], [], set()
-    summaries = {}
+    mine = _Selection((page - 1) * (limit or 0), limit)
+    others = _Selection((others_page - 1) * (limit or 0), limit)
     with conn.snapshot():
         rows = conn.execute(
-            "SELECT m.*, m.conversation_seq AS seq FROM posts m JOIN conversations c ON c.id = m.conversation_id"
-            " WHERE ((m.sender = :subject AND m.reply_to IS NOT NULL)"
-            " OR (m.sender NOT IN (:reader, :subject) AND (m.needs_decision <> 0 OR m.attention IS NOT NULL)))"
-            f"{under} AND {visible} ORDER BY m.at DESC, m.conversation_seq DESC, m.post_key DESC",
+            f"SELECT m.id, m.relayed, m.notice, m.attention, m.needs_decision{source}"
+            " AND m.sender NOT IN (:reader, :subject) AND (m.needs_decision <> 0 OR m.attention IS NOT NULL)"
+            " ORDER BY m.at DESC, m.conversation_seq DESC, m.post_key DESC",
             params,
         )
-        for batch in batched(rows, messages.MAX_PAGE_MESSAGES):
-            refs = messages.reply_references(conn, viewer, list(batch), config)
-            # One more query a batch: which of these posts opened, resolved or reopened a tracked post. Such a
-            # post names no parent the viewer cannot see, here as in every other read.
-            carried = messages.resolution.for_reader(conn, viewer, list(batch), config)
-            # A post that reviews or corrects its own parent names none when the viewer is not shown that link.
-            unnamed = messages.references.for_reader(conn, viewer, list(batch), config)[1]
-            for row in batch:
-                cid = row["conversation_id"]
-                reference = messages.rendering.shown_reference(refs.get((cid, row["reply_to"])), row["id"] in carried)
-                if row["id"] in unnamed:
-                    reference = None
-                if row["sender"] == subject:
-                    if reference is not None and (not human_replies_only or row["author_kind"] == "human"):
-                        replied.add(row["reply_to"])
-                    continue
-                item = messages.as_dict(row, reference)
-                addressed = subject in (item["attention"] or [])
-                if not addressed and not item["needs_decision"]:
-                    continue
-                if cid not in summaries:
-                    summaries[cid] = _summary(conn, _load(conn, cid))
-                (mine if addressed else others).append((summaries[cid], item))
+        for row in rows:
+            if _addressed(row, subject):
+                mine.add(row["id"])
+            elif row["needs_decision"]:
+                others.add(row["id"])
+
+        selected = mine.ids + others.ids
+        details = _details(conn, config, viewer, selected, full=limit is None)
+        replies = (
+            f"SELECT m.id, m.conversation_id, m.reply_to{source} AND m.sender = :subject AND m.reply_to IS NOT NULL"
+        )
+        if human_replies_only:
+            replies += " AND m.author_kind = 'human'"
+        if limit is not None and selected:
+            targets = {f"target_{i}": key for i, key in enumerate(selected)}
+            replies += f" AND m.reply_to IN ({', '.join(':' + name for name in targets)})"
+            params.update(targets)
+        replied = set()
+        if limit is None or selected:
+            for row, reference in _parents(conn, config, viewer, conn.execute(replies, params)):
+                if reference is not None:
+                    replied.add(row["reply_to"])
+        return (
+            (mine.total, [details[key] for key in mine.ids]),
+            (others.total, [details[key] for key in others.ids]),
+            replied,
+        )
+
+
+def attention_signals(
+    conn: Connection, config: Config, viewer: str, subject: str, topic: Any = None, *, human_replies_only: bool = False
+) -> tuple[list[_Signal], list[_Signal], set[str]]:
+    """All retained attention/decision messages readable by the viewer, newest first, and visible reply marks."""
+    (_, mine), (_, others), replied = attention_page(
+        conn, config, viewer, subject, topic, human_replies_only=human_replies_only, limit=None
+    )
     return mine, others, replied

@@ -442,10 +442,6 @@ def _pages(query: str) -> dict[str, int] | None:
     return pages
 
 
-def _slice(items: list[Any], page: int, size: int) -> list[Any]:
-    return items[(page - 1) * size : page * size]
-
-
 def _span(shown: int, total: int, page: int, size: int, noun: str, newest: bool = True) -> str:
     """ "showing the newest N of M" on the first page, "showing A–B of M" after it, or nothing when all fit."""
     if total <= size and page == 1:
@@ -656,32 +652,38 @@ def _needs(config: Config, conn: Any, topic: str | None, pages: dict[str, int]) 
     subject = config.dashboard.attention_role or viewer
     projected = subject != viewer
     you = _attention_label(config)  # plain text: every use below escapes it
-    mine, others, replied = _asking(config, conn, topic, subject)
+    (mine, shown), (others, other_shown), replied = conversations.attention_page(
+        conn,
+        config,
+        viewer,
+        subject,
+        topic,
+        human_replies_only=projected,
+        limit=MAX_NEEDS,
+        page=pages["page"],
+        others_page=pages["others_page"],
+    )
     # Each list's links keep the topic and where the other lists are, so paging one leaves the others in place.
     params = {
         **({"topic": topic} if topic else {}),
         **{name: str(number) for name, number in pages.items() if number > 1},
     }
-    shown = _slice(mine, pages["page"], MAX_NEEDS)
-    span = _span(len(shown), len(mine), pages["page"], MAX_NEEDS, "")
-    count = f"{len(mine)} message{'' if len(mine) == 1 else 's'} asked for {_e(you)}" + (f", {span}" if span else "")
-    other_count = f" · {len(others)} decision{'' if len(others) == 1 else 's'} not addressed to {_e(you)}"
+    span = _span(len(shown), mine, pages["page"], MAX_NEEDS, "")
+    count = f"{mine} message{'' if mine == 1 else 's'} asked for {_e(you)}" + (f", {span}" if span else "")
+    other_count = f" · {others} decision{'' if others == 1 else 's'} not addressed to {_e(you)}"
     where = f" under {_e(topic)}" if topic else ""
     items = "".join(_signal(subject, you, conversation, item, replied) for conversation, item in shown)
-    pager = _pager(
-        "/needs", params, "page", pages["page"], MAX_NEEDS, len(mine), f"Older messages for {you}", "for-you"
-    )
-    other_shown = _slice(others, pages["others_page"], MAX_NEEDS)
-    other_span = _span(len(other_shown), len(others), pages["others_page"], MAX_NEEDS, "")
+    pager = _pager("/needs", params, "page", pages["page"], MAX_NEEDS, mine, f"Older messages for {you}", "for-you")
+    other_span = _span(len(other_shown), others, pages["others_page"], MAX_NEEDS, "")
     other_items = "".join(_signal(subject, you, conversation, item, replied) for conversation, item in other_shown)
     other_pager = _pager(
-        "/needs", params, "others_page", pages["others_page"], MAX_NEEDS, len(others), "Older decisions", "decisions"
+        "/needs", params, "others_page", pages["others_page"], MAX_NEEDS, others, "Older decisions", "decisions"
     )
     # Collapsed until the reader pages through it; then it reloads open, where the new items start.
     opened = " open" if pages["others_page"] > 1 else ""
     other_block = (
         f'<details id="decisions"{opened}>'
-        f"<summary>Decisions not addressed to {_e(you)} ({len(others)})</summary>"
+        f"<summary>Decisions not addressed to {_e(you)} ({others})</summary>"
         f'<p class="muted">Decision requests that name another role, or nobody, in the conversations '
         f"{'you can read' if not projected else _e(viewer) + ' can read'}."
         f"{' ' + other_span.capitalize() + '.' if other_span else ''}</p>"
@@ -724,20 +726,6 @@ def _attention_label(config: Config) -> str:
     viewer = _viewer(config)
     subject = config.dashboard.attention_role or viewer
     return "you" if subject == viewer else config.roles[subject].label
-
-
-def _asking(
-    config: Config, conn: Any, topic: str | None, subject: str
-) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[tuple[dict[str, Any], dict[str, Any]]], set[str]]:
-    """Messages addressed to `subject`, other decision signals, and replies, all from the viewer's readable set.
-
-    It selects signals and replies under the same visibility rule as history. The subject only filters.
-    A post the viewer or subject sent is never waiting on them. A reply
-    counts as `subject`'s only when `subject` sent it; when `subject` isn't the viewer it must also be stored as
-    a person's, so an agent relaying or quoting the person never counts.
-    """
-    viewer = _viewer(config)
-    return conversations.attention_signals(conn, config, viewer, subject, topic, human_replies_only=subject != viewer)
 
 
 def _signal(subject: str, you: str, conversation: dict[str, Any], item: dict[str, Any], replied: set[str]) -> str:

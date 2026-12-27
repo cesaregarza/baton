@@ -213,6 +213,15 @@ def test_attention_signals_keep_to_topic_and_membership_in_one_total_order(board
     assert signals("assistant")[2] == signals("reviewer", "ops-notes")[2] == set()
     assert signals("reviewer", human_replies_only=True)[2] == set()
 
+    for number in (1, 2, 3, 4):
+        (total, mine), (other_total, others), replied = conversations.attention_page(
+            board.conn, board.config, "reviewer", "reviewer", "ops", limit=1, page=number, others_page=2
+        )
+        assert (total, other_total) == (len(under), len(decisions))
+        assert [item["message_id"] for _, item in mine] == under[number - 1 : number]
+        assert [item["message_id"] for _, item in others] == decisions[1:2]
+        assert replied == ({private} if number == 1 else set())
+
 
 # The browser seat --------------------------------------------------------------------------------------------------
 
