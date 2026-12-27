@@ -50,6 +50,11 @@ the results. Discard the decision if a record changes. Begin a new decision with
 refresh changed records within the operation. Use fresh reads at each independent approval.
 Reconciliation only asks about recorded sends and never repeats a write.
 
+When a decision depends on a particular board snapshot, pass a `verify_snapshot` check to
+`attention.rounds`. Raise on a mismatch to stop before judging the first recognized page
+or reading another. If every supplied question is unknown, there is no coverage to join
+and the check does not run.
+
 ### Conversations and jobs
 
 ```mermaid
