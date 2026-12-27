@@ -17,7 +17,7 @@ from test_swarm_adapter import note_form
 from test_swarm_evidence import ordered_run, seat_of
 
 from baton import monotonic
-from baton.swarm import evidence, launcher, receipts, startup
+from baton.swarm import evidence, journal, launcher, receipts, startup
 from baton.swarm.providers import Turn
 
 CLOCK = "c0" * 32
@@ -64,7 +64,7 @@ def test_a_torn_optional_line_is_unknown_and_a_torn_mandatory_line_still_ends_th
     # An optional append that came up short, then a bridge that died inside another: neither is damage.
     spared = tmp_path / "spared"
     recorder, log = ordered_run(spared, form, schema=receipts.EVIDENCE)
-    whole = receipts._append
+    whole = journal._append
 
     def short(fd: int, *records: dict, lead: bytes = b"") -> None:
         if not lead:
@@ -75,7 +75,7 @@ def test_a_torn_optional_line_is_unknown_and_a_torn_mandatory_line_still_ends_th
 
     with monkeypatch.context() as patch:
         patch.setattr(monotonic, "now", lambda: (CLOCK, 5 * SECOND))
-        patch.setattr(receipts, "_append", short)
+        patch.setattr(journal, "_append", short)
         assert log.mark("bridge_started") is False
     assert not (spared / "sends-1.jsonl").read_bytes().endswith(b"\n")
     assert log.blocked() and log.saved  # the next mandatory line is saved, and the writer goes on

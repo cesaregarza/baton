@@ -63,6 +63,7 @@ from baton.swarm import (
     bridge,
     collector,
     evidence,
+    journal,
     launcher,
     policy,
     receipts,
@@ -799,7 +800,7 @@ def test_an_ordered_record_saves_each_attempt_before_it_is_validated_and_no_gap_
     # A refusal whose own line could not be saved is an attempt with no end, and nothing reached the host.
     record = tmp_path / "lost-refusal"
     recorder, log = ordered_run(record, form)
-    append = receipts._append
+    append = journal._append
 
     def full_disk(fd: int, *saved: dict) -> None:
         if saved[0]["event"] == "rejected":
@@ -807,7 +808,7 @@ def test_an_ordered_record_saves_each_attempt_before_it_is_validated_and_no_gap_
         append(fd, *saved)
 
     with monkeypatch.context() as patch:
-        patch.setattr(receipts, "_append", full_disk)
+        patch.setattr(journal, "_append", full_disk)
         assert submitted(host, log, form, CUT_OFF) == bridge.NOT_SAVED
     assert (seat_of(record)["send_log"], ends(record), host.calls) == ("failed", ["interrupted"], [])
     recorder.close()

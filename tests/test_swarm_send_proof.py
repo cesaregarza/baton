@@ -21,7 +21,7 @@ from baton.cli.main import main
 from baton.database import connection
 from baton.errors import InvalidRequest
 from baton.messages.content import new_request_id
-from baton.swarm import attention, bridge, policy, receipts, recovery, results
+from baton.swarm import attention, bridge, journal, policy, receipts, recovery, results
 
 workspace = swarm.workspace  # the fixture that starts a real host for one named workspace
 
@@ -414,7 +414,7 @@ def test_a_settling_answer_counts_only_with_its_saved_line_and_an_older_log_read
     # The `saved` line cannot be written at all. The model still gets the result, and the record does not
     # count an answer with no `saved` line, so the send is one a supervisor is asked about.
     recorder, log = swarm.started_run(tmp_path / "unmarked", seats=1)
-    append = receipts._append
+    append = journal._append
 
     def no_saved_line(fd: int, *records: dict) -> None:
         if records[0]["event"] == "saved":
@@ -422,7 +422,7 @@ def test_a_settling_answer_counts_only_with_its_saved_line_and_an_older_log_read
         append(fd, *records)
 
     with monkeypatch.context() as patch:
-        patch.setattr(receipts, "_append", no_saved_line)
+        patch.setattr(journal, "_append", no_saved_line)
         assert not sent(log).is_error
     assert read(tmp_path / "unmarked") == ("failed", [("unknown", "result_unsaved")]) and unsent(log)
     recorder.settle(1, False)
