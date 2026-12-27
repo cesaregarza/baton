@@ -109,26 +109,26 @@ def send_message(args: argparse.Namespace, arguments: dict[str, Any]) -> Any:
     one from before `resolution_seen` would take the step whatever the post's latest step is. So an explicit
     action, condition or link goes only to a host that advertises it.
 
-    The whole reply is judged by the rules a swarm seat's bridge uses, in `baton.swarm.receipts`. A refusal
+    The whole reply is judged by the rules a swarm seat's bridge uses, in `baton.send_proof`. A refusal
     keeps the host's code. Anything else that is no proof is an error that says the message may be stored.
     Every detail is fixed words, so no error repeats the message or the token back from the host.
     """
-    from baton.swarm import receipts
+    from baton import send_proof
 
     needs = tuple(name for name in ("resolution", "references", "resolution_seen") if arguments.get(name) is not None)
     reply = remote.call_once(args.host, remote.token(), "send_message", arguments, needs=needs)
     if reply is None:
         raise remote.RemoteRefusal("send_unconfirmed", LOST)
-    answer, is_error = receipts.answer_of(reply), bool(reply.is_error)
+    answer, is_error = send_proof.answer_of(reply), bool(reply.is_error)
     direct = arguments.get("conversation_id") is None
-    found = receipts.verdict(answer, is_error, arguments, direct=direct, refusals=frozenset(REFUSED))
+    found = send_proof.verdict(answer, is_error, arguments, direct=direct, refusals=frozenset(REFUSED))
     if found["status"] == "refused":
         code, detail = found["refusal"], answer.get("detail")
         reason = f"the host refused this message and stored nothing, because {REFUSED[code]}"
         raise remote.RemoteRefusal(code, detail if detail in SAFE_DETAILS else reason)
     if found["status"] != "unknown":
         return answer
-    missed = receipts.unrecorded(answer, is_error, arguments)
+    missed = send_proof.unrecorded(answer, is_error, arguments)
     if missed is not None:
         effect, stored = missed
         named = "resolution and resolution_seen" if effect == "resolution" and "resolution_seen" in needs else effect
@@ -137,7 +137,7 @@ def send_message(args: argparse.Namespace, arguments: dict[str, Any]) -> Any:
             f"the host stored {stored}, but its receipt does not prove the {named} sent. Read that post and "
             "the thread before you send anything again",
         )
-    if receipts.plain_error(reply):
+    if send_proof.plain_error(reply):
         raise remote.RemoteRefusal("tool_error", PLAIN_ERROR)
     raise remote.RemoteRefusal("send_unconfirmed", UNPROVEN)
 
