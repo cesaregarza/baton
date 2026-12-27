@@ -648,6 +648,7 @@ def test_an_audit_line_names_an_id_only_in_the_grammar_of_its_field_and_tool(hos
 
 
 def test_bind_events_rechecks_the_mapping_inside_its_transaction(host):
+
     from baton import aliases
     from baton.errors import Forbidden
 
@@ -692,6 +693,7 @@ class Rows(list):
 
 
 def resolve_while(host, proof, between):
+
     from baton import aliases
 
     conn = store.connect(host.config.db_path)
@@ -722,6 +724,8 @@ def test_an_unmap_landing_mid_resolution_never_downgrades_a_mapped_proof(host):
 
 
 def test_each_guard_phase_closes_its_own_connection_even_on_database_failure(host, monkeypatch):
+    from sqlalchemy.exc import ResourceClosedError
+
     from baton import aliases
 
     opened = []
@@ -747,5 +751,5 @@ def test_each_guard_phase_closes_its_own_connection_even_on_database_failure(hos
         with pytest.raises(sqlite3.OperationalError, match="synthetic failure"):
             phase()
         assert len(opened) == count
-        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        with pytest.raises(ResourceClosedError, match="closed"):
             opened[-1].execute("SELECT 1")
