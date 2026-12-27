@@ -9,27 +9,24 @@ appends one audit line naming the tool, the role and any ids, never the text.
 
 # Composition lives here; tools, guard and catalog own the MCP call surface.
 
-import logging
 import os
-import threading
 from urllib.parse import urlparse
 
-import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.types import ASGIApp
 
-from baton import __version__, assignment_peers, assignments, auth, dashboard, datadir, for_you, seat
+from baton import __version__, assignment_peers, assignments, auth, datadir, for_you
 from baton.app.reference_tools import LiteralArguments as LiteralArguments
 from baton.app.reference_tools import RawReferences
 from baton.app.reference_tools import ReferenceTools as ReferenceTools
 from baton.app.topic_tools import TopicTools as TopicTools
 from baton.config import Config
 from baton.database.store import connect
-from baton.integrations import Integration, IntegrationUnavailable, load_enabled
-from baton.wakes import Dispatcher
+from baton.integrations import Integration, load_enabled
 
+from . import lifecycle
 from .catalog import ARTIFACT_TOOLS as ARTIFACT_TOOLS
 from .catalog import ASSIGNMENT_PEER_TOOLS as ASSIGNMENT_PEER_TOOLS
 from .catalog import ASSIGNMENT_RESULT_TOOLS as ASSIGNMENT_RESULT_TOOLS
@@ -59,13 +56,19 @@ from .guard import _call_context as _call_context
 from .guard import _tool_signature as _tool_signature
 from .guard import get_access_token as get_access_token
 from .guard import worker_protocol_guard as worker_protocol_guard
+from .lifecycle import GRAPH_WORKER_SHUTDOWN_SECONDS as GRAPH_WORKER_SHUTDOWN_SECONDS
+from .lifecycle import Dispatcher as Dispatcher
+from .lifecycle import IntegrationUnavailable as IntegrationUnavailable
+from .lifecycle import _prepared as _prepared
+from .lifecycle import dashboard as dashboard
+from .lifecycle import log as log
+from .lifecycle import logging as logging
+from .lifecycle import seat as seat
+from .lifecycle import threading as threading
+from .lifecycle import uvicorn as uvicorn
 from .tools import MAX_WAIT_SECONDS as MAX_WAIT_SECONDS
 from .tools import Tools as Tools
 from .tools import _conversation_cursor as _conversation_cursor
-
-log = logging.getLogger("baton.app")
-# How long shutdown waits for the graph worker to cancel its call and reap its process group.
-GRAPH_WORKER_SHUTDOWN_SECONDS = 60
 
 
 def create_app(config: Config, integrations: dict[str, Integration] | None = None) -> ASGIApp:
@@ -139,58 +142,9 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
     return app
 
 
-def _prepared(name: str, integration: Integration) -> bool:
-    """Run the integration's `prepare()`, if it has one. False when it failed: it is off until the next start.
-
-    Only an `IntegrationUnavailable` message is logged, since the integration wrote it to be safe to log;
-    any other failure is logged by its type alone, so nothing it read ever reaches the log.
-    """
-    prepare = getattr(integration, "prepare", None)
-    if prepare is None:
-        return True
-    try:
-        prepare()
-    except IntegrationUnavailable as error:
-        log.error("integration %s is off for this run: %s", name, error)
-        return False
-    except Exception as error:
-        log.error("integration %s is off for this run: prepare failed (%s)", name, type(error).__name__)
-        return False
-    return True
-
-
 def serve(config: Config) -> None:
     """Run the MCP server and, beside it, the wake dispatcher and any enabled dashboard, until interrupted."""
     os.umask(0o077)
     integrations = load_enabled(config)
     app = create_app(config, integrations)
-    # Every integration prepares before any worker thread starts or the server accepts anything, and one
-    # that can't is switched off for this run: an optional integration never keeps the host from serving.
-    integrations = {name: integration for name, integration in integrations.items() if _prepared(name, integration)}
-    stop = threading.Event()
-    dispatcher = Dispatcher(config, integrations=integrations)
-    threading.Thread(target=dispatcher.run, args=(stop,), daemon=True, name="wakes").start()
-    for name, integration in integrations.items():
-        loop = getattr(integration, "run", None)
-        if loop is not None:  # an integration with work of its own runs it beside the server, until stop
-            threading.Thread(target=loop, args=(stop,), daemon=True, name=name).start()
-    graph_worker = None
-    if config.graph_worker.enabled:  # the background graph producer; foreground tools never wait on it
-        from baton.experiments.graph.worker import serve as serve_graph_worker
-
-        graph_worker = threading.Thread(
-            target=serve_graph_worker, args=(config, stop), daemon=True, name="graph-worker"
-        )
-        graph_worker.start()
-    view = dashboard.start(config)
-    seat_view = seat.start(config)
-    try:
-        uvicorn.run(app, host=config.listen_host, port=config.listen_port, log_level="info")
-    finally:
-        stop.set()
-        if graph_worker is not None:  # the stop cancels any in-flight model process; wait for its cleanup
-            graph_worker.join(timeout=GRAPH_WORKER_SHUTDOWN_SECONDS)
-        for bound in (view, seat_view):
-            if bound is not None:
-                bound.shutdown()
-                bound.server_close()
+    lifecycle.run(config, app, integrations)
