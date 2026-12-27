@@ -57,7 +57,11 @@ in `clients/native.py` directly.
 | Worker and hooks | `baton.experiments.secretary.integration` | `baton.integrations.secretary` | `python -m baton.experiments.secretary.integration` |
 
 The original `python -m baton.graph`, `python -m baton.secretary_decide` and `python -m baton.secretary_read`
-commands remain available. Existing hook commands, host configuration and stored data need no migration.
+commands remain available, as do `python -m baton.agents.secretary.attention.decide`,
+`python -m baton.agents.secretary.inbox.read` and `python -m baton.integrations.secretary`.
+The compatibility packages use `_compat.aliases` for ordinary imports and `_compat.forward` for modules that
+also run as commands. The top-level secretary commands remain CLI wrappers. Existing hook commands,
+host configuration and stored data need no migration.
 
 ## Where to make a change
 

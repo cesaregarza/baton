@@ -1,10 +1,6 @@
 """Forward the former module and its command to the secretary experiment."""
 
-import sys
-
+from baton._compat import forward
 from baton.experiments.secretary.attention import decide as implementation
 
-if __name__ == "__main__":
-    raise SystemExit(implementation.main())
-
-sys.modules[__name__] = implementation
+forward(__name__, implementation)
