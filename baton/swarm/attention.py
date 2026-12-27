@@ -101,7 +101,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -283,13 +283,16 @@ def rounds(
     records: Sequence[str | Path] = (),
     readings: Readings | None = None,
     submission: dict[str, list[dict[str, Any]]] | None = None,
+    verify_snapshot: Callable[[dict[str, int]], None] | None = None,
 ) -> dict[str, Any]:
     """Judge all rounds of several tracked posts for a trusted caller at one board snapshot.
 
     The same records serve every question. Use the operation's own `readings` when other reads must
     agree with this one. As in `report`, the optional `submission` adds a separate eligibility count.
     Unknown questions are omitted. Coverage is absent (None) if all supplied IDs are unknown. With no
-    questions, check the ordinary first page for coverage and return no rounds.
+    questions, check the ordinary first page for coverage and return no rounds. A caller with a
+    pinned snapshot can reject it by raising in `verify_snapshot`. This runs once on the first
+    recognized page, before scoring or further paging, and never for an all-unknown batch.
     """
     _validate(conversation_id, questions)
     paths = tuple(map(Path, records))
@@ -311,12 +314,11 @@ def rounds(
         since = inspections.since(conn)
         judge = _Judge(conn, conversation_id, workspace, through, runs, held, told, kept)
         if not questions:
-            _walk(judge, config, None, since)
+            _walk(judge, config, None, since, verify_snapshot)
         for mid in dict.fromkeys(questions):
-            try:
-                found[mid] = _walk(judge, config, mid, since)
-            except UnknownMessage:
-                continue
+            listed = _walk(judge, config, mid, since, None if found else verify_snapshot)
+            if listed is not None:
+                found[mid] = listed
     if not readings.steady(paths):
         raise InvalidRequest(CHANGED)
     return {
@@ -327,20 +329,34 @@ def rounds(
     }
 
 
-def _walk(judge: _Judge, config: Any, mid: str | None, since: str | None) -> list[dict[str, Any]]:
+def _walk(
+    judge: _Judge,
+    config: Any,
+    mid: str | None,
+    since: str | None,
+    verify_snapshot: Callable[[dict[str, int]], None] | None,
+) -> list[dict[str, Any]] | None:
     """One question's entire history, or the unfiltered first page when checking coverage alone."""
     listed = []
     after = None
     while True:
-        page, after = inspections.page(
-            judge.conn,
-            config,
-            judge.conversation_id,
-            through_seq=judge.head,
-            observations_through=judge.kept,
-            message_id=mid,
-            after=after,
-        )
+        try:
+            page, after = inspections.page(
+                judge.conn,
+                config,
+                judge.conversation_id,
+                through_seq=judge.head,
+                observations_through=judge.kept,
+                message_id=mid,
+                after=after,
+            )
+        except UnknownMessage:
+            if mid is None:
+                raise
+            return None
+        if verify_snapshot is not None:
+            verify_snapshot({"through_seq": judge.head, "observations_through": judge.kept})
+            verify_snapshot = None
         listed.extend(_round(one, judge, since) for one in page)
         if mid is None or after is None:
             return listed
