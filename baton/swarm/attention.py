@@ -101,14 +101,16 @@ import hashlib
 import json
 import re
 from collections import Counter
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 from baton import aliases
 from baton.database import Connection
-from baton.errors import InvalidRequest
+from baton.errors import InvalidRequest, UnknownMessage
 from baton.messages import inspections
 from baton.swarm import evidence, policy, receipts, results
+from baton.swarm.readings import Readings
 from baton.swarm.recovery import CONVERSATION_ID
 
 SCHEMA = 1
@@ -201,10 +203,7 @@ def report(
     against the turn. Baton cannot check the words. Anything of another shape is refused (`GIVEN`). Every
     page of a walk is given the same `submission`, which the cursor seals.
     """
-    if not isinstance(conversation_id, str) or not CONVERSATION_ID.fullmatch(conversation_id):
-        raise InvalidRequest("the conversation is named by its conv_ ID")
-    if message_id is not None and not receipts.FIELDS["message_id"](message_id):
-        raise InvalidRequest("--message-id names one tracked post by its msg_ ID")
+    _validate(conversation_id, () if message_id is None else (message_id,))
     if type(limit) is not int or not 1 <= limit <= inspections.MAX_ROUNDS:
         raise InvalidRequest(f"a page holds 1 to {inspections.MAX_ROUNDS} rounds")
     if len(set(records)) != len(records):
@@ -213,7 +212,8 @@ def report(
     # Every record is read before the snapshot and again after it, one at a time. Only a digest and a short
     # account of each stay, and the two readings must agree.
     seal = hashlib.sha256(json.dumps([conversation_id, message_id, workspace]).encode())
-    runs, read = _records(records, workspace, seal)
+    read: list[bytes] = []
+    runs = _coverage(_before(records, seal, read), workspace)
     told: dict | None = None
     strict: dict[str, Any] = {}
     if submission is not None:
@@ -239,7 +239,8 @@ def report(
         )
     # No read of the database is held open over the records. The page is fixed by its snapshot, and what the
     # judge reads next is posts and aliases by their IDs.
-    held = _held(records, runs, read, {one["id"] for each in found for one in each["observations"]})
+    wanted = {one["id"] for each in found for one in each["observations"]}
+    held = _holders(runs, _after(records, read), wanted)
     with conn.snapshot():
         since = inspections.since(conn)
         judge = _Judge(conn, conversation_id, workspace, through_seq, runs, held, told, observations_through)
@@ -264,6 +265,85 @@ def report(
         "rounds": listed,
         **strict,
     }
+
+
+def _validate(conversation_id: str, questions: Sequence[str]) -> None:
+    if not isinstance(conversation_id, str) or not CONVERSATION_ID.fullmatch(conversation_id):
+        raise InvalidRequest("the conversation is named by its conv_ ID")
+    if any(not receipts.FIELDS["message_id"](mid) for mid in questions):
+        raise InvalidRequest("--message-id names one tracked post by its msg_ ID")
+
+
+def rounds(
+    conn: Connection,
+    config: Any,
+    conversation_id: str,
+    questions: Sequence[str],
+    *,
+    records: Sequence[str | Path] = (),
+    readings: Readings | None = None,
+    submission: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Judge all rounds of several tracked posts for a trusted caller at one board snapshot.
+
+    The same records serve every question. Use the operation's own `readings` when other reads must
+    agree with this one. As in `report`, the optional `submission` adds a separate eligibility count.
+    Unknown questions are omitted. Coverage is absent (None) if all supplied IDs are unknown. With no
+    questions, check the ordinary first page for coverage and return no rounds.
+    """
+    _validate(conversation_id, questions)
+    paths = tuple(map(Path, records))
+    if len(set(paths)) != len(paths):
+        raise InvalidRequest("give each record once")
+    workspace = config.workspace.name if config.workspace else None
+    if readings is None:
+        readings = Readings()
+    try:
+        saved = [_inspect(path, readings) for path in paths]
+    except OSError:
+        raise InvalidRequest(CHANGED) from None
+    runs = _coverage(saved, workspace)
+    held = _holders(runs, saved)
+    told, strict = _submitted(submission) if submission is not None else (None, {})
+    found = {}
+    with conn.snapshot():
+        through, kept = inspections.head(conn, conversation_id)
+        since = inspections.since(conn)
+        judge = _Judge(conn, conversation_id, workspace, through, runs, held, told, kept)
+        if not questions:
+            _walk(judge, config, None, since)
+        for mid in dict.fromkeys(questions):
+            try:
+                found[mid] = _walk(judge, config, mid, since)
+            except UnknownMessage:
+                continue
+    if not readings.steady(paths):
+        raise InvalidRequest(CHANGED)
+    return {
+        "snapshot": {"through_seq": through, "observations_through": kept},
+        "run_coverage": {"records": [run["shown"] for run in runs]} if found or not questions else None,
+        "rounds": found,
+        **strict,
+    }
+
+
+def _walk(judge: _Judge, config: Any, mid: str | None, since: str | None) -> list[dict[str, Any]]:
+    """One question's entire history, or the unfiltered first page when checking coverage alone."""
+    listed = []
+    after = None
+    while True:
+        page, after = inspections.page(
+            judge.conn,
+            config,
+            judge.conversation_id,
+            through_seq=judge.head,
+            observations_through=judge.kept,
+            message_id=mid,
+            after=after,
+        )
+        listed.extend(_round(one, judge, since) for one in page)
+        if mid is None or after is None:
+            return listed
 
 
 def host_evidence(
@@ -356,7 +436,7 @@ def _on_host(conn: Connection, workspace: str, seat: dict[str, Any], alias_id: s
     return {"seat": seat["seat"], **bound, "inspections": looked, "linked": linked, "stored": stored}
 
 
-def _submitted(submission: Any, seal: Any) -> tuple[dict, dict[str, Any]]:
+def _submitted(submission: Any, seal: Any = None) -> tuple[dict, dict[str, Any]]:
     """The caller's evidence by workspace, run and seat, as a judge meets them, and what the page says of it.
 
     Anything but the stated shape is the refusal `GIVEN`, and so are two entries for one turn. Only the keys are
@@ -375,7 +455,8 @@ def _submitted(submission: Any, seal: Any) -> tuple[dict, dict[str, Any]]:
         told = {_spelled(entry, WHO): _spelled(entry, (*BOUND, *POSITIVE)) for entry in listed}
     if not isinstance(entries, list) or len(told) != len(entries):
         raise InvalidRequest(GIVEN)
-    seal.update(json.dumps([ELIGIBILITY, spelled]).encode())
+    if seal is not None:
+        seal.update(json.dumps([ELIGIBILITY, spelled]).encode())
     return told, {"eligibility": {"version": ELIGIBILITY, "evidence": len(entries)}}
 
 
@@ -420,31 +501,44 @@ def _resume(
     return through_seq, observations_through, place
 
 
-def _saved(path: Any) -> tuple[dict[str, Any] | None, bytes]:
-    """One record as it reads now, or None when it cannot be read, and the digest of that reading."""
+def _inspect(path: Path, readings: Readings | None = None) -> dict[str, Any] | None:
     try:
-        saved = receipts.inspect(Path(path))
+        return receipts.inspect(path) if readings is None else readings.inspect(path)
     except receipts.Unavailable:
-        saved = None
+        return None
+
+
+def _saved(path: str) -> tuple[dict[str, Any] | None, bytes]:
+    """One record as it reads now, or None when it cannot be read, and the digest of that reading."""
+    saved = _inspect(Path(path))
     return saved, hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).digest()
 
 
-def _records(paths: Any, workspace: str | None, seal: Any) -> tuple[list[dict[str, Any]], list[bytes]]:
-    """A short account of each record, and the digest of each as read, readable or not.
-
-    The records are read one at a time and none is kept. `seal` takes the digest of each as read, in the order
-    given, so a cursor made from it covers every record however many there are. What stays of a record is its
-    run's own line, its counts, its gap and its digest.
-
-    A record is told apart by its place in the list given, and its path is never printed. One that cannot be
-    read, is damaged or is another workspace's is a gap. It is still listed, and no seat of it proves anything.
-    """
-    runs: list[dict[str, Any]] = []
-    read: list[bytes] = []
-    for number, path in enumerate(paths, 1):
+def _before(paths: Sequence[str], seal: Any, read: list[bytes]) -> Iterator[dict[str, Any] | None]:
+    """Seal the cursor over each independent inspection in order, retaining only the digests."""
+    for path in paths:
         saved, digest = _saved(path)
         seal.update(digest)
         read.append(digest)
+        yield saved
+
+
+def _after(paths: Sequence[str], read: list[bytes]) -> Iterator[dict[str, Any] | None]:
+    """Read every record afresh after the snapshot, even if that page had no observations.
+
+    A record becoming readable or unreadable, or gaining its first receipt, invalidates the whole page.
+    """
+    for path, digest in zip(paths, read, strict=True):
+        saved, now = _saved(path)
+        if now != digest:
+            raise InvalidRequest(CHANGED)
+        yield saved
+
+
+def _coverage(records: Iterable[dict[str, Any] | None], workspace: str | None) -> list[dict[str, Any]]:
+    """A run counts by position alone. Unreadable, damaged and foreign records are gaps, never proof."""
+    runs: list[dict[str, Any]] = []
+    for number, saved in enumerate(records, 1):
         if saved is None:
             runs.append({"shown": {"record": number, "state": "unreadable", "gap": "unreadable_record"}})
             continue
@@ -459,34 +553,28 @@ def _records(paths: Any, workspace: str | None, seal: Any) -> tuple[list[dict[st
     for one in runs:
         if one.get("gap", "") is None and named[one["run"]["workspace"], one["run"]["id"]] > 1:
             one["gap"] = one["shown"]["gap"] = "duplicate_run"
-    return runs, read
+    return runs
 
 
-def _held(paths: Any, runs: list[dict[str, Any]], read: list[bytes], wanted: set[str]) -> dict[str, list[tuple]]:
-    """The seats that hold a receipt for each observation of one page, from a second read of every record.
+def _holders(
+    runs: list[dict[str, Any]], records: Iterable[dict[str, Any] | None], wanted: set[str] | None = None
+) -> dict[str, list[tuple]]:
+    """Index the claims for one page's observations or, for a batch, every observation.
 
-    Every record is read again after the snapshot, one at a time, whatever it held and whatever the page
-    holds. Each must read exactly as it did before the snapshot, or the report is refused whole. So a record
-    that gained its first receipt, one that became readable and one that stopped being so are all refused,
-    and the account of each record is of the one reading the page is judged by. A record that could not be
-    read either time keeps its gap. Of a record only the seats whose receipts name an observation of this page
-    are kept, and at most two for one observation: two already tie it to neither. A claim that disagrees with
-    its own seat's other receipts takes the second place, so it is never dropped.
+    At most two seats are needed for one observation: two already tie it to neither. A claim that
+    disagrees with its own seat's other receipts takes the second place, so it is never dropped.
 
     The host keeps one observation for one alias in one round. So two receipts of one seat that share an
     observation or a round and are not the same receipt disagree, and each is marked so.
     """
     held: dict[str, list[tuple]] = {}
-    for path, run, digest in zip(paths, runs, read, strict=True):
-        saved, now = _saved(path)
-        if now != digest:
-            raise InvalidRequest(CHANGED)
+    for run, saved in zip(runs, records, strict=True):
         for seat in saved["seats"] if saved else ():
             looked = seat.get("inspections", ())
             ids = Counter(receipt["observation"] for receipt in looked)
             rounds = Counter((receipt["message_id"], receipt["opening"]) for receipt in looked)
             for receipt in looked:
-                if receipt["observation"] not in wanted:
+                if wanted is not None and receipt["observation"] not in wanted:
                     continue
                 clash = ids[receipt["observation"]] > 1 or rounds[receipt["message_id"], receipt["opening"]] > 1
                 claims = held.setdefault(receipt["observation"], [])
