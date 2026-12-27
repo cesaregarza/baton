@@ -435,12 +435,43 @@ def test_a_page_that_finds_no_open_question_still_says_to_go_on_and_the_walk_mee
         assert [one["inspectors"] for one in walked] == [0, 1, 0]
         assert all(one["snapshot"] == pages[0]["snapshot"] for one in pages)
 
+        # Only the first page that exists gives the caller a snapshot to check, even if that page is empty.
+        original = inspections.page
+        seen = []
+
+        def observed(*args, **kwargs):
+            result = original(*args, **kwargs)
+            seen.append(kwargs.get("message_id"))
+            return result
+
+        monkeypatch.setattr(inspections, "page", observed)
+        missing = "msg_" + "0" * 16
+        unknown = attention.rounds(db, config, thread, [missing], verify_snapshot=seen.append)
+        assert unknown["run_coverage"] is None and seen == []
+        first, second = questions[:2]
+        batch = attention.rounds(db, config, thread, [missing, first, second], verify_snapshot=seen.append)
+        assert seen == [first, batch["snapshot"], second]
+        seen.clear()
+        empty = attention.rounds(db, config, thread, [], verify_snapshot=seen.append)
+        assert seen == [None, empty["snapshot"]]
+
+        # The question added during the walk made its snapshot stale. Stop before judging or reading further.
+        def verify(snapshot):
+            if snapshot != pages[0]["snapshot"]:
+                raise ValueError("attention snapshot changed")
+
+        seen.clear()
+        with monkeypatch.context() as checking:
+            checking.setattr(attention, "_round", lambda *_: pytest.fail("judged a stale round"))
+            with pytest.raises(ValueError, match="attention snapshot changed"):
+                attention.rounds(db, config, thread, [missing, first, second], verify_snapshot=verify)
+        assert seen == [first]
+
         # Reading the host cannot mix a newly readable run into an existing decision.
         gone = tmp_path / "gone"
         shared = Readings()
         batch = attention.rounds(db, config, thread, [], records=[gone], readings=shared)
         assert batch["rounds"] == {} and batch["run_coverage"]["records"][0]["gap"] == "unreadable_record"
-        original = inspections.page
 
         def changed(*args, **kwargs):
             if not gone.exists():
