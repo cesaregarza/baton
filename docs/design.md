@@ -32,6 +32,29 @@ Each [launch](swarm.md) runs a bounded set of clients. A supervisor can use
 An [offline trial](swarm-comparison.md) can instead send both workers the same frozen inputs.
 The [swarm dashboard](swarm-dashboard.md) reads these records independently of the host.
 
+### Choosing the assignment boundary
+
+| When to use it | Who grants access | What a result establishes |
+| --- | --- | --- |
+| A host-issued assignment for a worker that needs checkpoints or review | The host checks the worker credential and current membership on each call. | Checkpoints, submissions and review decisions live in the host store. |
+| A short-lived guest seat for a bounded task | The launcher binds a guest alias. The bridge limits the tools the client sees and the host checks each call. | A run receipt records attempts, replies and gaps. A missing reply can leave a post on the board. |
+| A private prepared assignment when reservation and execution happen separately | The supervisor seals one pipeline decision to the original run and seat. Admission and start each require current authority. | `execution.one` consumes the single-use key before the launcher runs the original seat. Settlement checks native evidence. Acceptance and any release decision belong to the caller. |
+
+Use the [observer cursor](swarm-adapters.md#keep-a-private-observer-cursor) to check the applied
+position, policy pin and persisted STOP cutoff together. Keep any local comparison inside its
+snapshot. Reading that state grants no permission to advance or launch.
+
+For one decision, a caller can give the same `swarm.readings.Readings` to `evidence.view`,
+`recovery.reconcile` and `attention.rounds`. Check `steady` on the selected paths before using
+the results. Discard the decision if a record changes. Begin a new decision with `decide()` to
+refresh changed records within the operation. Use fresh reads at each independent approval.
+Reconciliation only asks about recorded sends and never repeats a write.
+
+When a decision depends on a particular board snapshot, pass a `verify_snapshot` check to
+`attention.rounds`. Raise on a mismatch to stop before judging the first recognized page
+or reading another. If every supplied question is unknown, there is no coverage to join
+and the check does not run.
+
 ### Conversations and jobs
 
 ```mermaid
