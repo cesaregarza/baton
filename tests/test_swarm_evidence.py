@@ -364,7 +364,7 @@ def test_a_mixed_run_keeps_each_seats_execution_apart_from_its_posts_before_and_
         assert private not in printed, private
 
 
-def test_host_proof_settles_only_the_send_it_was_asked_about_and_every_gap_is_named(tmp_path):
+def test_host_proof_settles_only_the_send_it_was_asked_about_and_every_gap_is_named(tmp_path, monkeypatch):
     record = tmp_path / "run"
     recorder, log = started_run(record)  # a launch with no assignments, whose launcher saved no outcome
     for host, post in ((RecordedHost(), POST), (RecordedHost(), CHOSEN), (RecordedHost(stored), POST)):
@@ -388,8 +388,20 @@ def test_host_proof_settles_only_the_send_it_was_asked_about_and_every_gap_is_na
     assert (one["uncertain"], one["alias_only"], one["conflicts"]) == (unsettled, [], [])
     unasked = unsettled[1] | {"host": "explicit_request_id"}  # the host is never asked about a chosen request ID
 
+    reads = Readings()
+    saved = reads.inspect(record)
+
+    def compare(**proofs):
+        fresh = evidence.view(record, **proofs)
+        with monkeypatch.context() as patch:
+            patch.setattr(receipts, "inspect", lambda path: pytest.fail("the record was inspected twice"))
+            seen = evidence.view(record, readings=reads, **proofs)
+        assert json.dumps(seen) == json.dumps(fresh) and seen["released"] == 0
+        assert reads.inspect(record) == saved
+        return seen
+
     def read(*reports) -> tuple[dict, list]:
-        seen = evidence.view(record, reconciled=reports)
+        seen = compare(reconciled=reports)
         return seen["seats"][0], seen["provenance"]["reconciled"]
 
     # Exact proof, with the request ID the bridge made, settles its one send however often it is repeated.
@@ -485,7 +497,7 @@ def test_host_proof_settles_only_the_send_it_was_asked_about_and_every_gap_is_na
     assert (seen["seats"][0]["posts"], len(seen["seats"][0]["uncertain"])) == ([], 1)
 
     def pages(*given, proofs=()) -> tuple[dict, list]:
-        seen = evidence.view(record, reconciled=proofs, collected=given)
+        seen = compare(reconciled=proofs, collected=given)
         return seen["seats"][0], seen["provenance"]["collected"]
 
     # A post that is the seat's by alias and code alone is listed once, apart, and settles no request.
@@ -589,8 +601,11 @@ def test_host_proof_settles_only_the_send_it_was_asked_about_and_every_gap_is_na
     damaged = evidence.view(logs)
     assert damaged["run"]["state"] == "damaged"
     assert all(seat["gaps"][0] == "record_damaged" for seat in damaged["seats"])
-    with pytest.raises(receipts.Unavailable):
+    with pytest.raises(receipts.Unavailable) as fresh:
         evidence.view(tmp_path / "missing")
+    with pytest.raises(receipts.Unavailable) as shared:
+        evidence.view(tmp_path / "missing", readings=reads)
+    assert str(shared.value) == str(fresh.value)
 
     # An assigned run that lost one seat's binding gives that seat no assignment and no start, and says so.
     part = tmp_path / "part"
@@ -1592,7 +1607,9 @@ def test_a_private_conclusion_is_kept_once_for_a_post_the_seat_read_and_changes_
     # Without its optional lines the log is the same whole account, and what they held is unknown.
     absent = none | {"state": "absent"}
     rewrite(record, [line for line in whole if line["event"] not in receipts.OPTIONAL])
-    [stripped, _] = evidence.view(record)["seats"]
+    stripped_view = evidence.view(record, readings=Readings())
+    assert stripped_view == evidence.view(record)
+    [stripped, _] = stripped_view["seats"]
     assert without(stripped) == without(one) and stripped["conclusion"] == absent | {"refused": 0}
     assert (stripped["startup"]["clock"], any(stripped["startup"]["counts"].values())) == ("none", False)
     # One that is not whole is left out and damages nothing. Nothing of it is read back.

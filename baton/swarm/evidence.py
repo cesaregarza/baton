@@ -33,6 +33,7 @@ from typing import Any
 
 from baton.errors import InvalidRequest
 from baton.swarm import collector, receipts, recovery
+from baton.swarm.readings import Readings
 
 VIEW = "seat-evidence/v1"
 # What neither a record, a reconcile report nor a collected page establishes. A post's `parent`, `references`
@@ -132,7 +133,11 @@ BROKEN = (LookupError, TypeError, ValueError, AttributeError)  # what reading a 
 
 
 def view(
-    value: str | Path, *, reconciled: Iterable[dict[str, Any]] = (), collected: Iterable[dict[str, Any]] = ()
+    value: str | Path,
+    *,
+    reconciled: Iterable[dict[str, Any]] = (),
+    collected: Iterable[dict[str, Any]] = (),
+    readings: Readings | None = None,
 ) -> dict[str, Any]:
     """The `seat-evidence/v1` view of the saved run at `value`, with the host proof the caller already holds.
 
@@ -142,6 +147,7 @@ def view(
     `run_mismatch`, `workspace_mismatch`, or `malformed` when nothing of it was read. Its `coverage` is
     `complete`, `incomplete` or `failed`, and a page also has its retention `gaps` and `record_changed`.
     A record that cannot be read raises `receipts.Unavailable`, as `receipts.inspect` does.
+    Give `readings` to use the inspection pinned by this decision. A changed record then raises OSError.
 
     A host's `committed` settles a send only under the rules `recovery.reconcile` asks by: the saved request ID,
     its hash and digest, on a seat with its alias, code and start. A seat's `gaps` are `record_damaged`,
@@ -160,7 +166,15 @@ def view(
     `conclusion`, `observed` and `startup` (`_private`). No seat of an earlier record has any of the three.
     None of them changes a gap, a post, an intent or anything else in the view.
     """
-    fold = _Fold(receipts.inspect(value))
+    saved = receipts.inspect(value) if readings is None else readings.inspect(value)
+    return _project(saved, reconciled, collected)
+
+
+def _project(
+    saved: dict[str, Any], reconciled: Iterable[dict[str, Any]], collected: Iterable[dict[str, Any]]
+) -> dict[str, Any]:
+    """Fold into a fresh account each time. No host proof carries over to a later view."""
+    fold = _Fold(saved)
     asked = [fold.reconciled(report) for report in reconciled]
     read = [fold.collected(page) for page in collected]
     return {
