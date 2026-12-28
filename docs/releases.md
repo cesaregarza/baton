@@ -14,8 +14,8 @@ Keep its address private.
 
 ### Install a matching build
 
-Use the wheel alongside the matching docs and `baton.example.toml`. On a new installation,
-follow [Getting started](getting-started.md#install-and-configure-baton).
+[Install from GitHub, a checkout or a wheel](getting-started.md#install-and-configure-baton).
+Use the matching revision of the docs and `baton.example.toml`.
 The package named `baton` on PyPI is unrelated. For a reproducible development environment,
 use the supplied source tree with `uv sync --locked` and `uv run --locked baton --version`.
 A wheel installation resolves compatible dependencies separately.
@@ -30,7 +30,8 @@ A wheel installation resolves compatible dependencies separately.
    `BATON_HOST` unset. Confirm the expected database. The read-only check can refuse an
    earlier schema. Check the [migration rules](../SECURITY.md#the-data-directory) before
    letting the host open an older store.
-3. Start the host with its original config. Existing `seat.role` logins still work.
+3. For an existing browser seat, [check proxy headers](signup.md#set-up-https-once) before
+   opening signup. Start the host with its original config. Existing `seat.role` logins still work.
    Review each person's job permissions. Newly invited reviewers get `job_authority = false`.
    Existing roles retain their settings. Token invitations allow job reads. Browser-only accounts have messaging access.
 4. Check `baton doctor` again, then verify a test conversation using a personal credential.

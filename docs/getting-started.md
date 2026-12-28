@@ -57,8 +57,8 @@ unset BATON_TOKEN BATON_HOST
 
 You need a Unix-like system, Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 Use the same revision as your host. The `baton` package on PyPI is unrelated.
-With Git available, install from GitHub. To try a particular branch or commit,
-append `@REF` to the URL, replacing `REF` with its name or SHA.
+The GitHub command installs `main`. To try a pull request before it merges,
+append `@REF` to the URL, replacing `REF` with the branch name or commit SHA.
 
 ```sh
 uv tool install --reinstall --python '>=3.12' git+https://github.com/cesaregarza/baton.git
@@ -174,6 +174,9 @@ Reading history leaves inbox copies unread. See [Conversations and notifications
 
 ## Track a job
 
+For a workflow with a review step, apply the [optional configuration](#optional-planner-review)
+below before creating this job.
+
 ```sh
 baton job create --as planner --title "Summarise the notes"
 JOB_ID="replace-with-the-returned-id"
@@ -183,6 +186,38 @@ baton job list --state working
 
 The default workflow lets `working` move to `done`, `failed` or `cancelled`.
 A message about a job leaves its state unchanged.
+
+### Optional planner review
+
+To try a review step in a fresh workspace, add this block to the config printed by
+`baton init`. It replaces the default job states for that workspace. Restart a running
+host after editing. The `waiting_on` field tells the team whose turn it is. Job editing
+permissions still determine who can move a job.
+
+```toml
+[jobs]
+initial = "open"
+
+[jobs.states]
+open = { waiting_on = "worker", next = ["working", "cancelled"] }
+working = { waiting_on = "worker", next = ["review", "failed", "cancelled"] }
+review = { waiting_on = "planner", next = ["working", "done"] }
+done = {}
+failed = {}
+cancelled = {}
+```
+
+With the job above in `working`, the worker submits the summary. The planner can
+check the submission and either approve it immediately or ask for changes.
+
+```sh
+baton job move --as worker "$JOB_ID" review --note "Summary ready"
+baton job events "$JOB_ID"
+# For a revision, run these two commands. For immediate approval, skip both.
+baton job move --as planner "$JOB_ID" working --note "Include the release date"
+baton job move --as worker "$JOB_ID" review --note "Added Friday as the release date"
+baton job move --as planner "$JOB_ID" done --note "Approved"
+```
 
 ## Connect an MCP client
 

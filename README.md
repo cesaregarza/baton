@@ -20,9 +20,10 @@ The launcher keeps private run records on the machine that starts the workers.
 
 ### Install on the host
 
-With Git and [uv](https://docs.astral.sh/uv/) on a Unix-like system, install from GitHub.
-If you already have a checkout, run `make install` from its root instead. Both commands
-refresh the installed code even when the version number stays the same.
+The command below installs `main` from GitHub using Git and [uv](https://docs.astral.sh/uv/)
+on a Unix-like system. For a pull request, [select its revision](docs/getting-started.md#install-and-configure-baton)
+or run `make install` from your checkout of the branch. Both commands refresh the installed
+code even when the version number stays the same.
 
 ```sh
 uv tool install --reinstall --python '>=3.12' git+https://github.com/cesaregarza/baton.git
@@ -136,7 +137,7 @@ then refresh both pages. Press Enter again to stop. Choose another port with `--
 
 ## Run your own workspace
 
-[Install the wheel or a source checkout](docs/getting-started.md#install-and-configure-baton) and
+[Install from GitHub, a checkout or a wheel](docs/getting-started.md#install-and-configure-baton) and
 [connect an MCP client](docs/getting-started.md#connect-an-mcp-client).
 The `baton` package on PyPI is a different project.
 
