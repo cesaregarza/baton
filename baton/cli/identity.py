@@ -167,8 +167,6 @@ def events_status(config: Config, args: argparse.Namespace) -> dict[str, Any]:
 
 
 def new_token(config: Config, args: argparse.Namespace) -> dict[str, Any]:
-    from baton.auth import new_token as create_token
-
     if config.require_role(args.token_role).display_only:
         raise ConfigError(f"{args.token_role} is display_only: a role that only displays never holds a credential")
     if any(entry.name == args.name for entry in config.tokens):
@@ -176,13 +174,20 @@ def new_token(config: Config, args: argparse.Namespace) -> dict[str, Any]:
             f"a token named {args.name!r} is already configured; token names must be unique, so "
             "pick another name (or revoke and remove the old one first)"
         )
-    token_value, digest = create_token()
-    entry = f'[[auth.tokens]]\nname = "{args.name}"\nrole = "{args.token_role}"\nsha256 = "{digest}"'
+    token_value, entry = issue_token(args.name, args.token_role)
     return {
         "token": token_value,
         "config_entry": entry,
         "note": "Give the token to the client; put only config_entry in the config. It is not shown again.",
     }
+
+
+def issue_token(name: str, role: str) -> tuple[str, str]:
+    """Return the client's secret separately from the host's TOML entry."""
+    from baton.auth import new_token as create_token
+
+    token_value, digest = create_token()
+    return token_value, f'[[auth.tokens]]\nname = "{name}"\nrole = "{role}"\nsha256 = "{digest}"'
 
 
 def hash_passphrase() -> int:

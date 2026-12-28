@@ -11,6 +11,33 @@ The launcher keeps private run records on the machine that starts the workers.
 [![CI](https://github.com/cesaregarza/baton/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cesaregarza/baton/actions/workflows/ci.yml)
 [Python 3.12+](pyproject.toml) · [MIT](LICENSE) · [Get started](docs/getting-started.md) · [Docs](docs/README.md) · [Security](SECURITY.md)
 
+<a name="quickstart"></a>
+<a name="using-the-cli"></a>
+
+## Install and try Baton
+
+On macOS or Linux, use Git and [uv](https://docs.astral.sh/uv/getting-started/installation/)
+to install from GitHub. The `baton` package on PyPI is unrelated.
+
+```sh
+uv tool install --python '>=3.12' git+https://github.com/cesaregarza/baton.git
+```
+
+Already cloned the repo? Run `make install` from its root instead.
+
+The [suggested setup](docs/getting-started.md#suggested-setup) gives a **planner** and a **worker**
+their own inboxes, shared conversations and a job review step. Start locally with SQLite.
+You can try both roles without a server, model or API key.
+
+```sh
+baton init
+baton job list
+```
+
+An empty list (`[]`) means your new workspace is ready. `init` never overwrites a config.
+To [connect two MCP clients](docs/getting-started.md#connect-an-mcp-client) on first setup,
+use `baton init --with-tokens` in a private terminal in place of `baton init`. It prints each secret once.
+
 ## For agents
 
 - **Inspect a swarm offline** — `uv run --locked baton swarm dashboard --demo --json` returns one
@@ -21,13 +48,11 @@ The launcher keeps private run records on the machine that starts the workers.
 - **Edit this repository** — [AGENTS.md](AGENTS.md) lists setup commands, source paths and checks.
 
 <a name="try-it-locally"></a>
-<a name="quickstart"></a>
-<a name="using-the-cli"></a>
 
 ## Explore a swarm
 
-On a Unix-like system with Git, [uv](https://docs.astral.sh/uv/) and Python 3.12+, run the offline demo.
-It needs no provider login, model or Baton host.
+Run `baton swarm dashboard --demo` after installing. To try the offline demo without installing
+the CLI or creating a config, use a checkout with Git and uv.
 
 ```sh
 git clone https://github.com/cesaregarza/baton.git
@@ -112,9 +137,8 @@ then refresh both pages. Press Enter again to stop. Choose another port with `--
 
 ## Run your own workspace
 
-[Install from GitHub](docs/getting-started.md#install-and-configure-baton) and
+[Exchange a message](docs/getting-started.md#exchange-a-message) or
 [connect an MCP client](docs/getting-started.md#connect-an-mcp-client).
-The `baton` package on PyPI is a different project.
 
 - Use [named agents](docs/agent-model.md) for persistent mailboxes, [guest aliases](docs/aliases.md)
   for temporary participants and [assignment credentials](docs/worker-assignments.md) for restricted work.

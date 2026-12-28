@@ -33,20 +33,16 @@ def main(argv: list[str] | None = None) -> int:
             result = hosted(args)
             print_json(result)
             return 0
-        config = config_module.load(args.config)
         os.umask(0o077)
+        if args.command == "init":
+            from baton.cli.initialize import initialize
+
+            print_json(initialize(args.config, with_tokens=args.with_tokens))
+            return 0
+        config = config_module.load(args.config)
         datadir.check(config.data_dir)
         if hasattr(args, "role"):
-            args.role = args.role or os.environ.get("BATON_ROLE")
-            if not args.role:
-                raise ConfigError("name a role with --as or $BATON_ROLE")
-            if config.require_role(args.role).display_only:
-                raise ConfigError(f"{args.role} is display_only: it only displays, so nothing acts as it")
-            if config.require_role(args.role).human:
-                raise ConfigError(
-                    f"{args.role} is a human role: it acts only with its own token, through "
-                    f"`baton --host URL` with ${remote.TOKEN_ENV}, never with --as"
-                )
+            args.role = _local_role(config, args.role)
         if args.command == "serve":
             from baton.app import serve  # the MCP SDK is slow to import for one-shot commands
 
@@ -65,8 +61,25 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _local_role(config: config_module.Config, explicit: str | None) -> str:
+    name = explicit or os.environ.get("BATON_ROLE")
+    if not name:
+        raise ConfigError("name a role with --as or $BATON_ROLE")
+    role = config.require_role(name)
+    if role.display_only:
+        raise ConfigError(f"{name} is display_only: it only displays, so nothing acts as it")
+    if role.human:
+        raise ConfigError(
+            f"{name} is a human role: it acts only with its own token, through "
+            f"`baton --host URL` with ${remote.TOKEN_ENV}, never with --as"
+        )
+    return name
+
+
 def _require_supported_mode(args: argparse.Namespace) -> None:
     """Refuse the commands that work only on the host, or only through one, when asked the other way."""
+    if args.command == "init" and args.host:
+        raise ConfigError("init creates a local config. Omit --host and unset BATON_HOST first.")
     if args.command == "secretary" and args.host and args.secretary_command != "summaries":
         raise ConfigError("secretary commands are host-local; --host is not supported")
     if args.command == "swarm" and not args.host:
@@ -94,6 +107,14 @@ def _parser() -> argparse.ArgumentParser:
         f"${remote.TOKEN_COMMAND_ENV}, instead of a local database (default: ${remote.HOST_ENV})",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser(
+        "init",
+        help="create a local planner and worker config",
+        description="Write a new local config for messages, conversations and jobs. Never replaces a file.",
+    )
+    init.add_argument(
+        "--with-tokens", action="store_true", help="also create and print a private MCP token for each role once"
+    )
     commands.add_parser("serve", help="run the MCP server and the wake dispatcher")
     messages.add_commands(commands)
     jobs.add_commands(commands)

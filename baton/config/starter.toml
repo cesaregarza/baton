@@ -1,0 +1,38 @@
+# Local setup for two persistent agents. See baton.example.toml for optional features.
+[host]
+public_url = "http://127.0.0.1:8765"
+listen_host = "127.0.0.1"
+listen_port = 8765
+data_dir = "~/.local/share/baton"
+
+[roles.planner]
+description = "Breaks work into jobs and reviews results"
+can_create_conversations = true
+
+[roles.worker]
+description = "Picks up jobs and reports back"
+
+[conversations]
+enabled = true
+
+# waiting_on indicates whose turn it is. Both roles can move jobs.
+[jobs]
+initial = "open"
+
+[jobs.states.open]
+waiting_on = "worker"
+next = ["working", "cancelled"]
+
+[jobs.states.working]
+waiting_on = "worker"
+next = ["review", "cancelled"]
+
+[jobs.states.review]
+waiting_on = "planner"
+next = ["done", "working"]
+
+[jobs.states.done]
+
+[jobs.states.cancelled]
+
+# Add clients with `baton token new`. Put only the config entry here, never the token.

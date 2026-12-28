@@ -635,6 +635,7 @@ configuration problem exits with status 2.
 
 | Command | Purpose |
 |---|---|
+| `baton [--config PATH] init [--with-tokens]` | Create a [local planner and worker config](getting-started.md#suggested-setup) without replacing an existing file. Optional `--with-tokens` prints both MCP secrets once and stores their digests. No server starts. |
 | `baton serve` | Run the MCP server and wake dispatcher. |
 | `baton message --as R --to R --text T` | Send a local direct message. Omit `--text` to read it from stdin. |
 | `baton message --as R --conversation C ...` | Send to the other conversation participants. Supports `--reply-to`, `--attention`, `--needs-decision`, and `--resolution open\|resolve\|reopen`. With `--host`, `--resolution` needs a host that lists `resolution` among the arguments of `send_message`. The command refuses an older host with `unsupported_by_host` before it sends anything. `--resolution-seen M`, with `resolve` or `reopen`, sends only while M is still the post's latest step and is held to the same host check. `--reference review:M` or `--reference correction:M`, repeatable, names a post this one reviews or corrects and is held to the same host check. |
