@@ -27,6 +27,7 @@ let reel = new Reel([]);
 let cursor; // Where the next question goes on from.
 let loaded = false; // Whether a first batch is in.
 let madeUp = false;
+let trouble = ""; // Why no news comes in, for as long as none does.
 const view = {
   now: 0, // Seconds on the reel.
   pace: 0, // Reel seconds in one second on screen, while playing.
@@ -85,8 +86,9 @@ function moments() {
 function takeIn(batch) {
   const before = reel.length;
   const news = loaded;
-  const { colony } = view.post ?? {};
-  const [x, y] = [colony?.x, colony?.y];
+  const { post } = view;
+  const { colony } = post ?? {};
+  const [x, y, size] = [colony?.x, colony?.y, colony?.posts.length];
   ({ cursor, made_up: madeUp = false } = batch);
   loaded = true;
   if (!reef.add(batch)) return;
@@ -98,7 +100,8 @@ function takeIn(batch) {
     view.now = Math.min(view.now, before);
     play((reel.length - view.now) / CATCH_UP);
   }
-  if (!view.post) showStart();
+  if (!post) showStart();
+  else if (colony.posts.length > size) showPost(post);
   wakeUp();
 }
 
@@ -216,6 +219,7 @@ function frame(at) {
   asked = 0;
   if (!reef.order.length && !reef.agents.size) {
     if (loaded) write($("finding"), finding({ posts: 0 }));
+    write($("status"), trouble);
     return;
   }
   const seconds = before ? Math.min((at - before) / 1000, 0.1) : 0;
@@ -258,7 +262,7 @@ function describe() {
   $("time").setAttribute("aria-valuemax", Math.round(reel.length));
   $("time").setAttribute("aria-valuenow", Math.round(Math.min(view.now, reel.length)));
   $("time").setAttribute("aria-valuetext", `${MOMENT.format(ms)}, ${plural(tally.posts, "post")}`);
-  write($("status"), whoIsHere(tally));
+  write($("status"), trouble || whoIsHere(tally));
 }
 
 function whoIsHere({ present }) {
@@ -445,6 +449,7 @@ function select(post) {
   const { x, y, radius } = post.colony;
   aimAt({ x, y, scale: Math.min(Math.min(width, height) / 2 / (radius + 12), 9) });
   showPost(post);
+  $("detail").scrollTop = 0;
 }
 
 function showPost(post) {
@@ -476,7 +481,6 @@ function showPost(post) {
     make("ol", {}, ...listed),
     make("button", { onclick: () => select(undefined) }, "Close"),
   );
-  $("detail").scrollTop = 0;
   quote(post, boxes);
 }
 
@@ -507,13 +511,21 @@ function silence() {
   return saved && !packed ? "This copy was saved without what posts say." : "";
 }
 
+let told = {}; // What the posts in the panel say. A panel that is drawn again for news keeps its text and its place.
+
 /** Put what the posts in the panel say into their boxes. A page that cannot tell leaves the boxes hidden. */
 async function quote(post, boxes) {
+  fill(boxes);
   const said = await words([...boxes.keys()].slice(0, MOST_TEXTS));
   if (view.post !== post) return;
+  told = said;
+  fill(boxes);
+}
+
+function fill(boxes) {
   for (const [id, box] of boxes) {
-    if (!said[id]) continue;
-    const { text, author, seq, conversation } = said[id];
+    if (!told[id] || !box.hidden) continue;
+    const { text, author, seq, conversation } = told[id];
     box.append(make("small", {}, `${author}, #${seq} in ${conversation}`), text);
     box.hidden = false;
   }
@@ -650,10 +662,17 @@ function listen() {
 
 async function ask() {
   const answer = await fetch(loaded ? `facts.json?after=${cursor}` : "facts.json").catch(() => undefined);
-  if (answer?.ok) takeIn(await answer.json());
-  else if (!loaded) write($("finding"), "The workspace could not be read. Check it, then reload.");
-  else if (answer?.status === 503) write($("status"), "The workspace cannot be read. Trying again.");
-  else write($("status"), "The reef was stopped. Start it again and open the new link.");
+  const batch = answer?.ok ? await answer.json().catch(() => undefined) : undefined;
+  if (batch) takeIn(batch);
+  else if (!loaded) return write($("finding"), "The workspace could not be read. Check it, then reload.");
+  const was = trouble;
+  trouble = batch ? "" : whyNot(answer);
+  if (trouble !== was) wakeUp();
+}
+
+function whyNot(answer) {
+  if (answer?.status === 503) return "The workspace cannot be read. Trying again.";
+  return "No answer. If the reef was stopped, start it and open the new link.";
 }
 
 async function follow() {
