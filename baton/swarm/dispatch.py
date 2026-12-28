@@ -147,7 +147,7 @@ class _Guard(LaunchAdapter):
 
     def _ticket(self, request: Request) -> queue.Ticket:
         # Wait at most one FIFO polling interval, only for a busy directory.
-        # No caller callback, reservation, host request or process is retried.
+        # No grant, reservation, host request or process is retried.
         deadline = time.monotonic() + 0.1
         while True:
             try:
@@ -155,12 +155,14 @@ class _Guard(LaunchAdapter):
                 return ticket
             except queue.Changing:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    self.busy = True
-                    raise
-                _require(not self.stop.wait(min(0.01, remaining)))
-                _require(_utc(self.now()) < request.selection.expires)
-                self._queue(request)
+                if remaining > 0:
+                    _require(not self.stop.wait(min(0.01, remaining)))
+                    _require(_utc(self.now()) < request.selection.expires)
+                    self._queue(request)
+                    if time.monotonic() < deadline:
+                        continue
+                self.busy = True
+                raise
 
     def _current(self, request: Request) -> None:
         choice = request.selection

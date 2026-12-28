@@ -13,6 +13,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -286,11 +287,13 @@ def test_dispatch_rechecks_after_waiting_before_binding_or_falling_through(host,
     assert host == ["whoami"]
 
 
-@pytest.mark.parametrize("cause", ["admit", "start", "busy", "stop", "limit"])
+@pytest.mark.parametrize("cause", ["admit", "start", "busy", "late", "stop", "limit"])
 def test_dispatch_waits_only_for_the_queue_read_and_never_retries_a_seat(host, job, shared_queue, monkeypatch, cause):
     phases = []
     collided = False
+    waited = []
     original = queue._lock
+    wait = job["stop"].wait
     with queue._directory(shared_queue) as writer:
 
         def grant(request):
@@ -308,19 +311,30 @@ def test_dispatch_waits_only_for_the_queue_read_and_never_retries_a_seat(host, j
                     job["stop"].set()
                 if cause == "limit":
                     (shared_queue / "limit").write_text("1\n")
-                if cause != "busy":
-                    fcntl.flock(writer, fcntl.LOCK_UN)
             return acquired
 
+        def pause(seconds):
+            if not collided:
+                return wait(seconds)
+            waited.append(seconds)
+            if cause != "busy":
+                fcntl.flock(writer, fcntl.LOCK_UN)
+            return job["stop"].is_set()
+
+        def clock():
+            return 1.0 if cause == "late" and waited else sum(waited)
+
+        monkeypatch.setattr(dispatch, "time", SimpleNamespace(monotonic=clock))
+        monkeypatch.setattr(job["stop"], "wait", pause)
         monkeypatch.setattr(queue, "_lock", contend)
         result = offer(job, authorize=grant)
-    assert collided and not queue.tickets()
+    assert collided and waited and sum(waited) <= 0.100001 and not queue.tickets()
     if cause in ("admit", "start"):
         assert result["status"] == "returned" and phases == ["reserve", "admit", "start"]
         assert host.count("start") == host.count("claim_alias") == 1
     else:
         assert result["status"] == "held" and result["outcome"] == "not_started"
-        assert (result.get("reason") == "queue_busy") == (cause == "busy")
+        assert (result.get("reason") == "queue_busy") == (cause in ("busy", "late"))
         assert phases == ["reserve", "admit"] and "start" not in host
     job["stop"].clear()
     before = list(host)
