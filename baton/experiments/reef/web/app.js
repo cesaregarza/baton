@@ -28,6 +28,7 @@ let cursor; // Where the next question goes on from.
 let loaded = false; // Whether a first batch is in.
 let madeUp = false;
 let trouble = ""; // Why no news comes in, for as long as none does.
+let broken = false; // Whether news came in that the page failed on.
 const view = {
   now: 0, // Seconds on the reel.
   pace: 0, // Reel seconds in one second on screen, while playing.
@@ -88,7 +89,7 @@ function takeIn(batch) {
   const news = loaded;
   const { post } = view;
   const { colony } = post ?? {};
-  const [x, y, size] = [colony?.x, colony?.y, colony?.posts.length];
+  const [x, y] = [colony?.x, colony?.y];
   ({ cursor, made_up: madeUp = false } = batch);
   loaded = true;
   if (!reef.add(batch)) return;
@@ -100,8 +101,8 @@ function takeIn(batch) {
     view.now = Math.min(view.now, before);
     play((reel.length - view.now) / CATCH_UP);
   }
-  if (!post) showStart();
-  else if (colony.posts.length > size) showPost(post);
+  if (post) renewPanel(post);
+  else showStart();
   wakeUp();
 }
 
@@ -320,7 +321,7 @@ function nameRings(ink, rings, x, y) {
 }
 
 function drawRelay(ink, size) {
-  const line = relay(view.post).filter((post) => post.at <= clock());
+  const line = panel.relay.filter((post) => post.at <= clock());
   ink.strokeStyle = INK.foam;
   ink.lineWidth = 1.5;
   ink.setLineDash([2, 4]);
@@ -408,11 +409,16 @@ function make(tag, properties = {}, ...children) {
 }
 
 function row(post, title, note, current) {
-  const swatch = make("i");
-  swatch.style.background = color(post.hands || post.replies.length ? HANDS[Math.min(post.hands, 4)] : "sand");
-  const button = make("button", { className: "row", onclick: () => select(post) }, swatch, title, make("small", {}, note));
+  const button = make("button", { className: "row", onclick: () => select(post) }, make("i"), title, make("small"));
   if (current) button.setAttribute("aria-current", "true");
+  annotate(button, post, note);
   return button;
+}
+
+function annotate(button, post, note) {
+  const answered = post.hands || post.replies.length;
+  button.querySelector("i").style.background = color(answered ? HANDS[Math.min(post.hands, 4)] : "sand");
+  write(button.querySelector("small"), note);
 }
 
 function showStart() {
@@ -425,7 +431,7 @@ function showStart() {
     make("h3", {}, rows.length ? "Places to start" : ""),
     make("p", {}, rows.length ? "Select any mark on the reef, or one of these." : ""),
     make("ul", {}, ...rows.map((each) => make("li", {}, each))),
-    make("details", {}, make("summary", {}, "How this is counted"), make("p", {}, METHOD)),
+    method,
   );
 }
 
@@ -434,6 +440,8 @@ const METHOD =
   "made without a binding token name no agent and are not counted. Color counts the different agents that wrote on " +
   "the way to a post. Each ring is a day, with the first at the center. On the timeline, idle stretches over 10 " +
   "minutes are folded.";
+// One element for good, so that news doesn't close it.
+const method = make("details", {}, make("summary", {}, "How this is counted"), make("p", {}, METHOD));
 
 const longestWait = (post) => Math.max(...post.replies.map((reply) => reply.at - post.at));
 
@@ -449,40 +457,62 @@ function select(post) {
   const { x, y, radius } = post.colony;
   aimAt({ x, y, scale: Math.min(Math.min(width, height) / 2 / (radius + 12), 9) });
   showPost(post);
-  $("detail").scrollTop = 0;
 }
 
+let panel; // The parts of the panel that news can change.
+
 function showPost(post) {
-  const line = relay(post);
-  const boxes = new Map();
-  const box = (each) => {
-    boxes.set(each.id, make("div", { className: "words", hidden: true, tabIndex: 0 }));
-    return boxes.get(each.id);
-  };
-  const own = box(post);
-  const steps = line.map((each, index) => {
-    const stay = each.agent ? `on the board for ${lasting(each.agent.left - each.agent.arrived)}` : "by a standing role";
-    const wait = index && make("small", {}, `${lasting(each.at - line[index - 1].at)} later`);
-    return make("li", {}, wait, row(each, MOMENT.format(each.at), stay, each === post), each !== post && box(each));
-  });
-  const others = post.replies.filter((reply) => !line.includes(reply));
-  const listed = others.slice(0, MOST_REPLIES).map((each) => {
-    return make("li", {}, row(each, MOMENT.format(each.at), `${lasting(each.at - post.at)} later`), box(each));
-  });
-  const more = others.length > listed.length ? `, the first ${listed.length} of ${count(others.length)}` : "";
+  panel = { title: make("h2"), facts: make("p"), line: make("h3"), steps: make("ol") };
+  Object.assign(panel, { rest: make("h3"), others: make("ol") });
   $("detail").replaceChildren(
-    make("h2", {}, headline(post)),
-    make("p", {}, background(post)),
-    make("p", {}, silence()),
-    own,
-    make("h3", {}, line.length > 1 ? `The relay through this post, ${plural(line.length, "post")} long` : "Its colony"),
-    make("ol", {}, ...steps),
-    make("h3", {}, others.length ? `Other replies to this post${more}` : ""),
-    make("ol", {}, ...listed),
+    ...[panel.title, panel.facts, make("p", {}, silence()), box(post)],
+    ...[panel.line, panel.steps, panel.rest, panel.others],
     make("button", { onclick: () => select(undefined) }, "Close"),
   );
-  quote(post, boxes);
+  $("detail").scrollTop = 0;
+  renewPanel(post);
 }
+
+/**
+ * Bring the panel up to date and leave alone what somebody may be reading there. So its lists only grow at the end, and
+ * its relay goes on from where it was, even if another branch has become longer since the post was selected.
+ */
+function renewPanel(post) {
+  const line = relay(panel.relay?.at(-1) ?? post);
+  panel.relay = line;
+  const inLine = new Set(line);
+  const others = post.replies.filter((reply) => !inLine.has(reply));
+  const listed = others.slice(0, MOST_REPLIES);
+  const more = others.length > listed.length ? `, the first ${listed.length} of ${count(others.length)}` : "";
+  write(panel.title, headline(post));
+  write(panel.facts, background(post));
+  const relayed = `The relay through this post, ${plural(line.length, "post")} long`;
+  write(panel.line, line.length > 1 ? relayed : "Its colony");
+  const step = (each) => [
+    each.parent && make("small", {}, `${lasting(each.at - each.parent.at)} later`),
+    row(each, MOMENT.format(each.at), "", each === post),
+    each !== post && box(each),
+  ];
+  extend(panel.steps, line, step, stay);
+  write(panel.rest, others.length ? `Other replies to this post${more}` : "");
+  const reply = (each) => [row(each, MOMENT.format(each.at), ""), box(each)];
+  extend(panel.others, listed, reply, (each) => `${lasting(each.at - post.at)} later`);
+  quote();
+}
+
+function stay({ agent }) {
+  return agent ? `on the board for ${lasting(agent.left - agent.arrived)}` : "by a standing role";
+}
+
+/** Add the posts that a list does not show yet, and bring the notes of all of them up to date. */
+function extend(list, posts, parts, note) {
+  list.append(...posts.slice(list.children.length).map((post) => make("li", {}, ...parts(post))));
+  const rows = list.querySelectorAll(".row");
+  posts.forEach((post, index) => annotate(rows[index], post, note(post)));
+}
+
+/** Room for what a post says, hidden until that is known. */
+const box = (post) => make("div", { className: "words", hidden: true, tabIndex: 0, post });
 
 // Standing roles have no agent, so an answer to one always counts.
 const answersByOthers = (post) => post.replies.filter((reply) => !post.agent || reply.agent !== post.agent);
@@ -511,23 +541,17 @@ function silence() {
   return saved && !packed ? "This copy was saved without what posts say." : "";
 }
 
-let told = {}; // What the posts in the panel say. A panel that is drawn again for news keeps its text and its place.
-
-/** Put what the posts in the panel say into their boxes. A page that cannot tell leaves the boxes hidden. */
-async function quote(post, boxes) {
-  fill(boxes);
-  const said = await words([...boxes.keys()].slice(0, MOST_TEXTS));
-  if (view.post !== post) return;
-  told = said;
-  fill(boxes);
-}
-
-function fill(boxes) {
-  for (const [id, box] of boxes) {
-    if (!told[id] || !box.hidden) continue;
-    const { text, author, seq, conversation } = told[id];
-    box.append(make("small", {}, `${author}, #${seq} in ${conversation}`), text);
-    box.hidden = false;
+/** Fill the boxes that are still empty. A page that cannot tell what a post says leaves its box hidden. */
+async function quote() {
+  const first = [...$("detail").querySelectorAll(".words")].slice(0, MOST_TEXTS);
+  const empty = first.filter((each) => each.hidden);
+  if (!empty.length) return;
+  const said = await words(empty.map((each) => each.post.id));
+  for (const each of empty) {
+    if (!said[each.post.id] || !each.hidden) continue;
+    const { text, author, seq, conversation } = said[each.post.id];
+    each.append(make("small", {}, `${author}, #${seq} in ${conversation}`), text);
+    each.hidden = false;
   }
 }
 
@@ -663,14 +687,21 @@ function listen() {
 async function ask() {
   const answer = await fetch(loaded ? `facts.json?after=${cursor}` : "facts.json").catch(() => undefined);
   const batch = answer?.ok ? await answer.json().catch(() => undefined) : undefined;
-  if (batch) takeIn(batch);
-  else if (!loaded) return write($("finding"), "The workspace could not be read. Check it, then reload.");
+  if (!batch && !loaded) return write($("finding"), "The workspace could not be read. Check it, then reload.");
+  try {
+    if (batch) takeIn(batch);
+  } catch (error) {
+    console.error(error);
+    broken = true;
+  }
   const was = trouble;
-  trouble = batch ? "" : whyNot(answer);
+  trouble = whatIsWrong(answer, batch);
   if (trouble !== was) wakeUp();
 }
 
-function whyNot(answer) {
+function whatIsWrong(answer, batch) {
+  if (broken) return "The page failed on some of the news. Reload it.";
+  if (batch) return "";
   if (answer?.status === 503) return "The workspace cannot be read. Trying again.";
   return "No answer. If the reef was stopped, start it and open the new link.";
 }

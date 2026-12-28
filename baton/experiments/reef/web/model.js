@@ -181,9 +181,12 @@ function reach(colonies) {
 function relay(post) {
   const line = [];
   for (let each = post; each; each = each.parent) line.unshift(each);
-  const furthest = (from) => Math.max(from.hands, ...from.replies.map(furthest));
+  const furthest = new Map(); // The most agents that a relay from each post passes through, found from the end.
+  for (const each of post.colony.posts.toReversed()) {
+    furthest.set(each, each.replies.reduce((most, reply) => Math.max(most, furthest.get(reply)), each.hands));
+  }
   for (let each = post; each.replies.length; line.push(each)) {
-    each = each.replies.reduce((a, b) => (furthest(b) > furthest(a) ? b : a));
+    each = each.replies.reduce((a, b) => (furthest.get(b) > furthest.get(a) ? b : a));
   }
   return line;
 }

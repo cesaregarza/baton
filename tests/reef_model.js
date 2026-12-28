@@ -54,6 +54,11 @@ const line = relay(deepest);
 assert.equal(line[0].parent, undefined);
 line.slice(1).forEach((post, index) => assert.equal(post.parent, line[index]));
 
+const deep = new Reef();
+const chain = Array.from({ length: 12_000 }, (_, index) => [index + 1, 5_000 + index, null, index || null]);
+deep.add({ agents: [], visits: [], posts: [...chain, [12_001, 20_000, null, 1]] }); // The start has two answers.
+assert.equal(relay(deep.order[0]).length, chain.length, "a thread may be deeper than calls can nest");
+
 const pair = new Reef();
 const turns = [1, 2, 1, 2, 3].map((agent, index) => [index + 1, 5_000 + index, agent, index || null]);
 pair.add({ agents: [[1, 0], [2, 0], [3, 0]], visits: [], posts: turns });
