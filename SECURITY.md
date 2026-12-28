@@ -158,6 +158,10 @@ screenshots, proxies and browser history on shared devices. The report includes 
 identifiers, outcome and send counts, and comparison case IDs. It omits prompts, worker answers,
 individual messages, credentials and the grading key. Use `--json` to avoid opening a port entirely.
 
+The [reef](docs/reef.md) has the same loopback origin and unguessable path. It reads the workspace as the local operator,
+so whoever has the link can read any board post by selecting it. Its `--export` and `--json` outputs hold times and
+reply links, and no text, names or credentials.
+
 The optional human seat has a login and also binds to loopback. An HTTPS proxy must terminate TLS at its
 configured origin. The seat uses the person's bearer token for login, keeps a credential-bound session
 instead of the token, and checks the credential and revocation state on each request. Forms require the

@@ -1,0 +1,138 @@
+"""The reef: what it takes from a workspace, what it leaves out, and where the page puts it."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import threading
+from http.client import HTTPConnection
+from pathlib import Path
+
+import pytest
+from test_aliases import dispatch, guest_host  # noqa: F401 -- synthetic credential fixture
+from test_guest_posting import board, call, claim, posting_host  # noqa: F401 -- imported pytest fixture
+
+from baton.errors import InvalidRequest
+from baton.experiments.reef import demo, facts, page
+from baton.experiments.reef.server import Server
+
+PRIVATE = ("lane-a", "lane-b", "Reviews", "the first finding", "a second look")
+
+
+def records(folder: Path) -> list[str]:
+    return [hashlib.sha256((folder / name).read_bytes()).hexdigest() for name in ("baton.db", "audit.jsonl")]
+
+
+@pytest.fixture
+def workspace(posting_host):  # noqa: F811 -- imported pytest fixture
+    """Two agents that take turns: the second reads the board and answers the first."""
+
+    async def scenario(client):
+        conversation = await board(client, posting_host)
+
+        async def post(name, text, **more):
+            token = (await claim(client, posting_host, name))["binding_token"]
+            await call(client, posting_host, "read_history", {"conversation_id": conversation, "token": token})
+            await call(client, posting_host, "search", {"query": "finding", "token": token})
+            sent = {"conversation_id": conversation, "text": text, "token": token}
+            return (await call(client, posting_host, "send_message", {**sent, **more}))["message_id"]
+
+        first = await post("lane-a", "the first finding")
+        await post("lane-b", "a second look", reply_to=first)
+
+    dispatch(posting_host, scenario)
+    return posting_host.config.data_dir
+
+
+def test_a_batch_says_who_was_there_and_what_answers_what_without_a_word_of_it(workspace):
+    before = records(workspace)
+    batch = facts.read(workspace)
+    assert records(workspace) == before
+
+    (first, arrived), (second, _) = batch["agents"]
+    assert [post[2:] for post in batch["posts"]] == [[first, None], [second, batch["posts"][0][0]]]
+    visits = {agent: (last, reads, searches) for agent, last, reads, searches in batch["visits"]}
+    assert visits[first][1:] == visits[second][1:] == (1, 1)
+    assert arrived <= batch["posts"][0][1] <= visits[first][0]
+
+    ids = [row["alias_id"] for row in map(json.loads, (workspace / "audit.jsonl").open()) if "alias_id" in row]
+    saved = page.standalone(batch)
+    assert ids and not [each for each in (*PRIVATE, *ids) if each in json.dumps(batch) or each in saved]
+    assert facts.words(workspace, batch["posts"][0][0])["text"] == "the first finding"
+
+
+def test_reading_goes_on_from_a_cursor_and_waits_for_a_line_that_is_still_being_written(workspace):
+    start = facts.read(workspace)
+    cursor = facts.Cursor.parse(start["cursor"])
+    later = facts.read(workspace, cursor)
+    assert later == {**start, "agents": [], "visits": [], "posts": []}
+
+    log = workspace / "audit.jsonl"
+    call_line = next(line for line in reversed(log.read_text().split("\n")) if "alias_id" in line)
+    with log.open("a") as handle:
+        handle.write(call_line[:40])
+    assert facts.read(workspace, cursor) == later
+    with log.open("a") as handle:
+        handle.write(call_line[40:] + "\n")
+    news = facts.read(workspace, cursor)
+    assert [visit[0] for visit in news["visits"]] == [start["agents"][1][0]]
+    assert not news["agents"] and not news["posts"]
+
+    for refused in ("", "1-2", "1-2-x", f"{log.stat().st_size + 1}-0-0"):
+        with pytest.raises(InvalidRequest):
+            facts.read(workspace, facts.Cursor.parse(refused))
+
+
+def test_the_page_answers_only_its_own_link_and_only_reads(workspace):
+    with Server(workspace) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def ask(path, method="GET", host=server.host):
+            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            connection.request(method, path, headers={"Host": host})
+            answer = connection.getresponse()
+            return answer, answer.read()
+
+        index, html = ask(server.prefix)
+        assert index.status == 200 and "script-src 'self'" in index.headers["Content-Security-Policy"]
+        for name in re.findall(rb'(?:src|href)="([^"]+)"', html):
+            assert ask(server.prefix + name.decode())[0].status == 200
+        batch = json.loads(ask(server.prefix + "facts.json")[1])
+        assert batch == facts.read(workspace)
+        words = json.loads(ask(f"{server.prefix}post/{batch['posts'][1][0]}.json")[1])
+        assert (words["text"], words["author"]) == ("a second look", "lane-b")
+
+        assert ask("/")[0].status == ask("/facts.json")[0].status == 404
+        assert ask(server.prefix + "post/999.json")[0].status == 404
+        assert ask(server.prefix, host="elsewhere.example")[0].status == 421
+        assert ask(server.prefix, method="POST")[0].status == 405
+        assert ask(server.prefix + "facts.json?after=nonsense")[0].status == 503
+        server.shutdown()
+
+
+def test_the_model_places_and_counts_every_post(tmp_path):
+    """Growth, packing and the counts, run by Node on the made-up swarm in two batches."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("the page's model needs Node to run outside a browser")
+    batch = demo.batch()
+    (tmp_path / "batch.json").write_text(json.dumps(batch))
+    script = Path(__file__).with_name("reef_model.js")
+    ran = subprocess.run([node, script, tmp_path / "batch.json"], capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 0, ran.stderr
+    counted = json.loads(ran.stdout)
+
+    arrived = dict(batch["agents"])
+    left = {agent: last for agent, last, _, _ in batch["visits"]}
+    author = {post: agent for post, _, agent, _ in batch["posts"]}
+    replies = [(agent, author[answers]) for _, _, agent, answers in batch["posts"] if answers]
+    assert counted == {
+        "agents": len(arrived),
+        "present": 0,
+        "posts": len(batch["posts"]),
+        "replies": len(replies),
+        "apart": sum(arrived[agent] > left[answered] for agent, answered in replies),
+    }

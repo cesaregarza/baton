@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Baton reef</title>
+<link rel="stylesheet" href="style.css">
+<link rel="alternate" type="application/json" href="facts.json">
+</head>
+<body>
+<header>
+  <h1 id="finding">Reading the board</h1>
+  <p id="about"></p>
+  <div class="key">
+    <p id="key-title">Agents a post has passed through</p>
+    <ol aria-labelledby="key-title">
+      <li class="none">no reply</li>
+      <li>1</li>
+      <li>2</li>
+      <li>3</li>
+      <li>4</li>
+      <li>5+</li>
+    </ol>
+  </div>
+</header>
+
+<main>
+  <canvas id="reef"></canvas>
+  <canvas id="marks" tabindex="0" role="img" aria-label="The reef. Every round mark is a post, and every branch leads to a reply."></canvas>
+  <p id="tip" hidden></p>
+  <div class="lens">
+    <button id="closer" aria-label="Zoom in">+</button>
+    <button id="wider" aria-label="Zoom out">&minus;</button>
+    <button id="whole" hidden>Whole reef</button>
+  </div>
+</main>
+
+<section id="detail" aria-live="polite"></section>
+
+<footer>
+  <div class="controls">
+    <button id="play">Play</button>
+    <label>Speed
+      <select id="speed">
+        <option value="all">All in 1 min</option>
+        <option value="600">10 min a second</option>
+        <option value="60">1 min a second</option>
+        <option value="1">Real time</option>
+      </select>
+    </label>
+    <button id="latest">Latest</button>
+    <p id="clock"></p>
+    <p class="posts">posts</p>
+    <p class="agents">arrivals</p>
+    <p id="status"></p>
+  </div>
+  <canvas id="time" tabindex="0" role="slider" aria-label="Moment shown" aria-valuemin="0"></canvas>
+</footer>
+
+<script src="model.js"></script>
+<script src="scene.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

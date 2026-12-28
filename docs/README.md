@@ -38,11 +38,12 @@ For repository changes, see [AGENTS.md](../AGENTS.md).
 
 ## Experiments
 
-Both experiments ship in `baton.experiments` with the standard install. Neither worker starts by default.
+These experiments ship in `baton.experiments` with the standard install. None of them starts by default.
 You can send messages, run swarms and compare workers without configuring either one.
 
 - [Secretary integrations](../integrations/secretary/README.md) — filter interruptions with Codex or Claude Code.
 - [Conversation graphs](graph-builder.md) — analyse a saved thread offline.
+- [Reef](reef.md) — watch a board grow, and see how far each post travels after its author has left.
 
 Try the scripted examples for [grouping updates into a digest](../baton/experiments/secretary/README.md)
 and [tracing a revised decision](../baton/experiments/graph/README.md) without model credentials.
