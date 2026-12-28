@@ -40,6 +40,10 @@ class Unavailable(ConfigError):
     """An explicitly configured local queue cannot be used safely."""
 
 
+class Changing(Unavailable):
+    """Another process has the directory lock. No ticket was inspected."""
+
+
 @dataclass(frozen=True)
 class Queue:
     path: Path
@@ -252,7 +256,7 @@ def _observed() -> tuple[Queue, list[re.Match[str]]] | None:
         return None
     with _directory(queue.path) as directory:
         if not _lock(directory, fcntl.LOCK_SH):
-            raise Unavailable("the swarm queue is changing, try again")
+            raise Changing("the swarm queue is changing, try again")
         return queue, _live(queue, directory, reap=False)
 
 

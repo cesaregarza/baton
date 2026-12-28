@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import stat
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -110,6 +111,7 @@ def _validated(choice: Selection) -> Selection:
 class _Guard(LaunchAdapter):
     ticket: str | None = None
     digest: str | None = None
+    busy: bool = False
 
     def __init__(
         self,
@@ -139,20 +141,42 @@ class _Guard(LaunchAdapter):
         if event["event"] == "starting":
             self.digest = event["assignment"]
 
-    def _current(self, request: Request) -> None:
-        choice = request.selection
-        _require(os.path.samestat(self.root, _store(request.store)))
+    def _queue(self, request: Request) -> None:
         shared = queue.configured()
         _require(shared is not None and shared.scope() == request.queue.scope())
+
+    def _ticket(self, request: Request) -> queue.Ticket:
+        # Wait at most one FIFO polling interval, only for a busy directory.
+        # No grant, reservation, host request or process is retried.
+        deadline = time.monotonic() + 0.1
+        while True:
+            try:
+                (ticket,) = (item for item in queue.tickets() if item["id"] == request.ticket)
+                return ticket
+            except queue.Changing:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    _require(not self.stop.wait(min(0.01, remaining)))
+                    _require(_utc(self.now()) < request.selection.expires)
+                    self._queue(request)
+                    if time.monotonic() < deadline:
+                        continue
+                self.busy = True
+                raise
+
+    def _current(self, request: Request) -> None:
+        choice = request.selection
+        self._queue(request)
         if request.run is not None:
-            _require(not any(map(_occupied, self.other)))
-            (ticket,) = (item for item in queue.tickets() if item["id"] == request.ticket)
+            ticket = self._ticket(request)
             _require(
                 ticket["state"] == "active"
                 and ticket["workspace"] == choice.goal.workspace
                 and ticket["label"] == request.queue.label
             )
+            _require(not any(map(_occupied, self.other)))
             _require(choice.stage.pending(request.run, choice.proposal.assignment))
+        _require(os.path.samestat(self.root, _store(request.store)))
         _require(_utc(self.now()) < choice.expires and not self.stop.is_set())
 
     def check(self, phase: Literal["reserve", "admit", "start"], plan: SeatPlan | None = None) -> bool:
@@ -186,6 +210,8 @@ def _receipt(report: dict[str, Any], guard: _Guard, path: Path, held: dict[str, 
     _require(all(seat[k] == v for k, v in guard.plan.assignment.identity().items()))
     _require(seat["policy_revision"] == held["plan"])
     result = dict(held, run=run["id"], state=seat["state"], outcome=seat["outcome"])
+    if guard.busy and seat["outcome"] == "not_started":
+        result["reason"] = "queue_busy"
     if seat["outcome"] == "completed":
         _require(report["completed"] == 1 and seat["state"] == "returned" and seat["send_log"] == "complete")
         _require(guard.digest is not None and seat["assignment"] == guard.digest)

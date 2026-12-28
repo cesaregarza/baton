@@ -84,6 +84,13 @@ use temporary storage, local test hosts and scripted clients. An atlas editor re
 A vacancy researcher uses a private listing with no board tools. Run them offline with
 `uv run --locked pytest -q tests/test_swarm_dispatch.py`.
 
+A simultaneous queue update can briefly prevent the supervisor from reading its active ticket.
+At admission and process start, dispatch waits up to one FIFO polling interval for that read.
+It checks the same queue, reservation, deadline and stop signal. It never reruns a grant callback,
+reserves another seat or repeats an assignment to recover the read. If the lock stays busy and
+the receipts confirm no start, the dispatch result is `held` with `outcome=not_started` and
+`reason=queue_busy`. The durable reservation still counts. Snapshot readers remain nonblocking.
+
 ```python
 from baton.swarm import dispatch, planning
 
