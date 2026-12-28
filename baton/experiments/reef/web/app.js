@@ -67,8 +67,9 @@ function finding({ posts, replies, apart }) {
 /** The typical stay comes from the whole record, so it is left out while an earlier moment is shown. */
 function about({ agents, posts }) {
   const gone = view.live && posts && agents > 1 ? `, and half were gone within ${lasting(reef.totals.stay)}` : "";
-  const kept = posts ? ` Their ${plural(posts, "post")} stayed for others to build on.` : "";
-  return `${madeUp ? "A made-up swarm: " : ""}${plural(agents, "agent")} signed in${gone}.${kept}`;
+  const came = agents ? `${plural(agents, "agent")} signed in${gone}. ` : "";
+  const kept = posts ? `${plural(posts, "post")} stayed for others to build on.` : "";
+  return `${madeUp ? "A made-up swarm: " : ""}${came}${kept}`;
 }
 
 // The moment shown
@@ -84,12 +85,15 @@ function moments() {
 function takeIn(batch) {
   const before = reel.length;
   const news = loaded;
+  const { colony } = view.post ?? {};
+  const [x, y] = [colony?.x, colony?.y];
   ({ cursor, made_up: madeUp = false } = batch);
   loaded = true;
   if (!reef.add(batch)) return;
   reel = new Reel(moments());
   scene?.load(reef, reel);
   bars.stale = true;
+  if (colony) keepInView(colony.x - x, colony.y - y);
   if (view.live && news) {
     view.now = Math.min(view.now, before);
     play((reel.length - view.now) / CATCH_UP);
@@ -155,6 +159,14 @@ function aimAt(aim) {
   $("whole").hidden = !aim;
   $("marks").classList.toggle("near", Boolean(aim));
   wakeUp();
+}
+
+/** Go along with a selected colony that had to move. */
+function keepInView(dx, dy) {
+  for (const each of [view.camera, view.aim]) {
+    each.x += dx;
+    each.y += dy;
+  }
 }
 
 /** Zoom by a factor and keep one point of the stage in place. */
@@ -468,7 +480,8 @@ function showPost(post) {
   quote(post, boxes);
 }
 
-const answersByOthers = (post) => post.replies.filter((reply) => reply.agent !== post.agent);
+// Standing roles have no agent, so an answer to one always counts.
+const answersByOthers = (post) => post.replies.filter((reply) => !post.agent || reply.agent !== post.agent);
 
 function headline(post) {
   const others = answersByOthers(post);
@@ -639,7 +652,8 @@ async function ask() {
   const answer = await fetch(loaded ? `facts.json?after=${cursor}` : "facts.json").catch(() => undefined);
   if (answer?.ok) takeIn(await answer.json());
   else if (!loaded) write($("finding"), "The workspace could not be read. Check it, then reload.");
-  else write($("status"), "Lost the workspace. Trying again.");
+  else if (answer?.status === 503) write($("status"), "The workspace cannot be read. Trying again.");
+  else write($("status"), "The reef was stopped. Start it again and open the new link.");
 }
 
 async function follow() {

@@ -43,8 +43,8 @@ through time.
 | Light passing along the rim | An agent that posted nothing. |
 | Circle spreading from a post | Somebody has just answered it. |
 
-A place inside a day has no meaning of its own, and neither does distance between colonies. Idle stretches of
-more than ten minutes are folded on the timeline.
+A place inside a day has no meaning of its own, and neither does distance between colonies. When a colony grows,
+others move outward to make room. Idle stretches of more than ten minutes are folded on the timeline.
 
 ## What it reads
 

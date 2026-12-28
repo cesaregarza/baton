@@ -9,31 +9,44 @@ const model = path.join(__dirname, "../baton/experiments/reef/web/model.js");
 const { Reef, Reel, relay } = vm.runInThisContext(`${fs.readFileSync(model, "utf8")}; ({ Reef, Reel, relay })`);
 const batch = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 
-const half = batch.posts.length / 2;
-const reef = new Reef();
-reef.add({ ...batch, posts: batch.posts.slice(0, half) });
-const settled = [...reef.posts.values()].map(({ id, x, y }) => ({ id, x, y }));
-reef.add({ agents: [], visits: [], posts: batch.posts.slice(half) });
-for (const { id, x, y } of settled) {
-  assert.deepEqual([reef.posts.get(id).x, reef.posts.get(id).y], [x, y], "a settled post has moved");
-}
-assert.equal(reef.add({ agents: [], visits: [], posts: [] }), false);
-
 const whole = new Reef();
 whole.add(batch);
-whole.colonies.forEach((a, index) => {
-  for (const b of whole.colonies.slice(index + 1)) {
-    assert(Math.hypot(a.x - b.x, a.y - b.y) > a.radius + b.radius - 1e-3, "two colonies overlap");
-  }
-});
-const days = whole.colonies.map((colony) => new Date(colony.root.at).toDateString());
-for (const [index, { radius }] of whole.bed.rings.entries()) {
-  const day = [...new Set(days)][index];
-  whole.colonies.forEach((colony, at) => {
-    const far = Math.hypot(colony.x, colony.y);
-    if (days[at] === day) assert(far + colony.radius < radius, "a colony lies outside its day");
-    else if (days.indexOf(day) < at) assert(far - colony.radius > radius, "a colony lies inside an earlier day");
+assertApart(whole);
+assert.equal(whole.add({ agents: [], visits: [], posts: [] }), false);
+
+// A page that follows a swarm gets it in small pieces, and most colonies start with one post.
+const followed = new Reef();
+for (let next = 0; next < batch.posts.length; next += 3) {
+  const before = followed.colonies.map(({ x, y, far }) => ({ x, y, far }));
+  followed.add({ ...(next ? { agents: [], visits: [] } : batch), posts: batch.posts.slice(next, next + 3) });
+  before.forEach(({ x, y, far }, index) => {
+    const colony = followed.colonies[index];
+    assert(colony.far >= far && Math.abs(x * colony.y - y * colony.x) < 1e-3, "a colony has left its bearing");
   });
+  if (next % 150 === 0) assertApart(followed);
+}
+assertApart(followed);
+assert.deepEqual(followed.tally(Infinity), whole.tally(Infinity));
+
+/** No colony touches another, and each lies in the ring of its day. */
+function assertApart({ colonies, bed }) {
+  colonies.forEach((a, index) => {
+    for (const b of colonies.slice(index + 1)) {
+      assert(Math.hypot(a.x - b.x, a.y - b.y) > a.radius + b.radius - 1e-3, "two colonies overlap");
+    }
+  });
+  const days = [...new Set(colonies.map(dayOf))];
+  assert.equal(bed.rings.length, days.length);
+  for (const colony of colonies) {
+    const day = days.indexOf(dayOf(colony));
+    const far = Math.hypot(colony.x, colony.y);
+    assert(far + colony.radius < bed.rings[day].radius, "a colony lies outside its day");
+    if (day) assert(far - colony.radius > bed.rings[day - 1].radius, "a colony lies inside an earlier day");
+  }
+}
+
+function dayOf(colony) {
+  return new Date(colony.root.at).toDateString();
 }
 
 const deepest = whole.finds().relay;

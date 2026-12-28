@@ -8,6 +8,8 @@ const GOLDEN = Math.PI * (3 - Math.sqrt(5));
 const STEP = 5.6; // Distance between neighboring posts.
 const RIM = 3.4; // Clear water around a colony.
 const RING_GAP = 5; // Clear water on each side of the line between two days.
+const BEARINGS = 12; // How many ways out from the center a new colony tries.
+const SQUARE = 30; // Side of the squares by which places are looked up.
 
 /** How many entries of a sorted list are at or below a value. */
 function countUpTo(sorted, value) {
@@ -70,7 +72,7 @@ class Reef {
     this.bed = new Bed();
   }
 
-  /** Take in a batch. What is already in place stays there. Returns whether the batch held anything new. */
+  /** Take in a batch. What is in place moves only to make room. Returns whether the batch held anything new. */
   add({ agents, visits, posts }) {
     if (!agents.length && !visits.length && !posts.length) return false;
     for (const [id, arrived] of agents) {
@@ -86,10 +88,8 @@ class Reef {
       this.attach({ id, at, agent: this.agents.get(author), parent: this.posts.get(answers), replies: [] });
     }
     this.order.sort((a, b) => a.at - b.at || a.id - b.id);
-    for (const colony of new Set(posts.map(([id]) => this.posts.get(id).colony))) {
-      if (colony.x === undefined) this.bed.settle(colony);
-      colony.posts.forEach(locate);
-    }
+    const grown = [...new Set(posts.map(([id]) => this.posts.get(id).colony))];
+    for (const colony of this.bed.settle(grown)) colony.posts.forEach(locate);
     this.reach = reach(this.colonies);
     this.totals = totals(this);
     return true;
@@ -197,6 +197,8 @@ class Colony {
     this.made = 1;
     this.radius = RIM;
     this.turn = scatter(root.id) * 2 * Math.PI;
+    this.far = 0; // Distance from the center.
+    this.bearings = Array.from({ length: BEARINGS }, (_, way) => this.turn + (way / BEARINGS) * 2 * Math.PI);
   }
 
   /** Give a post the open seat nearest to the one it answers. That branches like coral and stays round. */
@@ -230,117 +232,99 @@ function scatter(id) {
 }
 
 /**
- * Where the colonies settle, in the order they began. Each day starts outside everything from the days before, so
- * the reef has growth rings. Within a day this is front-chain packing: a new circle touches two on the front, the
- * loop of circles that can still be reached from outside.
+ * Where the colonies settle. Each day has a ring outside everything from the days before. A colony settles as close to
+ * the center as it finds room and keeps that bearing for good. When it grows, or one further in does, it moves out along
+ * its bearing, only as far as it must.
  */
 class Bed {
   constructor() {
     this.rings = [];
-    this.size = 0;
   }
 
-  settle(colony) {
-    const day = new Date(colony.root.at).toDateString();
-    if (day !== this.day) this.startDay(day, colony.root.at);
-    if (!this.near) this.settleFirst(colony);
-    else this.settleNext(colony);
-    this.size = Math.max(this.size, Math.hypot(colony.x, colony.y) + colony.radius);
-    this.rings.at(-1).radius = this.size + RING_GAP;
-  }
-
-  startDay(day, at) {
-    this.day = day;
-    this.rings.push({ at, radius: 0 });
-    this.near = undefined;
-  }
-
-  /** The reef so far is one circle that the first colony of a day touches. The very first has nothing to touch. */
-  settleFirst(colony) {
-    const core = this.size ? { x: 0, y: 0, radius: this.size + 2 * RING_GAP } : undefined;
-    const away = core ? core.radius + colony.radius : 0;
-    Object.assign(colony, { x: away * Math.cos(colony.turn), y: away * Math.sin(colony.turn) });
-    this.near = link(colony);
-    if (core) join(join(this.near, link(core)), this.near);
-  }
-
-  settleNext(colony) {
-    let { near } = this;
-    let far = near.next;
-    if (near === far) {
-      Object.assign(colony, { x: near.circle.x + near.circle.radius + colony.radius, y: near.circle.y });
-    }
-    for (let hit = near !== far; hit; ) {
-      touchBoth(far.circle, near.circle, colony);
-      hit = false;
-      const met = firstHit(near, far, colony);
-      if (met) {
-        hit = true;
-        if (met.ahead) far = met.link;
-        else near = met.link;
-        join(near, far);
+  /** Make room for colonies that are new or have grown. Returns these and all that moved for them. */
+  settle(grown) {
+    const moved = new Set(grown);
+    if (!moved.size) return moved;
+    const touched = new Set(grown.map((colony) => (colony.ring ??= this.ringFor(colony))));
+    const first = this.rings.findIndex((ring) => touched.has(ring));
+    let inner = this.rings[first - 1]?.radius;
+    for (const ring of this.rings.slice(first)) {
+      const taken = new Taken();
+      let edge = 0;
+      for (const colony of ring.colonies) {
+        const least = inner === undefined ? 0 : inner + RING_GAP + colony.radius;
+        if (settleOne(colony, Math.max(colony.far, least), taken)) moved.add(colony);
+        taken.add(colony);
+        edge = Math.max(edge, colony.far + colony.radius);
       }
+      ring.colonies.sort((a, b) => a.far - b.far); // Next time, too, whoever is further in goes first.
+      ring.radius = inner = edge + RING_GAP;
     }
-    const placed = link(colony);
-    join(join(near, placed), far);
-    this.near = innermost(placed);
+    return moved;
+  }
+
+  ringFor(colony) {
+    const { at } = colony.root;
+    const day = new Date(at).toDateString();
+    let ring = this.rings.find((each) => each.day === day);
+    if (!ring) this.rings.push((ring = { day, at, radius: 0, colonies: [] }));
+    ring.colonies.push(colony);
+    return ring;
   }
 }
 
-const link = (circle) => {
-  const made = { circle };
-  return join(made, made);
-};
-
-/** Put `next` after `link` on the front. Returns `next`. */
-function join(link, next) {
-  link.next = next;
-  next.previous = link;
-  return next;
+/** Put a colony at the first free place from `least` outward on any bearing it may take. Returns whether it moved. */
+function settleOne(colony, least, taken) {
+  let [best, far] = [undefined, Infinity];
+  for (const bearing of colony.bearings) {
+    const free = taken.freeFrom(least, bearing, colony.radius, far);
+    if (free < far) [best, far] = [bearing, free];
+  }
+  colony.bearings = [best];
+  if (far === colony.far && colony.x !== undefined) return false;
+  Object.assign(colony, { far, x: far * Math.cos(best), y: far * Math.sin(best) });
+  return true;
 }
 
-/** Move circle `c` so that it touches both `a` and `b`, on the outside of the front. */
-function touchBoth(a, b, c) {
-  const [dx, dy] = [b.x - a.x, b.y - a.y];
-  const apart = dx * dx + dy * dy;
-  const toA = (a.radius + c.radius) ** 2;
-  const along = (apart + toA - (b.radius + c.radius) ** 2) / (2 * apart);
-  const across = Math.sqrt(Math.max(0, toA / apart - along * along));
-  c.x = a.x + along * dx + across * dy;
-  c.y = a.y + along * dy - across * dx;
-}
+/** The circles already in a ring, listed by the squares they touch, so that a search looks at the nearby ones only. */
+class Taken {
+  constructor() {
+    this.squares = new Map();
+  }
 
-/** The first circle on the front that `colony` runs into, looking both ways from where it would go. */
-function firstHit(near, far, colony) {
-  let ahead = far.next;
-  let behind = near.previous;
-  let [aheadBy, behindBy] = [far.circle.radius, near.circle.radius];
-  while (ahead !== behind.next) {
-    if (aheadBy <= behindBy) {
-      if (overlaps(ahead.circle, colony)) return { link: ahead, ahead: true };
-      aheadBy += ahead.circle.radius;
-      ahead = ahead.next;
-    } else {
-      if (overlaps(behind.circle, colony)) return { link: behind, ahead: false };
-      behindBy += behind.circle.radius;
-      behind = behind.previous;
+  add(circle) {
+    for (const square of squaresUnder(circle.x, circle.y, circle.radius)) {
+      if (!this.squares.has(square)) this.squares.set(square, []);
+      this.squares.get(square).push(circle);
     }
   }
-  return undefined;
-}
 
-function overlaps(a, b) {
-  return Math.hypot(a.x - b.x, a.y - b.y) < a.radius + b.radius - 1e-6;
-}
-
-/** The place on the front closest to the center, where the next circle goes. */
-function innermost(front) {
-  const far = ({ circle: a, next: { circle: b } }) =>
-    Math.hypot(a.x * b.radius + b.x * a.radius, a.y * b.radius + b.y * a.radius) / (a.radius + b.radius);
-  let [best, least] = [front, far(front)];
-  for (let each = front.next; each !== front; each = each.next) {
-    const reach = far(each);
-    if (reach < least) [best, least] = [each, reach];
+  hit(x, y, radius) {
+    for (const square of squaresUnder(x, y, radius)) {
+      const met = this.squares.get(square)?.find((each) => {
+        return Math.hypot(each.x - x, each.y - y) < each.radius + radius - 1e-6;
+      });
+      if (met) return met;
+    }
+    return undefined;
   }
-  return best;
+
+  /** How far out on a bearing a circle touches nothing, from `far` on. The search may stop once it is past `most`. */
+  freeFrom(far, bearing, radius, most) {
+    const [cos, sin] = [Math.cos(bearing), Math.sin(bearing)];
+    while (far < most) {
+      const met = this.hit(far * cos, far * sin, radius);
+      if (!met) break;
+      const aside = met.y * cos - met.x * sin;
+      far = met.x * cos + met.y * sin + Math.sqrt((met.radius + radius) ** 2 - aside * aside);
+    }
+    return far;
+  }
+}
+
+function* squaresUnder(x, y, radius) {
+  const index = (value) => Math.floor(value / SQUARE);
+  for (let across = index(x - radius); across <= index(x + radius); across++) {
+    for (let down = index(y - radius); down <= index(y + radius); down++) yield across * 1e6 + down;
+  }
 }
