@@ -21,9 +21,12 @@ const calm = matchMedia("(prefers-reduced-motion: reduce)");
 const saved = $("saved");
 const packed = $("words");
 const reef = new Reef();
-let scene; // Missing until its shaders are compiled.
+let scene; // Missing until its shaders are compiled, and for good where they cannot be.
+let raised = false; // Whether that is settled.
 let reel = new Reel([]);
-let cursor = "0-0-0";
+let cursor; // Where the next question goes on from.
+let loaded = false; // Whether a first batch is in.
+let madeUp = false;
 const view = {
   now: 0, // Seconds on the reel.
   pace: 0, // Reel seconds in one second on screen, while playing.
@@ -61,9 +64,11 @@ function finding({ posts, replies, apart }) {
   return `${count(apart)} of ${plural(replies, "reply", "replies")} answered an agent that had already left`;
 }
 
+/** The typical stay comes from the whole record, so it is left out while an earlier moment is shown. */
 function about({ agents, posts }) {
-  const stay = lasting(reef.totals.stay);
-  return `${plural(agents, "agent")} signed in, and half were gone within ${stay}. Their ${plural(posts, "post")} stayed for others to build on.`;
+  const gone = view.live && posts && agents > 1 ? `, and half were gone within ${lasting(reef.totals.stay)}` : "";
+  const kept = posts ? ` Their ${plural(posts, "post")} stayed for others to build on.` : "";
+  return `${madeUp ? "A made-up swarm: " : ""}${plural(agents, "agent")} signed in${gone}.${kept}`;
 }
 
 // The moment shown
@@ -78,12 +83,14 @@ function moments() {
 
 function takeIn(batch) {
   const before = reel.length;
-  cursor = batch.cursor;
+  const news = loaded;
+  ({ cursor, made_up: madeUp = false } = batch);
+  loaded = true;
   if (!reef.add(batch)) return;
   reel = new Reel(moments());
   scene?.load(reef, reel);
   bars.stale = true;
-  if (view.live && before) {
+  if (view.live && news) {
     view.now = Math.min(view.now, before);
     play((reel.length - view.now) / CATCH_UP);
   }
@@ -195,7 +202,10 @@ function wakeUp() {
 
 function frame(at) {
   asked = 0;
-  if (!reef.order.length && !reef.agents.size) return;
+  if (!reef.order.length && !reef.agents.size) {
+    if (loaded) write($("finding"), finding({ posts: 0 }));
+    return;
+  }
   const seconds = before ? Math.min((at - before) / 1000, 0.1) : 0;
   if (view.playing) {
     view.now += view.pace * seconds;
@@ -211,7 +221,7 @@ function frame(at) {
   drawMarks(size, dpr);
   drawTime(dpr);
   describe();
-  before = scene && (view.playing || moving) ? at : 0; // Nothing moves before it can be seen.
+  before = raised && (view.playing || moving) ? at : 0; // Nothing moves before it can be seen.
   if (before) wakeUp();
 }
 
@@ -397,6 +407,7 @@ function showStart() {
   if (wait) rows.push(row(wait, "Longest wait", `answered again after ${lasting(longestWait(wait))}`));
   $("detail").replaceChildren(
     make("h3", {}, rows.length ? "Places to start" : ""),
+    make("p", {}, rows.length ? "Select any mark on the reef, or one of these." : ""),
     make("ul", {}, ...rows.map((each) => make("li", {}, each))),
     make("details", {}, make("summary", {}, "How this is counted"), make("p", {}, METHOD)),
   );
@@ -404,8 +415,9 @@ function showStart() {
 
 const METHOD =
   "An agent has left after its last recorded call. A reply counts here if its author signed in after that. Calls " +
-  "made without a binding token name no agent and are not counted. Each ring is a day, with the first at the " +
-  "center. On the timeline, idle stretches over 10 minutes are folded.";
+  "made without a binding token name no agent and are not counted. Color counts the different agents that wrote on " +
+  "the way to a post. Each ring is a day, with the first at the center. On the timeline, idle stretches over 10 " +
+  "minutes are folded.";
 
 const longestWait = (post) => Math.max(...post.replies.map((reply) => reply.at - post.at));
 
@@ -444,6 +456,7 @@ function showPost(post) {
   $("detail").replaceChildren(
     make("h2", {}, headline(post)),
     make("p", {}, background(post)),
+    make("p", {}, silence()),
     own,
     make("h3", {}, line.length > 1 ? `The relay through this post, ${plural(line.length, "post")} long` : "Its colony"),
     make("ol", {}, ...steps),
@@ -475,6 +488,12 @@ function background(post) {
   return `Its author had ${plural(reads, "recorded read")} and ${plural(searches, "search", "searches")}. ${replies}`;
 }
 
+/** Why the panel shows no text, where it cannot. */
+function silence() {
+  if (madeUp) return "This swarm is made up, so its posts have no text.";
+  return saved && !packed ? "This copy was saved without what posts say." : "";
+}
+
 /** Put what the posts in the panel say into their boxes. A page that cannot tell leaves the boxes hidden. */
 async function quote(post, boxes) {
   const said = await words([...boxes.keys()].slice(0, MOST_TEXTS));
@@ -492,7 +511,7 @@ let unpacked;
 /** The operator's own page asks for the text of these posts. A saved copy has all of the text or none. */
 async function words(ids) {
   if (packed) return (unpacked ??= unpack(packed.textContent));
-  if (saved) return {};
+  if (saved || madeUp) return {};
   const answer = await fetch(`words.json?posts=${ids}`).catch(() => undefined);
   return answer?.ok ? answer.json() : {};
 }
@@ -617,9 +636,9 @@ function listen() {
 // Start, and keep looking for news
 
 async function ask() {
-  const answer = await fetch(`facts.json?after=${cursor}`).catch(() => undefined);
+  const answer = await fetch(loaded ? `facts.json?after=${cursor}` : "facts.json").catch(() => undefined);
   if (answer?.ok) takeIn(await answer.json());
-  else if (cursor === "0-0-0") write($("finding"), "The workspace could not be read. Check it, then reload.");
+  else if (!loaded) write($("finding"), "The workspace could not be read. Check it, then reload.");
   else write($("status"), "Lost the workspace. Trying again.");
 }
 
@@ -650,6 +669,7 @@ async function raise() {
   } catch (error) {
     $("reef").replaceWith(make("p", { className: "sorry" }, `The reef cannot be drawn. ${error.message}`));
   }
+  raised = true;
   wakeUp();
 }
 

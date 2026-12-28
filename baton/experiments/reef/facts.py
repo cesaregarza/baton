@@ -1,7 +1,8 @@
 """Who was on a board when, and which post answers which, from one workspace's saved records.
 
-A batch holds numbers only. No post text, title, alias name, role, credential or public id is in it, so a saved
-page can be shared more widely than the board it came from. `words` reads what posts say, on request.
+A batch holds numbers only. No post text, title, alias name, role, credential or public id is in it. Its times are
+exact, so somebody who can read a part of the board can match them with the posts there and learn when those authors
+worked elsewhere. `words` reads what posts say, on request.
 
 Reading is incremental. Each batch ends in a cursor, and reading from that cursor returns only what came later,
 so a page that follows a running swarm asks the same question again. The records are only read. While no host
@@ -91,6 +92,25 @@ def read(data_dir: Path, after: Cursor = START) -> Batch:
     }
 
 
+def renumbered(batch: Batch, said: Words | None = None) -> tuple[Batch, Words | None]:
+    """A batch to save, and the words that go with it, numbered from 1 and without the cursor.
+
+    The database numbers board posts together with direct messages and notices, so gaps would tell how many of those
+    there were, and when.
+    """
+    agents = {agent: number for number, (agent, _) in enumerate(batch["agents"], 1)}
+    posts = {post: number for number, (post, *_) in enumerate(batch["posts"], 1)}
+    saved = {
+        "schema": batch["schema"],
+        "agents": [[agents[agent], arrived] for agent, arrived in batch["agents"]],
+        "visits": [[agents[agent], *visit] for agent, *visit in batch["visits"]],
+        "posts": [
+            [posts[post], at, agents.get(agent), posts.get(answers)] for post, at, agent, answers in batch["posts"]
+        ],
+    }
+    return saved, None if said is None else {posts[post]: each for post, each in said.items() if post in posts}
+
+
 def words(data_dir: Path, posts: Iterable[int] | None = None) -> Words:
     """Board posts as their authors wrote them, by post number. Without `posts`, all of them."""
     query = (
@@ -142,7 +162,12 @@ def _visits(data_dir: Path, after: int) -> tuple[int, dict[str, _Visit]]:
         # A call made before sign-in, or without its binding token, names no alias and counts for none.
         if b'"alias_id"' not in line:
             continue
-        call = json.loads(line)
+        try:
+            call = json.loads(line)
+        except ValueError:
+            continue  # A write that a full disk cut short runs into the next line.
+        if "alias_id" not in call:
+            continue  # The text was a value, such as somebody's request id.
         visit = visits.setdefault(call["alias_id"], _Visit())
         visit.last = max(visit.last, _millis(call["at"]))
         if call["outcome"] == "ok":

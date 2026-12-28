@@ -67,6 +67,27 @@ def test_a_batch_says_who_was_there_and_what_answers_what_without_a_word_of_it(w
     assert ids and not [each for each in (*PRIVATE, *ids) if each in json.dumps(batch) or each in saved]
 
 
+def test_saved_numbers_do_not_show_what_was_left_out():
+    """The database's numbers have gaps where direct messages and notices were."""
+    batch = {
+        "schema": facts.SCHEMA,
+        "cursor": "900-31-12",
+        "agents": [[4, 1000], [12, 2000]],
+        "visits": [[12, 2600, 1, 0]],
+        "posts": [[7, 1500, 4, None], [9, 2500, 12, 7], [31, 2600, None, 9]],
+    }
+    said = {9: {"text": "a second look"}, 40: {"text": "written since the batch was read"}}
+    assert facts.renumbered(batch, said) == (
+        {
+            "schema": facts.SCHEMA,
+            "agents": [[1, 1000], [2, 2000]],
+            "visits": [[2, 2600, 1, 0]],
+            "posts": [[1, 1500, 1, None], [2, 2500, 2, 1], [3, 2600, None, 2]],
+        },
+        {2: {"text": "a second look"}},
+    )
+
+
 def test_a_saved_page_holds_the_text_only_when_asked_and_stays_private(workspace, tmp_path, monkeypatch):
     def export(name, *more):
         monkeypatch.setattr(sys, "argv", ["reef", str(workspace), "--export", str(tmp_path / name), *more])
@@ -99,6 +120,10 @@ def test_reading_goes_on_from_a_cursor_and_waits_for_a_line_that_is_still_being_
     assert facts.read(workspace, cursor) == later
     with log.open("a") as handle:
         handle.write(call_line[40:] + "\n")
+    with log.open("a") as handle:  # Neither a line cut short nor one that only mentions the key stops the reading.
+        handle.write(
+            call_line[:40] + call_line + "\n" + json.dumps({"tool": "create_job", "request": "alias_id"}) + "\n"
+        )
     news = facts.read(workspace, cursor)
     assert [visit[0] for visit in news["visits"]] == [start["agents"][1][0]]
     assert not news["agents"] and not news["posts"]
@@ -106,6 +131,30 @@ def test_reading_goes_on_from_a_cursor_and_waits_for_a_line_that_is_still_being_
     for refused in ("", "1-2", "1-2-x", f"{log.stat().st_size + 1}-0-0"):
         with pytest.raises(InvalidRequest):
             facts.read(workspace, facts.Cursor.parse(refused))
+
+
+def test_a_page_that_follows_is_told_each_thing_once(posting_host):  # noqa: F811 -- imported pytest fixture
+    def news(server, batch):
+        return server.batch(batch["cursor"])
+
+    def held(batch):
+        return [len(batch[kind]) for kind in ("agents", "visits", "posts")]
+
+    with Server(None) as server:
+        swarm = server.batch(None)
+        assert all(held(swarm)) and held(news(server, swarm)) == held(news(server, news(server, swarm))) == [0, 0, 0]
+
+    async def scenario(client):
+        with Server(posting_host.config.data_dir) as server:
+            assert server.batch(None)["cursor"] == str(facts.START), "nothing has happened yet"
+            conversation = await board(client, posting_host)
+            token = (await claim(client, posting_host))["binding_token"]
+            sent = {"conversation_id": conversation, "text": "the first finding", "token": token}
+            await call(client, posting_host, "send_message", sent)
+            first = news(server, server.batch(None))  # A page opened now starts from the same empty board.
+            assert held(first) == [1, 1, 1] and held(news(server, first)) == [0, 0, 0]
+
+    dispatch(posting_host, scenario)
 
 
 def test_the_page_answers_only_its_own_link_and_only_reads(workspace):

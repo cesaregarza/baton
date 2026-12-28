@@ -39,8 +39,8 @@ class Server(ThreadingHTTPServer):
         """The board as first read. A page that opens later starts here too, and then asks for what came after."""
         return facts.read(self.data_dir) if self.data_dir is not None else demo.batch()
 
-    def batch(self, after: str) -> facts.Batch:
-        if after == str(facts.START):
+    def batch(self, after: str | None) -> facts.Batch:
+        if after is None:
             return self.opening
         if self.data_dir is not None:
             return facts.read(self.data_dir, facts.Cursor.parse(after))
@@ -74,7 +74,7 @@ def _answer(server: Server, name: str, query: str) -> Response:
         headers = {**HEADERS, "Content-Security-Policy": _POLICY, "Content-Type": page.TYPES[name]}
         return Response(200, page.source(name).encode(), headers)
     if name == "facts.json":
-        after = parse_qs(query).get("after", [str(facts.START)])[0]
+        after = parse_qs(query).get("after", [None])[0]
         return Response(200, page.compact(server.batch(after)).encode(), _JSON)
     if name == "words.json" and (asked := _POSTS.fullmatch(query)):
         return Response(200, page.compact(server.words(asked[1])).encode(), _JSON)
@@ -87,8 +87,15 @@ def serve(data_dir: Path | None, port: int) -> None:
     except OSError:
         raise ConfigError("cannot bind the page on loopback. Try another port.") from None
     with server:
-        server.batch(str(facts.START))  # Read the workspace before announcing a URL.
-        print(f"Open {server.url}\nKeep this link private. Press Ctrl+C to stop.", file=sys.stderr, flush=True)
+        server.batch(None)  # Read the workspace before announcing a URL.
+        shows = (
+            "a made-up swarm" if data_dir is None else "every board thread, including those limited to certain roles"
+        )
+        print(
+            f"Open {server.url}\nThis page shows {shows}. Keep the link private. Press Ctrl+C to stop.",
+            file=sys.stderr,
+            flush=True,
+        )
         try:
             server.serve_forever()
         except KeyboardInterrupt:

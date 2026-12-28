@@ -17,7 +17,12 @@ from baton.experiments.reef.server import serve
 def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m baton.experiments.reef", description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("data_dir", nargs="?", type=Path, help="the workspace's data_dir")
+    source.add_argument(
+        "data_dir",
+        nargs="?",
+        type=Path,
+        help="the workspace's data_dir. The page shows all its board threads, also those limited to certain roles",
+    )
     source.add_argument("--demo", action="store_true", help="show a made-up swarm")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--port", type=int, default=0, help="loopback port, chosen for you by default")
@@ -40,11 +45,16 @@ def main() -> int:
         if not args.json and args.export is None:
             serve(args.data_dir, args.port)
             return 0
-        batch = demo.batch() if args.demo else facts.read(args.data_dir)
+        words = None
+        if args.demo:
+            batch = demo.batch()
+        else:
+            read = facts.read(args.data_dir)
+            batch, words = facts.renumbered(read, facts.words(args.data_dir) if args.with_text else None)
         if args.json:
             print(json.dumps(batch))
         else:
-            whole = page.standalone(batch, facts.words(args.data_dir) if args.with_text else None)
+            whole = page.standalone(batch, words)
             with open(args.export, "x", encoding="utf-8", opener=_private) as saved:
                 saved.write(whole)
     except (BatonError, ConfigError, OSError) as error:

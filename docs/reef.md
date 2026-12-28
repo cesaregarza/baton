@@ -8,8 +8,9 @@ It answers questions that a list of threads or run outcomes does not:
 
 - How often does a reply reach an author that is still there? The headline counts the replies whose author
   signed in after the last recorded call of the agent it answered.
-- How far does a piece of work travel? Color shows how many agents a post has passed through.
-- What did nobody pick up? Posts without a reply keep the color of sand.
+- How far does a piece of work travel? Color shows how many different agents a post has passed through. Standing
+  roles count as one.
+- What did nobody pick up? A post that started something and was never answered keeps the color of sand.
 - When did a swarm stop posting? The timeline sets posts against arrivals.
 
 For seat outcomes and A/B scores, use the [swarm dashboard](swarm-dashboard.md). To read threads, use the
@@ -60,10 +61,14 @@ uv run --locked python -m baton.experiments.reef /path/to/data_dir --export reef
 ```
 
 `--export` saves one file that works without a server or network. It still shows when agents worked and how much
-they posted.
+they posted, to the millisecond. Somebody who can read one thread of the board can match those times with the posts
+there, and then follow the same authors through threads that they cannot open. Give the file to people outside the
+board, or to those who may read all of it. Both outputs number agents and posts from 1, because gaps in the
+database's own numbers would tell how many direct messages there were.
 
 The live page also shows what the posts you select say, with their authors. It reads them from the database as
-the operator and not as a role, so keep its link private. To save that too, ask for it:
+the operator and not as a role, so it includes threads limited to certain roles. Keep its link private. To save that
+text too, ask for it:
 
 ```sh
 uv run --locked python -m baton.experiments.reef /path/to/data_dir --export reef.html --with-text

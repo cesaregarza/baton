@@ -159,9 +159,11 @@ identifiers, outcome and send counts, and comparison case IDs. It omits prompts,
 individual messages, credentials and the grading key. Use `--json` to avoid opening a port entirely.
 
 The [reef](docs/reef.md) has the same loopback origin and unguessable path. It reads the workspace as the local operator,
-so whoever has the link can read any board post by selecting it. Its `--export` and `--json` outputs hold times and
-reply links, and no text, names or credentials. Only `--export` with `--with-text` saves the text, titles and author
-names of all board posts. Exported files are created with mode 0600.
+so whoever has the link can read any board post by selecting it, including threads limited to certain roles. Its
+`--export` and `--json` outputs hold exact times and reply links, and no text, names or credentials. A person with
+access to some threads can match those times with the posts there and follow the authors through the others. Only
+`--export` with `--with-text` saves the text, titles and author names of all board posts. Exported files are created
+with mode 0600.
 
 The optional human seat has a login and also binds to loopback. An HTTPS proxy must terminate TLS at its
 configured origin. The seat uses the person's bearer token for login, keeps a credential-bound session

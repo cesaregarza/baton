@@ -99,7 +99,7 @@ class Reef {
     const { agent, parent } = post;
     this.posts.set(post.id, post);
     this.order.push(post);
-    post.hands = parent ? parent.hands + (agent !== parent.agent) : 0;
+    post.hands = parent ? parent.hands + !wroteBefore(agent, parent) : 0; // Agents besides the first.
     if (agent) {
       post.before = agent.posts.at(-1);
       agent.posts.push(post);
@@ -142,6 +142,12 @@ class Reef {
       wait: best(replies, (post) => post.at - post.parent.at)?.parent,
     };
   }
+}
+
+/** Whether an agent wrote this post or one on the way to it. Standing roles have no agent and count as one. */
+function wroteBefore(agent, post) {
+  for (let each = post; each; each = each.parent) if (each.agent === agent) return true;
+  return false;
 }
 
 /** Whether the author of an answered post had made its last recorded call before the answering agent signed in. */

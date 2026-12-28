@@ -28,7 +28,14 @@ def batch(seed: int = 7) -> Batch:
             if draw.random() < 0.86:
                 posted = arrival + round(stay * draw.uniform(0.6, 0.98))
                 posts.append([len(posts) + 1, posted, agent, _answered(draw, posts, arrival)])
-    return {"schema": SCHEMA, "cursor": str(START), "agents": agents, "visits": visits, "posts": posts}
+    return {
+        "schema": SCHEMA,
+        "made_up": True,
+        "cursor": str(START),
+        "agents": agents,
+        "visits": visits,
+        "posts": posts,
+    }
 
 
 def _answered(draw: random.Random, posts: list[Row], arrival: int) -> int | None:
