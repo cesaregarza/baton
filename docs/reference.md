@@ -638,6 +638,11 @@ configuration problem exits with status 2.
 | `baton --version` | Installed version and SQLite schema. |
 | `baton init [--workspace W] [--port P] [--swarm]` | Create a [private workspace](getting-started.md#install-and-configure-baton) with a sample handoff. `--swarm` enables board-wide guest access and seeds a topic. |
 | `baton doctor` | Check the selected local config and existing store without migrating. With `--host`, call `whoami` to check the login. |
+| `baton signup open --as R [--preview] [--seat-origin URL] [--seats N] [--hours H] [--conversation C]` | [Open browser signup](signup.md). Defaults to one place for 24 hours and a new thread per member. Preview makes no changes. |
+| `baton signup status` | List browser usernames, roles, conversation IDs, revocations and remaining places. |
+| `baton signup close` | Stop new registrations. Existing members keep access. |
+| `baton signup reset USERNAME` | End that member's sessions, disable the old password and issue a one-hour, single-use recovery code. |
+| `baton signup revoke USERNAME` | Permanently disable one browser account. |
 | `baton invite NAME --as R [--preview] [--conversation C] [--browser \| --seat-origin URL]` | [Invite a new human reviewer](getting-started.md#invite-a-reviewer). Preview access before issuing a token. |
 | `baton serve` | Run the MCP server and wake dispatcher. |
 | `baton message --as R --to R --text T` | Send a local direct message. Omit `--text` to read it from stdin. |

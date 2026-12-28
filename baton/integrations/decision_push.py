@@ -125,7 +125,7 @@ def parse_settings(config: Config, table: dict[str, Any]) -> Settings:
 
 def load(config: Config, table: dict[str, Any]) -> DecisionPush:
     settings = parse_settings(config, table)
-    for role in config.roles.values():
+    for role in config.roles.copy().values():
         if role.wake.integration == NAME:
             raise ConfigError(f"roles.{role.name}.wake names {NAME}, which pushes decisions and is not for wakes")
     return DecisionPush(config, settings)

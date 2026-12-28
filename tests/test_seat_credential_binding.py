@@ -145,3 +145,126 @@ sha256 = "{digest}"
     assert get(host.config, path, cookies=reader).status == 303
     assert log_in(host.config, other)[0].status == 401
     assert get(host.config, "/seat/c/" + original, cookies=operator).status == 200
+
+
+def _submit(config, path, name, password, code=None, *, form=None):
+    from seat_helpers import PRE_COOKIE, cookie_value, hidden, post
+
+    if form is None:
+        form = get(config, path)
+    fields = {"pre": hidden(form.body, "pre"), "username": name, "password": password}
+    if code is not None:
+        fields.update(code=code, confirm=password)
+    return post(config, path, fields, cookies={PRE_COOKIE: cookie_value(form, PRE_COOKIE)})
+
+
+def test_join_recovery_revocation_and_token_login_stay_independent(seat_host):
+    from seat_helpers import agent_says, conversation, cookie_value
+
+    from baton import signup
+    from baton.database import connection
+
+    host = seat_host
+    assert get(host.config, "/seat/join").status == 404
+    config = host.reload(host.path.read_text() + "\n[signup]\nenabled=true\n")
+    cid = conversation(host)
+    agent_says(host, cid, "Before signup")
+    password = "personal sample passphrase"
+    with connection(config.db_path) as conn:
+        code, _ = signup.issue(conn, config, "orchestrator", cid, 2, 4)
+        assert _submit(config, "/seat/join", "alex", password, "incorrect").status == 401
+        result = _submit(config, "/seat/join", "alex", password, code)
+        assert result.status == 303 and result.headers["Location"] == "/seat/c/" + cid
+        cookies = {SESSION_COOKIE: cookie_value(result, SESSION_COOKIE)}
+        thread = get(config, "/seat/c/" + cid, cookies=cookies)
+        assert b"Before signup" not in thread.body and b"added member-alex" in thread.body
+        assert _submit(config, "/seat/join", "ALEX", password, code).status == 401
+        assert signup.status(conn, config)["remaining"] == 1
+        waiting = get(config, "/seat/join")
+        sam = _submit(config, "/seat/join", "sam", password, code)
+        sam_cookies = {SESSION_COOKIE: cookie_value(sam, SESSION_COOKIE)}
+        refused = _submit(config, "/seat/join", "pat", password, code, form=waiting)
+        assert refused.status == 401 and b"Signup is closed" in refused.body
+        closed = get(config, "/seat/join")
+        assert b"Already joined? Sign in" in closed.body and b"<form" not in closed.body
+        assert not signup.status(conn, config)["open"]
+        stored = str(conn.execute("SELECT verifier FROM seat_members WHERE role='member-alex'").one()[0])
+        assert stored.startswith("scrypt$") and password not in stored
+        _, legacy = log_in(config, host.seat_token)
+        assert get(config, "/seat/", cookies=legacy).status == 200
+        assert _submit(config, "/seat/sign-in", "alex", "another passphrase").status == 401
+        fresh = _submit(host.reload(), "/seat/sign-in", "alex", password)
+        assert fresh.status == 303
+        reset = signup.manage(conn, config, "reset", "alex")
+        assert get(config, "/seat/", cookies=cookies).status == 303
+        assert _submit(config, "/seat/sign-in", "alex", password).status == 401
+        changed = "new personal passphrase"
+        assert _submit(config, "/seat/reset", "sam", changed, reset["code"]).status == 401
+        assert _submit(config, "/seat/reset", "alex", changed, reset["code"]).status == 303
+        assert _submit(config, "/seat/reset", "alex", changed, reset["code"]).status == 401
+        assert _submit(config, "/seat/sign-in", "alex", changed).status == 303
+        signup.manage(conn, config, "revoke", "alex")
+        assert _submit(config, "/seat/sign-in", "alex", changed).status == 401
+        assert get(config, "/seat/", cookies=sam_cookies).status == 200
+        assert get(config, "/seat/", cookies=legacy).status == 200
+
+
+def test_one_remaining_signup_place_survives_a_refusal_and_is_claimed_once(seat_host, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from baton import signup
+    from baton.database import connection
+    from baton.errors import InvalidRequest
+
+    config = seat_host.reload(seat_host.path.read_text() + "\n[signup]\nenabled=true\n")
+    with connection(config.db_path) as conn:
+        code, _ = signup.issue(conn, config, "orchestrator", None, 1, 1)
+
+        def refused(*args, **kw):
+            raise InvalidRequest("changed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(signup.Conversation, "create", refused)
+            with pytest.raises(signup.Unavailable):
+                signup.register(conn, config, "member-alex", code, "unused")
+        assert signup.status(conn, config)["remaining"] == 1 and "member-alex" not in config.roles
+        barrier = Barrier(2)
+
+        def join(name):
+            with connection(config.db_path) as db:
+                barrier.wait(10)
+                try:
+                    signup.register(db, config, "member-" + name, code, auth.hash_passphrase("example passphrase"))
+                    return True
+                except signup.Unavailable:
+                    return False
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert sorted(pool.map(join, ["alex", "sam"])) == [False, True]
+        assert len(signup.status(conn, config)["members"]) == 1
+        assert conn.execute("SELECT COUNT(*) FROM conversations").one()[0] == 1
+        code, _ = signup.issue(conn, config, "orchestrator", None, 1, 1)
+        conn.execute("UPDATE seat_signup SET expires_at=0")
+        with pytest.raises(signup.Unavailable):
+            signup.register(conn, config, "member-lee", code, "unused")
+
+
+def test_browser_members_have_separate_sign_in_limits_and_recovery_expires(seat_host):
+    from baton import seat, signup
+    from baton.database import connection
+
+    config = seat_host.reload(seat_host.path.read_text() + "\n[signup]\nenabled=true\n")
+    password = "example member passphrase"
+    with connection(config.db_path) as conn:
+        code, _ = signup.issue(conn, config, "orchestrator", None, 2, 1)
+        for name in ("alex", "sam"):
+            assert _submit(config, "/seat/join", name, password, code).status == 303
+        for _ in range(seat.FAILURES_PER_HOUR):
+            assert _submit(config, "/seat/sign-in", "Alex", "example typo").status == 401
+        assert _submit(config, "/seat/sign-in", "alex", password).status == 429
+        assert _submit(config, "/seat/sign-in", "sam", password).status == 303
+        reset = signup.manage(conn, config, "reset", "alex")
+        conn.execute("UPDATE seat_members SET reset_until = 0 WHERE role='member-alex'")
+        assert _submit(config, "/seat/reset", "alex", password, reset["code"]).status == 401
+        assert signup.status(conn, config)["remaining"] == 0

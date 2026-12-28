@@ -213,3 +213,65 @@ def test_swarm_setup_and_token_install(tmp_path, capsys, monkeypatch) -> None:
     with connection(host.db_path) as conn:
         assert topics.members_for_thread(conn, host, "release") == ["planner", "worker"]
         assert topics.listing(conn, host, reader="guest")[0]["threads"] == 1
+
+
+def test_self_service_signup_host_setup_and_group_controls(tmp_path, capsys, monkeypatch) -> None:
+    from seat_helpers import PRE_COOKIE, SEAT_ORIGIN, SESSION_COOKIE, cookie_value, get, hidden, post
+
+    from baton import config, signup
+    from baton.database import connection
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BATON_CONFIG", raising=False)
+    monkeypatch.delenv("BATON_HOST", raising=False)
+    _, workspace = run(capsys, "init", "--workspace", "trial")
+    path = Path(workspace["config"])
+    original = path.read_bytes()
+    args = ["signup", "open", "--as", "planner", "--seat-origin", SEAT_ORIGIN, "--seats", "2"]
+    for flag, value in (("--hours", "0"), ("--hours", "169"), ("--seats", "101"), ("--as", "worker")):
+        assert run(capsys, *args, flag, value)[0] == 2
+    code, preview = run(capsys, *args, "--preview")
+    assert code == 0 and preview["restart_required"] and "code" not in preview
+    assert preview["join_url"] == SEAT_ORIGIN + "/seat/join" and "127.0.0.1:8767" in preview["caddyfile"]
+    with connection(Path(workspace["database"])) as conn:
+        assert not conn.table_exists("seat_members") and path.read_bytes() == original
+    code, opened = run(capsys, *args)
+    assert code == 0 and opened["code"] not in path.read_text()
+    assert opened["invitation"] == preview["invitation"]
+    assert opened["join_url"] in opened["invitation"] and opened["code"] not in opened["invitation"]
+    saved = path.read_bytes()
+    assert run(capsys, *args)[0] == 2
+    host = config.load(path)
+    password = "First pilot password."
+    page = get(host, "/seat/join")
+    fields = {
+        "code": opened["code"],
+        "username": "Alex",
+        "password": password,
+        "confirm": password,
+        "pre": hidden(page.body, "pre"),
+    }
+    joined = post(host, "/seat/join", fields, cookies={PRE_COOKIE: cookie_value(page, PRE_COOKIE)})
+    assert joined.status == 303
+    cookies = {SESSION_COOKIE: cookie_value(joined, SESSION_COOKIE)}
+    _, status = run(capsys, "signup", "status")
+    assert status["remaining"] == 1 and status["members"][0]["role"] == "member-alex"
+    assert "code" not in status and password not in str(status) and path.read_bytes() == saved
+    cid = status["members"][0]["conversation_id"]
+    assert joined.headers["Location"] == "/seat/c/" + cid
+    assert run(capsys, "doctor")[1]["active_members"] == 1
+    denied, error = run(capsys, "read", "--as", "member-alex")
+    assert denied == 2 and "only through the browser" in error["detail"]
+    assert run(capsys, "message", "--as", "planner", "--conversation", cid, "--text", "Welcome aboard")[0] == 0
+    assert b"Welcome aboard" in get(host, "/seat/inbox", cookies=cookies).body
+    assert run(capsys, "token", "new", "--role", "member-alex", "--name", "test")[0] == 2
+    assert run(capsys, "invite", "member-alex", "--as", "planner")[0] == 2
+    assert run(capsys, "signup", "close")[1]["open"] is False
+    assert get(host, "/seat/", cookies=cookies).status == 200
+    _, again = run(capsys, *args)
+    assert not again["restart_required"] and again["code"] != opened["code"]
+    assert run(capsys, "signup", "revoke", "alex")[1]["revoked"] == "member-alex"
+    assert get(host, "/seat/", cookies=cookies).status == 303
+    with connection(host.db_path) as conn:
+        signup.load_members(conn, host)
+        assert not host.roles["member-alex"].job_authority

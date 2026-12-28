@@ -35,6 +35,10 @@ jobs:
           baton message --as worker --to planner --text Friday
           baton read --as planner | python -c 'import json, sys; assert json.load(sys.stdin)["messages"][0]["text"] == "Friday"'
           baton invite alex --as planner --preview
+          baton signup open --as planner --seat-origin https://seat.example.test --seats 3 --preview
+          baton signup open --as planner --seat-origin https://seat.example.test --seats 3 > /dev/null
+          baton signup status | python -c 'import json, sys; assert json.load(sys.stdin)["remaining"] == 3'
+          baton signup close
           baton swarm rehearse --record "$HOME/rehearsal"
           baton swarm dashboard "$HOME/rehearsal" --json | python -c 'import json, sys; assert json.load(sys.stdin)["record"]["outcomes"]["completed"] == 2'
 

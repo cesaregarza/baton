@@ -1,6 +1,7 @@
 # Baton documentation
 
-[Join a workspace](getting-started.md#join-a-workspace), [invite someone](getting-started.md#invite-a-reviewer)
+[Join a workspace](getting-started.md#join-a-workspace), [open self-service signup](signup.md),
+[invite someone by name](getting-started.md#invite-a-reviewer)
 or [rehearse locally](swarm.md#rehearse-locally).
 
 [Explore a swarm](swarm-dashboard.md#try-the-example), [try a local handoff](../README.md#try-a-handoff)

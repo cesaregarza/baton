@@ -108,7 +108,7 @@ description = "Picks up jobs and reports back"
 # attention_jobs = false                      # optional: also list jobs waiting on attention_role; off, since that
 #                                             # widens what the view's audience sees
 
-# Optional browser seat. Each authorized human signs in with their own token. Off unless enabled.
+# Optional browser seat. Configured humans use their own tokens. Browser members use passwords.
 # It binds to loopback only, behind a proxy that terminates TLS at `origin`. See docs/people.md for the browser seat.
 # [seat]
 # enabled = true
@@ -120,6 +120,12 @@ description = "Picks up jobs and reports back"
 # idle_seconds = 3600                         # a session ends after this long unused (60 to 86400)
 # absolute_seconds = 43200                    # and after this long in all (60 to 604800)
 # timezone = "UTC"                            # the IANA zone pages show times in, such as "America/Chicago"
+
+# Optional self-service browser accounts. Requires conversations and the HTTPS seat above.
+# Run baton signup open --as planner --seats 5 --preview first. See docs/signup.md.
+# Enabling the forms reserves member- names. Registration also requires an unexpired join code.
+# [signup]
+# enabled = true
 
 # Optional: keyword search over messages, and derived artifacts from the local indexer. Off unless enabled.
 # Each role finds only what it may read.

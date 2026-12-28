@@ -36,6 +36,7 @@ class _Session:
     digest: str
     role: str
     zone: tzinfo
+    browser_member: bool = False
 
     @property
     def csrf(self) -> str:

@@ -51,7 +51,7 @@ class Role:
     can_create_topics: bool = False
     # Lets the dashboard's viewer see every conversation, not only the ones this role is in.
     can_view_all_conversations: bool = False
-    # A person, not an agent: acts only with its own bearer token, never through OAuth or `--as`.
+    # People act with their own bearer token or browser account, never through OAuth or `--as`.
     human: bool = False
     # An identity that only displays, like the dashboard's viewer: it never holds a credential of any kind.
     display_only: bool = False
@@ -287,6 +287,7 @@ class Seat:
     absolute_seconds: int = 12 * 3600
     # The one zone the pages show times in; they run no scripts, so they can't ask the phone for its own.
     timezone: str = "UTC"
+    signup: bool = False
 
     @property
     def host(self) -> str:
@@ -340,7 +341,7 @@ class Config:
 
     @property
     def human_roles(self) -> frozenset[str]:
-        return frozenset(name for name, role in self.roles.items() if role.human)
+        return frozenset(name for name, role in self.roles.copy().items() if role.human)
 
     def agent_kind(self, role: str) -> Literal["persistent", "ephemeral"] | None:
         """Classify the effective role on this call. Alias names and task assignments never enter into it."""

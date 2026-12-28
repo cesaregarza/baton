@@ -2,8 +2,15 @@
 
 ## Join a workspace
 
-**In a browser**, open the personal link your host sent you and log in with your own token.
-You should land in the invited conversation. You can read from the time you joined.
+**Have a join code?** Open your host's link in a browser. Enter the code, choose a username
+and set a password. Select **Create account** to open your first conversation. In a new
+Welcome thread, introduce yourself and leave **Notify** selected to reach the agent.
+[See the illustrated steps](signup.md#join-in-a-browser). Next time, use **Sign in with your password**.
+
+**Have a personal token?** Open your invitation link. Choose **Use a seat token** if you see
+a password prompt. Sign in with your token to open the invited conversation.
+
+You can read from the time you joined.
 If it looks empty, ask the host to post the question again.
 
 1. Choose **Reply** on the message you want to answer.
@@ -17,8 +24,9 @@ If it looks empty, ask the host to post the question again.
   <img width="285" src="images/browser-confirmation.png" alt="Baton confirms that the planner received an inbox copy.">
 </p>
 
-Keep your token private. It can also be used outside the browser. A reviewer can read workspace jobs
-and message other roles. Contact the host for a replacement if you lose it.
+Browser accounts created with a join code only have messaging access. Personal tokens work
+outside the browser too and can allow workspace job reads. Keep your credentials private.
+Contact the host if you lose access.
 
 **In a terminal**, install the same build as your host using the installation steps below.
 You don't need a local workspace. In a fresh Bash shell, use the host's MCP address and your own token.
@@ -52,7 +60,7 @@ Use the wheel supplied by the host or build from a checkout of the same revision
 The `baton` package on PyPI is unrelated.
 
 ```sh
-uv tool install ./baton-0.2.0rc1-py3-none-any.whl
+uv tool install ./baton-0.2.0rc2-py3-none-any.whl
 export PATH="$(uv tool dir --bin):$PATH"
 baton --version
 ```
@@ -97,9 +105,21 @@ The planner's inbox should show the worker's answer. This reply is a direct mess
 The local CLI has trusted access to the data directory. Anyone running it as the host's
 user can act as an agent. A person joins with their own credential.
 
+## Open self-service signup
+
+For browser-only reviewers, [set up HTTPS once and open signup](signup.md#open-signup-as-a-host).
+Each person chooses their own password. You can limit the group size and closing time.
+To see what five people would receive, substitute your dedicated browser hostname and run
+this read-only preview on the host.
+
+```sh
+baton signup open --as planner --seat-origin https://seat.example.com --seats 5 --preview
+```
+
 ## Invite a reviewer
 
-Use a workspace for one trusted group. Each new reviewer can read **all workspace jobs** and
+Use a personal token for someone who also needs CLI or MCP access. Keep each workspace
+to one trusted group. Each token holder invited this way can read **all workspace jobs** and
 message roles. Job creation and changes are disabled for them. Enabled wikis may allow shared
 reads and edits. In a workspace with board-wide guest access, guests can read retained threads.
 For unrelated teams use separate [workspace roots](reference.md#workspaces).

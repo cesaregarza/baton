@@ -77,6 +77,19 @@ textarea { min-height: 7rem; resize: vertical; }
 form.inline { display: inline; }
 nav button.quiet { min-height: 0; padding: .2rem .6rem; font-weight: 400; font-size: .9rem; }
 .notice-box { border-left: 4px solid var(--muted); padding: .5rem .8rem; margin: .8rem 0; background: var(--box); }
+.account { max-width: 26rem; margin: clamp(.8rem, 6vh, 4rem) auto; overflow-wrap: anywhere; }
+.account .brand { color: var(--muted); font-size: .94rem; }
+.account .brand span { color: var(--action); font-weight: 750; }
+.account .brand::before { content: ''; display: inline-block; width: .38rem; height: 1.18rem; border-radius: 1rem;
+                         background: var(--action); transform: rotate(25deg); margin: 0 .55rem -.15rem .2rem; }
+.account h1 { font-size: 1.8rem; letter-spacing: -.03em; margin-top: 1.1rem; }
+.account .intro { color: var(--muted); margin: .35rem 0 1.3rem; }
+.account label { margin-top: 1rem; }
+.account .note { margin: .35rem 0 0; }
+.account button { margin-top: 1.35rem; min-height: 3rem; }
+.account-links { display: flex; flex-wrap: wrap; justify-content: center; column-gap: 1rem; margin-top: .65rem; }
+.account-links a { font-size: .91rem; padding: .65rem 0; }
+@media (max-width: 480px) { .account { margin-top: .7rem; } .account h1 { font-size: 1.55rem; } }
 """
 
 

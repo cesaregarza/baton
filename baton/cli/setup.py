@@ -152,6 +152,8 @@ def doctor(config: Config, args: argparse.Namespace) -> dict[str, Any]:
         "endpoint": config.resource_url,
         "conversations": config.conversations.enabled,
         "credentials_configured": len(config.tokens),
+        "browser_origin": config.seat.origin,
+        "self_service": config.seat.signup,
         "browser_roles": sorted(
             name
             for name, role in config.roles.items()
@@ -164,12 +166,18 @@ def doctor(config: Config, args: argparse.Namespace) -> dict[str, Any]:
         ),
     }
     advice = []
-    if not config.tokens and not config.oauth.enabled:
+    if not config.tokens and not config.oauth.enabled and not config.seat.signup:
         advice.append("Local CLI only. Use baton token new --install for each client before starting the host.")
     if config.dashboard.enabled:
         advice.append("The conversation dashboard has no login. Keep it on loopback or behind an authenticating proxy.")
     require_store(config)
     with connection(config.db_path, read_only=True) as conn:
+        if config.seat.signup:
+            from baton import signup
+
+            state = signup.status(conn, config)
+            report["signup_open"] = state["open"]
+            report["active_members"] = sum(not row["revoked"] for row in state["members"])
         guest = config.roles.get("guest")
         if guest and guest.can_view_all_conversations:
             report["guest_board_access"] = True

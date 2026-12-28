@@ -167,8 +167,9 @@ access to some threads can match those times with the posts there and follow the
 with mode 0600.
 
 The optional human seat has a login and also binds to loopback. An HTTPS proxy must terminate TLS at its
-configured origin. The seat uses the person's bearer token for login, keeps a credential-bound session
-instead of the token, and checks the credential and revocation state on each request. Forms require the
+configured origin. The seat accepts a personal bearer token or, when self-service is enabled,
+a browser account password. It keeps a credential-bound session and checks the credential
+and revocation state on each request. Forms require the
 exact origin and a session-bound CSRF token; cookies use `__Host-`, Secure, HttpOnly, and SameSite=Strict.
 Baton rejects ambiguous framing and duplicate or unexpected form fields.
 
@@ -177,6 +178,18 @@ that person. Use a fresh role and separate credential for each reviewer. A login
 the role's MCP permissions too. New invitations disable job editing but retain workspace job
 reads. The invite preview describes these permissions before issuance. Restart the host to apply
 config edits. Revoking a credential with `baton token revoke NAME` applies on its next use.
+
+[Self-service signup](docs/signup.md) starts off. A join code grants the first people to
+claim its places browser messaging access. A username is self-chosen and carries no proof
+of identity. Keep codes out of URLs, logs and public channels. Use `baton signup close`
+to invalidate a shared code and `baton signup revoke USERNAME` for an individual account.
+Browser members receive no API credentials. Board-wide readers can see Welcome threads.
+
+The workspace database and its backups contain usernames, scrypt password verifiers,
+join and recovery code digests, membership records and revocation state. Verify a person's
+identity privately before issuing a password reset. Restoring an older backup can reactivate
+previously closed codes or accounts. Check signup status and reapply revocations before
+reconnecting the browser proxy.
 
 Give the seat its own host name. Browsers share a host's cookies across services on that name, including
 ports. Reusing the MCP host's or dashboard's name requires the explicit `same_host_trust_accepted` setting,

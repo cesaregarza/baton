@@ -71,10 +71,14 @@ from .tools import Tools as Tools
 from .tools import _conversation_cursor as _conversation_cursor
 
 
-def create_app(config: Config, integrations: dict[str, Integration] | None = None) -> ASGIApp:
-    """Build the ASGI app. Enabled integrations add their MCP methods here (loaded from config if not given)."""
+def _prepare_database(config: Config) -> None:
     datadir.check(config.data_dir)
-    connect(config.db_path).close()
+    with connect(config.db_path) as conn:
+        if config.seat.signup:
+            from baton import signup
+
+            signup.ensure_schema(conn)
+            signup.load_members(conn, config)
     if config.assignments.enabled:
         assignment_db = connect(config.db_path)
         try:
@@ -91,6 +95,11 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
             for_you.ensure_schema(for_you_db, telemetry_days=config.for_you.telemetry_days)
         finally:
             for_you_db.close()
+
+
+def create_app(config: Config, integrations: dict[str, Integration] | None = None) -> ASGIApp:
+    """Build the ASGI app. Enabled integrations add their MCP methods here (loaded from config if not given)."""
+    _prepare_database(config)
     if integrations is None:
         integrations = load_enabled(config)
     tools, guard = Tools(config), Guard(config)

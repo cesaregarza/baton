@@ -61,8 +61,9 @@ def _reservation_key(name: str) -> str:
 
 
 def _reserved(config: Config, name: str) -> bool:
-    names = {"hilary", "system", *config.roles}
-    names.update(role.display_name for role in config.roles.values() if role.human and role.display_name)
+    roles = config.roles.copy()
+    names = {"hilary", "system", *roles}
+    names.update(role.display_name for role in roles.values() if role.human and role.display_name)
     key = _reservation_key(name)
     return any(_reservation_key(value) == key for value in names)
 

@@ -42,7 +42,8 @@ baton/
   wakes.py             Wake scheduling and delivery
   search.py            Message and artifact search, and the query rules the wiki's search shares
   dashboard.py         Read-only conversation dashboard and shared HTTP response handling
-  seat/                Interactive human browser seat
+  seat/                Interactive human browser seat and account forms
+  signup.py            Browser members, join limits, registration and account recovery
   remote.py            MCP client used by remote CLI commands
   datadir.py           Private filesystem ownership and path checks
   errors.py            Domain errors and their public codes
@@ -70,6 +71,7 @@ host configuration and stored data need no migration.
 
 | Task | Start here | Related code |
 | --- | --- | --- |
+| Change self-service onboarding | `cli/signup.py`, `signup.py` | `seat/accounts.py` renders and submits forms. Registration and conversation membership share a transaction. |
 | Start a workspace or invite a person | `cli/setup.py` | `cli/settings.py` validates config updates. `cli/identity.py` issues credentials. |
 | Rehearse or preview a swarm | `cli/rehearsal.py`, `swarm/launcher.py` | The rehearsal runs scripted clients on a disposable host. Preview reads the selected host without launching. |
 | Add or change a CLI flag | `cli/<feature>.py` | `cli/main.py` wires the command families; `cli/remote.py` forwards remote calls |

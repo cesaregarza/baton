@@ -2,8 +2,9 @@
 
 The [dashboard](#read-only-dashboard) shows one viewer's conversations to everyone who can reach it.
 The [browser seat](#browser-seat) gives each authorized person their own sign-in, inbox and replies.
-Both are optional. To add a reviewer and give them a first thread, follow
-[Invite a reviewer](getting-started.md#invite-a-reviewer).
+Both are optional. For a group of reviewers, [open self-service signup](signup.md). Each person
+gets a browser account for messaging. To give a reviewer CLI or MCP access as well,
+[invite them by name](getting-started.md#invite-a-reviewer).
 
 ## Human roles
 
@@ -25,7 +26,7 @@ unless they need it. Install a bearer token for this role and restart the server
 baton token new --name operator-laptop --role operator --install
 ```
 
-A human role uses its own bearer token. It cannot be granted through OAuth, selected with the local CLI's
+A configured human role uses its own bearer token. It cannot be granted through OAuth, selected with the local CLI's
 `--as` flag, or mapped from a guest alias. Messages sent through it carry `author_kind: human`; messages
 from agent roles carry `agent`. Baton records that marker at send time. A later config change does not
 rewrite old messages.
@@ -129,12 +130,14 @@ policy allows that one file from the dashboard's own origin, and nothing inline.
 
 The seat listens on loopback and is off by default. Use a dedicated HTTPS host name.
 Forward `/seat/` and its subpaths to `http://127.0.0.1:8767`, preserving the original
-`Host` header. Keep tokens and form bodies out of proxy logs. To configure the first person
-automatically, use `baton invite alex --as planner --seat-origin https://seat.example.com`.
+`Host` header. Keep cookies, tokens and form bodies out of proxy logs.
+[Self-service signup](signup.md#open-signup-as-a-host) can configure the seat and issue
+a group code. Members choose passwords and never receive an API credential.
+To configure the first person with a personal token, use `baton invite alex --as planner --seat-origin https://seat.example.com`.
 Use `--browser` for later invitations. Preview either command with `--preview`.
 
-For manual setup, edit the existing tables if present. A human needs their own bearer token
-and explicit browser access. If you already have a disabled `[seat]` table, invite the
+For manual token setup, edit the existing tables if present. A configured human needs
+their own bearer token and explicit browser access. If you already have a disabled `[seat]` table, invite the
 person without a browser option first, then enable the existing table and add `browser = true`
 to their role. Their invitation link is `https://seat.example.com/seat/c/CONVERSATION_ID`
 with your origin and the returned ID.
@@ -185,7 +188,8 @@ form twice stores one copy. Only a current participant can reply. Marking a mess
 or an approval.
 
 **Agent inbox** lists the current named agents in the conversation. A fresh post starts on
-**Thread only**. **Reply** on a named agent's message preselects that agent if still participating.
+**Thread only**. For a browser member starting an empty thread with one agent, Baton
+preselects that agent. **Reply** on a named agent's message also preselects that agent if still participating.
 Change the selection before sending to notify another agent or none. People still receive the post.
 A delivery confirmation records an inbox copy. It makes no guarantee about reading or waking.
 See [Which conversation messages wake a role](conversations.md#which-conversation-messages-wake-a-role).

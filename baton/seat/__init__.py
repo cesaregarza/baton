@@ -4,7 +4,8 @@ Off unless `[seat] enabled = true`. Like the dashboard it is a small standard-li
 address, reached only through a proxy that terminates TLS at `seat.origin`. Unlike the dashboard it has a login,
 and everything it shows or does is the seat role's own: its memberships, its history, its mailbox.
 
-**Login.** The person pastes the seat role's own bearer token (`baton token new --role <seat>`). The token is
+**Login.** With opt-in signup, a member signs in with a browser-only password. Each request checks
+the account's current generation and revocation state. A configured human can use a bearer token. The token is
 checked once and never stored: the session keeps only which credential it was, `auth.credential_authority`, and
 every later request checks that the same credential still exists with the same role (`auth.authority_live`), so
 revoking, removing, rotating or reassigning it ends the session at once. A session id is not a bearer token for
@@ -54,7 +55,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote
 from zoneinfo import ZoneInfo
 
-from baton import auth, board_read, conversations, datadir, jobs, messages
+from baton import auth, board_read, conversations, datadir, jobs, messages, signup
 from baton.config import Config, ConfigError
 from baton.database import Connection, Row
 from baton.database.store import connect
@@ -65,6 +66,7 @@ from baton.errors import (
     NotAParticipant,
 )
 
+from . import accounts
 from .models import Response as Response
 from .models import _Refusal as _Refusal
 from .models import _Request as _Request
@@ -105,6 +107,7 @@ COOKIE_ATTRIBUTES = "Secure; HttpOnly; SameSite=Strict; Path=/"
 PRE_TTL = 300
 RECEIPT_TTL = 900
 MAX_PRE = 20
+MAX_GROUP_PRE = 200  # accommodate a group joining together, including retries and sign-ins
 MAX_SESSIONS = 10
 MAX_RECEIPTS = 20
 MAX_REQUESTS = 100
@@ -150,14 +153,18 @@ def respond(config: Config, method: str, target: str, headers: list[tuple[str, s
 def _route(config: Config, conn: Connection, request: _Request) -> Response:
     if request.path == "/seat/style.css" and request.method != "POST":
         return Response(200, STYLE.encode(), {**HEADERS, "Content-Type": "text/css; charset=utf-8"})
-    if request.path == "/seat/login":
+    if request.path in accounts.PATHS and not config.seat.signup:
+        return _not_found()
+    if request.path == "/seat/login" or request.path in accounts.PATHS:
         if request.method == "POST":
             return _login(config, conn, request)
-        return _login_form(conn, conversation=parse_qs(request.query).get("conversation", [""])[0])
+        return _login_form(
+            config, conn, request.path, conversation=parse_qs(request.query).get("conversation", [""])[0]
+        )
     session = _session(config, conn, request.cookies.get(SESSION_COOKIE))
     if session is None:
         thread = CONVERSATION_PATH.fullmatch(request.path)
-        return _to_login(thread.group(1) if thread else "")
+        return _to_login(thread.group(1) if thread else "", members=config.seat.signup)
     if request.method == "POST" and not _same(request.form.get("csrf", ""), session.csrf):
         return _page(403, "Refused", '<p>This form is from another session. <a href="/seat/">Start again</a>.</p>')
     if request.method == "POST":
@@ -167,7 +174,7 @@ def _route(config: Config, conn: Connection, request: _Request) -> Response:
 
 def _route_post(config: Config, conn: Connection, session: _Session, request: _Request) -> Response:
     if request.path == "/seat/logout":
-        return _logout(conn, session)
+        return _logout(conn, session, members=config.seat.signup)
     if request.path == "/seat/ack":
         return _ack(config, conn, session, request.form["receipt"])
     match = SEND_PATH.fullmatch(request.path)
@@ -207,23 +214,36 @@ def _digest(value: str) -> str:
 
 
 def _login_form(
-    conn: Connection, status: int = 200, notice: str = "", *, paused: bool = False, conversation: str = ""
+    config: Config,
+    conn: Connection,
+    path: str,
+    status: int = 200,
+    notice: str = "",
+    *,
+    paused: bool = False,
+    conversation: str = "",
 ) -> Response:
-    """A fresh login form, or a refusal once MAX_PRE forms, used or not, were issued in the last PRE_TTL.
+    """A fresh login form, or a refusal at the host's form limit within PRE_TTL.
 
     Forms are kept once used or expired, so refusing is what bounds the table: no form is evicted to make room.
     The refusal adds its own notice under the caller's, unless the caller is `paused`: that notice already says how
     long to wait, and a second wait under it would contradict the first.
     """
+    if path == accounts.JOIN and not signup.accepting(conn, config):
+        return _page(status, "Signup closed", accounts.closed(config))
     pre = secrets.token_urlsafe(24)
+    limit = MAX_GROUP_PRE if config.seat.signup else MAX_PRE
     now = _now()
     with conn.transaction():
         issued = conn.execute("SELECT COUNT(*) FROM seat_prelogin WHERE expires_at > ?", (now,)).one()[0]
-        if issued < MAX_PRE:
+        if issued < limit:
             conn.execute("INSERT INTO seat_prelogin (digest, expires_at) VALUES (?, ?)", (_digest(pre), now + PRE_TTL))
-    if issued >= MAX_PRE:
+    if issued >= limit:
         cap = "" if paused else '<p class="notice-box">Too many login forms are open. Try again in a few minutes.</p>'
         return _page(429, "Log in", f"<h1>Log in to your seat</h1>{notice}{cap}")
+    if path in (accounts.JOIN, accounts.RESET) or not CONVERSATION_ID.fullmatch(conversation):
+        conversation = ""
+    suffix = f"?conversation={conversation}" if conversation else ""
     destination = (
         f'<input type="hidden" name="conversation" value="{conversation}">'
         if CONVERSATION_ID.fullmatch(conversation)
@@ -239,7 +259,12 @@ def _login_form(
         '<p class="note">Use the personal token your host gave you. Baton checks it without keeping it. '
         "Log out when you finish on a shared device.</p>"
     )
-    response = _page(status, "Log in", body)
+    title = "Log in"
+    if path in accounts.PATHS:
+        title, body = accounts.form(config, path, pre, notice, destination, suffix)
+    elif config.seat.signup:
+        body += f'<p><a href="/seat/sign-in{suffix}">Sign in with a password</a></p>'
+    response = _page(status, title, body)
     response.cookies.append(f"{PRE_COOKIE}={pre}; Max-Age={PRE_TTL}; {COOKIE_ATTRIBUTES}")
     return response
 
@@ -256,37 +281,64 @@ def _login(config: Config, conn: Connection, request: _Request) -> Response:
         ).rowcount
     if not fresh or not _same(request.cookies.get(PRE_COOKIE, ""), pre):
         return _login_form(
+            config,
             conn,
+            request.path,
             403,
-            '<p class="notice-box">That login form had expired. Paste the token again.</p>',
+            '<p class="notice-box">That login form had expired. Try again.</p>',
             conversation=conversation,
         )
     key = str(config.db_path)
+    if request.path in accounts.PATHS:
+        # One person's typos must not block another member. Only retain failed attempts,
+        # and expire idle keys as well as active ones so arbitrary names cannot accumulate.
+        key += "|" + request.path + "|" + _digest(request.form["username"].strip().lower())
     with _failures_lock:
-        failures = _failures.setdefault(key, deque())
-        while failures and now - failures[0] > 3600:
-            failures.popleft()
-        if len(failures) >= FAILURES_PER_HOUR:
+        for known, failures in list(_failures.items()):
+            while failures and now - failures[0] > 3600:
+                failures.popleft()
+            if not failures:
+                del _failures[known]
+        if len(_failures.get(key, ())) >= FAILURES_PER_HOUR:
             return _login_form(
+                config,
                 conn,
+                request.path,
                 429,
                 '<p class="notice-box">Too many tries. Logging in is paused for up to an hour.</p>',
                 paused=True,
                 conversation=conversation,
             )
+    try:
+        if request.path in accounts.PATHS:
+            authority, conversation = accounts.submit(config, conn, request.path, request.form)
+        else:
+            authority = _token_authority(config, request)
+    except signup.Unavailable as refusal:
+        with _failures_lock:
+            _failures.setdefault(key, deque()).append(now)
+        return _login_form(
+            config,
+            conn,
+            request.path,
+            401,
+            f'<p class="notice-box" role="alert">{_e(refusal)}</p>',
+            conversation=conversation,
+        )
+    return _start_session(config, conn, authority, conversation)
+
+
+def _token_authority(config: Config, request: _Request) -> dict[str, Any]:
     token = request.form["token"].strip()
     access = auth.static_token(config, token) if token else None
     role = auth.role_of(access)
     if access is None or not role or not _seat_role_ok(config, role):
-        with _failures_lock:
-            _failures[key].append(now)
-        return _login_form(
-            conn,
-            401,
-            '<p class="notice-box">That token was not accepted. Check you copied the whole seat token.</p>',
-            conversation=conversation,
-        )
-    authority = auth.credential_authority(access)
+        raise signup.Unavailable("That token was not accepted. Check you copied the whole seat token.")
+    return auth.credential_authority(access)
+
+
+def _start_session(config: Config, conn: Connection, authority: dict[str, Any], conversation: str) -> Response:
+    role, now = authority["role"], _now()
     raw = "seat_" + secrets.token_urlsafe(32)
     with conn.transaction():
         _end_lapsed(config, conn, now)
@@ -334,14 +386,19 @@ def _session(config: Config, conn: Connection, raw: str | None) -> _Session | No
             now - row["last_seen"] <= config.seat.idle_seconds
             and now - row["created_at"] <= config.seat.absolute_seconds
             and row["role"] == authority.get("role")
-            and _seat_role_ok(config, row["role"])
-            and auth.authority_live(config, authority)
+            and (
+                signup.active(conn, config, row["role"], authority)
+                if authority.get("kind") == "browser-member"
+                else _seat_role_ok(config, row["role"]) and auth.authority_live(config, authority)
+            )
         )
         if not live:
             _end(conn, digest, now, "lapsed")
             return None
+        if authority.get("kind") == "browser-member":
+            config.roles.setdefault(row["role"], signup.member(row["role"]))
         conn.execute("UPDATE seat_sessions SET last_seen = ? WHERE digest = ?", (now, digest))
-    return _Session(raw, digest, row["role"], ZoneInfo(config.seat.timezone))
+    return _Session(raw, digest, row["role"], ZoneInfo(config.seat.timezone), authority.get("kind") == "browser-member")
 
 
 def _end(conn: Connection, digest: str, now: float, reason: str) -> None:
@@ -371,10 +428,10 @@ def _end_lapsed(config: Config, conn: Connection, now: float) -> None:
     )
 
 
-def _logout(conn: Connection, session: _Session) -> Response:
+def _logout(conn: Connection, session: _Session, *, members: bool = False) -> Response:
     with conn.transaction():
         _end(conn, session.digest, _now(), "logout")
-    return _to_login()
+    return _to_login(members=members)
 
 
 def logout_all(config: Config) -> int:
@@ -390,9 +447,9 @@ def logout_all(config: Config) -> int:
         conn.close()
 
 
-def _to_login(conversation: str = "") -> Response:
+def _to_login(conversation: str = "", *, members: bool = False) -> Response:
     dest = f"?conversation={conversation}" if CONVERSATION_ID.fullmatch(conversation) else ""
-    response = _redirect("/seat/login" + dest)
+    response = _redirect((accounts.LOGIN if members else "/seat/login") + dest)
     response.cookies.append(f"{SESSION_COOKIE}=; Max-Age=0; {COOKIE_ATTRIBUTES}")
     return response
 
@@ -471,17 +528,26 @@ def _needs(config: Config, conn: Connection, session: _Session) -> Response:
 
     mine_items, mine_more = counted(mine, mine_count)
     other_items, other_more = counted(others, other_count)
-    waiting = jobs.list_jobs(conn, waiting_on=role, limit=NEEDS_JOBS)
-    total = jobs.count_jobs(conn, waiting_on=role)
+    waiting = [] if session.browser_member else jobs.list_jobs(conn, waiting_on=role, limit=NEEDS_JOBS)
+    total = 0 if session.browser_member else jobs.count_jobs(conn, waiting_on=role)
     job_items = (
         "".join(f'<li>{_e(job["title"])} <span class="muted">{_e(job["state"])}</span></li>' for job in waiting)
         or "<li class=muted>None.</li>"
     )
     job_more = f"Showing {len(waiting)} of {total}." if total > len(waiting) else ""
+    jobs_count = "" if session.browser_member else f" · {total} job{' is' if total == 1 else 's are'} waiting on you"
+    job_section = (
+        ""
+        if session.browser_member
+        else (
+            f'<h2 id="jobs">Jobs waiting on you</h2>{f"<p class=muted>{job_more}</p>" if job_more else ""}'
+            f"<ul>{job_items}</ul>"
+        )
+    )
     body = (
         f"{_nav(session)}<h1>Needs you</h1>"
-        f'<p class="muted">{mine_count} asked for you · {other_count} decisions not addressed to you · '
-        f"{total} job{' is' if total == 1 else 's are'} waiting on you. Each message asked for you, or for a "
+        f'<p class="muted">{mine_count} asked for you · {other_count} decisions not addressed to you{jobs_count}. '
+        "Each message asked for you, or for a "
         'decision, when it was sent. "you replied" means you sent a reply to it. A plain reply does not '
         "approve or resolve anything. Looking here marks nothing as seen.</p>"
         f'<h2 id="for-you">For you</h2>{f"<p class=muted>{mine_more}</p>" if mine_more else ""}'
@@ -489,8 +555,7 @@ def _needs(config: Config, conn: Connection, session: _Session) -> Response:
         f'<details id="decisions"><summary>Decisions not addressed to you ({other_count})</summary>'
         f"{f'<p class=muted>{other_more}</p>' if other_more else ''}"
         f'<ul class="history">{other_items}</ul></details>'
-        f'<h2 id="jobs">Jobs waiting on you</h2>{f"<p class=muted>{job_more}</p>" if job_more else ""}'
-        f"<ul>{job_items}</ul>"
+        f"{job_section}"
     )
     return _page(200, "Needs you", body)
 
@@ -655,8 +720,11 @@ def _conversation(
     )
     label = config.roles[session.role].label
     agents = sorted(name for name in participants if config.agent_kind(name) == "persistent")
+    welcome = session.browser_member and member and not items and not after and len(agents) == 1
     if notify is None and parent:
         notify = parent.get("from_role")
+    elif notify is None and welcome:
+        notify = agents[0]
     compose = (
         f'<form class="compose" id="compose" method="post" action="/seat/c/{_e(conversation_id)}/send">'
         f'{_csrf(session)}<input type="hidden" name="request_id" value="{_e(request_id)}">{reply_field}'
@@ -678,6 +746,8 @@ def _conversation(
     )
     if not items and member and not after:
         items = '<li class="muted">No messages yet. Write the first one below.</li>'
+    if welcome:
+        items = f"<li>Introduce yourself to <strong>{_e(agents[0])}</strong> below to get started.</li>"
     body = (
         f"{_nav(session)}<h1>{_e(title)}</h1>{notice}"
         f'<p class="muted">{intro}</p>'
@@ -938,6 +1008,10 @@ def server(config: Config) -> ThreadingHTTPServer | None:
         bound = family((settings.listen_host, settings.listen_port), _Handler)
         undo.callback(bound.server_close)
         _free_cut_off_sends(config)
+        if settings.signup:
+            with connect(config.db_path) as conn:
+                signup.ensure_schema(conn)
+                signup.load_members(conn, config)
         undo.pop_all()  # started: the process keeps the listener and the lock, the lock until it ends
     bound.config = config
     bound.lock = lock
