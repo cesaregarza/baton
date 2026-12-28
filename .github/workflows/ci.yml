@@ -39,6 +39,7 @@ jobs:
           baton signup open --as planner --seat-origin https://seat.example.test --seats 3 > /dev/null
           baton signup status | python -c 'import json, sys; assert json.load(sys.stdin)["remaining"] == 3'
           baton signup close
+          BATON_CONFIG="$HOME/clients.toml" baton init --workspace clients --with-tokens | python -c 'import json, sys; assert set(json.load(sys.stdin)["tokens"]) == {"planner", "worker"}'
           baton swarm rehearse --record "$HOME/rehearsal"
           baton swarm dashboard "$HOME/rehearsal" --json | python -c 'import json, sys; assert json.load(sys.stdin)["record"]["outcomes"]["completed"] == 2'
 

@@ -190,6 +190,37 @@ def test_uninitialized_host_checks_dont_create_a_store(tmp_path, capsys, monkeyp
         assert code == 2 and str(data) in result["detail"] and not data.exists()
 
 
+def test_init_only_issues_client_credentials_on_request_and_stays_local(tmp_path, capsys, monkeypatch):
+    import shlex
+
+    from baton import auth, config
+
+    path = tmp_path / "my host" / "config.toml"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("BATON_CONFIG", str(path))
+    remote = "https://host.example.test"
+    monkeypatch.setenv("BATON_HOST", remote)
+    args = ["init", "--port", "9734", "--with-tokens"]
+    for prefix in ([], ["--host", remote]):
+        code, failure = run(capsys, *prefix, *args)
+        assert code == 2 and "unset BATON_HOST" in failure["detail"] and "tokens" not in failure
+        assert not path.exists()
+        monkeypatch.delenv("BATON_HOST", raising=False)
+    code, made = run(capsys, *args)
+    assert code == 0 and made["mcp_url"] == "http://127.0.0.1:9734/mcp"
+    assert shlex.split(made["next"][-1]) == ["baton", "--config", str(path), "serve"]
+    assert path.stat().st_mode & 0o777 == 0o600
+    host = config.load(path)
+    original = path.read_text()
+    assert set(made["tokens"]) == {"planner", "worker"}
+    assert {t.name for t in host.tokens} == {"planner-client", "worker-client"}
+    for role, token in made["tokens"].items():
+        assert token not in original and auth.role_of(auth.static_token(host, token)) == role
+    assert run(capsys, "doctor")[1]["credentials_configured"] == 2
+    code, refused = run(capsys, *args)
+    assert code == 2 and "tokens" not in refused and path.read_text() == original
+
+
 def test_swarm_setup_and_token_install(tmp_path, capsys, monkeypatch) -> None:
     from baton import config as settings
     from baton import topics
@@ -200,7 +231,8 @@ def test_swarm_setup_and_token_install(tmp_path, capsys, monkeypatch) -> None:
     monkeypatch.delenv("BATON_HOST", raising=False)
     config = ["--config", str(tmp_path / "first.toml")]
     code, made = run(capsys, *config, "init", "--swarm")
-    assert code == 0 and made["guest_board_access"]
+    assert code == 0 and made["guest_board_access"] and "tokens" not in made
+    assert not settings.load(config[1]).tokens
     assert run(capsys, *config, "doctor")[1]["guest_board_access"]
     _, preview = run(capsys, *config, "invite", "alex", "--as", "planner", "--preview")
     assert preview["board_readers"] == ["guest"] and "wiki" in preview["access"]

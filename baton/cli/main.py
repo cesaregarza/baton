@@ -92,6 +92,8 @@ def _local_role(config: config_module.Config, args: argparse.Namespace) -> None:
 
 def _require_supported_mode(args: argparse.Namespace) -> None:
     """Refuse the commands that work only on the host, or only through one, when asked the other way."""
+    if args.command == "init" and args.host:
+        raise ConfigError("init creates a local workspace. Omit --host and unset BATON_HOST first.")
     if args.command == "secretary" and args.host and args.secretary_command != "summaries":
         raise ConfigError("secretary commands are host-local; --host is not supported")
     if args.command == "swarm" and not args.host:

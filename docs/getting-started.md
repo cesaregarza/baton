@@ -56,16 +56,18 @@ unset BATON_TOKEN BATON_HOST
 ## Install and configure Baton
 
 You need a Unix-like system, Python 3.12+ and [uv](https://docs.astral.sh/uv/).
-Use the wheel supplied by the host or build from a checkout of the same revision.
-The `baton` package on PyPI is unrelated.
+Use the same revision as your host. The `baton` package on PyPI is unrelated.
+With Git available, install from GitHub. To try a particular branch or commit,
+append `@REF` to the URL, replacing `REF` with its name or SHA.
 
 ```sh
-uv tool install ./baton-0.2.0rc2-py3-none-any.whl
+uv tool install --reinstall --python '>=3.12' git+https://github.com/cesaregarza/baton.git
 export PATH="$(uv tool dir --bin):$PATH"
 baton --version
 ```
 
-For a source checkout, use `uv tool install .` from the repository root in place of the wheel command.
+Already have the checkout? Replace the install command with `make install` at the repository root.
+If your host supplied a matching wheel, use `uv tool install --reinstall ./baton-0.2.0rc2-py3-none-any.whl`.
 For development, `uv sync --locked` and `uv run --locked baton` use the repository's dependency versions.
 Keep the matching [configuration example](../baton.example.toml) with your build.
 
@@ -79,7 +81,9 @@ baton doctor
 
 `init` creates a private config at `~/.config/baton/baton.toml` and a database under
 `~/.local/share/baton-main/workspaces/main/`. It prints the paths and the next commands.
-It refuses an existing config or workspace root. It starts no listener and creates no credentials.
+It refuses an existing config or workspace root. It starts no listener. By default it creates
+no credentials. If you need two MCP clients now, substitute `baton init --with-tokens` for
+the init command above and [save both secrets](#connect-an-mcp-client) in a private place.
 Use `--port` to change the future loopback listener. For a guest swarm, start with the
 [separate pilot setup](swarm.md#set-up).
 
@@ -182,18 +186,36 @@ A message about a job leaves its state unchanged.
 
 ## Connect an MCP client
 
-On the host, give each client its own token. Only the digest entry goes into the config.
-Omit `--install` to print the entry for manual installation.
+Give each client its own token. With `baton init --with-tokens`, the host already has
+`planner-client` and `worker-client` configured. The command prints `tokens.planner`,
+`tokens.worker` and `mcp_url`. Store the secrets privately as soon as they appear and
+give each client only its own token. Start the service with `baton serve`.
+
+If you used plain `baton init`, add a token for each client you want to connect.
+Only the digest entry goes into the config. Omit `--install` to print the entry for
+manual installation.
 
 ```sh
 baton token new --name worker-client --role worker --install
 baton serve
 ```
 
-Save the token privately when it appears. If the host is already running, restart it to load changes.
+Save the token privately when it appears. If output was lost, the config may already
+exist and the secrets cannot be redisplayed. Check `baton doctor`, revoke the lost
+credential with `baton token revoke worker-client` (or `planner-client`), and issue a
+replacement under a fresh name with `baton token new --name worker-new --role worker --install`.
+Restart a running service to load changes.
 On the same machine, connect to `http://127.0.0.1:8765/mcp` with the header
 `Authorization: Bearer <token>` and call [`whoami`](reference.md#mcp-tools).
 For another machine, set up [HTTPS and the public host address](exposing.md) first.
 See [Security](../SECURITY.md#credentials-and-roles) for OAuth and credentials,
 [notifications](conversations.md#notifications) for wakes, and [the example](../baton.example.toml)
 for the full configuration.
+
+## Update or uninstall
+
+For an existing host, [back up the configuration and workspace](releases.md#upgrade-an-existing-installation).
+After pulling changes, run `make install` again from the checkout, or repeat the GitHub
+installation command. Both force a reinstall, including for a same-version update.
+Check `baton --version` and `baton doctor` and restart your service.
+`uv tool uninstall baton` removes the installed commands and leaves the configuration and data in place.

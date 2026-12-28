@@ -24,6 +24,9 @@ def add_commands(parser: argparse.ArgumentParser, commands: Any) -> None:
     init.add_argument("--workspace", default="main", help="new workspace name (default: main)")
     init.add_argument("--port", type=int, default=8765, help="loopback listener port (default: 8765)")
     init.add_argument("--swarm", action="store_true", help="enable board-wide guest reads and seed a sample topic")
+    init.add_argument(
+        "--with-tokens", action="store_true", help="create planner and worker MCP credentials and print them once"
+    )
     commands.add_parser("doctor", help="check local settings and storage, or check your identity with --host")
     invite = with_role(
         commands.add_parser("invite", help="give a new human reviewer a login and a conversation", allow_abbrev=False)
@@ -88,6 +91,13 @@ def initialize(args: argparse.Namespace) -> dict[str, Any]:
         raise ConfigError(f"Config already exists at {path}. Use baton doctor to check it.")
     if os.path.lexists(root):
         raise ConfigError(f"Workspace directory already exists at {root}. Choose another --workspace.")
+    tokens = {}
+    if args.with_tokens:
+        for role in ("planner", "worker"):
+            issued = identity.issue(config, f"{role}-client", role)
+            tokens[role] = issued["token"]
+            text += f"\n{issued['config_entry']}\n"
+        config = parse(text, path)
     try:
         with datadir.checked_parent(path.parent, create=True) as parent:
             with datadir.checked_parent(root.parent, create=True) as base:
@@ -98,8 +108,9 @@ def initialize(args: argparse.Namespace) -> dict[str, Any]:
             thread = _handoff(conn, config, args.swarm)
     except OSError as error:
         raise ConfigError(f"Could not initialize {path}. {error.strerror}. Check {root} before retrying.") from None
-    cli = "baton" if not args.config else f"baton --config {shlex.quote(str(path))}"
-    return {
+    explicit = args.config or os.environ.get(settings.CONFIG_ENV)
+    cli = f"baton --config {shlex.quote(str(path))}" if explicit else "baton"
+    result: dict[str, Any] = {
         "workspace": args.workspace,
         "config": str(path),
         "database": str(config.db_path),
@@ -112,6 +123,14 @@ def initialize(args: argparse.Namespace) -> dict[str, Any]:
             f"{cli} read --as planner",
         ],
     }
+    if tokens:
+        result.update(
+            tokens=tokens,
+            mcp_url=config.resource_url,
+            note="Save these tokens privately now. They are shown once. Give each client only its own token.",
+        )
+        result["next"].append(f"{cli} serve")
+    return result
 
 
 def _handoff(conn: Connection, config: Config, swarm: bool) -> str:

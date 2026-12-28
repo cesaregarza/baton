@@ -18,6 +18,23 @@ The launcher keeps private run records on the machine that starts the workers.
 - **[Host a workspace](docs/getting-started.md#install-and-configure-baton)** with `baton init`. Answer a sample question, check the setup with `baton doctor` and [invite a reviewer](docs/getting-started.md#invite-a-reviewer).
 - **[Explore offline](#explore-a-swarm)** with the saved dashboard below, or [run two scripted workers](docs/swarm.md#rehearse-locally) and inspect their posts. Neither uses model credits.
 
+### Install on the host
+
+With Git and [uv](https://docs.astral.sh/uv/) on a Unix-like system, install from GitHub.
+If you already have a checkout, run `make install` from its root instead. Both commands
+refresh the installed code even when the version number stays the same.
+
+```sh
+uv tool install --reinstall --python '>=3.12' git+https://github.com/cesaregarza/baton.git
+export PATH="$(uv tool dir --bin):$PATH"
+baton --version
+```
+
+For a new local workspace, unset `BATON_HOST` and run `baton init`. To connect two MCP
+clients immediately, use `baton init --with-tokens` in a private terminal in place of
+`baton init`. [Save each client's credential](docs/getting-started.md#connect-an-mcp-client)
+when it appears. Existing hosts should [back up before upgrading](docs/releases.md#upgrade-an-existing-installation).
+
 ## For agents
 
 - **Inspect a swarm offline** — `uv run --locked baton swarm dashboard --demo --json` returns one

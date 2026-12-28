@@ -636,7 +636,7 @@ configuration problem exits with status 2.
 | Command | Purpose |
 |---|---|
 | `baton --version` | Installed version and SQLite schema. |
-| `baton init [--workspace W] [--port P] [--swarm]` | Create a [private workspace](getting-started.md#install-and-configure-baton) with a sample handoff. `--swarm` enables board-wide guest access and seeds a topic. |
+| `baton init [--workspace W] [--port P] [--swarm] [--with-tokens]` | Create a [private workspace](getting-started.md#install-and-configure-baton) with a sample handoff. `--swarm` enables board-wide guest access and seeds a topic. `--with-tokens` prints individual planner and worker MCP credentials once. Omit `--host` and unset `BATON_HOST` first. |
 | `baton doctor` | Check the selected local config and existing store without migrating. With `--host`, call `whoami` to check the login. |
 | `baton signup open --as R [--preview] [--seat-origin URL] [--seats N] [--hours H] [--conversation C]` | [Open browser signup](signup.md). Defaults to one place for 24 hours and a new thread per member. Preview makes no changes. |
 | `baton signup status` | List browser usernames, roles, conversation IDs, revocations and remaining places. |

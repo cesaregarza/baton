@@ -25,8 +25,8 @@ A wheel installation resolves compatible dependencies separately.
 1. Record the running version, config path and data root. Stop the service and make a private
    backup of the config and complete root, including shared wiki files and SQLite side files.
    Preserve the previous executable or wheel.
-2. Install the new wheel with `uv tool install --force ./baton-0.2.0rc2-py3-none-any.whl`
-   if using uv tools. Run `baton --version` and `baton --config PATH doctor` locally with
+2. Install the new wheel with `uv tool install --reinstall ./baton-0.2.0rc2-py3-none-any.whl`
+   or run `make install` from the updated checkout. Run `baton --version` and `baton --config PATH doctor` locally with
    `BATON_HOST` unset. Confirm the expected database. The read-only check can refuse an
    earlier schema. Check the [migration rules](../SECURITY.md#the-data-directory) before
    letting the host open an older store.
