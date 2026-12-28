@@ -266,6 +266,7 @@ def test_response_fields_and_a_stale_job_move_has_no_current_revision(build_scen
             "initial_job_state",
             "job_states",
             "role",
+            "role_job_authority",
             "roles",
             "search",
         },
@@ -291,6 +292,7 @@ def test_response_fields_and_a_stale_job_move_has_no_current_revision(build_scen
             "list_topics": await planner.call(client, "list_topics"),
         }
         assert {name: set(answer) for name, answer in got.items()} == expected
+        assert got["whoami"]["role_job_authority"] is True
         assert set((await planner.call(client, "list_jobs"))[0]) == expected["get_job"] - {"body"}
         stale = await planner.call(client, "move_job", job_id=job["job_id"], to_state="review", expected_revision=1)
         assert stale.get("error") == "stale_revision" and set(stale) == {"error", "detail"}, stale

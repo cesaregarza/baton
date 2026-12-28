@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from urllib.parse import parse_qsl, urlsplit
 
@@ -18,15 +19,38 @@ SINGLE_HEADERS = ("host", "origin", "cookie", "content-type", "content-length", 
 MAX_BODY = 16 * 1024
 SEND_PATH = re.compile(r"/seat/c/([A-Za-z0-9_-]{1,64})/send")
 # Each POST route's fields; anything else, or a field given twice, is refused before it is read.
+ACCOUNT = {"pre", "username", "password"}
+NEW_PASSWORD = ACCOUNT | {"code", "confirm"}
 FIELDS = {
-    "/seat/login": ({"token", "pre"}, {"token", "pre"}),
+    "/seat/login": ({"token", "pre", "conversation"}, {"token", "pre"}),
+    "/seat/sign-in": (ACCOUNT | {"conversation"}, ACCOUNT),
+    "/seat/join": (NEW_PASSWORD, NEW_PASSWORD),
+    "/seat/reset": (NEW_PASSWORD, NEW_PASSWORD),
     "/seat/logout": ({"csrf"}, {"csrf"}),
     "/seat/ack": ({"csrf", "receipt"}, {"csrf", "receipt"}),
-    "send": ({"text", "reply_to", "csrf", "request_id"}, {"text", "csrf", "request_id"}),
+    "send": ({"text", "reply_to", "notify", "csrf", "request_id"}, {"text", "csrf", "request_id"}),
 }
 
 
-def _parse(config: Config, method: str, target: str, headers: list[tuple[str, str]], body: bytes) -> _Request:
+def _source(peer: str, forwarded: list[str]) -> str:
+    """Use one IPv4 address or IPv6 /64 for both form and password limits."""
+    source = peer
+    if peer in ("127.0.0.1", "::1") and len(forwarded) == 1 and "%" not in forwarded[0]:
+        source = forwarded[0].strip()
+    try:
+        address = ipaddress.ip_address(source)
+    except ValueError:
+        address = ipaddress.ip_address(peer)
+    if isinstance(address, ipaddress.IPv4Address):
+        return str(address)
+    if address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return str(ipaddress.IPv6Network((address, 64), strict=False))
+
+
+def _parse(
+    config: Config, method: str, target: str, headers: list[tuple[str, str]], body: bytes, peer: str
+) -> _Request:
     named: dict[str, list[str]] = {}
     for name, value in headers:
         named.setdefault(name.lower(), []).append(value)
@@ -55,7 +79,7 @@ def _parse(config: Config, method: str, target: str, headers: list[tuple[str, st
         if route not in FIELDS:
             raise _Refusal(_not_found())
         form = _form(one, body, *FIELDS[route])
-    return _Request(method, url.path, url.query, cookies, form)
+    return _Request(method, url.path, url.query, cookies, form, _source(peer, named.get("x-forwarded-for", [])))
 
 
 def _cookies(header: str) -> dict[str, str]:

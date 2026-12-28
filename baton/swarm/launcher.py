@@ -805,15 +805,75 @@ def require_guest_seat(me: dict[str, Any], workspace: str) -> None:
         raise Forbidden(f"this host does not serve the workspace {workspace!r}")
 
 
+def preview(
+    host: str,
+    bearer: str,
+    *,
+    workspace: str,
+    provider: str,
+    model: str,
+    agents: int | None,
+    assignments: str | None,
+    goal: str | None,
+    concurrency: int | None,
+    timeout: float,
+    record: str | None,
+    rollout: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Read the host and validate a CLI plan. No provider commands, claims or record creation."""
+    client = _client(provider, None)
+    agents, work = _workload(workspace, agents, assignments)
+    concurrency = _require_bounds(workspace, model, agents, goal, concurrency, timeout)
+    plan = dict(workspace=workspace, provider=provider, model=model)
+    draw = _ordinary_draw(plan, work, agents, record, rollout)
+    _workers(plan, client, draw, None)
+    shared = queue.configured()
+    if record is not None:
+        receipts.check_destination(Path(record), shared.path if shared else None)
+    me = _ask(host, bearer, "whoami", {} if goal is not None else {"swarm_goal_for": workspace})
+    _check_goal(me, workspace, goal)
+    listed = _ask(host, bearer, "list_topics", {}).get("topics")
+    if not isinstance(listed, list) or not all(isinstance(t, dict) for t in listed):
+        raise InvalidRequest("Could not verify topics on this host")
+    available = [t for t in listed if isinstance(t.get("members"), list) and len(t["members"]) >= 2]
+    warnings = []
+    if me.get("guest_board_access") is not True:
+        warnings.append("Board-wide guest access is unconfirmed. Check roles.guest.can_view_all_conversations.")
+    if not available:
+        warnings.append("For new threads, use create_topic with two named members and a role with can_create_topics.")
+    if record is None:
+        warnings.append("Add --record to reopen this run in the dashboard.")
+    return {
+        "dry_run": True,
+        "workspace": workspace,
+        "provider": provider,
+        "agents": agents,
+        "concurrency": concurrency,
+        "timeout": timeout,
+        "recording": record is not None,
+        "rollout": draw is not None,
+        "guest_board_access": me.get("guest_board_access") is True if "guest_board_access" in me else None,
+        "topics": len(listed),
+        "topics_with_members": len(available),
+        "warnings": warnings,
+        "cost": "A real launch may incur charges. Baton sets no dollar or token cap.",
+        "unchecked": "Provider installation, login, model availability and posting quotas are checked separately.",
+    }
+
+
 def _preflight(host: str, bearer: str, workspace: str, goal: str | None) -> str:
     """Check the login and workspace once, before any seat is bound, and settle the run's goal.
 
     A launch with no goal of its own asks this same call for the workspace's standing goal.
     """
     me = _ask(host, bearer, "whoami", {} if goal is not None else {"swarm_goal_for": workspace})
+    return _check_goal(me, workspace, goal)
+
+
+def _check_goal(me: dict[str, Any], workspace: str, goal: str | None) -> str:
     require_guest_seat(me, workspace)
     goal = goal if goal is not None else me.get("swarm_goal")
-    if not usable_swarm_goal(goal):
+    if goal is None or not usable_swarm_goal(goal):
         raise InvalidRequest(
             f"the host gave no usable swarm_goal for the workspace {workspace!r}; set it under [workspace] "
             "on the host, or pass --goal"

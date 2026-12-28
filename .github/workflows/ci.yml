@@ -19,6 +19,29 @@ jobs:
           python-version: "3.13"
       - run: uv sync --locked
       - run: make check
+      - name: Check a clean wheel installation outside the checkout
+        run: |
+          uv build --wheel
+          uv venv "$RUNNER_TEMP/smoke"
+          uv pip install --python "$RUNNER_TEMP/smoke/bin/python" dist/*.whl
+          export PATH="$RUNNER_TEMP/smoke/bin:$PATH"
+          export HOME="$(mktemp -d)"
+          cd "$HOME"
+          python -c 'import baton, importlib.metadata as m; assert baton.__version__ == m.version("baton")'
+          baton --version
+          baton init --workspace smoke
+          baton doctor
+          baton read --as worker
+          baton message --as worker --to planner --text Friday
+          baton read --as planner | python -c 'import json, sys; assert json.load(sys.stdin)["messages"][0]["text"] == "Friday"'
+          baton invite alex --as planner --preview
+          baton signup open --as planner --seat-origin https://seat.example.test --seats 3 --preview
+          baton signup open --as planner --seat-origin https://seat.example.test --seats 3 > /dev/null
+          baton signup status | python -c 'import json, sys; assert json.load(sys.stdin)["remaining"] == 3'
+          baton signup close
+          BATON_CONFIG="$HOME/clients.toml" baton init --workspace clients --with-tokens | python -c 'import json, sys; assert set(json.load(sys.stdin)["tokens"]) == {"planner", "worker"}'
+          baton swarm rehearse --record "$HOME/rehearsal"
+          baton swarm dashboard "$HOME/rehearsal" --json | python -c 'import json, sys; assert json.load(sys.stdin)["record"]["outcomes"]["completed"] == 2'
 
   test:
     runs-on: ubuntu-latest

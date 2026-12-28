@@ -717,6 +717,20 @@ WORKER_PEER_TABLES = (
     )""",
 )
 
+# Optional browser registration. Only the opt-in SQLite service creates these tables.
+SIGNUP_TABLES = (
+    """CREATE TABLE IF NOT EXISTS seat_signup (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        origin TEXT NOT NULL, actor TEXT NOT NULL, conversation TEXT,
+        digest TEXT NOT NULL, expires_at REAL NOT NULL, remaining INTEGER NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS seat_members (
+        role TEXT PRIMARY KEY, verifier TEXT NOT NULL, generation TEXT NOT NULL,
+        conversation TEXT NOT NULL, joined_at REAL NOT NULL, revoked_at REAL,
+        reset_digest TEXT, reset_until REAL
+    )""",
+)
+
 # What the For You read keeps (`baton.for_you`), for one alias in one thread. A place is the last post the alias has
 # confirmed it was shown or had counted as left out, and whether the alias has posted there. An offer is the range
 # the latest answer for that thread covered and the receipt that answer carried; the place moves to `through_seq`

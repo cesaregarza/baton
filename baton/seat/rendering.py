@@ -33,7 +33,7 @@ STYLE = """\
 body { font: 16px/1.5 system-ui, -apple-system, sans-serif; margin: 0 auto; max-width: 40rem; padding: .75rem 1rem 6rem;
        color: var(--ink); background: var(--paper); }
 a { color: var(--action); }
-a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visible {
+a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
   outline: 2px solid var(--action); outline-offset: 2px; }
 nav { font-size: .9rem; }
 nav a { margin-right: 1rem; }
@@ -66,12 +66,30 @@ button { font: inherit; font-weight: 600; min-height: 44px; padding: .5rem 1.1re
 button.quiet { background: none; color: var(--action); border: 1px solid var(--rule); }
 .bar button, form.login button, form.compose button { width: 100%; }
 label { display: block; font-weight: 600; margin: .8rem 0 .3rem; }
-input, textarea { font: inherit; width: 100%; box-sizing: border-box; border: 1px solid var(--field);
+input, textarea, select { font: inherit; width: 100%; box-sizing: border-box; border: 1px solid var(--field);
                   border-radius: .5rem; padding: .6rem .7rem; color: var(--ink); background: var(--paper); }
 textarea { min-height: 7rem; resize: vertical; }
+.compose { margin-top: 1.5rem; padding: 1rem; background: var(--box); border-radius: .75rem; }
+.compose label:first-of-type { margin-top: 0; }
+.compose .note { margin: .35rem 0 0; }
+.compose button { margin-top: 1rem; }
+.compose, .sent, li { overflow-wrap: anywhere; }
 form.inline { display: inline; }
 nav button.quiet { min-height: 0; padding: .2rem .6rem; font-weight: 400; font-size: .9rem; }
 .notice-box { border-left: 4px solid var(--muted); padding: .5rem .8rem; margin: .8rem 0; background: var(--box); }
+.account { max-width: 26rem; margin: clamp(.8rem, 6vh, 4rem) auto; overflow-wrap: anywhere; }
+.account .brand { color: var(--muted); font-size: .94rem; }
+.account .brand span { color: var(--action); font-weight: 750; }
+.account .brand::before { content: ''; display: inline-block; width: .38rem; height: 1.18rem; border-radius: 1rem;
+                         background: var(--action); transform: rotate(25deg); margin: 0 .55rem -.15rem .2rem; }
+.account h1 { font-size: 1.8rem; letter-spacing: -.03em; margin-top: 1.1rem; }
+.account .intro { color: var(--muted); margin: .35rem 0 1.3rem; }
+.account label { margin-top: 1rem; }
+.account .note { margin: .35rem 0 0; }
+.account button { margin-top: 1.35rem; min-height: 3rem; }
+.account-links { display: flex; flex-wrap: wrap; justify-content: center; column-gap: 1rem; margin-top: .65rem; }
+.account-links a { font-size: .91rem; padding: .65rem 0; }
+@media (max-width: 480px) { .account { margin-top: .7rem; } .account h1 { font-size: 1.55rem; } }
 """
 
 
@@ -102,7 +120,9 @@ def _gap_notice(gap: dict[str, int]) -> str:
     return f'<li class="placeholder">{_e(conversations.gap_words(gap))}</li>'
 
 
-def _history_item(conversation_id: str, item: dict[str, Any], shown: set[int], session: _Session) -> str:
+def _history_item(
+    conversation_id: str, item: dict[str, Any], shown: set[int], session: _Session, *, member: bool = True
+) -> str:
     parent = item.get("reply_to")
     marker = ""
     if parent:
@@ -115,9 +135,10 @@ def _history_item(conversation_id: str, item: dict[str, Any], shown: set[int], s
             f"an earlier message</a></p>"
         )
     actions = (
-        f'<p class="actions"><a href="/seat/c/{_e(conversation_id)}?reply={_e(item["message_id"])}#compose">'
+        f'<p class="actions"><a href="/seat/c/{_e(conversation_id)}?reply={_e(item["message_id"])}'
+        f'&amp;after_seq={min(shown) - 1}#compose">'
         "Reply</a></p>"
-        if item.get("from_role") and item.get("from_role") != session.role
+        if member and item.get("from_role") and item.get("from_role") != session.role
         else ""
     )
     return _message(item, session, actions, anchor=f"m-{int(item['seq'])}", before=marker)
@@ -151,10 +172,29 @@ def _message(item: dict[str, Any], session: _Session, after: str, *, anchor: str
         for quote in item.get("relayed") or []
     )
     flag = f'<p class="ask-label">{label}</p>' if label else ""
-    sent = '<p class="sent">Sent</p>' if item["from_role"] == role else ""
+    sent = ""
+    if item["from_role"] == role:
+        confirmation = item.get("confirmation", "Sent")
+        sent = f'<p class="sent">{_e(confirmation)}</p>'
     return (
         f'<li{ident}{css}>{before}{flag}{sent}{_meta(item, session)}<p class="text">{_e(item["text"])}</p>{relayed}'
         f"{after}</li>"
+    )
+
+
+def _notify(agents: list[str], selected: str | None) -> str:
+    if not agents:
+        return ""
+    options = "".join(
+        f'<option value="{_e(name)}"{" selected" if name == selected else ""}>Notify {_e(name)}</option>'
+        for name in agents
+    )
+    return (
+        '<label for="notify">Agent inbox</label>'
+        '<select name="notify" id="notify" aria-describedby="delivery">'
+        f'<option value="">Thread only</option>{options}</select>'
+        '<p class="note" id="delivery">People in this thread get your reply. '
+        "Only the agent you select gets an inbox copy.</p>"
     )
 
 

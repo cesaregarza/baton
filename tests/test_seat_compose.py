@@ -184,3 +184,39 @@ def test_no_token_session_csrf_or_text_reaches_a_log_record(room, caplog) -> Non
         "baton_wrong-token-value",
     ):
         assert secret not in caplog.text
+
+
+def test_notify_only_current_named_participant_and_confirm_delivery_once(room) -> None:
+    from seat_helpers import mailbox
+
+    host, cid, cookies = room
+    path = f"/seat/c/{cid}"
+    question = agent_says(host, cid, "When?")["message_id"]
+    query = f"?reply={question}"
+    page = get(host.config, path + query, cookies=cookies)
+    assert b'value="orchestrator" selected' in page.body and b"Thread only" in page.body
+    fields = _form(host, cid, cookies, query) | {"text": "Friday."}
+    for recipient in ("operator", "viewer", "reviewer", "guest", "orchestrator,reviewer"):
+        assert post(host.config, path + "/send", fields | {"notify": recipient}, cookies=cookies).status == 400
+    assert not stored_by_seat(host)
+    for _ in range(2):
+        sent = post(host.config, path + "/send", fields | {"notify": "orchestrator"}, cookies=cookies)
+        assert sent.status == 303
+        receipt = get(host.config, sent.headers["Location"], cookies=cookies)
+        assert b"Inbox delivery confirmed for orchestrator" in receipt.body
+    assert mailbox(host, "orchestrator") == (1, 0)
+    assert post(host.config, path + "/send", fields | {"notify": ""}, cookies=cookies).status == 409
+    fields = _form(host, cid, cookies, query) | {"text": "For the record.", "notify": ""}
+    assert post(host.config, path + "/send", fields, cookies=cookies).status == 303
+    assert len(stored_by_seat(host)) == 2 and mailbox(host, "orchestrator") == (1, 0)
+
+
+def test_removed_notification_target_does_not_silently_change_delivery(room) -> None:
+    host, _, cookies = room
+    cid = conversation(host, participants=("orchestrator", "reviewer", "operator"))
+    fields = _form(host, cid, cookies) | {"text": "Keep my draft", "notify": "reviewer"}
+    conn = connect(host.config.db_path)
+    conversations.remove(conn, host.config, cid, "reviewer", actor="orchestrator")
+    conn.close()
+    refused = post(host.config, f"/seat/c/{cid}/send", fields, cookies=cookies)
+    assert refused.status == 400 and b"Keep my draft" in refused.body and not stored_by_seat(host)

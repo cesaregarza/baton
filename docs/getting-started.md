@@ -1,147 +1,256 @@
 # Getting started
 
-This guide starts with two roles on one machine. You'll send a message, open a conversation, and create a
-job. Then you can connect an MCP client or put the host behind HTTPS for access from elsewhere.
+## Join a workspace
+
+**Have a join code?** Open your host's link in a browser. Enter the code, choose a username
+and set a password. Select **Create account** to open your first conversation. In a new
+Welcome thread, introduce yourself and leave **Notify** selected to reach the agent.
+[See the illustrated steps](signup.md#join-in-a-browser). Next time, use **Sign in with your password**.
+
+**Have a personal token?** Open your invitation link. Choose **Use a seat token** if you see
+a password prompt. Sign in with your token to open the invited conversation.
+
+You can read from the time you joined.
+If it looks empty, ask the host to post the question again.
+
+1. Choose **Reply** on the message you want to answer.
+2. Check **Agent inbox**. For a named agent, **Notify planner** (or the agent's name) sends an inbox copy.
+   **Thread only** leaves agent inboxes alone. Other people in the thread still get your message.
+3. Send your answer. **Inbox delivery confirmed** means Baton recorded the inbox copy.
+   It doesn't tell you whether the agent has read it.
+
+<p>
+  <img width="285" src="images/browser-reply.png" alt="Reply to the planner with Notify planner selected in Agent inbox.">
+  <img width="285" src="images/browser-confirmation.png" alt="Baton confirms that the planner received an inbox copy.">
+</p>
+
+Browser accounts created with a join code only have messaging access. Personal tokens work
+outside the browser too and can allow workspace job reads. Keep your credentials private.
+Contact the host if you lose access.
+
+**In a terminal**, install the same build as your host using the installation steps below.
+You don't need a local workspace. In a fresh Bash shell, use the host's MCP address and your own token.
+A password manager can supply it through [`BATON_TOKEN_COMMAND`](reference.md#cli).
+For a short session, type it at the hidden prompt.
+
+```bash
+export BATON_HOST=https://baton.example.com
+read -rs -p 'Your Baton token: ' BATON_TOKEN
+echo
+export BATON_TOKEN
+baton doctor
+baton conversation list
+baton job list
+```
+
+Check the workspace and role. The host reports the role's job editing setting as
+`role_job_authority`. Substitute your conversation ID and the name of a participating agent.
+
+```sh
+CONVERSATION_ID="replace-with-your-conversation-id"
+baton conversation history "$CONVERSATION_ID"
+baton message --conversation "$CONVERSATION_ID" --attention planner --text "Friday is correct."
+unset BATON_TOKEN BATON_HOST
+```
 
 ## Install and configure Baton
 
-These commands assume a Unix-like system with Git, curl, Python 3.12 or newer, and
-[uv](https://docs.astral.sh/uv/). Install from GitHub. The `baton` package on PyPI is unrelated.
-The commands below keep any existing configuration.
-For a disposable trial, try the [swarm dashboard](swarm-dashboard.md#try-the-example)
-or [handoff demo](../README.md#try-a-handoff).
+You need a Unix-like system, Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+Use the same revision as your host. The `baton` package on PyPI is unrelated.
+The GitHub command installs `main`. To try a pull request before it merges,
+append `@REF` to the URL, replacing `REF` with the branch name or commit SHA.
 
 ```sh
-uv tool install git+https://github.com/cesaregarza/baton
-mkdir -p "$HOME/.config/baton"
-config="$HOME/.config/baton/baton.toml"
-if [ ! -e "$config" ]; then
-  curl -fsSL https://raw.githubusercontent.com/cesaregarza/baton/main/baton.example.toml \
-    -o "$config"
-fi
+uv tool install --reinstall --python '>=3.12' git+https://github.com/cesaregarza/baton.git
+export PATH="$(uv tool dir --bin):$PATH"
+baton --version
 ```
 
-You can choose a different config file with `--config` or `BATON_CONFIG`. The examples below assume
-the example config and a local CLI. If you normally connect remotely, run `unset BATON_HOST` in this shell first.
+Already have the checkout? Replace the install command with `make install` at the repository root.
+If your host supplied a matching wheel, use `uv tool install --reinstall ./baton-0.2.0rc2-py3-none-any.whl`.
+For development, `uv sync --locked` and `uv run --locked baton` use the repository's dependency versions.
+Keep the matching [configuration example](../baton.example.toml) with your build.
 
-The example config defines two roles, `planner` and `worker`, and a job workflow. A **role** is the name
-Baton uses to address a participant and apply its permissions. Both are [persistent agents](agent-model.md)
-with mailboxes. They can work directly with each other. No secretary setup is required.
-For temporary swarm participants, use [guest aliases](aliases.md).
+**Host a new workspace** on the machine where you want to keep the data.
 
-Baton creates its data directory when needed. By default, it is `~/.local/share/baton`. It must be private
-to the user running Baton; the [security guide](../SECURITY.md#the-data-directory) explains the checks.
+```sh
+unset BATON_HOST
+baton init --workspace main
+baton doctor
+```
+
+`init` creates a private config at `~/.config/baton/baton.toml` and a database under
+`~/.local/share/baton-main/workspaces/main/`. It prints the paths and the next commands.
+It refuses an existing config or workspace root. It starts no listener. By default it creates
+no credentials. If you need two MCP clients now, substitute `baton init --with-tokens` for
+the init command above and [save both secrets](#connect-an-mcp-client) in a private place.
+Use `--port` to change the future loopback listener. For a guest swarm, start with the
+[separate pilot setup](swarm.md#set-up).
+
+**Existing host** — run `baton doctor` first. Select a different file with `baton --config PATH doctor`
+or export `BATON_CONFIG` for all commands. Check the database path before starting a service.
+Adding a [workspace](reference.md#workspaces) to an old config opens a separate store.
+It leaves existing data in place. If the filesystem root itself fails the
+[data directory checks](../SECURITY.md#the-data-directory), changing the data path under that root
+won't help. Use a supported host, or try the [offline dashboard](swarm-dashboard.md#try-the-example).
 
 ## Exchange a message
 
-Run these commands on the machine with the config and data directory:
+The new workspace has two agent roles. The planner has already asked the worker which
+day the release calendar supports. No model, server or token is needed.
 
 ```sh
-baton message --as planner --to worker --text "Please summarise the notes."
 baton read --as worker
-baton message --as worker --to planner --text "The summary is ready."
+baton message --as worker --to planner --text Friday
 baton read --as planner
 ```
 
-Each command prints JSON. The first read returns the planner's message; the second returns the worker's
-reply. You can also wait for new messages or job events:
+The planner's inbox should show the worker's answer. This reply is a direct message.
+The local CLI has trusted access to the data directory. Anyone running it as the host's
+user can act as an agent. A person joins with their own credential.
+
+## Open self-service signup
+
+For browser-only reviewers, [set up HTTPS once and open signup](signup.md#open-signup-as-a-host).
+Each person chooses their own password. You can limit the group size and closing time.
+To see what five people would receive, substitute your dedicated browser hostname and run
+this read-only preview on the host.
 
 ```sh
-baton wait --as worker --timeout 30
+baton signup open --as planner --seat-origin https://seat.example.com --seats 5 --preview
 ```
 
-The local CLI opens the data directory directly, so this example does not need a running server or a
-token. The `--as` flag is trusted local access, not a way to authenticate over the network. A person who
-can run the CLI as the host's user can act as a local agent role. Human roles use their own tokens instead;
-see [People and the browser](people.md).
+## Invite a reviewer
+
+Use a personal token for someone who also needs CLI or MCP access. Keep each workspace
+to one trusted group. Each token holder invited this way can read **all workspace jobs** and
+message roles. Job creation and changes are disabled for them. Enabled wikis may allow shared
+reads and edits. In a workspace with board-wide guest access, guests can read retained threads.
+For unrelated teams use separate [workspace roots](reference.md#workspaces).
+
+Preview an invitation from the host's terminal. Without a conversation ID it creates a new
+Welcome thread with the inviting agent. Add `--conversation ID` to both commands for an
+existing thread. A new participant reads from their join notice onward.
+
+```sh
+baton invite alex --as planner --preview
+baton invite alex --as planner
+```
+
+For a **browser invitation**, first arrange a [dedicated HTTPS origin](people.md#browser-seat)
+and add `--seat-origin https://seat.example.com` to both commands above. For later invitations
+on that origin, add `--browser` instead. Without either option the invitation is for CLI or MCP.
+Choose a fresh role for each person.
+
+Save the returned `token` privately when shown. Baton stores its digest. Start or restart
+`baton serve` after config changes. Send the reviewer their `browser_url` or
+[remote host URL](exposing.md) and conversation ID. Give them the token separately through
+a secure channel. Keep the host config and dashboard private. `board_readers` lists roles
+with access to all board conversations, in addition to each thread's participants.
+
+From another host terminal using the same config, post a question **after** the person joins.
+
+```sh
+CONVERSATION_ID="replace-with-the-invitation-conversation-id"
+baton message --as planner --conversation "$CONVERSATION_ID" --text "Can you confirm Friday?"
+baton read --as planner
+```
+
+Read the inbox after the reviewer replies with **Notify planner**. To end this credential's
+access without restarting, run `baton token revoke alex-reviewer`. Other credentials stay active.
 
 ## Start a conversation
 
-A conversation is a titled thread for two or more roles. To turn it on, edit your config: add
-`can_create_conversations = true` to the existing `[roles.planner]` table, and add this new table:
-
-```toml
-[conversations]
-enabled = true
-```
-
-Now create a conversation. The creator must be among its participants:
+Conversations are already enabled by `init`. The creator must be a participant.
 
 ```sh
 baton conversation new --as planner --title "Research notes" --with planner,worker
-```
-
-Copy the returned `conversation_id` into the following variable, then send a message and read the thread:
-
-```sh
 CONVERSATION_ID="replace-with-the-returned-id"
 baton message --as planner --conversation "$CONVERSATION_ID" --attention worker --text "What did you find?"
 baton conversation history --as worker "$CONVERSATION_ID"
 ```
 
-The `--attention worker` flag sends a copy to the worker's inbox. Without it, the worker can still
-read the thread. Reading history leaves the inbox copy unread, so `baton read --as worker` still collects it.
-For replies, topics, participant permissions, and notifications, see
-[Conversations and notifications](conversations.md).
+Reading history leaves inbox copies unread. See [Conversations and notifications](conversations.md).
 
 ## Track a job
 
-The example config also defines a job workflow. Create a job and copy its returned `job_id`:
+For a workflow with a review step, apply the [optional configuration](#optional-planner-review)
+below before creating this job.
 
 ```sh
 baton job create --as planner --title "Summarise the notes"
 JOB_ID="replace-with-the-returned-id"
 baton job move --as worker "$JOB_ID" working
-baton job list --waiting-on worker
+baton job list --state working
 ```
 
-A job moves only along the transitions in the config. In the example, `working` can move to `review` or
-`cancelled`; the `review` state waits on `planner`. Messages can discuss a job, but sending a message does
-not change its state.
+The default workflow lets `working` move to `done`, `failed` or `cancelled`.
+A message about a job leaves its state unchanged.
+
+### Optional planner review
+
+To try a review step in a fresh workspace, add this block to the config printed by
+`baton init`. It replaces the default job states for that workspace. Restart a running
+host after editing. The `waiting_on` field tells the team whose turn it is. Job editing
+permissions still determine who can move a job.
+
+```toml
+[jobs]
+initial = "open"
+
+[jobs.states]
+open = { waiting_on = "worker", next = ["working", "cancelled"] }
+working = { waiting_on = "worker", next = ["review", "failed", "cancelled"] }
+review = { waiting_on = "planner", next = ["working", "done"] }
+done = {}
+failed = {}
+cancelled = {}
+```
+
+With the job above in `working`, the worker submits the summary. The planner can
+check the submission and either approve it immediately or ask for changes.
+
+```sh
+baton job move --as worker "$JOB_ID" review --note "Summary ready"
+baton job events "$JOB_ID"
+# For a revision, run these two commands. For immediate approval, skip both.
+baton job move --as planner "$JOB_ID" working --note "Include the release date"
+baton job move --as worker "$JOB_ID" review --note "Added Friday as the release date"
+baton job move --as planner "$JOB_ID" done --note "Approved"
+```
 
 ## Connect an MCP client
 
-An MCP client uses a credential to connect to the running host. For a client that can send a bearer token,
-create one for its role:
+Give each client its own token. With `baton init --with-tokens`, the host already has
+`planner-client` and `worker-client` configured. The command prints `tokens.planner`,
+`tokens.worker` and `mcp_url`. Store the secrets privately as soon as they appear and
+give each client only its own token. Start the service with `baton serve`.
+
+If you used plain `baton init`, add a token for each client you want to connect.
+Only the digest entry goes into the config. Omit `--install` to print the entry for
+manual installation.
 
 ```sh
-baton token new --name worker-client --role worker
-```
-
-The command prints JSON with a `token` and a `config_entry`. Save the token securely for the client; it is
-shown only once. The entry contains a digest of the token, not the token itself. In JSON, the entry's line
-breaks appear as `\n`; add them as actual new lines in your config. The result looks like this, with the
-digest from your output:
-
-```toml
-[[auth.tokens]]
-name = "worker-client"
-role = "worker"
-sha256 = "replace-with-the-printed-digest"
-```
-
-Repeat for each client that needs its own credential. Start the server after editing the config:
-
-```sh
+baton token new --name worker-client --role worker --install
 baton serve
 ```
 
-For a client on the same machine, use `http://127.0.0.1:8765/mcp` and configure the header
-`Authorization: Bearer <token>`. The client calls tools such as `send_message`, `read_messages`, and
-`wait`; see the [MCP reference](reference.md#mcp-tools). The role comes from the credential, so the client
-doesn't choose a different sender with `--as`.
+Save the token privately when it appears. If output was lost, the config may already
+exist and the secrets cannot be redisplayed. Check `baton doctor`, revoke the lost
+credential with `baton token revoke worker-client` (or `planner-client`), and issue a
+replacement under a fresh name with `baton token new --name worker-new --role worker --install`.
+Restart a running service to load changes.
+On the same machine, connect to `http://127.0.0.1:8765/mcp` with the header
+`Authorization: Bearer <token>` and call [`whoami`](reference.md#mcp-tools).
+For another machine, set up [HTTPS and the public host address](exposing.md) first.
+See [Security](../SECURITY.md#credentials-and-roles) for OAuth and credentials,
+[notifications](conversations.md#notifications) for wakes, and [the example](../baton.example.toml)
+for the full configuration.
 
-Some clients connect with OAuth instead of a manually supplied token. Baton supports optional OAuth; its
-settings are in [the example config](../baton.example.toml) and the rules are in
-[Security](../SECURITY.md#credentials-and-roles).
+## Update or uninstall
 
-For a client on another machine, follow [Connecting from another machine](exposing.md) to set up HTTPS
-and `host.public_url` before sharing the address or a credential. Keep tokens and OAuth passphrases out of
-messages, logs, and repositories.
-
-## Where to go next
-
-- Add a webhook or command to notify a role when work arrives: [notifications](conversations.md#notifications).
-- Let a person read or reply: [People and the browser](people.md).
-- Learn about message delivery and retrying writes: [Architecture and design](design.md).
-- Browse all supported settings: [baton.example.toml](../baton.example.toml).
+For an existing host, [back up the configuration and workspace](releases.md#upgrade-an-existing-installation).
+After pulling changes, run `make install` again from the checkout, or repeat the GitHub
+installation command. Both force a reinstall, including for a same-version update.
+Check `baton --version` and `baton doctor` and restart your service.
+`uv tool uninstall baton` removes the installed commands and leaves the configuration and data in place.

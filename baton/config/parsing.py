@@ -170,7 +170,7 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
         integrations=integrations,
         conversations=conversations,
         dashboard=dashboard,
-        seat=_seat(raw.get("seat", {}), roles, public_url, dashboard),
+        seat=_seat(raw.get("seat", {}), roles, public_url, dashboard, _signup(raw, roles, conversations)),
         search=search,
         indexer=indexer,
         aliases=_aliases(raw.get("aliases", {}), roles),
@@ -372,6 +372,9 @@ def _role(name: str, table: Mapping[str, Any]) -> Role:
     if not ROLE_NAME.fullmatch(name):
         raise ConfigError(f"role name {name!r} must match {ROLE_NAME.pattern}")
     table = _table(table, f"roles.{name}")
+    browser = _boolean(table, "browser", False, f"roles.{name}.browser")
+    if browser and (name == "guest" or table.get("human") is not True):
+        raise ConfigError(f"roles.{name}.browser requires a named human role")
     wake = _table(table.get("wake", {}), f"roles.{name}.wake")
     if sum(bool(wake.get(key)) for key in ("webhook", "command", "integration")) > 1:
         raise ConfigError(f"roles.{name}.wake may use only one of webhook, command and integration, not both")
@@ -423,6 +426,7 @@ def _role(name: str, table: Mapping[str, Any]) -> Role:
         display_only=_boolean(table, "display_only", False, f"roles.{name}.display_only"),
         display_name=str(table.get("display_name", "")),
         job_authority=_boolean(table, "job_authority", True, f"roles.{name}.job_authority"),
+        browser=browser,
     )
 
 
@@ -495,15 +499,31 @@ def _dashboard(table: Mapping[str, Any], roles: dict[str, Role], conversations: 
     )
 
 
-def _seat(table: Mapping[str, Any], roles: dict[str, Role], public_url: str, dashboard: Dashboard) -> Seat:
+def _signup(raw: dict[str, Any], roles: dict[str, Role], conversations: Conversations) -> bool:
+    table = _table(raw.get("signup", {}), "signup")
+    if set(table) - {"enabled"}:
+        raise ConfigError("signup accepts only enabled. Use baton signup open to set limits.")
+    if not _boolean(table, "enabled", False, "signup.enabled"):
+        return False
+    if not conversations.enabled or not _table(raw.get("seat", {}), "seat").get("enabled"):
+        raise ConfigError("signup requires conversations and an enabled HTTPS browser seat")
+    if any(name.startswith("member-") for name in roles):
+        raise ConfigError("The member- prefix is reserved for browser accounts while signup is enabled")
+    return True
+
+
+def _seat(
+    table: Mapping[str, Any], roles: dict[str, Role], public_url: str, dashboard: Dashboard, signup: bool
+) -> Seat:
     table = _table(table, "seat")
     if not _boolean(table, "enabled", False, "seat.enabled"):
         return Seat()
     role = table.get("role")
-    if role not in roles or not roles[role].human or roles[role].display_only:
+    if role is None:
+        if not signup and not any(entry.browser for entry in roles.values()):
+            raise ConfigError("enable browser = true for a human role or set seat.role")
+    elif not isinstance(role, str) or role == "guest" or role not in roles or not roles[role].human:
         raise ConfigError(f"seat.role must name a configured human role (human = true, not display_only); got {role!r}")
-    if role == dashboard.viewer_role:
-        raise ConfigError("seat.role may not be the dashboard's viewer_role")
     origin = str(table.get("origin", ""))
     if not SEAT_ORIGIN.fullmatch(origin):
         raise ConfigError(
@@ -539,6 +559,7 @@ def _seat(table: Mapping[str, Any], roles: dict[str, Role], public_url: str, das
         ) from None
     return Seat(
         enabled=True,
+        signup=signup,
         role=role,
         listen_host=listen_host,
         listen_port=_number(table, "listen_port", 8767, "seat.listen_port", 1, 65535, integer=True),

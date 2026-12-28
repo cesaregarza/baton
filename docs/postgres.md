@@ -100,9 +100,10 @@ What cannot be written once is a method of `Connection` in `database/driver.py`,
 | `max_parameters` | The library's limit | 65535 |
 | `driver_error` | `sqlite3.Error` | `psycopg.Error` |
 
-A complete workspace already has every optional table, so no feature reaches that refusal. A version 1 store has none:
-there worker assignments, result review, peer questions and For You are refused, even to the owner role, and the store
-stays unchanged and ready for `upgrade_workspace`.
+A complete workspace has every optional table for supported PostgreSQL features.
+[Browser signup](signup.md) is SQLite-only. Its `seat_signup` and `seat_members` tables are outside this port.
+A version 1 store has no optional tables. It refuses worker assignments, result review, peer questions and
+For You, even for the owner role. The store stays unchanged and ready for `upgrade_workspace`.
 
 Search is the one other difference in SQL. [Search on PostgreSQL](postgres-search.md) has its rules and ranking.
 

@@ -136,6 +136,18 @@ def check(path: Path) -> None:
         pass
 
 
+@contextmanager
+def checked_parent(path: Path, *, create: bool = False) -> Generator[int]:
+    """Hold a checked path for a config file or workspace root. Siblings may be unrelated files."""
+    path = canonical(path)
+    fd = _walk(path, create=create)
+    try:
+        _check_ancestor(os.fstat(fd), path)
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def open_file(dir_fd: int, name: str, flags: int, *, directory: Path) -> int:
     """Open `name` inside a checked directory without following links; new files are 0600."""
     try:
@@ -260,6 +272,12 @@ def _open_dir(dir_fd: int, name: str, path: Path) -> int:
 
 def _check_ancestor(info: os.stat_result, path: Path) -> None:
     if info.st_uid not in (0, os.geteuid()):
+        if path == Path("/"):
+            raise UnsafeDataDir(
+                path,
+                f"(filesystem root) is owned by uid {info.st_uid}",
+                "use a host where root or you own /, or try baton swarm dashboard --demo --json",
+            )
         raise UnsafeDataDir(
             path, f"(a parent) is owned by uid {info.st_uid}", "put data_dir under directories owned by root or you"
         )

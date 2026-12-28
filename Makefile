@@ -1,4 +1,4 @@
-.PHONY: check lint format format-check typecheck test
+.PHONY: check lint format format-check typecheck test install
 
 UV ?= uv
 
@@ -13,6 +13,10 @@ format-check:
 
 typecheck:
 	$(UV) run --locked ty check
+
+install:
+	$(UV) tool install --reinstall --python '>=3.12' .
+	@echo 'For a new workspace, run baton init. See baton init --help for optional MCP credentials.'
 
 format:
 	$(UV) run --locked ruff check --select I --fix .

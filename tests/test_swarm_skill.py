@@ -182,7 +182,8 @@ def test_the_skills_example_leaves_a_private_trail_and_reads_a_crashed_run_witho
 
 def test_the_documented_commands_parse_and_an_installed_copy_is_compared_with_the_shipped_skill(tmp_path):
     seen = set()
-    for script in blocks(DOCS.read_text(), "sh"):
+    docs = DOCS.read_text()
+    for script in blocks(docs, "sh") + blocks(docs, "bash"):
         for line in script.replace("\\\n", " ").splitlines():
             words = shlex.split(line, comments=True)
             if words[:1] == ["baton"]:
@@ -191,6 +192,12 @@ def test_the_documented_commands_parse_and_an_installed_copy_is_compared_with_th
                 # Each example is named by its command and the one under it, so none passes unseen.
                 seen.add((parsed.command, getattr(parsed, f"{parsed.command}_command", None)))
     assert seen == {
+        ("init", None),
+        ("doctor", None),
+        ("token", "new"),
+        ("serve", None),
+        ("swarm", "rehearse"),
+        ("swarm", "dashboard"),
         ("swarm", "launch"),
         ("swarm", "status"),
         ("swarm", "inspect"),

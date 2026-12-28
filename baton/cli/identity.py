@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import sys
 from typing import Any
 
@@ -18,9 +19,10 @@ GRANT_KEY_NOTE = (
 
 def add_commands(commands: Any) -> None:
     token = commands.add_parser("token", help="bearer tokens").add_subparsers(dest="token_command", required=True)
-    new = token.add_parser("new", help="make a token for a role; prints it once, with the config entry")
+    new = token.add_parser("new", help="make a token for a role and print it once", allow_abbrev=False)
     new.add_argument("--name", required=True)
     new.add_argument("--role", dest="token_role", required=True)
+    new.add_argument("--install", action="store_true", help="save only the digest entry in the local config")
     new.set_defaults(handler=new_token)
     revoke = token.add_parser("revoke", help="end a configured token from its next call on, with no restart")
     revoke.add_argument("name", help="the token's auth.tokens name")
@@ -167,17 +169,34 @@ def events_status(config: Config, args: argparse.Namespace) -> dict[str, Any]:
 
 
 def new_token(config: Config, args: argparse.Namespace) -> dict[str, Any]:
+    return issue(
+        config, args.name, args.token_role, install=getattr(args, "install", False), path=getattr(args, "config", None)
+    )
+
+
+def issue(config: Config, name: str, role: str, *, install: bool = False, path: str | None = None) -> dict[str, Any]:
     from baton.auth import new_token as create_token
 
-    if config.require_role(args.token_role).display_only:
-        raise ConfigError(f"{args.token_role} is display_only: a role that only displays never holds a credential")
-    if any(entry.name == args.name for entry in config.tokens):
+    if config.require_role(role).display_only:
+        raise ConfigError(f"{role} is display_only: a role that only displays never holds a credential")
+    if any(entry.name == name for entry in config.tokens):
         raise ConfigError(
-            f"a token named {args.name!r} is already configured; token names must be unique, so "
+            f"a token named {name!r} is already configured; token names must be unique, so "
             "pick another name (or revoke and remove the old one first)"
         )
     token_value, digest = create_token()
-    entry = f'[[auth.tokens]]\nname = "{args.name}"\nrole = "{args.token_role}"\nsha256 = "{digest}"'
+    entry = f'[[auth.tokens]]\nname = {json.dumps(name, ensure_ascii=False)}\nrole = "{role}"\nsha256 = "{digest}"'
+    if install:
+        from baton.cli.settings import install_entry
+
+        with install_entry(path, config, entry):
+            return {
+                "name": name,
+                "role": role,
+                "token": token_value,
+                "installed": True,
+                "note": "Save the token privately now. Start or restart baton serve to load the digest.",
+            }
     return {
         "token": token_value,
         "config_entry": entry,

@@ -1,8 +1,10 @@
 # People and the browser
 
-A person can read Baton's conversations in a read-only dashboard, or participate as a human role through
-the CLI or a browser seat. These are separate features: the dashboard has no login and cannot send
-messages; the seat signs one person in and lets them reply as their own role. Both are optional.
+The [dashboard](#read-only-dashboard) shows one viewer's conversations to everyone who can reach it.
+The [browser seat](#browser-seat) gives each authorized person their own sign-in, inbox and replies.
+Both are optional. For a group of reviewers, [open self-service signup](signup.md). Each person
+gets a browser account for messaging. To give a reviewer CLI or MCP access as well,
+[invite them by name](getting-started.md#invite-a-reviewer).
 
 ## Human roles
 
@@ -12,16 +14,19 @@ Mark a role as human in the config:
 [roles.operator]
 description = "The person running Baton"
 human = true
+job_authority = false
 can_create_conversations = true
 ```
 
-Create a bearer token for that role and add the printed config entry:
+A human flag alone leaves job editing enabled. The explicit setting above keeps job reads available
+across the workspace and denies creating and moving jobs. For a reviewer, omit conversation creation
+unless they need it. Install a bearer token for this role and restart the server.
 
 ```sh
-baton token new --name operator-laptop --role operator
+baton token new --name operator-laptop --role operator --install
 ```
 
-A human role uses its own bearer token. It cannot be granted through OAuth, selected with the local CLI's
+A configured human role uses its own bearer token. It cannot be granted through OAuth, selected with the local CLI's
 `--as` flag, or mapped from a guest alias. Messages sent through it carry `author_kind: human`; messages
 from agent roles carry `agent`. Baton records that marker at send time. A later config change does not
 rewrite old messages.
@@ -40,11 +45,12 @@ export BATON_TOKEN_COMMAND="security find-generic-password -s baton -w"  # macOS
 baton conversation list
 CONVERSATION_ID="replace-with-the-returned-id"
 baton conversation history "$CONVERSATION_ID"
-baton message --conversation "$CONVERSATION_ID" --text "Let's ship on Friday."
+baton message --conversation "$CONVERSATION_ID" --attention planner --text "Let's ship on Friday."
 baton read
 ```
 
-Set `CONVERSATION_ID` to the ID returned by the list. `BATON_TOKEN` can also hold the token.
+Use the conversation ID returned by the list and replace `planner` with a participating agent.
+Omit `--attention planner` to post without notifying an agent. `BATON_TOKEN` can also hold the token.
 Use HTTPS when connecting from another machine; see [Connecting from another machine](exposing.md).
 
 If a token is exposed, `baton token revoke operator-laptop` ends it from its next call without a server
@@ -122,32 +128,48 @@ policy allows that one file from the dashboard's own origin, and nothing inline.
 
 ## Browser seat
 
-The browser seat lets one human role read conversations, acknowledge messages, and reply from a browser.
-It is off by default. It listens on loopback and needs a proxy that terminates HTTPS at the configured
-origin. Give the seat its own host name:
+The seat listens on loopback and is off by default. Use a dedicated HTTPS host name.
+Forward `/seat/` and its subpaths to `http://127.0.0.1:8767`, preserving the original
+`Host` header. **Even for an existing seat, the proxy must overwrite `X-Forwarded-For`**
+with one verified visitor IP on every request. Discard any incoming value from the browser.
+For nginx facing visitors directly, set `proxy_set_header X-Forwarded-For $remote_addr;`
+in each browser location. Baton groups sign-in limits by IPv4 address or IPv6 `/64`.
+See the [proxy examples](signup.md#set-up-https-once). Keep cookies, tokens and form
+bodies out of proxy logs.
+
+[Self-service signup](signup.md#open-signup-as-a-host) can configure the seat and issue
+a group code. Members choose passwords and never receive an API credential.
+To configure the first person with a personal token, use `baton invite alex --as planner --seat-origin https://seat.example.com`.
+Use `--browser` for later invitations. Preview either command with `--preview`.
+
+For manual token setup, edit the existing tables if present. A configured human needs
+their own bearer token and explicit browser access. If you already have a disabled `[seat]` table, invite the
+person without a browser option first, then enable the existing table and add `browser = true`
+to their role. Their invitation link is `https://seat.example.com/seat/c/CONVERSATION_ID`
+with your origin and the returned ID.
 
 ```toml
 [roles.operator]
 human = true
-display_name = "Alex Rivera"       # optional
+job_authority = false
+browser = true
+display_name = "Alex Rivera"
 
 [seat]
 enabled = true
-role = "operator"
 origin = "https://seat.example.com"
 listen_port = 8767
-# timezone = "America/Chicago"   # optional; defaults to UTC
+# timezone = "America/Chicago"
 ```
 
-The operator signs in with the human role's bearer token. Baton checks the token and keeps a session bound
-to that configured credential; it does not keep the pasted token. Every request checks the credential and
-revocation state. `baton token revoke operator-laptop` takes effect on the next request, and
-`baton seat logout-all` ends every seat session.
+Legacy `seat.role` still authorizes that single person alongside any roles with `browser = true`.
+To remove browser access, check both settings. A plain human role has no browser access by default.
+Restart after editing config, including when removing, rotating or reassigning a token.
 
-Removing, rotating, or reassigning a token **in the config** requires restarting the service: the running
-server uses the config it loaded at startup. Revocation via `baton token revoke` takes effect without a
-restart. The seat's session cookie is not an MCP bearer token; the original token retains its existing MCP
-scopes.
+Each session is tied to its own role and credential. Baton checks the credential and revocation
+state on every request. `baton token revoke operator-laptop` takes effect on the next request without
+a restart. `baton seat logout-all` ends every browser session. The session cookie only works on
+the seat. The bearer token retains the role's full MCP permissions.
 
 A browser sends a host's cookies to every service on that host name, including other ports. Baton refuses
 to share the seat's name with the MCP host or dashboard unless `same_host_trust_accepted = true` explicitly
@@ -171,7 +193,9 @@ the human role. Each form has a request ID bound to the session and conversation
 form twice stores one copy. Only a current participant can reply. Marking a message seen is not a reply
 or an approval.
 
-The seat cannot set `attention`. A post or reply from the seat reaches the other people's mailboxes and
-every participant's history, but no named agent's mailbox, and so wakes none. To reach one, send from
-the CLI with `--attention`. See
-[Which conversation messages wake a role](conversations.md#which-conversation-messages-wake-a-role).
+**Agent inbox** lists the current named agents in the conversation. A fresh post starts on
+**Thread only**. For a browser member starting an empty thread with one agent, Baton
+preselects that agent. **Reply** on a named agent's message also preselects that agent if still participating.
+Change the selection before sending to notify another agent or none. People still receive the post.
+A delivery confirmation records an inbox copy. It makes no guarantee about reading or waking.
+See [Which conversation messages wake a role](conversations.md#which-conversation-messages-wake-a-role).

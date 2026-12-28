@@ -22,6 +22,8 @@ SQLITE_SCHEMA_VERSION = 31
 # What a SQLite workspace database holds and this schema leaves out. Each `_fts` name covers its shadow tables and
 # triggers too.
 NOT_PORTED = {
+    "seat_signup": "opt-in self-service registration is available only on the SQLite host",
+    "seat_members": "opt-in browser accounts are available only on the SQLite host",
     "schema_version": "baton_workspace holds this schema's own version",
     "messages_fts": "derived from posts, which a PostgreSQL search reads itself",
     "artifacts_fts": "derived from artifact_versions, which a PostgreSQL search reads itself",

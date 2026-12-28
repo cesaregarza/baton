@@ -394,6 +394,19 @@ def test_6_a_revoked_human_token_is_refused_on_its_next_call_without_a_restart(s
 # 7 -------------------------------------------------------------------------------------------------------
 
 
+def test_remote_identity_and_read_only_job_commands(seat_host, capsys, monkeypatch) -> None:
+    host = seat_host
+    code, me = remote(host, capsys, monkeypatch, "doctor")
+    assert code == 0 and me["effective_role"] == "operator" and me["agent_kind"] is None
+    assert me["role_job_authority"] == host.config.roles["operator"].job_authority
+    _, job = run_cli(capsys, "--config", str(host.path), "job", "create", "--as", "reviewer", "--title", "Draft")
+    code, listed = remote(host, capsys, monkeypatch, "job", "list", "--state", "open")
+    assert code == 0 and [item["id"] for item in listed] == [job["job_id"]]
+    code, shown = remote(host, capsys, monkeypatch, "job", "show", job["job_id"])
+    assert code == 0 and shown["title"] == "Draft"
+    assert remote(host, capsys, monkeypatch, "job", "move", job["job_id"], "working")[0] == 2
+
+
 def test_7_the_humans_remote_cli_and_two_assistant_clients_share_one_conversation(
     seat_host, capsys, monkeypatch
 ) -> None:
@@ -561,7 +574,7 @@ def test_the_remote_cli_keeps_the_hosts_refusal_codes(seat_host, capsys, monkeyp
     assert (code, refused["error"]) == (1, "unknown_role")
     code, refused = remote(host, capsys, monkeypatch, "read", token="baton_not-a-real-token")
     assert (code, refused["error"]) == (1, "unauthorized")
-    code, refused = remote(host, capsys, monkeypatch, "job", "list")
+    code, refused = remote(host, capsys, monkeypatch, "token", "revoke", "operator-token")
     assert code == 2 and "host only" in refused["detail"]
 
 

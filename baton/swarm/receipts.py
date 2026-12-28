@@ -939,6 +939,17 @@ def create(
     return recorder
 
 
+def check_destination(path: Path, apart_from: Path | None) -> None:
+    """Apply the path checks without reserving the directory. Launch always checks again."""
+    checked = _record_path(path, apart_from, resume=True)
+    try:
+        with datadir.checked_parent(checked.parent):
+            if os.path.lexists(checked):
+                raise Unavailable("--record must name a new directory")
+    except (OSError, datadir.UnsafeDataDir):
+        raise Unavailable("--record needs an existing parent directory without symlinks") from None
+
+
 def _record_path(path: Path, apart_from: Path | None, resume: bool) -> Path:
     if not path.is_absolute():
         raise Unavailable("--record must name an absolute directory")

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
 from baton import board_read, changes, events, messages, topics
@@ -63,6 +64,15 @@ def _record_carried(
     if action == post_resolution.RESOLVE:  # the step is stored, and this only notes when
         post_inspections.mark_closed(conn, message_id)
     return carried
+
+
+def _membership_write(conn: Connection, joining: bool):
+    """Registration owns the outer write so a refused membership cannot consume a place."""
+    if not joining:
+        return conn.transaction()
+    if not conn.in_transaction:
+        raise RuntimeError("joining a membership write requires an existing transaction")
+    return nullcontext()
 
 
 class Conversation:
@@ -128,6 +138,7 @@ class Conversation:
         request_id: str | None = None,
         identity: dict[str, str] | None = None,
         seen: dict[str, Any] | None = None,
+        joining: bool = False,
     ) -> dict[str, Any]:
         """Open a conversation. A retry with the same request_id replays rather than opening a second one.
 
@@ -171,7 +182,19 @@ class Conversation:
             },
         )
         return Conversation._create_transaction(
-            conn, config, settings, actor, title, participants, topic, request_id, identity, seen, guest, digest
+            conn,
+            config,
+            settings,
+            actor,
+            title,
+            participants,
+            topic,
+            request_id,
+            identity,
+            seen,
+            guest,
+            digest,
+            joining,
         )
 
     @staticmethod
@@ -188,9 +211,10 @@ class Conversation:
         seen: dict[str, Any] | None,
         guest: bool,
         digest: str,
+        joining: bool,
     ) -> dict[str, Any]:
         refusal = None
-        with conn.transaction():
+        with _membership_write(conn, joining):
             existing = events.replayed(conn, "conversations", request_id, digest)
             if existing is not None:
                 topics.note_replay(conn, seen, topic, existing["topic"])
@@ -245,7 +269,7 @@ class Conversation:
             raise refusal
         return {**summary, "request_id": request_id, "created": True}
 
-    def add(self, config: Config, participant: str, *, actor: str) -> dict[str, Any]:
+    def add(self, config: Config, participant: str, *, actor: str, joining: bool = False) -> dict[str, Any]:
         """Add a participant, with a host notice every participant can read, the new one included.
 
         It reads from that notice on. Adding a present one changes nothing.
@@ -253,7 +277,7 @@ class Conversation:
         conn = self.connection
         conversation_id = self.id
         settings = access._may_manage(config, actor, participant)
-        with conn.transaction():
+        with _membership_write(conn, joining):
             conversation = queries._load(conn, conversation_id)
             current = queries._participants(conn, conversation_id)
             if participant not in current:

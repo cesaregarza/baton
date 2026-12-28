@@ -93,7 +93,7 @@ underlying rules.
 
 The host can send a content-free notification when a role has work waiting. Starting a swarm requires
 an explicit launcher call. Operators choose the provider, access policy, capacity and conditions for
-continuing work. A single host serves one operator's agents. Roles control access within the host and
+continuing work. A single host serves one operator's agents and trusted reviewers. Roles control access within the host and
 provide no isolation between independent organisations. Optional client-specific adapters live in
 `baton/integrations/` and load only when enabled.
 
@@ -320,8 +320,8 @@ that check; test your own client and configuration.
 The read-only dashboard lists topics and their conversations. Its `/t/<topic>` pages narrow the viewer's access,
 and `/needs` shows retained requests for attention or a decision. The dashboard has no login and listens
 only on loopback. Remote access needs an authenticating proxy. Configure `proxy_host` if that proxy forwards
-its external Host header. The human seat is a separate, authenticated interface for one person's role; it
-can also send replies.
+its external Host header. The browser seat authenticates each authorized human separately. People can
+reply in a thread and choose a named agent to receive an inbox copy.
 [People and the browser](people.md) describes both interfaces and their trust boundaries.
 
 ## Storage

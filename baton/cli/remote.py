@@ -17,6 +17,10 @@ def dispatch(args: argparse.Namespace) -> Any:
     """Run a message, read, wait or conversation command through the host."""
     if getattr(args, "role", None):
         raise ConfigError("--as has no effect with --host: the token decides the role")
+    if args.command == "doctor":
+        return call(args, "whoami", {})
+    if args.command == "job":
+        return remote_job(args)
     command = " ".join(
         filter(
             None,
@@ -36,6 +40,10 @@ def dispatch(args: argparse.Namespace) -> Any:
         return call(args, "read_messages", {"after_seq": args.after_seq, "limit": args.limit})
     if command == "wait":
         return wait(args)
+    return _conversation_or_refuse(command, args)
+
+
+def _conversation_or_refuse(command: str, args: argparse.Namespace) -> Any:
     if command == "conversation new":
         return call(
             args,
@@ -61,10 +69,20 @@ def dispatch(args: argparse.Namespace) -> Any:
     }:
         return read_conversation(args)
     raise ConfigError(
-        f"`baton {command}` runs on the host only; with --host use message, read, wait, "
+        f"`baton {command}` runs on the host only; with --host use doctor, job list/show, message, read, wait, "
         "conversation new, conversation list, conversation topic, conversation history, "
         "conversation open-posts, conversation references, conversation context or secretary summaries"
     )
+
+
+def remote_job(args: argparse.Namespace) -> Any:
+    if args.job_command == "list":
+        result = call(args, "list_jobs", {"state": args.state, "waiting_on": args.waiting_on})
+        return result["jobs"] if isinstance(result, dict) else result
+    if args.job_command == "show":
+        return call(args, "get_job", {"job_id": args.job_id})
+    tool = {"create": "create_job", "move": "move_job", "events": "read_job_events"}[args.job_command]
+    raise ConfigError(f"Remote job commands support list and show. Use the {tool} MCP tool for this operation.")
 
 
 # What the user is told when a send left and nothing settles it. Fixed words, with nothing the host or the

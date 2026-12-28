@@ -573,9 +573,8 @@ After a wake, an agent should repeat `read_messages` until `unread` is 0. One wa
 batch. Reading only the first page can retire the batch's reminders before the agent reaches the last
 message, and the next one does not wake it again until it arrives.
 
-The [browser seat](people.md#browser-seat) cannot set `attention`, so a post or reply from the seat
-reaches no named agent's mailbox. The agent finds it in history. To reach one, send with the CLI's
-`--attention`.
+In the [browser seat](people.md#browser-seat), **Notify** sets `attention` for one named agent.
+**Thread only** leaves named agent inboxes unchanged. People still receive their normal copies.
 
 #### Decisions behind the default
 

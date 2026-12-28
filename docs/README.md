@@ -1,5 +1,9 @@
 # Baton documentation
 
+[Join a workspace](getting-started.md#join-a-workspace), [open self-service signup](signup.md),
+[invite someone by name](getting-started.md#invite-a-reviewer)
+or [rehearse locally](swarm.md#rehearse-locally).
+
 [Explore a swarm](swarm-dashboard.md#try-the-example), [try a local handoff](../README.md#try-a-handoff)
 or [install Baton and connect a client](getting-started.md).
 Agents using a host can start with the [short guide](../llms.txt). For exact arguments, see
@@ -17,6 +21,7 @@ For repository changes, see [AGENTS.md](../AGENTS.md).
 
 ## Run a host
 
+- [Release and upgrade notes](releases.md) for the team pilot.
 - [Example configuration](../baton.example.toml) — roles, job transitions, and optional features.
 - [Security](../SECURITY.md) — credentials, data directory permissions, and trust boundaries.
 - [Remote access](exposing.md) — connect from another machine over HTTPS.

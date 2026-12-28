@@ -218,6 +218,30 @@ def test_reservations_and_invalid_names_are_refused(alias_store, name):
     assert snapshot(conn) == {"aliases": [], "alias_bindings": []}
 
 
+def test_browser_signup_respects_existing_guests_and_reserves_member_names(alias_store):
+    from baton import signup
+    from baton.errors import Forbidden
+
+    conn, config, principal = alias_store
+    claim(alias_store, "member-carol")
+    enabled = replace(
+        config,
+        seat=replace(config.seat, enabled=True, signup=True, origin="https://seat.example.test"),
+        conversations=replace(config.conversations, enabled=True),
+        roles={**config.roles, "planner": replace(config.roles["planner"], can_create_conversations=True)},
+    )
+    code, _ = signup.issue(conn, enabled, "planner", None, 2, 1)
+    with pytest.raises(Forbidden, match="reserved"):
+        claim((conn, enabled, principal), "member-alice")
+    signup.register(conn, enabled, "member-alice", code, "unused")
+    for name in ("carol", "a1ice", "al-ice", "alice-"):
+        with pytest.raises(signup.Unavailable, match="username"):
+            signup.register(conn, enabled, "member-" + name, code, "unused")
+    assert signup.status(conn, enabled)["remaining"] == 1
+    with pytest.raises(Forbidden, match="reserved"):
+        claim(alias_store, "member-alice")  # even after browser signup is disabled
+
+
 def test_human_seat_names_and_normalized_display_are_reserved(alias_store):
     from baton import aliases
     from baton.errors import Forbidden

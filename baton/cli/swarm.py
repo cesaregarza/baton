@@ -50,6 +50,8 @@ def add_commands(commands: Any) -> None:
     swarm = commands.add_parser("swarm", help="launch agents, compare workers and inspect progress").add_subparsers(
         dest="swarm_command", required=True
     )
+    rehearsal = swarm.add_parser("rehearse", help="run two scripted workers on a disposable local host")
+    rehearsal.add_argument("--record", required=True, action=Once, help="absolute path for a new private run directory")
     compare_commands = swarm.add_parser("compare", help="compare workers offline, without a host").add_subparsers(
         dest="operation", required=True
     )
@@ -124,6 +126,13 @@ def add_commands(commands: Any) -> None:
     launch_parser.add_argument("--workspace", action=Once, required=True, help="the workspace the host must be serving")
     launch_parser.add_argument("--provider", action=Once, required=True, help="the model client to run, such as codex")
     launch_parser.add_argument("--model", action=Once, required=True)
+    launch_parser.add_argument(
+        "--dry-run",
+        action=Once,
+        nargs=0,
+        const=True,
+        help="check the plan and host without claiming aliases, starting workers or recording",
+    )
     launch_parser.add_argument(
         "--rollout",
         action=Once,
@@ -212,8 +221,14 @@ def dashboard(args: argparse.Namespace) -> dict[str, Any]:
     return {"status": "stopped"}
 
 
-# These run locally before any host, token, config or database is looked at.
-LOCAL = {"status": status, "inspect": inspect, "compare": compare, "dashboard": dashboard}
+def rehearse(args: argparse.Namespace) -> dict[str, Any]:
+    from baton.cli.rehearsal import run
+
+    return run(args.record)
+
+
+# These never use the configured host or its token.
+LOCAL = {"status": status, "inspect": inspect, "compare": compare, "dashboard": dashboard, "rehearse": rehearse}
 
 
 def _rollout(path: str | None) -> dict[str, Any] | None:
@@ -239,6 +254,21 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
         raise InvalidRequest("give --assignments once")
     [assignments] = args.assignments or [None]
     rollout = _rollout(args.rollout)
+    if args.dry_run:
+        return launcher.preview(
+            args.host,
+            remote.token(),
+            workspace=args.workspace,
+            provider=args.provider,
+            model=args.model,
+            agents=args.agents,
+            assignments=assignments,
+            goal=args.goal,
+            concurrency=args.concurrency,
+            timeout=launcher.DEFAULT_TIMEOUT if args.timeout is None else args.timeout,
+            record=args.record,
+            rollout=rollout,
+        )
     stop = threading.Event()
     previous = {number: signal.signal(number, lambda *_: stop.set()) for number in (signal.SIGINT, signal.SIGTERM)}
     try:

@@ -28,6 +28,7 @@ class _Request:
     query: str
     cookies: dict[str, str]
     form: dict[str, str]
+    source: str
 
 
 @dataclass
@@ -36,6 +37,7 @@ class _Session:
     digest: str
     role: str
     zone: tzinfo
+    browser_member: bool = False
 
     @property
     def csrf(self) -> str:

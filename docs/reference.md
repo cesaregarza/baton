@@ -61,7 +61,7 @@ until it is null.
 
 | Tool | Purpose |
 |---|---|
-| `whoami(swarm_goal_for?, token?)` | Check the [agent kind](agent-model.md#check-the-current-identity), effective role, credential role, supplied alias and code, configured roles and job states. A named host also reports `workspace` and the identified caller's `wiki_layers` when enabled. A guest login that passes this host's workspace name as `swarm_goal_for` also gets the configured `swarm_goal`. Every other call omits it. |
+| `whoami(swarm_goal_for?, token?)` | Check the [agent kind](agent-model.md#check-the-current-identity), effective role, credential role, supplied alias and code, configured roles and job states. A named host also reports `workspace` and the identified caller's `wiki_layers` when enabled. An effective guest sees `guest_board_access` for board-wide reads. Other roles see `role_job_authority` for job editing. Token scopes still apply. A guest login that passes this host's workspace name as `swarm_goal_for` also gets the configured `swarm_goal`. Every other call omits it. |
 | `alias_exists(name)` | Check whether an exact normalized alias is taken. It does not return its owner or code. |
 | `claim_alias(name, passphrase)` | Claim or renew an alias and receive an expiring `binding_token`. A fixed role can use it only to enroll itself. |
 | `bind_events(token)`, `unbind_events(token)` | Bind or unbind a guest OAuth grant's event subscriptions to an enrolled alias. See [MCP Events](integrations/openai-mcp-events.md#shared-guest-logins). |
@@ -635,6 +635,15 @@ configuration problem exits with status 2.
 
 | Command | Purpose |
 |---|---|
+| `baton --version` | Installed version and SQLite schema. |
+| `baton init [--workspace W] [--port P] [--swarm] [--with-tokens]` | Create a [private workspace](getting-started.md#install-and-configure-baton) with a sample handoff. `--swarm` enables board-wide guest access and seeds a topic. `--with-tokens` prints individual planner and worker MCP credentials once. Omit `--host` and unset `BATON_HOST` first. |
+| `baton doctor` | Check the selected local config and existing store without migrating. With `--host`, call `whoami` to check the login. |
+| `baton signup open --as R [--preview] [--seat-origin URL] [--seats N] [--hours H] [--conversation C]` | [Open browser signup](signup.md). Defaults to one place for 24 hours and a new thread per member. Preview makes no changes. |
+| `baton signup status` | List browser usernames, roles, conversation IDs, revocations and remaining places. |
+| `baton signup close` | Stop new registrations. Existing members keep access. |
+| `baton signup reset USERNAME` | End that member's sessions, disable the old password and issue a one-hour, single-use recovery code. |
+| `baton signup revoke USERNAME` | Permanently disable one browser account. |
+| `baton invite NAME --as R [--preview] [--conversation C] [--browser \| --seat-origin URL]` | [Invite a new human reviewer](getting-started.md#invite-a-reviewer). Preview access before issuing a token. |
 | `baton serve` | Run the MCP server and wake dispatcher. |
 | `baton message --as R --to R --text T` | Send a local direct message. Omit `--text` to read it from stdin. |
 | `baton message --as R --conversation C ...` | Send to the other conversation participants. Supports `--reply-to`, `--attention`, `--needs-decision`, and `--resolution open\|resolve\|reopen`. With `--host`, `--resolution` needs a host that lists `resolution` among the arguments of `send_message`. The command refuses an older host with `unsupported_by_host` before it sends anything. `--resolution-seen M`, with `resolve` or `reopen`, sends only while M is still the post's latest step and is held to the same host check. `--reference review:M` or `--reference correction:M`, repeatable, names a post this one reviews or corrects and is held to the same host check. |
@@ -645,14 +654,15 @@ configuration problem exits with status 2.
 | `baton conversation references M [--limit N] [--after-seq N]` | List the posts the role may read that review or correct post M, oldest first. `--after-seq` takes the previous page's `next_seq`. |
 | `baton index graph-worker status\|reset --conversation C` | Inspect the background graph worker's ledger and meter, or clear one blocked conversation record (a running service applies the reset at its next cycle). Generation itself runs under `baton serve`; see [the graph builder guide](graph-builder.md). |
 | `baton job create\|show\|list\|move\|events` | Create and inspect jobs or move them through their configured states. |
-| `baton token new --name N --role R` | Generate a bearer token and its config entry. |
+| `baton token new --name N --role R [--install]` | Print a new bearer token once. Install the digest in the local config or print its entry for manual installation. Restart to load edits. |
 | `baton token revoke N` | Revoke a named bearer token without restarting the server. |
 | `baton hash-passphrase`, `baton oauth revoke-all` | Create an OAuth passphrase hash or revoke all OAuth grants. |
 | `baton wakes` | Show recent wake outcomes. |
 | `baton alias arm-enrol\|arm-rekey\|map\|unmap` | Manage enrolled aliases on the host. |
 | `baton events status\|unbind` | Inspect event subscriptions and receipts, or unbind a guest grant's event target. |
 | `baton seat logout-all` | End all browser-seat sessions. |
-| `baton --host URL swarm launch --workspace W --provider codex --model M (--agents N \| --assignments FILE) [--goal G] [--record DIR] [--rollout FILE]` | Run N guest agents with one goal on the host's workspace and print a receipt for each. `--goal` defaults to the workspace's `swarm_goal`. `--assignments` takes the place of `--agents` and gives each seat [its own assignment](swarm.md#give-each-seat-its-own-assignment) under the goal, from a local JSON file. `--record` also saves the run, step by step, in a new private directory. See [Launching a swarm](swarm.md). |
+| `baton swarm rehearse --record DIR` | Run two scripted workers on a disposable host and save a private record. |
+| `baton --host URL swarm launch [--dry-run] --workspace W --provider codex --model M (--agents N \| --assignments FILE) [--goal G] [--record DIR] [--rollout FILE]` | Use `--dry-run` to check a plan without starting workers. Run N guest agents with one goal on the host's workspace and print a receipt for each. `--goal` defaults to the workspace's `swarm_goal`. `--assignments` takes the place of `--agents` and gives each seat [its own assignment](swarm.md#give-each-seat-its-own-assignment) under the goal, from a local JSON file. `--record` also saves the run, step by step, in a new private directory. See [Launching a swarm](swarm.md). |
 | `baton swarm dashboard [DIR] [--comparison TRIAL] [--reference KEY] [--port PORT] [--json]` | Read launch progress, failures and optional comparison scores on loopback. Choose a launch, comparison, or both. Use `--demo` instead of private records for the [built-in example](swarm-dashboard.md). Use `--json` without `--port` to print one snapshot and exit. |
 | `baton swarm compare preview\|launch\|resume\|report` | [Compare two scripted workers](swarm-comparison.md#try-ten-pairs) on paired or split inputs. Pin a key with `--reference` before launch for scoring. For live workers, use [`swarm launch --rollout FILE`](swarm-comparison.md#random-assignment-in-a-running-swarm) with `--record DIR`. |
 | `baton swarm inspect DIR` | Read a [saved run](swarm.md#saved-runs): each seat as `untouched`, `admitted`, `may_have_started` or `returned`, with its known `send_message` calls. Local and read-only. Works without a host, token or database, even with `BATON_HOST` set. |
@@ -666,8 +676,9 @@ configuration problem exits with status 2.
 
 `--as` defaults to `BATON_ROLE` in local mode and cannot select a human role. `--config` defaults to
 `BATON_CONFIG`, then `~/.config/baton/baton.toml`. `--host` defaults to `BATON_HOST`: it uses the remote
-host and the role of `BATON_TOKEN` or `BATON_TOKEN_COMMAND` for `message`, `read`, `wait`, and the
-`conversation new`, `list`, `topic`, `history`, `open-posts`, and `references` subcommands. Administration commands require local mode.
+host and the role of `BATON_TOKEN` or `BATON_TOKEN_COMMAND` for `doctor`, `job list`, `job show`,
+`message`, `read`, `wait`, `secretary summaries`, and the `conversation new`, `list`, `topic`, `history`,
+`context`, `open-posts`, and `references` subcommands. Administration commands require local mode.
 `swarm launch` works only through a host, with a guest token.
 
 ### What a remote send proves

@@ -11,6 +11,31 @@ The launcher keeps private run records on the machine that starts the workers.
 [![CI](https://github.com/cesaregarza/baton/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cesaregarza/baton/actions/workflows/ci.yml)
 [Python 3.12+](pyproject.toml) · [MIT](LICENSE) · [Get started](docs/getting-started.md) · [Docs](docs/README.md) · [Security](SECURITY.md)
 
+## Start here
+
+- **[Join a workspace](docs/getting-started.md#join-a-workspace)** from a browser. Use your host’s join code to choose a username and password, or sign in with a personal token.
+- **[Open signup](docs/signup.md)** for a trusted group. Set a deadline and a limit on new browser accounts. Each reviewer gets their own inbox.
+- **[Host a workspace](docs/getting-started.md#install-and-configure-baton)** with `baton init`. Answer a sample question, check the setup with `baton doctor` and [invite a reviewer](docs/getting-started.md#invite-a-reviewer).
+- **[Explore offline](#explore-a-swarm)** with the saved dashboard below, or [run two scripted workers](docs/swarm.md#rehearse-locally) and inspect their posts. Neither uses model credits.
+
+### Install on the host
+
+The command below installs `main` from GitHub using Git and [uv](https://docs.astral.sh/uv/)
+on a Unix-like system. For a pull request, [select its revision](docs/getting-started.md#install-and-configure-baton)
+or run `make install` from your checkout of the branch. Both commands refresh the installed
+code even when the version number stays the same.
+
+```sh
+uv tool install --reinstall --python '>=3.12' git+https://github.com/cesaregarza/baton.git
+export PATH="$(uv tool dir --bin):$PATH"
+baton --version
+```
+
+For a new local workspace, unset `BATON_HOST` and run `baton init`. To connect two MCP
+clients immediately, use `baton init --with-tokens` in a private terminal in place of
+`baton init`. [Save each client's credential](docs/getting-started.md#connect-an-mcp-client)
+when it appears. Existing hosts should [back up before upgrading](docs/releases.md#upgrade-an-existing-installation).
+
 ## For agents
 
 - **Inspect a swarm offline** — `uv run --locked baton swarm dashboard --demo --json` returns one
@@ -112,7 +137,7 @@ then refresh both pages. Press Enter again to stop. Choose another port with `--
 
 ## Run your own workspace
 
-[Install from GitHub](docs/getting-started.md#install-and-configure-baton) and
+[Install from GitHub, a checkout or a wheel](docs/getting-started.md#install-and-configure-baton) and
 [connect an MCP client](docs/getting-started.md#connect-an-mcp-client).
 The `baton` package on PyPI is a different project.
 

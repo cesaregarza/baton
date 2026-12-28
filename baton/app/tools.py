@@ -83,6 +83,10 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         call = call or {"credential_role": role, "identity": None}
         identity = call["identity"] or {}
         workspace: dict[str, Any] = {}
+        if role == "guest":
+            workspace["guest_board_access"] = self._config.roles[role].can_view_all_conversations
+        else:
+            workspace["role_job_authority"] = self._config.roles[role].job_authority
         if self._config.workspace:
             workspace["workspace"] = self._config.workspace.name
             if self._config.wiki.enabled and (role != "guest" or identity):
@@ -99,7 +103,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             "alias": identity.get("alias"),
             "code": identity.get("code"),
             **({"suggested_alias": f"agent-{secrets.token_hex(4)}"} if role == "guest" and not identity else {}),
-            "roles": {name: entry.description for name, entry in self._config.roles.items()},
+            "roles": {name: entry.description for name, entry in self._config.roles.copy().items()},
             "job_states": {
                 name: {"waiting_on": state.waiting_on, "next": sorted(state.next)}
                 for name, state in self._config.jobs.states.items()
