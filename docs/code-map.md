@@ -70,6 +70,8 @@ host configuration and stored data need no migration.
 
 | Task | Start here | Related code |
 | --- | --- | --- |
+| Start a workspace or invite a person | `cli/setup.py` | `cli/settings.py` validates config updates. `cli/identity.py` issues credentials. |
+| Rehearse or preview a swarm | `cli/rehearsal.py`, `swarm/launcher.py` | The rehearsal runs scripted clients on a disposable host. Preview reads the selected host without launching. |
 | Add or change a CLI flag | `cli/<feature>.py` | `cli/main.py` wires the command families; `cli/remote.py` forwards remote calls |
 | Change what a remote `baton message` accepts as proof, or add another client that sends | `send_proof.py` (`answer_of`, `verdict`, `unrecorded`) | The CLI and the swarm bridge share these checks. `cli/remote.py` `send_message` asks for the direct-message receipt on a direct send. `REFUSED` there lists the refusals a role can get with the fixed reason shown for each, and no host words are printed unless they are in `SAFE_DETAILS`. `remote.py` `call_once` tells a failure before the call from a lost reply. `swarm/recovery.py` `whole` is a separate protocol. Shared cases and the list of functions that send live in `tests/test_send_receipts.py`. Readers are not listed. A new send client uses the shared checks or is declared and tested there |
 | Select tool groups or change host startup | `app/catalog.py`, `app/lifecycle.py` | `enabled_tools` orders the groups. `app.create_app` registers the methods before `lifecycle.run` prepares integrations, starts workers and owns shutdown. Guard resolution, quota admission and tool work each use their own `database.store.connection`. |

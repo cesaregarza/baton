@@ -59,6 +59,8 @@ class Role:
     display_name: str = ""
     # Whether this role may create or move jobs. Defaults on to preserve existing fixed-role behavior.
     job_authority: bool = True
+    # Admit this human to the shared HTTPS browser interface when enabled.
+    browser: bool = False
 
     @property
     def label(self) -> str:
@@ -271,7 +273,7 @@ class Dashboard:
 
 @dataclass(frozen=True)
 class Seat:
-    """The optional browser seat for one human role, off unless enabled; see `baton.seat`."""
+    """The optional HTTPS seat. The original role and explicitly opted-in people may sign in."""
 
     enabled: bool = False
     role: str | None = None

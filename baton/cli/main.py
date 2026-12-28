@@ -14,7 +14,7 @@ from baton.errors import BatonError
 
 
 def main(argv: list[str] | None = None) -> int:
-    from baton.cli import identity, swarm
+    from baton.cli import identity, setup, swarm
     from baton.cli import remote as remote_cli
 
     parser = _parser()
@@ -33,20 +33,19 @@ def main(argv: list[str] | None = None) -> int:
             result = hosted(args)
             print_json(result)
             return 0
-        config = config_module.load(args.config)
         os.umask(0o077)
-        datadir.check(config.data_dir)
-        if hasattr(args, "role"):
-            args.role = args.role or os.environ.get("BATON_ROLE")
-            if not args.role:
-                raise ConfigError("name a role with --as or $BATON_ROLE")
-            if config.require_role(args.role).display_only:
-                raise ConfigError(f"{args.role} is display_only: it only displays, so nothing acts as it")
-            if config.require_role(args.role).human:
-                raise ConfigError(
-                    f"{args.role} is a human role: it acts only with its own token, through "
-                    f"`baton --host URL` with ${remote.TOKEN_ENV}, never with --as"
-                )
+        if args.command == "init":
+            print_json(setup.initialize(args))
+            return 0
+        config = config_module.load(args.config)
+        if args.command == "doctor":
+            print_json(setup.doctor(config, args))
+            return 0
+        if args.command == "invite" and args.preview:
+            setup.require_store(config)
+        else:
+            datadir.check(config.data_dir)
+        _local_role(config, args)
         if args.command == "serve":
             from baton.app import serve  # the MCP SDK is slow to import for one-shot commands
 
@@ -65,6 +64,20 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _local_role(config: config_module.Config, args: argparse.Namespace) -> None:
+    if hasattr(args, "role"):
+        args.role = args.role or os.environ.get("BATON_ROLE")
+        if not args.role:
+            raise ConfigError("name a role with --as or $BATON_ROLE")
+        if config.require_role(args.role).display_only:
+            raise ConfigError(f"{args.role} is display_only: it only displays, so nothing acts as it")
+        if config.require_role(args.role).human:
+            raise ConfigError(
+                f"{args.role} is a human role: it acts only with its own token, through "
+                f"`baton --host URL` with ${remote.TOKEN_ENV}, never with --as"
+            )
+
+
 def _require_supported_mode(args: argparse.Namespace) -> None:
     """Refuse the commands that work only on the host, or only through one, when asked the other way."""
     if args.command == "secretary" and args.host and args.secretary_command != "summaries":
@@ -79,7 +92,7 @@ def _require_supported_mode(args: argparse.Namespace) -> None:
 
 def _parser() -> argparse.ArgumentParser:
     from baton import wakes
-    from baton.cli import conversations, identity, index, jobs, messages, secretary, swarm
+    from baton.cli import conversations, identity, index, jobs, messages, secretary, setup, swarm
 
     parser = argparse.ArgumentParser(
         prog="baton", description="Coordinate agent swarms, compare workers and track conversations and jobs."
@@ -94,6 +107,7 @@ def _parser() -> argparse.ArgumentParser:
         f"${remote.TOKEN_COMMAND_ENV}, instead of a local database (default: ${remote.HOST_ENV})",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    setup.add_commands(parser, commands)
     commands.add_parser("serve", help="run the MCP server and the wake dispatcher")
     messages.add_commands(commands)
     jobs.add_commands(commands)

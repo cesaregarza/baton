@@ -275,6 +275,7 @@ def test_every_function_that_sends_is_declared_and_a_reader_need_not_be():
     """
     declared = {  # each is judged by send_proof.verdict, and tested above
         "cli/remote.py": {"send_message"},
+        "cli/rehearsal.py": {"_worker"},
         "swarm/bridge.py": {"relay", "recorded_send"},
     }
     root = Path(baton.__file__).parent

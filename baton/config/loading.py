@@ -24,7 +24,10 @@ def load(explicit: str | os.PathLike[str] | None = None) -> Config:
     try:
         raw = tomllib.loads(path.read_text())
     except FileNotFoundError:
-        raise ConfigError(f"no config file at {path}; see the README quickstart") from None
+        raise ConfigError(
+            f"no config file at {path}. Run baton init for a new workspace, "
+            "select an existing file with --config, or use --host URL to join a host"
+        ) from None
     except tomllib.TOMLDecodeError as error:
         raise ConfigError(f"{path}: {error}") from None
     return parsing.parse(raw, base=path.parent)

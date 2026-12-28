@@ -372,6 +372,9 @@ def _role(name: str, table: Mapping[str, Any]) -> Role:
     if not ROLE_NAME.fullmatch(name):
         raise ConfigError(f"role name {name!r} must match {ROLE_NAME.pattern}")
     table = _table(table, f"roles.{name}")
+    browser = _boolean(table, "browser", False, f"roles.{name}.browser")
+    if browser and (name == "guest" or table.get("human") is not True):
+        raise ConfigError(f"roles.{name}.browser requires a named human role")
     wake = _table(table.get("wake", {}), f"roles.{name}.wake")
     if sum(bool(wake.get(key)) for key in ("webhook", "command", "integration")) > 1:
         raise ConfigError(f"roles.{name}.wake may use only one of webhook, command and integration, not both")
@@ -423,6 +426,7 @@ def _role(name: str, table: Mapping[str, Any]) -> Role:
         display_only=_boolean(table, "display_only", False, f"roles.{name}.display_only"),
         display_name=str(table.get("display_name", "")),
         job_authority=_boolean(table, "job_authority", True, f"roles.{name}.job_authority"),
+        browser=browser,
     )
 
 
@@ -500,10 +504,11 @@ def _seat(table: Mapping[str, Any], roles: dict[str, Role], public_url: str, das
     if not _boolean(table, "enabled", False, "seat.enabled"):
         return Seat()
     role = table.get("role")
-    if role not in roles or not roles[role].human or roles[role].display_only:
+    if role is None:
+        if not any(entry.browser for entry in roles.values()):
+            raise ConfigError("enable browser = true for a human role or set seat.role")
+    elif not isinstance(role, str) or role == "guest" or role not in roles or not roles[role].human:
         raise ConfigError(f"seat.role must name a configured human role (human = true, not display_only); got {role!r}")
-    if role == dashboard.viewer_role:
-        raise ConfigError("seat.role may not be the dashboard's viewer_role")
     origin = str(table.get("origin", ""))
     if not SEAT_ORIGIN.fullmatch(origin):
         raise ConfigError(

@@ -105,3 +105,43 @@ def test_the_session_cookie_is_host_only_and_strict(seat_host) -> None:
     attributes = [part.strip().lower() for part in cookies_set(response)[SESSION_COOKIE].split(";")[1:]]
     assert {"secure", "httponly", "samesite=strict", "path=/"} <= set(attributes)
     assert not any(part.startswith("domain") for part in attributes)
+
+
+def test_individual_browser_access_and_invited_thread(seat_host) -> None:
+    from seat_helpers import PRE_COOKIE, conversation, cookie_value, hidden, post
+
+    host = seat_host
+    other, digest = new_token()
+    text = (
+        host.path.read_text()
+        + f"""
+[roles.reader]
+human = true
+browser = true
+[[auth.tokens]]
+name = "reader-device"
+role = "reader"
+sha256 = "{digest}"
+"""
+    )
+    host.reload(text)
+    original = conversation(host)
+    path = "/seat/c/" + conversation(host, participants=("orchestrator", "reader"))
+    _, operator = log_in(host.config, host.seat_token)
+    login = get(host.config, path)
+    page = get(host.config, login.headers["Location"])
+    invite = post(
+        host.config,
+        "/seat/login",
+        {"token": other, "pre": hidden(page.body, "pre"), "conversation": hidden(page.body, "conversation")},
+        cookies={PRE_COOKIE: cookie_value(page, PRE_COOKIE)},
+    )
+    assert invite.headers["Location"] == path
+    reader = {SESSION_COOKIE: cookie_value(invite, SESSION_COOKIE)}
+    assert get(host.config, path, cookies=reader).status == 200
+    assert get(host.config, path, cookies=operator).status == 403
+    assert get(host.config, "/seat/c/" + original, cookies=reader).status == 403
+    host.reload(text.replace("browser = true", "browser = false"))
+    assert get(host.config, path, cookies=reader).status == 303
+    assert log_in(host.config, other)[0].status == 401
+    assert get(host.config, "/seat/c/" + original, cookies=operator).status == 200

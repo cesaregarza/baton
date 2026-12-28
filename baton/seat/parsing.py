@@ -19,10 +19,10 @@ MAX_BODY = 16 * 1024
 SEND_PATH = re.compile(r"/seat/c/([A-Za-z0-9_-]{1,64})/send")
 # Each POST route's fields; anything else, or a field given twice, is refused before it is read.
 FIELDS = {
-    "/seat/login": ({"token", "pre"}, {"token", "pre"}),
+    "/seat/login": ({"token", "pre", "conversation"}, {"token", "pre"}),
     "/seat/logout": ({"csrf"}, {"csrf"}),
     "/seat/ack": ({"csrf", "receipt"}, {"csrf", "receipt"}),
-    "send": ({"text", "reply_to", "csrf", "request_id"}, {"text", "csrf", "request_id"}),
+    "send": ({"text", "reply_to", "notify", "csrf", "request_id"}, {"text", "csrf", "request_id"}),
 }
 
 

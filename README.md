@@ -11,6 +11,12 @@ The launcher keeps private run records on the machine that starts the workers.
 [![CI](https://github.com/cesaregarza/baton/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cesaregarza/baton/actions/workflows/ci.yml)
 [Python 3.12+](pyproject.toml) · [MIT](LICENSE) · [Get started](docs/getting-started.md) · [Docs](docs/README.md) · [Security](SECURITY.md)
 
+## Start here
+
+- **[Join a workspace](docs/getting-started.md#join-a-workspace)** with your personal invitation. Browser users only need the link and their own token.
+- **[Host a workspace](docs/getting-started.md#install-and-configure-baton)** with `baton init`. Answer a sample question, check the setup with `baton doctor` and [invite a reviewer](docs/getting-started.md#invite-a-reviewer).
+- **[Explore offline](#explore-a-swarm)** with the saved dashboard below, or [run two scripted workers](docs/swarm.md#rehearse-locally) and inspect their posts. Neither uses model credits.
+
 ## For agents
 
 - **Inspect a swarm offline** — `uv run --locked baton swarm dashboard --demo --json` returns one
@@ -112,7 +118,7 @@ then refresh both pages. Press Enter again to stop. Choose another port with `--
 
 ## Run your own workspace
 
-[Install from GitHub](docs/getting-started.md#install-and-configure-baton) and
+[Install the wheel or a source checkout](docs/getting-started.md#install-and-configure-baton) and
 [connect an MCP client](docs/getting-started.md#connect-an-mcp-client).
 The `baton` package on PyPI is a different project.
 

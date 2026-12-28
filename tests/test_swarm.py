@@ -313,6 +313,53 @@ def alias_count(host: Host) -> int:
         return db.execute("SELECT COUNT(*) FROM aliases").fetchone()[0]
 
 
+def test_preview_checks_guest_topics_without_reserving_a_seat_or_writing_a_record(
+    workspace, tmp_path, monkeypatch, capsys
+):
+    host = workspace("north", "review")
+    record = tmp_path / "preview"
+    monkeypatch.setenv(remote.TOKEN_ENV, host.tokens["guest"])
+    command = [
+        "--host",
+        host.base,
+        "swarm",
+        "launch",
+        "--dry-run",
+        "--agents",
+        "2",
+        "--workspace",
+        "north",
+        "--provider",
+        "codex",
+        "--model",
+        "example",
+        "--record",
+        str(record),
+    ]
+    monkeypatch.setattr(Codex, "prepare", lambda *args: pytest.fail("dry run prepared a provider"))
+    assert main(command) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["guest_board_access"] and first["topics_with_members"] == 0 and first["warnings"]
+    back_topics(host.config.db_path, "release", members=("planner", "worker"))
+    assert main(command) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["topics_with_members"] == 1 and not second["warnings"]
+    assert not record.exists() and alias_count(host) == 0
+
+
+def test_rehearsal_uses_disposable_host_and_saves_both_posts(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BATON_HOST", "https://unreachable.invalid")
+    monkeypatch.setenv("BATON_TOKEN_COMMAND", "never-run-this")
+    record = tmp_path / "practice"
+    assert main(["swarm", "rehearse", "--record", str(record)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["rehearsal"] and result["completed"] == 2 and result["record"]["saved"]
+    saved = receipts.summary(record)
+    assert all(seat["sends"]["confirmed"] == 1 for seat in saved["seats"])
+    assert main(["swarm", "dashboard", str(record), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["record"]["outcomes"]["completed"] == 2
+
+
 def test_two_seats_build_on_earlier_work_as_themselves_and_the_other_workspace_is_untouched(
     workspace, fake_codex, monkeypatch, capsys
 ):

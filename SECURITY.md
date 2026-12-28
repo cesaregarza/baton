@@ -11,8 +11,9 @@ in a public issue.
 
 ## Trust boundaries
 
-A Baton host serves one operator's agents. Roles limit what clients can do, but they are not independent
-tenants. For example, any role can read jobs. Someone with shell access as the host's user can use the local
+A Baton host serves one trusted group under one operator. Roles limit what clients can do within it.
+Use separate workspace roots for independent groups. Named agents and people can read workspace jobs.
+Someone with shell access as the host's user can use the local
 CLI as an agent role and can access the database directly. The local CLI deliberately refuses guest direct
 messages through the same agent permission check used for message authorization; this does not change the
 MCP guest-message policy. The CLI does not enforce the MCP guard's `job_authority` restriction. A malicious
@@ -171,6 +172,12 @@ instead of the token, and checks the credential and revocation state on each req
 exact origin and a session-bound CSRF token; cookies use `__Host-`, Secure, HttpOnly, and SameSite=Strict.
 Baton rejects ambiguous framing and duplicate or unexpected form fields.
 
+Enable `browser = true` only for the intended human roles. A configured `seat.role` still admits
+that person. Use a fresh role and separate credential for each reviewer. A login token grants
+the role's MCP permissions too. New invitations disable job editing but retain workspace job
+reads. The invite preview describes these permissions before issuance. Restart the host to apply
+config edits. Revoking a credential with `baton token revoke NAME` applies on its next use.
+
 Give the seat its own host name. Browsers share a host's cookies across services on that name, including
 ports. Reusing the MCP host's or dashboard's name requires the explicit `same_host_trust_accepted` setting,
 which records trust in those other services with the human role's authority. See
@@ -218,8 +225,10 @@ and database device and inode after SQLite opens them, but a file swapped and sw
 and that check could still be used. That requires write access to the private directory, which is within
 the host-user trust boundary above.
 
-This revision uses database schema 22. Schemas 2–21 upgrade in one transaction; unsupported versions are
-refused before journal-mode or schema changes. Back up the data before upgrading.
+Run `baton --version` for the SQLite schema this build uses. The
+[migration definitions](baton/database/migrations.py) list every supported source version.
+Supported upgrades run in one transaction. Baton refuses unsupported versions before changing
+journal mode or schema. Back up the data before upgrading.
 
 <a name="integrations"></a>
 

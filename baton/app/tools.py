@@ -83,6 +83,10 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         call = call or {"credential_role": role, "identity": None}
         identity = call["identity"] or {}
         workspace: dict[str, Any] = {}
+        if role == "guest":
+            workspace["guest_board_access"] = self._config.roles[role].can_view_all_conversations
+        else:
+            workspace["role_job_authority"] = self._config.roles[role].job_authority
         if self._config.workspace:
             workspace["workspace"] = self._config.workspace.name
             if self._config.wiki.enabled and (role != "guest" or identity):
