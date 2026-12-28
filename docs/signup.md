@@ -67,10 +67,14 @@ For separate Welcome threads the agent needs permission to create conversations.
 
 ### Set up HTTPS once
 
-Skip this step if your [browser seat](people.md#browser-seat) is already working.
-Use a dedicated hostname, separate from the MCP server and dashboard. Point its DNS at your
-HTTPS proxy. Forward requests to the browser listener on loopback and preserve the original
-`Host` header. Have the proxy overwrite `X-Forwarded-For` with the visitor's single IP address.
+**Check the proxy even if your [browser seat](people.md#browser-seat) already works.**
+On every `/seat/` request the proxy must preserve `Host` and **overwrite
+`X-Forwarded-For`** with one verified visitor IP. Discard any value the visitor sent.
+Passing through the browser's value lets a visitor choose which sign-in allowance applies.
+If you use multiple proxies, pass the client address only through trusted hops.
+
+For a new seat, use a dedicated hostname, separate from the MCP server and dashboard.
+Point its DNS at your HTTPS proxy and forward requests to the browser listener on loopback.
 Keep form bodies, cookies and codes out of logs.
 
 Baton prints a `caddyfile` snippet and an equivalent `https_command` in the preview.
@@ -86,7 +90,9 @@ An existing Caddy service can use the printed site block instead. With Caddy as 
 proxy, its default forwarding behavior supplies the address. Baton does not install Caddy,
 change DNS or publish a service. Only forward the browser listener. The dashboard has no login.
 
-For nginx, put the rate zone in `http` and the location in the browser's HTTPS server.
+For nginx facing visitors directly, set `proxy_set_header X-Forwarded-For $remote_addr;`
+in every browser location, including existing ones. Put the optional rate zone in `http`
+and the locations in the browser's HTTPS server.
 The example allows a burst of page loads and then limits each address to 12 requests per
 minute on the four login pages. Adjust for people sharing a connection.
 
@@ -109,13 +115,15 @@ location /seat/ {
 }
 ```
 
-With signup enabled, one address can open up to 100 forms in five minutes. The whole
-workspace can issue 200 in that period, including retries. Multiple busy addresses can
-still reach the shared limit. Baton accepts one address from a loopback proxy. Missing,
-duplicate or malformed headers and address lists share the proxy's allowance. Visitors on
-the same public IP also share an allowance. The address counters live in memory.
+With signup enabled, Baton counts each IPv4 address or IPv6 `/64` network as one visitor.
+IPv4-mapped IPv6 addresses count with their IPv4 address. People sharing a public IPv4
+address or IPv6 prefix share a limit. Baton accepts one address from a loopback proxy.
+Missing, duplicate or malformed headers and address lists share the proxy's allowance.
+Visitor counters live in memory.
 
-Five wrong passwords within an hour pause that username at that address. A valid personal
+One visitor can open up to 100 forms in five minutes. The workspace can issue 200 in that
+period, including retries. Multiple busy networks can still reach the shared limit.
+Five wrong passwords within an hour pause that username for that visitor. A valid personal
 recovery code still works during the pause, and changing the password clears it. Form errors,
 invalid codes and a busy password service do not count as wrong passwords.
 

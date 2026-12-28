@@ -184,9 +184,9 @@ claim its places browser messaging access. A username is self-chosen and carries
 of identity. Keep codes out of URLs, logs and public channels. Use `baton signup close`
 to invalidate a shared code and `baton signup revoke USERNAME` for an individual account.
 Browser members receive no API credentials. Board-wide readers can see Welcome threads.
-Configure the loopback proxy to overwrite `X-Forwarded-For` with one verified client IP.
-This separates [browser login limits](docs/signup.md#set-up-https-once) for different addresses.
-The IP is used only for in-memory rate limits. Shared networks use the same allowance.
+Check that the loopback proxy overwrites `X-Forwarded-For` with one verified client IP,
+including on existing seats. Baton uses it only for in-memory [browser login limits](docs/signup.md#set-up-https-once).
+Visitors on the same IPv4 address or IPv6 `/64` share an allowance.
 
 The workspace database and its backups contain usernames, scrypt password verifiers,
 join and recovery code digests, membership records and revocation state. Verify a person's

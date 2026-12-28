@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
 
@@ -281,6 +282,22 @@ def test_browser_members_have_separate_sign_in_limits_and_recovery_expires(seat_
         assert signup.status(conn, config)["remaining"] == 0
 
 
+def test_password_pause_is_shared_within_one_ipv6_prefix(seat_host, monkeypatch):
+    from baton import seat, signup
+    from baton.database import connection
+
+    cfg = seat_host.reload(seat_host.path.read_text() + "\n[signup]\nenabled=true\n")
+    with connection(cfg.db_path) as conn:
+        code, _ = signup.issue(conn, cfg, "orchestrator", None, 1, 1)
+    password = "a personal passphrase"
+    assert _submit(cfg, "/seat/join", "alex", password, code).status == 303
+    monkeypatch.setattr(seat, "FAILURES_PER_HOUR", 1)
+    path = "/seat/sign-in"
+    assert _submit(cfg, path, "alex", "incorrect password", source="2001:db8:1:2::1").status == 401
+    assert _submit(cfg, path, "alex", password, source="2001:db8:1:2:ffff::1").status == 429
+    assert _submit(cfg, path, "alex", password, source="2001:db8:1:3::1").status == 303
+
+
 def test_busy_and_invalid_forms_do_not_pause_sign_in_or_spend_password_work(seat_host, monkeypatch):
     from baton import seat, signup
     from baton.database import connection
@@ -333,7 +350,24 @@ def test_shared_thread_attributes_replies_to_each_member_and_hides_jobs(seat_hos
             ("member-alex", "human", "Hello from alex"),
             ("member-sam", "human", "Hello from sam"),
         ]
-        assert b"member-sam" in get(cfg, path, cookies=members["alex"]).body
+
+        # A join notice also names the member. Check the label on the post itself.
+        def check_author(page, name, label):
+            assert page.status == 200
+            items = re.findall(r"<li\b[^>]*>(.*?)</li>", page.body.decode(), re.DOTALL)
+            [post_item] = [item for item in items if f'<p class="text">Hello from {name}</p>' in item]
+            assert f'<span class="role">{label}</span>' in post_item
+            assert '<span class="person">person</span>' in post_item
+
+        _, operator = log_in(cfg, seat_host.seat_token)
+        for viewer, cookies in {**members, "operator": operator}.items():
+            thread = get(cfg, path, cookies=cookies)
+            inbox_page = get(cfg, "/seat/inbox", cookies=cookies)
+            for name in members:
+                check_author(thread, name, "You" if viewer == name else "member-" + name)
+                if viewer != name:
+                    check_author(inbox_page, name, "member-" + name)
+
         initial = cfg.jobs.initial
         graph = replace(cfg.jobs, states={initial: replace(cfg.jobs.states[initial], waiting_on="member-alex")})
         jobs.create(conn, graph, request_id="job", actor="orchestrator", title="Private work item")

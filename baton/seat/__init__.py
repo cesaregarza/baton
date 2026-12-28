@@ -108,7 +108,7 @@ PRE_TTL = 300
 RECEIPT_TTL = 900
 MAX_PRE = 20
 MAX_GROUP_PRE = 200  # accommodate a group joining together, including retries and sign-ins
-MAX_SOURCE_PRE = 100  # leave at least half the group allowance available to other addresses
+MAX_SOURCE_PRE = 100  # leave at least half the group allowance available to other IPv4 addresses or IPv6 /64s
 MAX_SESSIONS = 10
 MAX_RECEIPTS = 20
 MAX_REQUESTS = 100
@@ -128,7 +128,7 @@ MAX_SEQ = 2**63 - 1  # SQLite's largest integer
 MESSAGE_ID = re.compile(r"msg_[0-9a-f]{1,64}")
 
 _failures: dict[tuple[str, str, str], deque[float]] = {}
-_forms: deque[tuple[float, str, str]] = deque()
+_forms: list[tuple[float, str, str]] = []
 _limits_lock = threading.Lock()
 
 
@@ -216,11 +216,11 @@ def _digest(value: str) -> str:
 
 
 def _take_form(config: Config, source: str, now: float) -> bool:
-    """One seat process serves the database. Keep address counts only in memory."""
+    """One seat process serves the database. Keep visitor counts only in memory."""
     store = str(config.db_path)
     with _limits_lock:
-        while _forms and _forms[0][0] <= now - PRE_TTL:
-            _forms.popleft()
+        # Requests read the clock before taking the lock, so expiry order can differ from insertion order.
+        _forms[:] = [entry for entry in _forms if entry[0] > now - PRE_TTL]
         if sum(db == store and visitor == source for _, db, visitor in _forms) >= MAX_SOURCE_PRE:
             return False
         _forms.append((now, store, source))
@@ -314,7 +314,7 @@ def _login(config: Config, conn: Connection, request: _Request) -> Response:
             '<p class="notice-box">That login form had expired. Try again.</p>',
             conversation=conversation,
         )
-    # A password pause applies to this name at this address only. Join and reset
+    # A password pause applies to this name at this address or prefix only. Join and reset
     # require their own high-entropy codes, even when password sign-in is paused.
     name = _digest(request.form["username"].strip().lower()) if request.path in accounts.PATHS else ""
     key = (str(config.db_path), name, request.source if config.seat.signup else "")

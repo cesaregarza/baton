@@ -36,7 +36,14 @@ def _form(host, cid, cookies) -> dict[str, str]:
     return {"csrf": hidden(page.body, "csrf"), "request_id": hidden(page.body, "request_id")}
 
 
-def test_signup_form_limits_leave_room_for_other_visitors_and_expire(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("first", "same_visitor", "other"),
+    [
+        ("192.0.2.1", "::ffff:192.0.2.1", "192.0.2.2"),
+        ("2001:db8:1:2::1", "2001:db8:1:2:abcd::42", "2001:db8:1:3::1"),
+    ],
+)
+def test_signup_form_limits_leave_room_for_other_visitors_and_expire(tmp_path, monkeypatch, first, same_visitor, other):
     from seat_helpers import SEAT_HOST
 
     from baton import signup
@@ -56,17 +63,17 @@ def test_signup_form_limits_leave_room_for_other_visitors_and_expire(tmp_path, m
             return seat.respond(cfg, "GET", path, headers, b"", peer=peer)
 
         for path in paths:
-            assert visit(path, "192.0.2.1").status == 200
+            assert visit(path, first).status == 200
         for path in paths:
-            refused = visit(path, "::ffff:192.0.2.1")
+            refused = visit(path, same_visitor)
             assert refused.status == 429 and not refused.cookies
-            assert visit(path, "192.0.2.2", peer="192.0.2.1").status == 429
-            assert visit(path, "192.0.2.2", peer="::1").status == 200
+            assert visit(path, other, peer=first).status == 429
+            assert visit(path, other, peer="::1").status == 200
         assert visit(paths[0], "192.0.2.3").status == 429
         assert conn.execute("SELECT COUNT(*) FROM seat_prelogin").one()[0] == 8
         now = seat._now()
         monkeypatch.setattr(seat, "_now", lambda: now + seat.PRE_TTL + 1)
-        assert visit(paths[0], "192.0.2.1").status == 200
+        assert visit(paths[0], first).status == 200
 
 
 def test_a_byte_limited_history_page_links_to_the_rest(room) -> None:

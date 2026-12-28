@@ -130,7 +130,13 @@ policy allows that one file from the dashboard's own origin, and nothing inline.
 
 The seat listens on loopback and is off by default. Use a dedicated HTTPS host name.
 Forward `/seat/` and its subpaths to `http://127.0.0.1:8767`, preserving the original
-`Host` header. Keep cookies, tokens and form bodies out of proxy logs.
+`Host` header. **Even for an existing seat, the proxy must overwrite `X-Forwarded-For`**
+with one verified visitor IP on every request. Discard any incoming value from the browser.
+For nginx facing visitors directly, set `proxy_set_header X-Forwarded-For $remote_addr;`
+in each browser location. Baton groups sign-in limits by IPv4 address or IPv6 `/64`.
+See the [proxy examples](signup.md#set-up-https-once). Keep cookies, tokens and form
+bodies out of proxy logs.
+
 [Self-service signup](signup.md#open-signup-as-a-host) can configure the seat and issue
 a group code. Members choose passwords and never receive an API credential.
 To configure the first person with a personal token, use `baton invite alex --as planner --seat-origin https://seat.example.com`.

@@ -33,16 +33,19 @@ FIELDS = {
 
 
 def _source(peer: str, forwarded: list[str]) -> str:
-    """Accept one address set by a local proxy. Never trust a client-supplied chain."""
-    if peer not in ("127.0.0.1", "::1") or len(forwarded) != 1 or "%" in forwarded[0]:
-        return peer
+    """Use one IPv4 address or IPv6 /64 for both form and password limits."""
+    source = peer
+    if peer in ("127.0.0.1", "::1") and len(forwarded) == 1 and "%" not in forwarded[0]:
+        source = forwarded[0].strip()
     try:
-        address = ipaddress.ip_address(forwarded[0].strip())
+        address = ipaddress.ip_address(source)
     except ValueError:
-        return peer
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = ipaddress.ip_address(peer)
+    if isinstance(address, ipaddress.IPv4Address):
+        return str(address)
+    if address.ipv4_mapped is not None:
         return str(address.ipv4_mapped)
-    return str(address)
+    return str(ipaddress.IPv6Network((address, 64), strict=False))
 
 
 def _parse(

@@ -110,6 +110,7 @@ description = "Picks up jobs and reports back"
 
 # Optional browser seat. Configured humans use their own tokens. Browser members use passwords.
 # It binds to loopback only, behind a proxy that terminates TLS at `origin`. See docs/people.md for the browser seat.
+# Preserve Host and overwrite X-Forwarded-For with one verified visitor IP, including on existing proxies.
 # [seat]
 # enabled = true
 # role = "operator"                           # legacy single role, admitted alongside browser = true roles
