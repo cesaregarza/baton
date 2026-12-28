@@ -54,7 +54,7 @@ def skeleton(name: str) -> str:
     return name.replace("1", "l").replace("0", "o").replace("rn", "m").replace("vv", "w")
 
 
-def _reservation_key(name: str) -> str:
+def reservation_key(name: str) -> str:
     """Compare whole names without accents or separators. Stored alias identities stay unchanged."""
     folded = unicodedata.normalize("NFKC", name).casefold()
     return skeleton(re.sub("[^a-z0-9]", "", unicodedata.normalize("NFKD", folded)))
@@ -64,8 +64,8 @@ def _reserved(config: Config, name: str) -> bool:
     roles = config.roles.copy()
     names = {"hilary", "system", *roles}
     names.update(role.display_name for role in roles.values() if role.human and role.display_name)
-    key = _reservation_key(name)
-    return any(_reservation_key(value) == key for value in names)
+    key = reservation_key(name)
+    return any(reservation_key(value) == key for value in names)
 
 
 def _credential(principal: AccessToken | None) -> str:
@@ -236,7 +236,11 @@ def _bind(conn: Connection, config: Config, row: Row, now: float) -> dict:
 def _create(conn: Connection, config: Config, role: str, name: str, passphrase: str, now: float) -> Row:
     """A new guest alias, or a fixed role's one enrolment, which also maps the alias to the role."""
     if role == "guest":
-        if _reserved(config, name):
+        from baton.signup import PREFIX
+
+        if _reserved(config, name) or (
+            name.startswith(PREFIX) and (config.seat.signup or conn.table_exists("seat_members"))
+        ):
             raise Forbidden("alias name is reserved")
     elif name != role or not _take_arm(conn, "enrol", role, now):
         raise Forbidden("a fixed-role credential only enrols its own role, once, on an owner's arm")

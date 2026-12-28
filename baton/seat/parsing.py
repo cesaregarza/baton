@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from urllib.parse import parse_qsl, urlsplit
 
@@ -31,7 +32,22 @@ FIELDS = {
 }
 
 
-def _parse(config: Config, method: str, target: str, headers: list[tuple[str, str]], body: bytes) -> _Request:
+def _source(peer: str, forwarded: list[str]) -> str:
+    """Accept one address set by a local proxy. Never trust a client-supplied chain."""
+    if peer not in ("127.0.0.1", "::1") or len(forwarded) != 1 or "%" in forwarded[0]:
+        return peer
+    try:
+        address = ipaddress.ip_address(forwarded[0].strip())
+    except ValueError:
+        return peer
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return str(address.ipv4_mapped)
+    return str(address)
+
+
+def _parse(
+    config: Config, method: str, target: str, headers: list[tuple[str, str]], body: bytes, peer: str
+) -> _Request:
     named: dict[str, list[str]] = {}
     for name, value in headers:
         named.setdefault(name.lower(), []).append(value)
@@ -60,7 +76,7 @@ def _parse(config: Config, method: str, target: str, headers: list[tuple[str, st
         if route not in FIELDS:
             raise _Refusal(_not_found())
         form = _form(one, body, *FIELDS[route])
-    return _Request(method, url.path, url.query, cookies, form)
+    return _Request(method, url.path, url.query, cookies, form, _source(peer, named.get("x-forwarded-for", [])))
 
 
 def _cookies(header: str) -> dict[str, str]:

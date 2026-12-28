@@ -108,6 +108,7 @@ PRE_TTL = 300
 RECEIPT_TTL = 900
 MAX_PRE = 20
 MAX_GROUP_PRE = 200  # accommodate a group joining together, including retries and sign-ins
+MAX_SOURCE_PRE = 100  # leave at least half the group allowance available to other addresses
 MAX_SESSIONS = 10
 MAX_RECEIPTS = 20
 MAX_REQUESTS = 100
@@ -126,18 +127,21 @@ CONVERSATION_ID = re.compile(r"conv_[0-9a-f]{1,64}")
 MAX_SEQ = 2**63 - 1  # SQLite's largest integer
 MESSAGE_ID = re.compile(r"msg_[0-9a-f]{1,64}")
 
-_failures: dict[str, deque[float]] = {}
-_failures_lock = threading.Lock()
+_failures: dict[tuple[str, str, str], deque[float]] = {}
+_forms: deque[tuple[float, str, str]] = deque()
+_limits_lock = threading.Lock()
 
 
 def _now() -> float:
     return time.time()
 
 
-def respond(config: Config, method: str, target: str, headers: list[tuple[str, str]], body: bytes) -> Response:
+def respond(
+    config: Config, method: str, target: str, headers: list[tuple[str, str]], body: bytes, *, peer: str = "127.0.0.1"
+) -> Response:
     """Answer one request. `headers` keeps every (name, value) pair as received, repeats included."""
     try:
-        request = _parse(config, method, target, headers, body)
+        request = _parse(config, method, target, headers, body, peer)
         conn = connect(config.db_path)
         try:
             return _route(config, conn, request)
@@ -158,9 +162,7 @@ def _route(config: Config, conn: Connection, request: _Request) -> Response:
     if request.path == "/seat/login" or request.path in accounts.PATHS:
         if request.method == "POST":
             return _login(config, conn, request)
-        return _login_form(
-            config, conn, request.path, conversation=parse_qs(request.query).get("conversation", [""])[0]
-        )
+        return _login_form(config, conn, request, conversation=parse_qs(request.query).get("conversation", [""])[0])
     session = _session(config, conn, request.cookies.get(SESSION_COOKIE))
     if session is None:
         thread = CONVERSATION_PATH.fullmatch(request.path)
@@ -213,10 +215,32 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def _take_form(config: Config, source: str, now: float) -> bool:
+    """One seat process serves the database. Keep address counts only in memory."""
+    store = str(config.db_path)
+    with _limits_lock:
+        while _forms and _forms[0][0] <= now - PRE_TTL:
+            _forms.popleft()
+        if sum(db == store and visitor == source for _, db, visitor in _forms) >= MAX_SOURCE_PRE:
+            return False
+        _forms.append((now, store, source))
+        return True
+
+
+def _paused(key: tuple[str, str, str], now: float) -> bool:
+    with _limits_lock:
+        for known, failures in list(_failures.items()):
+            while failures and now - failures[0] > 3600:
+                failures.popleft()
+            if not failures:
+                del _failures[known]
+        return len(_failures.get(key, ())) >= FAILURES_PER_HOUR
+
+
 def _login_form(
     config: Config,
     conn: Connection,
-    path: str,
+    request: _Request,
     status: int = 200,
     notice: str = "",
     *,
@@ -229,6 +253,7 @@ def _login_form(
     The refusal adds its own notice under the caller's, unless the caller is `paused`: that notice already says how
     long to wait, and a second wait under it would contradict the first.
     """
+    path = request.path
     if path == accounts.JOIN and not signup.accepting(conn, config):
         return _page(status, "Signup closed", accounts.closed(config))
     pre = secrets.token_urlsafe(24)
@@ -236,9 +261,10 @@ def _login_form(
     now = _now()
     with conn.transaction():
         issued = conn.execute("SELECT COUNT(*) FROM seat_prelogin WHERE expires_at > ?", (now,)).one()[0]
-        if issued < limit:
+        allowed = issued < limit and (not config.seat.signup or _take_form(config, request.source, now))
+        if allowed:
             conn.execute("INSERT INTO seat_prelogin (digest, expires_at) VALUES (?, ?)", (_digest(pre), now + PRE_TTL))
-    if issued >= limit:
+    if not allowed:
         cap = "" if paused else '<p class="notice-box">Too many login forms are open. Try again in a few minutes.</p>'
         return _page(429, "Log in", f"<h1>Log in to your seat</h1>{notice}{cap}")
     if path in (accounts.JOIN, accounts.RESET) or not CONVERSATION_ID.fullmatch(conversation):
@@ -283,48 +309,48 @@ def _login(config: Config, conn: Connection, request: _Request) -> Response:
         return _login_form(
             config,
             conn,
-            request.path,
+            request,
             403,
             '<p class="notice-box">That login form had expired. Try again.</p>',
             conversation=conversation,
         )
-    key = str(config.db_path)
-    if request.path in accounts.PATHS:
-        # One person's typos must not block another member. Only retain failed attempts,
-        # and expire idle keys as well as active ones so arbitrary names cannot accumulate.
-        key += "|" + request.path + "|" + _digest(request.form["username"].strip().lower())
-    with _failures_lock:
-        for known, failures in list(_failures.items()):
-            while failures and now - failures[0] > 3600:
-                failures.popleft()
-            if not failures:
-                del _failures[known]
-        if len(_failures.get(key, ())) >= FAILURES_PER_HOUR:
-            return _login_form(
-                config,
-                conn,
-                request.path,
-                429,
-                '<p class="notice-box">Too many tries. Logging in is paused for up to an hour.</p>',
-                paused=True,
-                conversation=conversation,
-            )
+    # A password pause applies to this name at this address only. Join and reset
+    # require their own high-entropy codes, even when password sign-in is paused.
+    name = _digest(request.form["username"].strip().lower()) if request.path in accounts.PATHS else ""
+    key = (str(config.db_path), name, request.source if config.seat.signup else "")
+    setting_password = request.path in (accounts.JOIN, accounts.RESET)
+    if not setting_password and _paused(key, now):
+        return _login_form(
+            config,
+            conn,
+            request,
+            429,
+            '<p class="notice-box">Too many tries. Logging in is paused for up to an hour.</p>',
+            paused=True,
+            conversation=conversation,
+        )
     try:
         if request.path in accounts.PATHS:
             authority, conversation = accounts.submit(config, conn, request.path, request.form)
         else:
             authority = _token_authority(config, request)
     except signup.Unavailable as refusal:
-        with _failures_lock:
-            _failures.setdefault(key, deque()).append(now)
+        if isinstance(refusal, signup.WrongCredential):
+            with _limits_lock:
+                _failures.setdefault(key, deque()).append(now)
         return _login_form(
             config,
             conn,
-            request.path,
-            401,
+            request,
+            503 if isinstance(refusal, signup.Busy) else 401,
             f'<p class="notice-box" role="alert">{_e(refusal)}</p>',
             conversation=conversation,
         )
+    if setting_password:
+        with _limits_lock:
+            for known in list(_failures):
+                if known[:2] == key[:2]:
+                    del _failures[known]
     return _start_session(config, conn, authority, conversation)
 
 
@@ -333,7 +359,7 @@ def _token_authority(config: Config, request: _Request) -> dict[str, Any]:
     access = auth.static_token(config, token) if token else None
     role = auth.role_of(access)
     if access is None or not role or not _seat_role_ok(config, role):
-        raise signup.Unavailable("That token was not accepted. Check you copied the whole seat token.")
+        raise signup.WrongCredential("That token was not accepted. Check you copied the whole seat token.")
     return auth.credential_authority(access)
 
 
@@ -958,7 +984,7 @@ class _Handler(BaseHTTPRequestHandler):
                 and int(length) <= MAX_BODY
             ):
                 body = self.rfile.read(int(length))
-        response = respond(self.server.config, self.command, self.path, headers, body)
+        response = respond(self.server.config, self.command, self.path, headers, body, peer=self.client_address[0])
         self.send_response(response.status)
         for name, value in response.headers.items():
             self.send_header(name, value)

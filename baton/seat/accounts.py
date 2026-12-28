@@ -98,8 +98,14 @@ def submit(config: Config, conn: Connection, path: str, fields: dict[str, str]) 
     if path != LOGIN and password != fields["confirm"]:
         raise signup.Unavailable("The passwords did not match. Enter them again.")
     role = signup.PREFIX + name
+    # Discard invalid codes before taking a password slot. The write checks again
+    # because a code can expire, be closed or be used while the hash runs.
+    if path == JOIN:
+        signup.check_join(conn, config, fields["code"])
+    elif path == RESET:
+        signup.check_recovery(conn, role, fields["code"])
     if not _password_checks.acquire(blocking=False):
-        raise signup.Unavailable("Other people are signing in. Please try again shortly.")
+        raise signup.Busy("Other people are signing in. Please try again shortly.")
     try:
         if path == LOGIN:
             result = signup.authenticate(conn, role, password)

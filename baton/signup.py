@@ -23,6 +23,14 @@ class Unavailable(Exception):
     """A refusal safe to display on the public form."""
 
 
+class WrongCredential(Unavailable):
+    """Only a failed password or token check spends a login attempt."""
+
+
+class Busy(Unavailable):
+    """The password verifier is temporarily at capacity."""
+
+
 def member(role: str) -> Role:
     return Role(name=role, human=True, job_authority=False, description="Browser reviewer")
 
@@ -165,24 +173,40 @@ def _join_thread(conn: Connection, config: Config, window: Row, role: str) -> st
         raise Unavailable("Your host needs to check the welcome conversation. No place was used.") from None
 
 
+def check_join(conn: Connection, config: Config, code: str) -> Row:
+    window = _window(conn, config, time.time())
+    if window is None or not hmac.compare_digest(window["digest"], _digest(code)):
+        raise Unavailable("This code is invalid, full or expired. Ask your host for a fresh code.")
+    return window
+
+
+def _name_taken(conn: Connection, role: str) -> bool:
+    from baton.aliases import reservation_key
+
+    # Check committed names in the same write as registration. The in-memory role
+    # directory may still be catching up with a concurrent join.
+    key = reservation_key(role)
+    names = conn.execute("SELECT role FROM seat_members UNION ALL SELECT name FROM aliases")
+    if any(reservation_key(row[0]) == key for row in names):
+        return True
+    return (
+        conn.execute(
+            "SELECT 1 FROM memberships WHERE role=? UNION ALL SELECT 1 FROM mailboxes WHERE recipient=?"
+            " UNION ALL SELECT 1 FROM posts WHERE sender=? LIMIT 1",
+            (role, role, role),
+        ).fetchone()
+        is not None
+    )
+
+
 def register(conn: Connection, config: Config, role: str, code: str, verifier: str) -> dict[str, str]:
     """Consume a place, establish membership and create a browser login in one write transaction."""
-    from baton.aliases import skeleton
-
     if not role.startswith(PREFIX) or not USERNAME.fullmatch(role[len(PREFIX) :]):
         raise Unavailable("Choose a valid username.")
     with conn.transaction():
         now = time.time()
-        window = _window(conn, config, now)
-        if window is None or not hmac.compare_digest(window["digest"], _digest(code)):
-            raise Unavailable("This code is invalid, full or expired. Ask your host for a fresh code.")
-        used = conn.execute(
-            "SELECT 1 FROM seat_members WHERE role=? UNION ALL SELECT 1 FROM memberships WHERE role=?"
-            " UNION ALL SELECT 1 FROM mailboxes WHERE recipient=? UNION ALL SELECT 1 FROM aliases WHERE skeleton=?"
-            " UNION ALL SELECT 1 FROM posts WHERE sender=? LIMIT 1",
-            (role, role, role, skeleton(role), role),
-        ).fetchone()
-        if used or role in config.roles:
+        window = check_join(conn, config, code)
+        if role in config.roles or _name_taken(conn, role):
             raise Unavailable("That username is unavailable. Choose another or sign in.")
         entry = member(role)
         updated = replace(config, roles={**config.roles, role: entry})
@@ -198,16 +222,24 @@ def register(conn: Connection, config: Config, role: str, code: str, verifier: s
     return {"role": role, "generation": generation, "conversation": cid}
 
 
+_RECOVERABLE = " WHERE role=? AND revoked_at IS NULL AND reset_digest=? AND reset_until>?"
+_BAD_RECOVERY = "This recovery code cannot be used. Ask your host for a new one."
+
+
+def check_recovery(conn: Connection, role: str, code: str) -> None:
+    if not conn.execute("SELECT 1 FROM seat_members" + _RECOVERABLE, (role, _digest(code), time.time())).fetchone():
+        raise Unavailable(_BAD_RECOVERY)
+
+
 def recover(conn: Connection, role: str, code: str, verifier: str) -> dict[str, str]:
     with conn.transaction():
         generation = secrets.token_hex(16)
         changed = conn.execute(
-            "UPDATE seat_members SET verifier=?, generation=?, reset_digest=NULL, reset_until=NULL"
-            " WHERE role=? AND revoked_at IS NULL AND reset_digest=? AND reset_until>?",
+            "UPDATE seat_members SET verifier=?, generation=?, reset_digest=NULL, reset_until=NULL" + _RECOVERABLE,
             (verifier, generation, role, _digest(code), time.time()),
         ).rowcount
         if not changed:
-            raise Unavailable("This recovery code cannot be used. Ask your host for a new one.")
+            raise Unavailable(_BAD_RECOVERY)
     return {"role": role, "generation": generation}
 
 
@@ -221,7 +253,7 @@ def authenticate(conn: Connection, role: str, password: str) -> dict[str, str]:
         auth.hash_passphrase(password)
     elif auth.check_passphrase(password, row["verifier"]):
         return {"role": role, "generation": row["generation"]}
-    raise Unavailable("Check your username and password or ask your host for a recovery code.")
+    raise WrongCredential("Check your username and password or ask your host for a recovery code.")
 
 
 def active(conn: Connection, config: Config, role: str, authority: dict[str, Any]) -> bool:

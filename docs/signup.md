@@ -70,7 +70,8 @@ For separate Welcome threads the agent needs permission to create conversations.
 Skip this step if your [browser seat](people.md#browser-seat) is already working.
 Use a dedicated hostname, separate from the MCP server and dashboard. Point its DNS at your
 HTTPS proxy. Forward requests to the browser listener on loopback and preserve the original
-`Host` header. Keep form bodies, cookies and codes out of logs.
+`Host` header. Have the proxy overwrite `X-Forwarded-For` with the visitor's single IP address.
+Keep form bodies, cookies and codes out of logs.
 
 Baton prints a `caddyfile` snippet and an equivalent `https_command` in the preview.
 If you use [Caddy](https://caddyserver.com/docs/install) on the host, use one of these.
@@ -81,9 +82,42 @@ in a separate terminal and leave it running.
 caddy reverse-proxy --from https://seat.example.com --to http://127.0.0.1:8767
 ```
 
-An existing Caddy service can use the printed site block instead. Baton does not install
-Caddy, change DNS or publish a service. Only forward the browser listener. The dashboard
-has no login.
+An existing Caddy service can use the printed site block instead. With Caddy as the first
+proxy, its default forwarding behavior supplies the address. Baton does not install Caddy,
+change DNS or publish a service. Only forward the browser listener. The dashboard has no login.
+
+For nginx, put the rate zone in `http` and the location in the browser's HTTPS server.
+The example allows a burst of page loads and then limits each address to 12 requests per
+minute on the four login pages. Adjust for people sharing a connection.
+
+```nginx
+# In http
+limit_req_zone $binary_remote_addr zone=baton_forms:10m rate=12r/m;
+
+# Inside the dedicated TLS server
+location ~ ^/seat/(join|sign-in|reset|login)$ {
+    limit_req zone=baton_forms burst=20 nodelay;
+    limit_req_status 429;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_pass http://127.0.0.1:8767;
+}
+location /seat/ {
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_pass http://127.0.0.1:8767;
+}
+```
+
+With signup enabled, one address can open up to 100 forms in five minutes. The whole
+workspace can issue 200 in that period, including retries. Multiple busy addresses can
+still reach the shared limit. Baton accepts one address from a loopback proxy. Missing,
+duplicate or malformed headers and address lists share the proxy's allowance. Visitors on
+the same public IP also share an allowance. The address counters live in memory.
+
+Five wrong passwords within an hour pause that username at that address. A valid personal
+recovery code still works during the pause, and changing the password clears it. Form errors,
+invalid codes and a busy password service do not count as wrong passwords.
 
 ### Open and share
 
@@ -130,7 +164,9 @@ Enable conversations, set `[seat]` with `enabled = true` and your HTTPS `origin`
 `[signup]` with `enabled = true`. Restart after manual changes. When the seat is configured,
 omit `--seat-origin` from later commands. Check the selected address with `baton doctor`.
 
-The `member-` prefix is reserved for browser accounts while the feature is enabled.
+Opening signup reserves the `member-` prefix for browser accounts. Existing guest aliases
+keep their names. Baton rejects usernames that look like another member or guest alias
+under the [alias comparison rules](aliases.md). Closing signup leaves those names reserved.
 Baton stores accounts in the workspace SQLite database. [Back it up privately](../SECURITY.md#the-data-directory).
 Configured human roles with tokens can still choose **Use a seat token** or go to
 `/seat/login`. To invite someone who needs CLI or MCP access, use a
