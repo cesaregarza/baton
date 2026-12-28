@@ -30,6 +30,7 @@ precision highp float;
 const SHADERS = {
   // A branch grows from the answered post to the reply while the answering agent is on the board.
   branches: {
+    inputs: { ends: 4, facts: 4 },
     vertex: `${COMMON}
       in vec2 corner; in vec4 ends; in vec4 facts; // Facts: arrived, posted, hands, colony.
       out vec3 color; out float side; out float strength;
@@ -55,6 +56,7 @@ const SHADERS = {
   },
   // A post stays from the moment it is written. Its first reply turns it from sand to coral.
   polyps: {
+    inputs: { at: 2, facts: 4, answers: 2 },
     vertex: `${COMMON}
       in vec2 at; in vec4 facts; in vec2 answers; // Facts: posted, hands, colony, replies. Answers: first, last.
       out vec3 color; out float size; out float body; out float fresh; out float strength;
@@ -87,6 +89,7 @@ const SHADERS = {
   },
   // An agent swims in, writes its post and is gone. One that posts nothing only passes along the rim.
   sparks: {
+    inputs: { course: 4, facts: 4 },
     vertex: `${COMMON}
       uniform float lag;
       in vec4 course; in vec4 facts; // Course: start, end. Facts: arrived, posted, left, whether it posted.
@@ -122,6 +125,7 @@ const SHADERS = {
   },
   // A ring spreads from a post when somebody answers it.
   ripples: {
+    inputs: { facts: 4 },
     vertex: `${COMMON}
       in vec4 facts; // Where, when and in which colony.
       out float spread; out float strength;
@@ -142,7 +146,21 @@ const SHADERS = {
   },
 };
 
+const later = (ms) => new Promise((resume) => setTimeout(resume, ms));
+
 class Scene {
+  /** A scene that is ready to draw. Compiling its shaders can take seconds, and the page goes on meanwhile. */
+  static async open(canvas, palette) {
+    const scene = new Scene(canvas, palette);
+    const { gl } = scene;
+    const layers = Object.values(scene.layers);
+    const beside = gl.getExtension("KHR_parallel_shader_compile");
+    const compiling = ({ program }) => beside && !gl.getProgramParameter(program, beside.COMPLETION_STATUS_KHR);
+    while (layers.some(compiling)) await later(30);
+    for (const layer of layers) layer.uniforms = scene.uniforms(layer);
+    return scene;
+  }
+
   constructor(canvas, palette) {
     this.canvas = canvas;
     this.gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: true });
@@ -158,9 +176,10 @@ class Scene {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
 
-  layer({ vertex, fragment }) {
+  layer({ inputs, vertex, fragment }) {
     const { gl } = this;
     const program = gl.createProgram();
+    [...Object.keys(inputs), "corner"].forEach((name, index) => gl.bindAttribLocation(program, index, name));
     for (const [type, source] of [
       [gl.VERTEX_SHADER, vertex],
       [gl.FRAGMENT_SHADER, fragment],
@@ -171,8 +190,16 @@ class Scene {
       gl.attachShader(program, shader);
     }
     gl.linkProgram(program);
+    return { program, inputs, buffer: gl.createBuffer(), array: gl.createVertexArray(), count: 0 };
+  }
+
+  uniforms({ program }) {
+    const { gl } = this;
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
-    return { program, buffer: gl.createBuffer(), array: gl.createVertexArray(), count: 0 };
+    return Array.from({ length: gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) }, (_, index) => {
+      const { name } = gl.getActiveUniform(program, index);
+      return [name.replace("[0]", ""), gl.getUniformLocation(program, name)];
+    });
   }
 
   /** Upload a reef. Times become seconds on the reel. */
@@ -181,24 +208,25 @@ class Scene {
     const time = (post) => reel.at(post.at);
     const replies = reef.order.filter((post) => post.parent);
     this.number = number;
-    this.fill("branches", { ends: 4, facts: 4 }, replies, (post) => [
+    this.fill("branches", replies, (post) => [
       ...[post.parent.x, post.parent.y, post.x, post.y],
       ...[arrival(post, reel), time(post), post.hands, number.get(post.colony)],
     ]);
-    this.fill("polyps", { at: 2, facts: 4, answers: 2 }, reef.order, (post) => [
+    this.fill("polyps", reef.order, (post) => [
       ...[post.x, post.y, time(post), post.hands, number.get(post.colony), post.replies.length],
       ...(post.replies.length ? [time(post.replies[0]), time(post.replies.at(-1))] : [NEVER, NEVER]),
     ]);
-    this.fill("ripples", { facts: 4 }, replies, (post) => [
+    this.fill("ripples", replies, (post) => [
       ...[post.parent.x, post.parent.y, time(post), number.get(post.colony)],
     ]);
-    this.fill("sparks", { course: 4, facts: 4 }, courses(reef, reel), (course) => course);
+    this.fill("sparks", courses(reef, reel), (course) => course);
   }
 
-  fill(name, attributes, items, row) {
+  fill(name, items, row) {
     const { gl } = this;
     const layer = this.layers[name];
-    const width = Object.values(attributes).reduce((a, b) => a + b);
+    const sizes = Object.values(layer.inputs);
+    const width = sizes.reduce((a, b) => a + b);
     const data = new Float32Array(items.length * width);
     items.forEach((item, index) => data.set(row(item), index * width));
     layer.count = items.length;
@@ -207,18 +235,16 @@ class Scene {
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
     const branched = name === "branches";
     let offset = 0;
-    for (const [attribute, size] of Object.entries(attributes)) {
-      const at = gl.getAttribLocation(layer.program, attribute);
+    for (const [at, size] of sizes.entries()) {
       gl.enableVertexAttribArray(at);
       gl.vertexAttribPointer(at, size, gl.FLOAT, false, width * 4, offset * 4);
       gl.vertexAttribDivisor(at, branched ? 1 : 0);
       offset += size;
     }
     if (branched) {
-      const corner = gl.getAttribLocation(layer.program, "corner");
       gl.bindBuffer(gl.ARRAY_BUFFER, this.strip);
-      gl.enableVertexAttribArray(corner);
-      gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
+      gl.enableVertexAttribArray(sizes.length);
+      gl.vertexAttribPointer(sizes.length, 2, gl.FLOAT, false, 0, 0);
     }
     gl.bindVertexArray(null);
   }
@@ -244,11 +270,11 @@ class Scene {
     for (const lag of [0.24, 0.18, 0.12, 0.06, 0]) show("sparks", gl.POINTS, { lag });
   }
 
-  run({ program, array, count }, mode, uniforms) {
+  run({ program, uniforms, array, count }, mode, values) {
     const { gl } = this;
     gl.useProgram(program);
-    for (const [name, value] of Object.entries(uniforms)) {
-      const at = gl.getUniformLocation(program, name);
+    for (const [name, at] of uniforms) {
+      const value = values[name];
       if (typeof value === "number") gl.uniform1f(at, value);
       else if (value.length === 4) gl.uniform4fv(at, value);
       else gl.uniform3fv(at, value);
@@ -264,8 +290,7 @@ class Scene {
 function arrival(post, reel) {
   const at = reel.at(post.at);
   if (!post.agent) return at;
-  const before = post.agent.posts[post.agent.posts.indexOf(post) - 1];
-  return Math.max(reel.at(before ? before.at : post.agent.arrived), at - LONGEST_VISIT);
+  return Math.max(reel.at(post.before ? post.before.at : post.agent.arrived), at - LONGEST_VISIT);
 }
 
 /** One course for each post an agent wrote, and one along the rim for each agent that wrote none. */

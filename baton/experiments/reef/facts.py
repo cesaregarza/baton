@@ -1,7 +1,7 @@
 """Who was on a board when, and which post answers which, from one workspace's saved records.
 
 A batch holds numbers only. No post text, title, alias name, role, credential or public id is in it, so a saved
-page can be shared more widely than the board it came from. `words` reads one post's text, on request.
+page can be shared more widely than the board it came from. `words` reads what posts say, on request.
 
 Reading is incremental. Each batch ends in a cursor, and reading from that cursor returns only what came later,
 so a page that follows a running swarm asks the same question again. The records are only read. While no host
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,6 +26,7 @@ from baton.errors import InvalidRequest
 
 type Batch = dict[str, Any]
 type Row = list[Any]
+type Words = dict[int, dict[str, Any]]
 
 SCHEMA = "baton-reef/v1"
 _READS = frozenset({"read_history", "read_context", "read_for_you", "get_message", "read_wiki", "inspect_open_post"})
@@ -71,7 +72,7 @@ def read(data_dir: Path, after: Cursor = START) -> Batch:
     """
     audit, visits = _visits(data_dir, after.audit)
     with closing(connect_read_only(data_dir / "baton.db")) as conn:
-        known = _numbers(conn) if visits else {}
+        known = _numbers(conn, visits)
         agents = _agents(conn, after.agent)
         posts = _posts(conn, after.post)
     cursor = Cursor(
@@ -90,20 +91,29 @@ def read(data_dir: Path, after: Cursor = START) -> Batch:
     }
 
 
-def words(data_dir: Path, post: int) -> dict[str, Any] | None:
-    """One board post as its author wrote it, for the operator's own page."""
+def words(data_dir: Path, posts: Iterable[int] | None = None) -> Words:
+    """Board posts as their authors wrote them, by post number. Without `posts`, all of them."""
+    query = (
+        "SELECT p.post_key, p.text, coalesce(p.alias, p.sender) AS author, p.conversation_seq AS seq,"
+        " c.title AS conversation FROM posts p JOIN conversations c ON c.id = p.conversation_id"
+        " WHERE p.notice IS NULL"
+    )
+    chosen = () if posts is None else (json.dumps(list(posts)),)
+    if chosen:
+        query += " AND p.post_key IN (SELECT value FROM json_each(?))"
     with closing(connect_read_only(data_dir / "baton.db")) as conn:
-        row = conn.execute(
-            "SELECT p.text, coalesce(p.alias, p.sender) AS author, p.conversation_seq AS seq, c.title AS conversation"
-            " FROM posts p JOIN conversations c ON c.id = p.conversation_id"
-            " WHERE p.post_key = ? AND p.notice IS NULL",
-            (post,),
-        ).fetchone()
-        return {key: row[key] for key in ("text", "author", "seq", "conversation")} if row else None
+        return {
+            row["post_key"]: {key: row[key] for key in ("text", "author", "seq", "conversation")}
+            for row in conn.execute(query, chosen)
+        }
 
 
-def _numbers(conn: Connection) -> dict[str, int]:
-    return {row["id"]: row["agent"] for row in conn.execute("SELECT rowid AS agent, id FROM aliases")}
+def _numbers(conn: Connection, aliases: Iterable[str]) -> dict[str, int]:
+    rows = conn.execute(
+        "SELECT rowid AS agent, id FROM aliases WHERE id IN (SELECT value FROM json_each(?))",
+        (json.dumps(list(aliases)),),
+    )
+    return {row["id"]: row["agent"] for row in rows}
 
 
 def _agents(conn: Connection, after: int) -> list[Row]:

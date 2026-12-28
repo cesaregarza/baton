@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import gzip
 import hashlib
 import json
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import threading
 from http.client import HTTPConnection
 from pathlib import Path
@@ -16,7 +20,7 @@ from test_aliases import dispatch, guest_host  # noqa: F401 -- synthetic credent
 from test_guest_posting import board, call, claim, posting_host  # noqa: F401 -- imported pytest fixture
 
 from baton.errors import InvalidRequest
-from baton.experiments.reef import demo, facts, page
+from baton.experiments.reef import __main__, demo, facts, page
 from baton.experiments.reef.server import Server
 
 PRIVATE = ("lane-a", "lane-b", "Reviews", "the first finding", "a second look")
@@ -61,7 +65,25 @@ def test_a_batch_says_who_was_there_and_what_answers_what_without_a_word_of_it(w
     ids = [row["alias_id"] for row in map(json.loads, (workspace / "audit.jsonl").open()) if "alias_id" in row]
     saved = page.standalone(batch)
     assert ids and not [each for each in (*PRIVATE, *ids) if each in json.dumps(batch) or each in saved]
-    assert facts.words(workspace, batch["posts"][0][0])["text"] == "the first finding"
+
+
+def test_a_saved_page_holds_the_text_only_when_asked_and_stays_private(workspace, tmp_path, monkeypatch):
+    def export(name, *more):
+        monkeypatch.setattr(sys, "argv", ["reef", str(workspace), "--export", str(tmp_path / name), *more])
+        return __main__.main()
+
+    assert export("numbers.html") == export("text.html", "--with-text") == 0
+    assert 'type="text/plain"' not in (tmp_path / "numbers.html").read_text()
+    saved = (tmp_path / "text.html").read_text()
+    packed = re.search(r'<script type="text/plain" id="words">([^<]+)</script>', saved)
+    said = json.loads(gzip.decompress(base64.b64decode(packed[1])))
+    assert said == {str(post): words for post, words in facts.words(workspace).items()}
+    assert [each["text"] for each in said.values()] == ["the first finding", "a second look"]
+    assert stat.S_IMODE((tmp_path / "text.html").stat().st_mode) == 0o600
+    assert export("text.html", "--with-text") == 1, "an existing file is kept"
+    with pytest.raises(SystemExit):
+        monkeypatch.setattr(sys, "argv", ["reef", str(workspace), "--with-text"])
+        __main__.main()
 
 
 def test_reading_goes_on_from_a_cursor_and_waits_for_a_line_that_is_still_being_written(workspace):
@@ -102,11 +124,16 @@ def test_the_page_answers_only_its_own_link_and_only_reads(workspace):
             assert ask(server.prefix + name.decode())[0].status == 200
         batch = json.loads(ask(server.prefix + "facts.json")[1])
         assert batch == facts.read(workspace)
-        words = json.loads(ask(f"{server.prefix}post/{batch['posts'][1][0]}.json")[1])
-        assert (words["text"], words["author"]) == ("a second look", "lane-b")
+        first, second = (post[0] for post in batch["posts"])
+        said = json.loads(ask(f"{server.prefix}words.json?posts={second},999")[1])
+        assert [(post, each["text"], each["author"]) for post, each in said.items()] == [
+            (str(second), "a second look", "lane-b")
+        ]
+        assert set(json.loads(ask(f"{server.prefix}words.json?posts={first},{second}")[1])) == {str(first), str(second)}
 
         assert ask("/")[0].status == ask("/facts.json")[0].status == 404
-        assert ask(server.prefix + "post/999.json")[0].status == 404
+        for refused in ("", "?posts=", "?posts=1,x", "?posts=" + ",".join(["1"] * 301)):
+            assert ask(server.prefix + "words.json" + refused)[0].status == 404
         assert ask(server.prefix, host="elsewhere.example")[0].status == 421
         assert ask(server.prefix, method="POST")[0].status == 405
         assert ask(server.prefix + "facts.json?after=nonsense")[0].status == 503

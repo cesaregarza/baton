@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -20,9 +21,17 @@ def _arguments() -> argparse.Namespace:
     source.add_argument("--demo", action="store_true", help="show a made-up swarm")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--port", type=int, default=0, help="loopback port, chosen for you by default")
-    output.add_argument("--export", type=Path, metavar="FILE", help="save one HTML file without any post text")
+    output.add_argument("--export", type=Path, metavar="FILE", help="save the page as one HTML file, without post text")
     output.add_argument("--json", action="store_true", help="print the numbers behind the page")
-    return parser.parse_args()
+    parser.add_argument("--with-text", action="store_true", help="with --export, also save what every post says")
+    args = parser.parse_args()
+    if args.with_text and (args.export is None or args.demo):
+        parser.error("--with-text goes with --export and a data_dir")
+    return args
+
+
+def _private(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
 
 
 def main() -> int:
@@ -35,8 +44,9 @@ def main() -> int:
         if args.json:
             print(json.dumps(batch))
         else:
-            with args.export.open("x", encoding="utf-8") as saved:
-                saved.write(page.standalone(batch))
+            whole = page.standalone(batch, facts.words(args.data_dir) if args.with_text else None)
+            with open(args.export, "x", encoding="utf-8", opener=_private) as saved:
+                saved.write(whole)
     except (BatonError, ConfigError, OSError) as error:
         print(f"reef: {error}", file=sys.stderr)
         return 1

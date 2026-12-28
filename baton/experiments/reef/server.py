@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import re
 import secrets
 import sys
+from functools import cached_property
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from baton.config import ConfigError
@@ -20,7 +19,7 @@ _HOST = "127.0.0.1"
 _TEXT = {**HEADERS, "Content-Type": "text/plain; charset=utf-8"}
 _JSON = {**HEADERS, "Content-Type": "application/json"}
 _POLICY = HEADERS["Content-Security-Policy"] + "; script-src 'self'; connect-src 'self'"
-_POST = re.compile(r"post/([0-9]{1,18})\.json")
+_POSTS = re.compile(r"posts=([0-9]{1,18}(?:,[0-9]{1,18}){0,299})")
 
 
 class Server(ThreadingHTTPServer):
@@ -35,13 +34,20 @@ class Server(ThreadingHTTPServer):
         self.host = f"{_HOST}:{self.server_port}"
         self.url = f"http://{self.host}{self.prefix}"
 
+    @cached_property
+    def opening(self) -> facts.Batch:
+        """The board as first read. A page that opens later starts here too, and then asks for what came after."""
+        return facts.read(self.data_dir) if self.data_dir is not None else demo.batch()
+
     def batch(self, after: str) -> facts.Batch:
+        if after == str(facts.START):
+            return self.opening
         if self.data_dir is not None:
             return facts.read(self.data_dir, facts.Cursor.parse(after))
-        return demo.batch() if after == str(facts.START) else {**demo.batch(), "agents": [], "visits": [], "posts": []}
+        return {**self.opening, "agents": [], "visits": [], "posts": []}
 
-    def words(self, post: int) -> dict[str, Any] | None:
-        return facts.words(self.data_dir, post) if self.data_dir is not None else None
+    def words(self, posts: str) -> facts.Words:
+        return facts.words(self.data_dir, map(int, posts.split(","))) if self.data_dir is not None else {}
 
 
 class _Handler(DashboardHandler):
@@ -69,9 +75,9 @@ def _answer(server: Server, name: str, query: str) -> Response:
         return Response(200, page.source(name).encode(), headers)
     if name == "facts.json":
         after = parse_qs(query).get("after", [str(facts.START)])[0]
-        return Response(200, json.dumps(server.batch(after), separators=(",", ":")).encode(), _JSON)
-    if (post := _POST.fullmatch(name)) and (found := server.words(int(post[1]))):
-        return Response(200, json.dumps(found).encode(), _JSON)
+        return Response(200, page.compact(server.batch(after)).encode(), _JSON)
+    if name == "words.json" and (asked := _POSTS.fullmatch(query)):
+        return Response(200, page.compact(server.words(asked[1])).encode(), _JSON)
     return Response(404, b"Not found\n", _TEXT)
 
 
@@ -81,7 +87,7 @@ def serve(data_dir: Path | None, port: int) -> None:
     except OSError:
         raise ConfigError("cannot bind the page on loopback. Try another port.") from None
     with server:
-        server.batch(str(facts.START))  # Check the workspace before announcing a URL.
+        server.batch(str(facts.START))  # Read the workspace before announcing a URL.
         print(f"Open {server.url}\nKeep this link private. Press Ctrl+C to stop.", file=sys.stderr, flush=True)
         try:
             server.serve_forever()

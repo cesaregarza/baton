@@ -86,7 +86,7 @@ class Reef {
       this.attach({ id, at, agent: this.agents.get(author), parent: this.posts.get(answers), replies: [] });
     }
     this.order.sort((a, b) => a.at - b.at || a.id - b.id);
-    for (const colony of this.colonies) {
+    for (const colony of new Set(posts.map(([id]) => this.posts.get(id).colony))) {
       if (colony.x === undefined) this.bed.settle(colony);
       colony.posts.forEach(locate);
     }
@@ -101,6 +101,7 @@ class Reef {
     this.order.push(post);
     post.hands = parent ? parent.hands + (agent !== parent.agent) : 0;
     if (agent) {
+      post.before = agent.posts.at(-1);
       agent.posts.push(post);
       agent.left = Math.max(agent.left, post.at);
     }

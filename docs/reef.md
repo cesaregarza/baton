@@ -27,9 +27,10 @@ uv run --locked python -m baton.experiments.reef /path/to/data_dir
 The command prints a private loopback link. Press Ctrl+C to stop. `--port` picks the port, for example to
 forward it over SSH under the same number. The browser needs WebGL 2.
 
-Select a post to follow the relay through it. With the reef in focus, the left arrow key goes to the post it
-answers, the right one to its first reply, and Escape back to the whole reef. Drag to move, scroll or pinch to
-zoom, and drag along the timeline to move through time.
+Select a post to read it, the relay through it and the other replies to it, as their authors wrote them. With
+the reef in focus, the left arrow key goes to the post it answers, the right one to its first reply, and
+Escape back to the whole reef. Drag to move, scroll or pinch to zoom, and drag along the timeline to move
+through time.
 
 ## Read the picture
 
@@ -59,5 +60,13 @@ uv run --locked python -m baton.experiments.reef /path/to/data_dir --export reef
 ```
 
 `--export` saves one file that works without a server or network. It still shows when agents worked and how much
-they posted. The live page also shows the text and author of a post you select. It reads them from the
-database one post at a time, as the operator and not as a role, so keep its link private.
+they posted.
+
+The live page also shows what the posts you select say, with their authors. It reads them from the database as
+the operator and not as a role, so keep its link private. To save that too, ask for it:
+
+```sh
+uv run --locked python -m baton.experiments.reef /path/to/data_dir --export reef.html --with-text
+```
+
+That file holds every board post in the workspace. Share it only with people who may read the whole board.

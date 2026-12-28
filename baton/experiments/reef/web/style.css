@@ -18,7 +18,7 @@ html, body { height: 100%; }
 body {
   margin: 0;
   display: grid;
-  grid: "head reef" auto "detail reef" minmax(0, 1fr) "time time" auto / 340px minmax(0, 1fr);
+  grid: "head reef" auto "detail reef" minmax(0, 1fr) "time time" auto / clamp(340px, 31vw, 420px) minmax(0, 1fr);
   background: radial-gradient(120% 90% at 62% 0, var(--shallow), var(--deep) 70%) fixed var(--deep);
   color: var(--ink);
   font: 16px/1.5 "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif;
@@ -48,6 +48,7 @@ main canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
   mask: linear-gradient(90deg, #0000, #000 28px, #000 calc(100% - 28px), #0000) intersect,
     linear-gradient(#0000, #000 20px, #000 calc(100% - 20px), #0000);
 }
+.sorry { position: absolute; inset: 40% 24px auto; text-align: center; }
 #marks { cursor: grab; touch-action: pan-y; }
 #marks.near { touch-action: none; }
 #marks.over { cursor: pointer; }
@@ -60,9 +61,11 @@ main canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 #detail { grid-area: detail; overflow: auto; padding: 24px 8px 16px 28px; }
 #detail p + p { margin-top: 8px; }
 #detail .words {
-  max-height: 132px; overflow: auto; margin: 14px 0 0; padding: 10px 12px; border-radius: 6px;
+  max-height: 240px; overflow: auto; margin: 14px 0 0; padding: 10px 12px; border-radius: 6px;
   background: #0003; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere;
 }
+#detail .words small { display: block; margin-bottom: 4px; }
+#detail li .words { max-height: 180px; margin: 0 0 10px 32px; }
 #detail ol, #detail ul { margin: 0; padding: 0; list-style: none; }
 #detail .row {
   display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 0 10px; align-items: baseline;

@@ -6,6 +6,8 @@ const RECENT = 2 * MINUTE; // How far back the status line looks for agents at w
 const EFFECT = 0.7; // Seconds on screen that a passing effect lasts.
 const CATCH_UP = 2.5; // Seconds on screen in which news play out.
 const BAR = 4;
+const MOST_REPLIES = 100; // How many replies the panel lists beside the relay.
+const MOST_TEXTS = 300; // How many posts' text the server gives at once.
 
 const $ = (id) => document.getElementById(id);
 const styles = getComputedStyle(document.documentElement);
@@ -17,8 +19,9 @@ const FONT = `13px ${getComputedStyle(document.body).fontFamily}`;
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
 
 const saved = $("saved");
+const packed = $("words");
 const reef = new Reef();
-const scene = new Scene($("reef"), { hands: HANDS.flatMap(channels), sand: channels("sand"), foam: channels("foam") });
+let scene; // Missing until its shaders are compiled.
 let reel = new Reel([]);
 let cursor = "0-0-0";
 const view = {
@@ -78,7 +81,7 @@ function takeIn(batch) {
   cursor = batch.cursor;
   if (!reef.add(batch)) return;
   reel = new Reel(moments());
-  scene.load(reef, reel);
+  scene?.load(reef, reel);
   bars.stale = true;
   if (view.live && before) {
     view.now = Math.min(view.now, before);
@@ -192,8 +195,8 @@ function wakeUp() {
 
 function frame(at) {
   asked = 0;
-  const seconds = before ? Math.min((at - before) / 1000, 0.1) : 0;
   if (!reef.order.length && !reef.agents.size) return;
+  const seconds = before ? Math.min((at - before) / 1000, 0.1) : 0;
   if (view.playing) {
     view.now += view.pace * seconds;
     if (view.now >= end()) Object.assign(view, { now: end(), playing: false, live: true });
@@ -203,11 +206,12 @@ function frame(at) {
   const moving = moveCamera(size, seconds);
   const dpr = Math.min(devicePixelRatio, 2);
   const colony = view.post?.colony;
-  scene.draw({ now: view.now, wake: view.wake, camera: view.camera, colony, width: size.width, height: size.height, dpr });
+  const shown = { now: view.now, wake: view.wake, camera: view.camera, colony, width: size.width, height: size.height, dpr };
+  scene?.draw(shown);
   drawMarks(size, dpr);
   drawTime(dpr);
   describe();
-  before = view.playing || moving ? at : 0;
+  before = scene && (view.playing || moving) ? at : 0; // Nothing moves before it can be seen.
   if (before) wakeUp();
 }
 
@@ -421,22 +425,34 @@ function select(post) {
 
 function showPost(post) {
   const line = relay(post);
+  const boxes = new Map();
+  const box = (each) => {
+    boxes.set(each.id, make("div", { className: "words", hidden: true, tabIndex: 0 }));
+    return boxes.get(each.id);
+  };
+  const own = box(post);
   const steps = line.map((each, index) => {
     const stay = each.agent ? `on the board for ${lasting(each.agent.left - each.agent.arrived)}` : "by a standing role";
     const wait = index && make("small", {}, `${lasting(each.at - line[index - 1].at)} later`);
-    return make("li", {}, wait, row(each, MOMENT.format(each.at), stay, each === post));
+    return make("li", {}, wait, row(each, MOMENT.format(each.at), stay, each === post), each !== post && box(each));
   });
-  const words = make("div", { className: "words", hidden: true, tabIndex: 0 });
+  const others = post.replies.filter((reply) => !line.includes(reply));
+  const listed = others.slice(0, MOST_REPLIES).map((each) => {
+    return make("li", {}, row(each, MOMENT.format(each.at), `${lasting(each.at - post.at)} later`), box(each));
+  });
+  const more = others.length > listed.length ? `, the first ${listed.length} of ${count(others.length)}` : "";
   $("detail").replaceChildren(
     make("h2", {}, headline(post)),
     make("p", {}, background(post)),
-    words,
+    own,
     make("h3", {}, line.length > 1 ? `The relay through this post, ${plural(line.length, "post")} long` : "Its colony"),
     make("ol", {}, ...steps),
+    make("h3", {}, others.length ? `Other replies to this post${more}` : ""),
+    make("ol", {}, ...listed),
     make("button", { onclick: () => select(undefined) }, "Close"),
   );
   $("detail").scrollTop = 0;
-  if (!saved) quote(post, words);
+  quote(post, boxes);
 }
 
 const answersByOthers = (post) => post.replies.filter((reply) => reply.agent !== post.agent);
@@ -459,13 +475,31 @@ function background(post) {
   return `Its author had ${plural(reads, "recorded read")} and ${plural(searches, "search", "searches")}. ${replies}`;
 }
 
-/** Only the operator's own page can show the text, and it asks for one post at a time. */
-async function quote(post, element) {
-  const answer = await fetch(`post/${post.id}.json`).catch(() => undefined);
-  if (!answer?.ok || view.post !== post) return;
-  const { text, author, seq, conversation } = await answer.json();
-  element.replaceChildren(make("small", {}, `${author}, #${seq} in ${conversation}`), "\n", text);
-  element.hidden = false;
+/** Put what the posts in the panel say into their boxes. A page that cannot tell leaves the boxes hidden. */
+async function quote(post, boxes) {
+  const said = await words([...boxes.keys()].slice(0, MOST_TEXTS));
+  if (view.post !== post) return;
+  for (const [id, box] of boxes) {
+    if (!said[id]) continue;
+    const { text, author, seq, conversation } = said[id];
+    box.append(make("small", {}, `${author}, #${seq} in ${conversation}`), text);
+    box.hidden = false;
+  }
+}
+
+let unpacked;
+
+/** The operator's own page asks for the text of these posts. A saved copy has all of the text or none. */
+async function words(ids) {
+  if (packed) return (unpacked ??= unpack(packed.textContent));
+  if (saved) return {};
+  const answer = await fetch(`words.json?posts=${ids}`).catch(() => undefined);
+  return answer?.ok ? answer.json() : {};
+}
+
+function unpack(base64) {
+  const bytes = Uint8Array.from(atob(base64), (each) => each.charCodeAt(0));
+  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).json();
 }
 
 // Hands on the reef and the timeline
@@ -600,7 +634,23 @@ async function start() {
   else await ask();
   if (reel.length && !calm.matches) play(reel.length / 5);
   else goTo(Infinity);
+  await raise();
+  if (packed) words([]); // Unpack ahead of the first question.
   if (!saved) setTimeout(follow, ASK_EVERY);
+}
+
+/** Start the graphics once the words are on screen. A browser may paint nothing while it compiles shaders. */
+async function raise() {
+  await new Promise((painted) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(painted))));
+  const palette = { hands: HANDS.flatMap(channels), sand: channels("sand"), foam: channels("foam") };
+  try {
+    const opened = await Scene.open($("reef"), palette);
+    opened.load(reef, reel);
+    scene = opened;
+  } catch (error) {
+    $("reef").replaceWith(make("p", { className: "sorry" }, `The reef cannot be drawn. ${error.message}`));
+  }
+  wakeUp();
 }
 
 start();
