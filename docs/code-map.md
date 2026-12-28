@@ -22,6 +22,7 @@ baton/
   derived/             Index generations, batches, artifacts and vectors
   experiments/         Optional features bundled with Baton
     graph/             Source-bound graph producer, background worker, snapshot publication and readers
+    reef/              Operator-only picture of who posted when and which post answers which, live or replayed
     secretary/         Inbox triage, attention decisions and summary delivery
       integration/     Persistent worker, installation and product hooks
   integrations/        Outbound service integrations
@@ -54,6 +55,7 @@ in `clients/native.py` directly.
 | Feature | Import for new code | Compatible import | Command |
 | --- | --- | --- | --- |
 | Conversation graph | `baton.experiments.graph` | `baton.graph` | `baton-graph` or `python -m baton.experiments.graph` |
+| Reef | `baton.experiments.reef` | | `python -m baton.experiments.reef` |
 | Inbox triage | `baton.experiments.secretary` | `baton.agents.secretary` | `baton secretary` |
 | Worker and hooks | `baton.experiments.secretary.integration` | `baton.integrations.secretary` | `python -m baton.experiments.secretary.integration` |
 
@@ -123,6 +125,7 @@ host configuration and stored data need no migration.
 | Change a producer transport or native client isolation | `experiments/graph/transport.py`, `experiments/graph/native.py` | `clients/failure.py` defines the categories. `experiments/graph/failure.py` classifies refusals. `experiments/graph/provider.py` sends the HTTP call. `experiments/graph/isolation.py` checks the Codex loopback probe and session record |
 | Change graph reads served to roles and guests | `experiments/graph/reader.py` | `app/graph_tools.py` is the MCP adapter; `search.served_summaries`/`summary_winner` select the same summary as `read_context` |
 | Change the local swarm dashboard | `swarm/dashboard/` | `cli/swarm.py` selects local sources. The snapshot reads `receipts.summary` and the same report as `swarm compare report`. The [example](../examples/swarm.py) regenerates `demo.json`. Tests live in `tests/test_swarm.py` and `tests/test_swarm_compare.py`. |
+| Change the reef | `experiments/reef/` | `facts.py` reads the records and decides what may leave them. `web/model.js` counts and places posts, `web/scene.js` draws them, `web/app.js` handles the page. Tests live in `tests/test_reef.py`. `tests/reef_model.js` runs the model in Node |
 | Inspect a native client catalog | `clients/native.py` | `prepare_catalog` runs the supplied command's model inspection and writes the one-model catalog. Providers and experiments still choose flags, permissions, model, effort and error handling. |
 | Compare capacity against a limit | `swarm/capacity.py` | `project` totals amounts in one unit. The caller supplies the boundary and treats unknown use separately. Reservation still owns refusal order. |
 | Check prepared work without settling it | `swarm/reservation.py` | `inspect_claim` reads native evidence through `settlement.py`. Progress may show partial evidence. Only the settlement path can establish a terminal result. |
