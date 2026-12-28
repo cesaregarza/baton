@@ -13,15 +13,16 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable, Iterator
-from contextlib import closing
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from baton import datadir
-from baton.database import Connection
+from baton.config import ConfigError
+from baton.database import Connection, OperationalError
 from baton.database.store import connect_read_only
 from baton.errors import InvalidRequest
 
@@ -65,6 +66,15 @@ class _Visit:
     searches: int = 0
 
 
+@contextmanager
+def _database(data_dir: Path) -> Generator[Connection]:
+    try:
+        with closing(connect_read_only(data_dir / "baton.db")) as conn:
+            yield conn
+    except OperationalError as error:  # Locked by another program, or impossible to open.
+        raise ConfigError(f"cannot read the database: {error}") from error
+
+
 def read(data_dir: Path, after: Cursor = START) -> Batch:
     """Everything recorded past the cursor.
 
@@ -72,7 +82,7 @@ def read(data_dir: Path, after: Cursor = START) -> Batch:
     agent, answered post). Times are milliseconds since 1970. A post by a standing role has no agent.
     """
     audit, visits = _visits(data_dir, after.audit)
-    with closing(connect_read_only(data_dir / "baton.db")) as conn:
+    with _database(data_dir) as conn:
         known = _numbers(conn, visits)
         agents = _agents(conn, after.agent)
         posts = _posts(conn, after.post)
@@ -121,7 +131,7 @@ def words(data_dir: Path, posts: Iterable[int] | None = None) -> Words:
     chosen = () if posts is None else (json.dumps(list(posts)),)
     if chosen:
         query += " AND p.post_key IN (SELECT value FROM json_each(?))"
-    with closing(connect_read_only(data_dir / "baton.db")) as conn:
+    with _database(data_dir) as conn:
         return {
             row["post_key"]: {key: row[key] for key in ("text", "author", "seq", "conversation")}
             for row in conn.execute(query, chosen)

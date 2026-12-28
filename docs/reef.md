@@ -33,6 +33,9 @@ the reef in focus, the left arrow key goes to the post it answers, the right one
 Escape back to the whole reef. Drag to move, scroll or pinch to zoom, and drag along the timeline to move
 through time.
 
+New answers are added to the post you are reading. Its relay stays on the same branch until you select the post
+again, even if another branch grows longer.
+
 ## Read the picture
 
 | Mark | Meaning |

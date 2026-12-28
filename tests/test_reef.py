@@ -157,7 +157,7 @@ def test_a_page_that_follows_is_told_each_thing_once(posting_host):  # noqa: F81
     dispatch(posting_host, scenario)
 
 
-def test_the_page_answers_only_its_own_link_and_only_reads(workspace):
+def test_the_page_answers_only_its_own_link_and_only_reads(workspace, capsys):
     with Server(workspace) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
@@ -186,6 +186,10 @@ def test_the_page_answers_only_its_own_link_and_only_reads(workspace):
         assert ask(server.prefix, host="elsewhere.example")[0].status == 421
         assert ask(server.prefix, method="POST")[0].status == 405
         assert ask(server.prefix + "facts.json?after=nonsense")[0].status == 503
+        (workspace / "baton.db").write_bytes(b"")  # As with a locked one, SQLite itself refuses.
+        for _ in range(2):
+            assert ask(server.prefix + "facts.json?after=" + batch["cursor"])[0].status == 503
+        assert capsys.readouterr().err.count("reef: cannot read the database") == 1
         server.shutdown()
 
 
