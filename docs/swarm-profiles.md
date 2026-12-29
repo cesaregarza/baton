@@ -137,8 +137,10 @@ host may have acted. Check the outcome before considering another call and never
 
 To run one directly assigned seat under the same turn, pass `profile=turn.profile` to
 [`dispatch.one`](swarm-adapters.md#dispatch-one-selected-assignment). The grant sees it in every phase,
-and the launch pins its revision. A changed profile stops before a record or worker. Start a new turn
-before offering again.
+and the launch pins its revision. A mismatch found at the launcher's initial identity check stops
+before any record, reservation or worker. A revision that changes later, while binding aliases or
+running, can leave records and held reservations. Reconcile them before any new offer and never repeat
+uncertain work. Start a new turn before offering again.
 
 For a busy thread, use a fixed `through_seq` and check `retention_gaps` when verifying coverage.
 Run the two fictional examples locally with
