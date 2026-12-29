@@ -1895,11 +1895,15 @@ def _hold_second_seat(host, guest, options, claimed):
 def test_resume_after_process_death_keeps_a_return_and_a_possible_start_and_runs_only_the_untouched_seat(
     workspace, shared_queue, tmp_path, monkeypatch
 ):
-    north, record = workspace("north"), tmp_path / "record"
+    profiles = tmp_path / "jobs.yaml"
+    initial = "profiles: {survey: {tier: 2, limits: {reads_per_hour: 100}}}"
+    profiles.write_text(initial)
+    north, record = workspace("north", profiles={"launcher": "survey"}), tmp_path / "record"
     work = [{"id": f"part-{n}", "version": 3, "task": f"synthetic task {n}"} for n in (1, 2, 3)]
     tasks = assignments_file(tmp_path / "tasks.json", "north", *work)
     options = dict(
         workspace="north",
+        profile="survey",
         provider="script",
         model="m",
         assignments=tasks,
@@ -1908,7 +1912,7 @@ def test_resume_after_process_death_keeps_a_return_and_a_possible_start_and_runs
         record_schema=receipts.EVIDENCE,
         concurrency=1,
     )
-    guest = north.tokens["guest"]
+    guest = north.tokens["launcher"]
     client = Scripted(tmp_path / "after", "ok", "ok")
     supervisor = Supervisor({"part-3": Policy("rules", tools=["whoami"])})
     checked = []
@@ -1941,6 +1945,15 @@ def test_resume_after_process_death_keeps_a_return_and_a_possible_start_and_runs
         writer.join(10)
     assert not writer.is_alive() and live(queue.tickets) == []
     original = saved_bytes(record)
+    # A new revision applies to fresh work only. Restoring the YAML leaves the same pending seat eligible.
+    profiles.write_text(initial.replace("100", "101"))
+    current = launcher.profiled(north.base, guest, workspace="north", name="survey")
+    assert current.profile.reads_per_hour == 101
+    assert current.profile.snapshot()["revision"] != before["run"]["profile"]["revision"]
+    with pytest.raises(receipts.Unavailable):
+        resume()
+    assert saved_bytes(record) == original and receipts.inspect(record) == before
+    profiles.write_text(initial)
     changed = assignments_file(tmp_path / "changed.json", "north", *work[:2], work[2] | {"task": "different"})
     for change in (
         {"model": "other"},
@@ -1980,6 +1993,20 @@ def test_resume_after_process_death_keeps_a_return_and_a_possible_start_and_runs
     after = test_swarm.unchanged(record)
     assert resume()["seats"] == report["seats"] and test_swarm.unchanged(record) == after
     assert checked == [(run, 3, "part-3", 1)] and live(queue.tickets) == [] and not (client.directory / "1").exists()
+
+    profiles.write_text(initial.replace("100", "101"))
+    later = tmp_path / "new-run"
+    fresh = current.launch(
+        agents=1,
+        provider="script",
+        model="m",
+        goal="a new survey",
+        record=str(later),
+        client=Scripted(tmp_path / "new-client", "ok"),
+    )
+    assert fresh["completed"] == 1
+    assert receipts.inspect(later)["run"]["profile"] == current.profile.snapshot()
+    assert receipts.inspect(record)["run"]["profile"] == before["run"]["profile"]
 
 
 def test_a_surviving_client_holds_the_launch_even_without_a_shared_queue(workspace, tmp_path):

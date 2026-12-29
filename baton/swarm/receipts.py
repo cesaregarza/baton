@@ -71,6 +71,7 @@ from typing import Any
 
 from baton import datadir, monotonic
 from baton.config import ROLE_NAME
+from baton.config.profiles import from_snapshot
 from baton.messages.content import new_request_id
 from baton.send_proof import DIRECT_RECEIPT as DIRECT_RECEIPT
 from baton.send_proof import MESSAGE_ID as MESSAGE_ID
@@ -269,6 +270,7 @@ FIELDS: dict[str, Any] = {
     "workspace": _matches(ROLE_NAME, optional=True),
     "provider": _matches(ROLE_NAME, optional=True),
     "model": _matches(_MODEL),
+    "profile": lambda value: from_snapshot(value) is not None,
     "rollout": allocation.valid,
     "rollout_digest": _matches(_DIGEST),
     "scope": _matches(_DIGEST),
@@ -333,7 +335,7 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # An assigned run's plan seals each seat's binding, and its `assigned` line holds each seat's prompt digest.
     "plan": (
         frozenset({"schema", "workspace", "provider", "model", "agents"}),
-        frozenset({"bindings", "rollout", "scope", "pipeline"}),
+        frozenset({"bindings", "rollout", "scope", "pipeline", "profile"}),
     ),
     "assigned": (frozenset({"assignment"}), frozenset({"assignments", "rollout_digest"})),
     # `limits` is `limits_digest` of the policy and form in the seat's private file, on an `ORDERED` run only.
@@ -885,6 +887,7 @@ def create(
     scope: str | None = None,
     resume: bool = False,
     pipeline: str | None = None,
+    profile: dict[str, Any] | None = None,
 ) -> Recorder:
     """Make the new private directory for this one run and save its plan.
 
@@ -915,6 +918,8 @@ def create(
         plan["bindings"] = [binding_digest(one) for one in bound]
     if rollout is not None:
         plan["rollout"] = rollout
+    if profile is not None:
+        plan["profile"] = profile
     if pipeline is not None:
         plan["pipeline"] = pipeline
     if resume and scope is None:
@@ -2073,6 +2078,7 @@ def _report(plan: dict, records: list[dict], damaged: int, logs: dict[int, Read]
             **({"record_schema": plan["schema"]} if ordered else {}),  # absent for schema 1, which reads as it did
             **{name: plan[name] for name in ("workspace", "provider", "model", "agents")},
             **({"rollout": draw} if draw else {}),
+            **({"profile": plan["profile"]} if "profile" in plan else {}),
             **({"pipeline": plan["pipeline"]} if "pipeline" in plan else {}),
             "assignment": run["assigned"]["assignment"] if "assigned" in run else None,
             "planned_at": plan["at"],

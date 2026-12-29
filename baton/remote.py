@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from baton.config import ConfigError
+from baton.config.profiles import REVISION_HEADER
 from baton.errors import BatonError
 
 TOKEN_ENV = "BATON_TOKEN"
@@ -56,7 +57,15 @@ def mcp_url(host: str) -> str:
     return host if host.endswith("/mcp") else host + "/mcp"
 
 
-def call(host: str, bearer: str, tool: str, arguments: dict[str, Any], *, needs: tuple[str, ...] = ()) -> Any:
+def call(
+    host: str,
+    bearer: str,
+    tool: str,
+    arguments: dict[str, Any],
+    *,
+    needs: tuple[str, ...] = (),
+    profile_revision: str | None = None,
+) -> Any:
     """Call one tool as the token's role; a refusal raises with the host's code.
 
     `needs` names arguments the host must advertise in the tool's input schema. A host from before one of
@@ -65,7 +74,7 @@ def call(host: str, bearer: str, tool: str, arguments: dict[str, Any], *, needs:
     import anyio  # lazily: the MCP client is slow to import for local commands
 
     async def run() -> Any:
-        async with session(host, bearer, tool, needs=needs) as send:
+        async with session(host, bearer, tool, needs=needs, profile_revision=profile_revision) as send:
             return await send(arguments)
 
     return _decode_result(anyio.run(run))  # read once the session has closed, outside the transport's task group
@@ -99,7 +108,7 @@ def call_once(host: str, bearer: str, tool: str, arguments: dict[str, Any], *, n
 
 @asynccontextmanager
 async def session(
-    host: str, bearer: str, tool: str, *, needs: tuple[str, ...] = ()
+    host: str, bearer: str, tool: str, *, needs: tuple[str, ...] = (), profile_revision: str | None = None
 ) -> AsyncGenerator[Callable[[dict[str, Any]], Awaitable[Any]]]:
     """One MCP session as the token's role, for one call of a tool or several. `call` is one of these.
 
@@ -117,11 +126,12 @@ async def session(
     async def record(response: Any) -> None:
         statuses.append(response.status_code)
 
+    headers = {"Authorization": f"Bearer {bearer}"}
+    if profile_revision is not None:
+        headers[REVISION_HEADER] = profile_revision
     supported = True
     try:
-        http = httpx2.AsyncClient(
-            headers={"Authorization": f"Bearer {bearer}"}, timeout=60, event_hooks={"response": [record]}
-        )
+        http = httpx2.AsyncClient(headers=headers, timeout=60, event_hooks={"response": [record]})
         async with Client(streamable_http_client(mcp_url(host), http_client=http)) as client:
             if needs:
                 offered = {found.name: found for found in (await client.list_tools()).tools}

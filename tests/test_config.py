@@ -93,3 +93,38 @@ def test_the_oauth_passphrase_hash_can_come_from_the_environment(monkeypatch) ->
         {**BASE, "auth": {"oauth": {"enabled": True, "passphrase_hash_env": "EXAMPLE_HASH", "roles": ["planner"]}}}
     )
     assert config.oauth.passphrase_hash == "scrypt$00$00"
+
+
+def test_workspace_profiles_are_strict_and_only_assignable_to_guest_launchers(tmp_path):
+    path = tmp_path / "jobs.yaml"
+    token = {"role": "guest", "sha256": "1" * 64, "swarm_profile": "lead"}
+    host = {
+        **BASE,
+        "roles": {"guest": {}, "planner": {}},
+        "workspace": {"name": "north", "root": "lab", "swarm_profiles": path.name},
+        "auth": {"tokens": [token]},
+    }
+    invalid = [
+        "kind: ephemeral",
+        "profiles: []",
+        "profiles: {lead: {tier: 1, kind: ephemeral}}",
+        "profiles: {lead: {tier: 1}, other: {tier: 2, kind: persistent}}",
+        "profiles: {lead: {tier: 1, tier: 2}}",
+        "profiles: {lead: {tier: 1}, lead: {tier: 2}}",
+        "profiles: {lead: {tier: true}}",
+        "profiles: {lead: {tier: 1, reasoning: all}}",
+        "profiles: {lead: {tier: 1, limits: {writes_per_hour: unlimited}}}",
+        "profiles: {lead: &lead {tier: 1}, other: *lead}",
+        "profiles: {lead: !!python/object:unknown {}}",
+    ]
+    for bad in ("0", "-1", "010", "2:00", "false", "true", "1.5", "'2'", "null", "off", "[]", "infinite", "2147483648"):
+        invalid.append(f"profiles: {{lead: {{tier: 1, limits: {{reads_per_hour: {bad}}}}}}}")
+    for document in invalid:
+        path.write_text(document)
+        with pytest.raises(ConfigError):
+            parse(host, base=tmp_path)
+    path.write_text("profiles: {lead: {tier: 1}}")
+    assert parse(host, base=tmp_path).tokens[0].swarm_profile == "lead"
+    for change in ({"role": "planner"}, {"swarm_profile": "missing"}, {"swarm_profile": None}):
+        with pytest.raises(ConfigError, match="swarm_profile"):
+            parse({**host, "auth": {"tokens": [token | change]}}, base=tmp_path)

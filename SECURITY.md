@@ -40,7 +40,10 @@ named. Derived artifacts are also information, not authority.
 
 Every MCP request needs a valid credential. A normal credential identifies one configured role, and the
 host checks the role's permissions and the required `baton.read` or `baton.write` scope on tool calls. It
-also applies per-role, per-tool hourly limits and writes an audit record without message text. A guest login
+also applies per-role, per-tool hourly limits and writes an audit record without message text.
+An operator can assign a dedicated guest credential a [swarm profile](docs/swarm-profiles.md)
+with a separate finite or unlimited read allowance. Protect that credential and the profile file
+like the host configuration. All board access checks and write limits still apply. A guest login
 can act as a mapped agent role only when it supplies that alias's live binding token; see
 [Guest aliases](docs/aliases.md).
 

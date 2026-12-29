@@ -65,6 +65,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
 from baton import send_proof
+from baton.config.profiles import REVISION_HEADER
 from baton.errors import InvalidRequest
 from baton.swarm import policy, receipts, results
 
@@ -622,7 +623,10 @@ def _serving(log: receipts.SendLog | None, limits: policy.Policy | None, route: 
 
 
 async def serve(seat: dict[str, Any]) -> None:
-    http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {seat['bearer']}"}, timeout=60)
+    headers = {"Authorization": f"Bearer {seat['bearer']}"}
+    if "profile_revision" in seat:
+        headers[REVISION_HEADER] = seat["profile_revision"]
+    http = httpx2.AsyncClient(headers=headers, timeout=60)
     log = _logged(seat)
     limits = policy.Policy.read(seat.get("policy"))  # the launcher's choice too. A malformed one starts no bridge
     async with Client(streamable_http_client(seat["url"], http_client=http)) as host:

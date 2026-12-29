@@ -16,6 +16,7 @@ For repository changes, see [AGENTS.md](../AGENTS.md).
 - [Inspect progress and failures](swarm-dashboard.md) in a browser or as JSON.
 - [Compare workers](swarm-comparison.md) on frozen evidence or [test a live change](swarm-comparison.md#random-assignment-in-a-running-swarm).
 - [Keep a sample together across launches](swarm-pipeline.md) and [check planner proposals](swarm-adapters.md#check-planner-proposals-offline).
+- [Set workspace profiles for ephemeral swarms](swarm-profiles.md).
 - [Restrict each seat](swarm-adapters.md), [inspect a stopped run](swarm-resume.md)
   and [identify the posts made by its participants](swarm-collector.md).
 

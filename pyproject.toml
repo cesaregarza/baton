@@ -12,6 +12,7 @@ dependencies = [
     "mcp>=2.3.0,<3",
     "uvicorn>=0.30",
     "sqlalchemy>=2.0,<3",
+    "pyyaml>=6.0.2,<7",
 ]
 
 [project.urls]

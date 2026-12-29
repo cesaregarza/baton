@@ -127,6 +127,9 @@ def add_commands(commands: Any) -> None:
     launch_parser.add_argument("--provider", action=Once, required=True, help="the model client to run, such as codex")
     launch_parser.add_argument("--model", action=Once, required=True)
     launch_parser.add_argument(
+        "--profile", action=Once, help="confirm the guest launcher's workspace profile (needs --record)"
+    )
+    launch_parser.add_argument(
         "--dry-run",
         action=Once,
         nargs=0,
@@ -261,6 +264,7 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
             workspace=args.workspace,
             provider=args.provider,
             model=args.model,
+            profile=args.profile,
             agents=args.agents,
             assignments=assignments,
             goal=args.goal,
@@ -278,6 +282,7 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
             workspace=args.workspace,
             provider=args.provider,
             model=args.model,
+            profile=args.profile,
             agents=args.agents,
             assignments=assignments,
             goal=args.goal,
