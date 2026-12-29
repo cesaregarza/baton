@@ -488,6 +488,15 @@ def test_read_override_requires_the_credential_and_preserves_worker_and_write_li
             profile_revision=revision,
         )
     assert denied.value.code == "rate_limited"
+    # A feed request can update the alias's cursor. It is still a read for hourly admission.
+    with monkeypatch.context() as patch:
+        patch.setitem(guard.HOURLY_LIMITS, auth.SCOPE_READ, 1)
+        bound = {"token": binding["binding_token"]}
+        as_role(host, "guest", "read_for_you", **bound)
+        remote.call(host.base, host.tokens["manager"], "read_for_you", bound, profile_revision=revision)
+        with pytest.raises(remote.RemoteRefusal) as denied:
+            as_role(host, "guest", "read_for_you", **bound)
+        assert denied.value.code == "rate_limited"
     first.read("read_history", target)
     lead.read("read_history", target)
     second.read("read_history", target)

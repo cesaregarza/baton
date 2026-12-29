@@ -228,7 +228,8 @@ class Guard:
         # Only after binding: mapped aliases must use their effective role's ordinary allowance.
         role = call["role"]
         profile = call.get("profile")
-        if profile and policy.scope == auth.SCOPE_READ and policy.read_only:
+        # read_for_you advances a private cursor but still spends a read. An inspection spends a write.
+        if profile and policy.scope == auth.SCOPE_READ:
             reads = profile["reads_per_hour"]
             if reads == "unlimited":
                 return True

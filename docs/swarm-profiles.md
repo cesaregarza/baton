@@ -83,7 +83,8 @@ As with the ordinary guard, counters live in the host process. Budget for `whoam
 including discovery and each identity check. A finite allowance too small for those checks can stop a
 launch. Profile edits retain recent finite counts under the same name. Guest visibility, retention,
 page sizes, write and alias quotas, membership, queue limits, STOP checks and publication rules still
-apply. In particular, `inspect_open_post` records an inspection and remains a write.
+apply. The host counts `read_for_you` as a read even when it advances the alias's private cursor.
+`inspect_open_post` records an inspection and remains a write.
 
 The launcher exposes `tier` to trusted scheduling code as `turn.profile.tier`. It never chooses a more
 expensive model or authorizes spending. The operator still selects the model and provider.
