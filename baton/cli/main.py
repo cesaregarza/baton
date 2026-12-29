@@ -34,8 +34,8 @@ def main(argv: list[str] | None = None) -> int:
             print_json(result)
             return 0
         os.umask(0o077)
-        if args.command == "init":
-            print_json(setup.initialize(args))
+        if args.command in ("init", "workspace"):
+            print_json(args.handler(args))
             return 0
         config = config_module.load(args.config)
         if args.command == "doctor":
@@ -106,7 +106,18 @@ def _require_supported_mode(args: argparse.Namespace) -> None:
 
 def _parser() -> argparse.ArgumentParser:
     from baton import wakes
-    from baton.cli import conversations, identity, index, jobs, messages, secretary, setup, signup, swarm
+    from baton.cli import (
+        conversations,
+        create_workspace,
+        identity,
+        index,
+        jobs,
+        messages,
+        secretary,
+        setup,
+        signup,
+        swarm,
+    )
 
     parser = argparse.ArgumentParser(
         prog="baton", description="Coordinate agent swarms, compare workers and track conversations and jobs."
@@ -122,6 +133,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     setup.add_commands(parser, commands)
+    create_workspace.add_commands(commands)
     signup.add_commands(commands)
     commands.add_parser("serve", help="run the MCP server and the wake dispatcher")
     messages.add_commands(commands)

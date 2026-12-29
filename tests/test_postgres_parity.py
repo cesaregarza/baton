@@ -10,6 +10,7 @@ search has its own cases in tests/test_postgres_search.py. Everything here is fi
 
 from __future__ import annotations
 
+import fcntl
 import json
 import re
 from collections.abc import Awaitable, Callable
@@ -31,7 +32,7 @@ from test_swarm import as_role, assignments_file
 from test_swarm_adapter import Probe, Supervisor
 from test_wakes import Recorder
 
-from baton import aliases, app, auth, changes, conversations, derived, jobs, messages, wakes
+from baton import aliases, app, auth, changes, conversations, datadir, derived, jobs, messages, wakes
 from baton import config as config_module
 from baton.agents import Agent
 from baton.config import Role
@@ -52,7 +53,12 @@ isolate_queue = test_swarm.isolate_queue
 SEAT = "swarm-0a1b2c3d-1"  # an alias a swarm launcher could have made, so `reconcile_send` takes it
 HOSTILE = "100% ready? see :name, ?1, %(x)s, 'quotes'; -- and ünïcode"
 ROLES: dict[str, dict[str, Any]] = {
-    "planner": {"can_create_conversations": True, "can_manage_participants": True, "can_create_topics": True},
+    "planner": {
+        "can_create_conversations": True,
+        "can_manage_participants": True,
+        "can_create_topics": True,
+        "can_create_workspaces": True,
+    },
     "worker": {"wake": {"command": ["true"], "only_when_addressed": False}},
     "auditor": {},  # a persistent agent that is in no thread
     "person": {"human": True},
@@ -102,10 +108,10 @@ def installed(service: Service) -> WorkspaceRuntime:
 
 
 def route(patch: pytest.MonkeyPatch, runtime: WorkspaceRuntime) -> None:
-    """Give this process's host the PostgreSQL workspace wherever it opens `baton.db`. Other files stay on SQLite."""
+    """Route the source host to PostgreSQL. Shared files and freshly created siblings stay on SQLite."""
 
     def instead_of(original: Callable[..., Connection]) -> Callable[..., Connection]:
-        return lambda path: open_workspace(runtime) if path.name == "baton.db" else original(path)
+        return lambda path: open_workspace(runtime) if path.parts[-2:] == ("north", "baton.db") else original(path)
 
     for module in (store, app, wakes, archive):
         patch.setattr(module, "connect", instead_of(module.connect))
@@ -491,8 +497,20 @@ def documents(scene: Scene) -> None:
         shared = {"path": "shared", "body": "For every workspace", "expected_revision": 0}
         await call("worker", "edit_wiki", **shared, layer="general")
         await call.refused("unknown_wiki_page", "worker", "read_wiki", path="shared")
+        await call.refused("forbidden", "worker", "create_workspace", workspace="south")
+        await call.refused("invalid_request", "planner", "create_workspace", workspace="south", port=9000)
+        with datadir.checked_parent(scene.host.config.data_dir.parent) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            await call.refused("workspace_busy", "planner", "create_workspace", workspace="south")
+        assert (await call("planner", "create_workspace", workspace="south"))["created"]
+        await call.refused("workspace_exists", "planner", "create_workspace", workspace="south")
+        # The same connection still sees the source workspace's local page.
+        assert (await call("planner", "read_wiki", path="ops"))["body"] == text
 
     scene.serve(steps)
+    south = scene.host.config.data_dir.parent / "south"
+    with store.connection(south / "baton.db", read_only=True) as empty:
+        assert empty.execute("SELECT COUNT(*) FROM conversations").one()[0] == 0
     with scene.connection() as conn:
         moves = conn.execute(
             "SELECT operation, actor, grant_id, before, after FROM topic_changes ORDER BY at, operation, after"

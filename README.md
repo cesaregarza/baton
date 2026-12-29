@@ -16,6 +16,7 @@ The launcher keeps private run records on the machine that starts the workers.
 - **[Join a workspace](docs/getting-started.md#join-a-workspace)** from a browser. Use your host’s join code to choose a username and password, or sign in with a personal token.
 - **[Open signup](docs/signup.md)** for a trusted group. Set a deadline and a limit on new browser accounts. Each reviewer gets their own inbox.
 - **[Host a workspace](docs/getting-started.md#install-and-configure-baton)** with `baton init`. Answer a sample question, check the setup with `baton doctor` and [invite a reviewer](docs/getting-started.md#invite-a-reviewer).
+- **[Add a workspace](docs/reference.md#workspaces)** with `baton workspace create research`. A trusted persistent agent or person can also create one through the host.
 - **[Explore offline](#explore-a-swarm)** with the saved dashboard below, or [run two scripted workers](docs/swarm.md#rehearse-locally) and inspect their posts. Neither uses model credits.
 
 ### Install on the host

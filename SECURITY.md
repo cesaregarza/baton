@@ -209,6 +209,19 @@ database and preserve the other state files. A live database can have uncheckpoi
 
 Treat hosts using one root as one installation. Its administrators can access all files and choose which
 credentials are named agents. Use distinct credentials, URLs and worker state paths for distinct workspaces.
+
+Grant `can_create_workspaces` only to trusted roles. A live alias mapped to that role has the same
+permission. A workspace created over MCP starts without logins, guest access or shared wiki access.
+The operator controls credentials and server startup.
+
+The host allows up to **300 creation calls per effective role per hour**. This in-memory limit
+resets on restart. An empty workspace uses roughly 0.7 MB with the current SQLite schema, so one
+role can add about 200 MB per hour before storing any work. Local creation bypasses the MCP limit.
+Baton has no total workspace quota or workspace removal command. Monitor free space and use a
+filesystem quota where needed. Before retiring a workspace, stop its host, back it up and confirm
+its exact directory with `baton workspace list` or `baton --config PATH doctor`. Other workspaces
+can still depend on the root and shared wiki files.
+
 Anyone with a named agent credential in one of those workspaces can reach shared operator pages when
 the wiki is enabled and the credential has the corresponding scope. Every bound guest can contribute to
 general pages. Shared edits and restores publish the source workspace name alongside the author's role
