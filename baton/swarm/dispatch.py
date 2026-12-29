@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 from baton import datadir
 from baton.config import ROLE_NAME
+from baton.config.profiles import Profile, from_snapshot
 from baton.errors import InvalidRequest
 from baton.swarm import launcher, planning, queue, receipts
 from baton.swarm.adapter import LaunchAdapter, Recovery, Seat, SeatPlan
@@ -49,7 +50,10 @@ class Selection:
 
 @dataclass(frozen=True, kw_only=True, repr=False)
 class Request:
-    """Private context for the independent authority. Never give it to a worker or write it to a log."""
+    """Private context for the independent authority. Never give it to a worker or write it to a log.
+
+    `profile` is the host's confirmed swarm profile for this credential, the same in every phase, or `None`.
+    """
 
     selection: Selection
     host: str
@@ -61,11 +65,17 @@ class Request:
     phase: Literal["reserve", "admit", "start"] = "reserve"
     run: str | None = None
     ticket: str | None = None
+    profile: Profile | None = None
 
 
 def _require(allowed: bool) -> None:
     if not allowed:
         raise InvalidRequest("cannot confirm assignment dispatch")
+
+
+def _normalized(profile: Profile | None) -> bool:
+    # Only a whole, validated profile is pinned. A name, snapshot or altered copy is not one.
+    return profile is None or (type(profile) is Profile and from_snapshot(profile.snapshot()) == profile)
 
 
 def record_path(store: Path, workspace: str, key: str) -> Path:
@@ -209,6 +219,9 @@ def _receipt(report: dict[str, Any], guard: _Guard, path: Path, held: dict[str, 
     (seat,) = saved["seats"]
     _require(all(seat[k] == v for k, v in guard.plan.assignment.identity().items()))
     _require(seat["policy_revision"] == held["plan"])
+    # The durable plan names exactly the profile the authority saw, and an ordinary record names none.
+    pinned = guard.request.profile
+    _require(run.get("profile") == report.get("profile") == (None if pinned is None else pinned.snapshot()))
     result = dict(held, run=run["id"], state=seat["state"], outcome=seat["outcome"])
     if guard.busy and seat["outcome"] == "not_started":
         result["reason"] = "queue_busy"
@@ -239,13 +252,19 @@ def one(
     authorize: Callable[[Request], bool],
     stop: threading.Event,
     now: Callable[[], datetime],
+    profile: Profile | None = None,
 ) -> dict[str, Any]:
-    """Offer exactly one assignment. No fallback, retry, continuation, review or publication."""
+    """Offer exactly one assignment. No fallback, retry, continuation, review or publication.
+
+    `profile` is `turn.profile` from `launcher.profiled` for this same credential. The launcher confirms it
+    with the host and pins its revision on every request of this launch. It is never chosen or replaced here.
+    """
     failure: dict[str, Any] = {"status": "refused"}
     try:
         _require(isinstance(stop, threading.Event) and not stop.is_set() and callable(authorize))
         _require(all(type(s) is str and s.strip() for s in (host, bearer, account, provider, model)))
         _require(all(callable(getattr(client, name, None)) for name in ("prepare", "turn", "failure")))
+        _require(_normalized(profile))
         shared = queue.configured()
         if shared is None:
             return failure
@@ -255,7 +274,14 @@ def one(
             return {"status": "idle"}
         choice = _validated(initial)
         request = Request(
-            selection=choice, host=host, account=account, provider=provider, model=model, store=store, queue=shared
+            selection=choice,
+            host=host,
+            account=account,
+            provider=provider,
+            model=model,
+            store=store,
+            queue=shared,
+            profile=profile,
         )
         path = record_path(store, choice.goal.workspace, choice.key)
         guard = _Guard(request, select, authorize, stop, now)
@@ -293,6 +319,7 @@ def one(
             recovery=Recovery(
                 account, lambda plan: guard.check("admit", plan), before_start=lambda plan: guard.check("start", plan)
             ),
+            profile=profile,
         )
         return _receipt(report, guard, path, held)
     except Exception:

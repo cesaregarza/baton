@@ -21,6 +21,8 @@ import test_swarm
 import test_swarm_adapter
 import test_swarm_rollout
 
+from baton import remote
+from baton.config.profiles import Profile
 from baton.errors import InvalidRequest
 from baton.swarm import dispatch, execution, feedback, launcher, planning, progress, queue, receipts, reservation
 from baton.swarm.observer import Cursor, Observer
@@ -438,6 +440,55 @@ def test_dispatch_never_retries_an_interruption_or_infers_success_from_a_return(
     assert offer(job)["status"] == "held" and not queue.tickets()
     assert test_swarm.unchanged(record) == before
     assert len(job["client"].turns) == (0 if failure == "setup" else 1)
+
+
+def test_dispatch_pins_the_confirmed_profile_through_every_grant_and_the_returned_record(host, job, monkeypatch):
+    granted = Profile("survey", 2, reads_per_hour=80)
+    revision = granted.snapshot()["revision"]
+    assigned = {"profile": granted}
+    scripted = remote.call
+    pins, grants = [], []
+
+    def pinned(base, bearer, tool, arguments, *, profile_revision=None):
+        # The host refuses a profiled credential's call before acting unless the pin is its current revision.
+        pins.append(profile_revision)
+        current = assigned["profile"].snapshot()
+        if profile_revision != current["revision"]:
+            raise remote.RemoteRefusal("forbidden", "synthetic stale pin")
+        answer = scripted(base, bearer, tool, arguments)
+        return answer | {"swarm_profile": current} if tool == "whoami" else answer
+
+    def grant(request):
+        grants.append((request.phase, request.profile))
+        return True
+
+    monkeypatch.setattr(remote, "call", pinned)
+    history = job["select"]().stage.pipeline
+    # Only a validated profile object is pinned. Nothing is granted or asked for a name, snapshot or altered copy.
+    for bad in ("survey", granted.snapshot(), replace(granted, tier=0)):
+        assert offer(job, profile=bad, authorize=grant)["status"] == "refused"
+    assert not pins and not grants
+    # Another job's credential or an edited profile is refused at the pinned identity check, before any record.
+    for current in (Profile("other", 2, reads_per_hour=80), replace(granted, reads_per_hour=81)):
+        assigned["profile"] = current
+        result = offer(job, profile=granted, authorize=grant)
+        assert (result["status"], result["state"]) == ("held", "unknown")
+    assert pins == [revision] * 2 and grants == [("reserve", granted)] * 2
+    assert not host and not job["client"].prepared and not history.report()["attempts"]
+    assert not list(job["store"].iterdir()) and not queue.tickets()
+
+    assigned["profile"] = granted
+    pins.clear()
+    grants.clear()
+    run = offer(job, profile=granted, authorize=grant)
+    assert (run["status"], run["outcome"]) == ("returned", "completed")
+    assert grants == [(phase, granted) for phase in ("reserve", "admit", "start")]
+    assert host.count("claim_alias") == host.count("start") == 1
+    assert set(pins) == {revision} and len(pins) == len(host) - 1
+    saved = receipts.inspect(job["store"] / run["record"])
+    assert saved["run"]["profile"] == granted.snapshot() and saved["run"]["pipeline"]
+    (attempt,) = history.report()["attempts"]
+    assert attempt["run"] == run["run"]
 
 
 def test_private_link_rechecks_permission_after_a_competing_writer_and_rolls_back_the_batch(job, host, monkeypatch):

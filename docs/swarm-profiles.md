@@ -121,6 +121,27 @@ report = turn.launch(**options)
 after = list(history())
 ```
 
+If a trusted operator must make one conditional call outside a launch, such as a write that `read`
+refuses, pin the same revision on `remote.call_once`.
+
+```python
+from baton import remote
+
+reply = remote.call_once(host, bearer, tool, arguments, profile_revision=turn.profile.snapshot()["revision"])
+```
+
+The host runs the call only while the profile still has that revision. A missing or changed pin is
+refused before the operation, and the refusal is the returned result. The pin grants nothing, so guest
+policy, write quotas and visibility still apply. `None` means the reply was lost after sending and the
+host may have acted. Check the outcome before considering another call and never repeat it blindly.
+
+To run one directly assigned seat under the same turn, pass `profile=turn.profile` to
+[`dispatch.one`](swarm-adapters.md#dispatch-one-selected-assignment). The grant sees it in every phase,
+and the launch pins its revision. A mismatch found at the launcher's initial identity check stops
+before any record, reservation or worker. A revision that changes later, while binding aliases or
+running, can leave records and held reservations. Reconcile them before any new offer and never repeat
+uncertain work. Start a new turn before offering again.
+
 For a busy thread, use a fixed `through_seq` and check `retention_gaps` when verifying coverage.
 Run the two fictional examples locally with
 `uv run --locked pytest -q tests/test_swarm.py -k profile_covers`. They use scripted models and

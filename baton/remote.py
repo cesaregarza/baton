@@ -80,12 +80,22 @@ def call(
     return _decode_result(anyio.run(run))  # read once the session has closed, outside the transport's task group
 
 
-def call_once(host: str, bearer: str, tool: str, arguments: dict[str, Any], *, needs: tuple[str, ...] = ()) -> Any:
+def call_once(
+    host: str,
+    bearer: str,
+    tool: str,
+    arguments: dict[str, Any],
+    *,
+    needs: tuple[str, ...] = (),
+    profile_revision: str | None = None,
+) -> Any:
     """Make one call that may write, and return the MCP result as it came. None means the reply was lost.
 
     A failure before the call is made raises `RemoteRefusal` as `call` does, `needs` included, and nothing was
     sent. After that the host may have acted, so a failure is never reported as a refusal and the call is
     never repeated here. A result that arrived is kept even when the connection then fails to close.
+    `profile_revision` pins the swarm profile revision for this call, as `call` does; a host refuses a
+    profiled credential's call whose pin is missing or stale, and that refusal is the result returned.
     """
     import anyio  # lazily: the MCP client is slow to import for local commands
 
@@ -94,7 +104,7 @@ def call_once(host: str, bearer: str, tool: str, arguments: dict[str, Any], *, n
 
     async def run() -> None:
         nonlocal sending, reply
-        async with session(host, bearer, tool, needs=needs) as send:
+        async with session(host, bearer, tool, needs=needs, profile_revision=profile_revision) as send:
             sending = True
             reply = await send(arguments)
 
