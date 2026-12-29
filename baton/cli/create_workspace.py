@@ -21,7 +21,7 @@ def add_commands(commands: Any) -> None:
     create.add_argument("--swarm", action="store_true", help="enable guest board access and shared wiki (local only)")
     listing = group.add_parser("list", help="find configs created under this root", allow_abbrev=False)
     for parser in (create, listing):
-        parser.add_argument("--root", help="use this local root without loading an existing host config")
+        parser.add_argument("--root", help="use this local root even without an existing host config")
         parser.set_defaults(handler=local)
 
 
@@ -40,8 +40,12 @@ def local(args: argparse.Namespace) -> dict[str, Any]:
         raise ConfigError("Choose either --config or --root.")
     host = config.load(args.config) if args.config is not None else None
     if args.workspace_command == "list":
-        profiles = workspaces.list_workspaces(config=host, root=args.root)
-        return {"workspaces": [_details(path, profile) for path, profile in profiles.items()]}
+        warnings: list[str] = []
+        profiles = workspaces.list_workspaces(config=host, root=args.root, warnings=warnings)
+        return {
+            "workspaces": [_details(path, profile) for path, profile in profiles.items()],
+            **({"warnings": warnings} if warnings else {}),
+        }
     path = workspaces.create_workspace(args.name, config=host, root=args.root, port=args.port, swarm=args.swarm)
     cli = f"baton --config {shlex.quote(str(path))}"
     return {

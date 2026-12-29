@@ -104,7 +104,7 @@ def create_app(config: Config, integrations: dict[str, Integration] | None = Non
         integrations = load_enabled(config)
     tools, guard = Tools(config), Guard(config)
     middleware = [
-        guard.refuse_author_fields,
+        guard.refuse_unsupported_fields,
         guard.refuse_claim_validation,
         guard.refuse_token_validation,
         *(item for integration in integrations.values() for item in integration.middleware()),

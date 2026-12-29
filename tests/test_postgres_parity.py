@@ -10,6 +10,7 @@ search has its own cases in tests/test_postgres_search.py. Everything here is fi
 
 from __future__ import annotations
 
+import fcntl
 import json
 import re
 from collections.abc import Awaitable, Callable
@@ -31,7 +32,7 @@ from test_swarm import as_role, assignments_file
 from test_swarm_adapter import Probe, Supervisor
 from test_wakes import Recorder
 
-from baton import aliases, app, auth, changes, conversations, derived, jobs, messages, wakes
+from baton import aliases, app, auth, changes, conversations, datadir, derived, jobs, messages, wakes
 from baton import config as config_module
 from baton.agents import Agent
 from baton.config import Role
@@ -497,6 +498,10 @@ def documents(scene: Scene) -> None:
         await call("worker", "edit_wiki", **shared, layer="general")
         await call.refused("unknown_wiki_page", "worker", "read_wiki", path="shared")
         await call.refused("forbidden", "worker", "create_workspace", workspace="south")
+        await call.refused("invalid_request", "planner", "create_workspace", workspace="south", port=9000)
+        with datadir.checked_parent(scene.host.config.data_dir.parent) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            await call.refused("workspace_busy", "planner", "create_workspace", workspace="south")
         assert (await call("planner", "create_workspace", workspace="south"))["created"]
         await call.refused("workspace_exists", "planner", "create_workspace", workspace="south")
         # The same connection still sees the source workspace's local page.

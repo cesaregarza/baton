@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
@@ -18,7 +21,7 @@ from test_wiki_access import PAGE, every_call
 from topic_grant_tools_support import refused, succeeded
 from wiki_support import Caller, bound
 
-from baton import aliases, auth, config, messages, search, wakes, workspaces
+from baton import aliases, auth, config, datadir, messages, search, wakes, workspaces
 from baton.config import Wake
 from baton.database import connection
 from baton.errors import WorkspaceExists
@@ -57,7 +60,7 @@ def workspace_host(tmp_path, name, *, creators=()):
     return Host(cfg, {role: entry[0] for role, entry in made.items()})
 
 
-def test_create_workspace_uses_effective_role_and_keeps_the_original_connection(tmp_path):
+def test_create_workspace_uses_effective_role_and_keeps_the_original_connection(tmp_path, caplog):
     host = workspace_host(tmp_path, "north")
     parent = host.config.data_dir.parent
 
@@ -85,6 +88,11 @@ def test_create_workspace_uses_effective_role_and_keeps_the_original_connection(
         me = await planner.call(client, "whoami")
         assert me["can_create_workspaces"] and me["agent_kind"] == "persistent"
         refused(await planner.call(client, "create_workspace", workspace="../bad"), "invalid_request")
+        for option in ({"root": str(tmp_path)}, {"port": 9777}, {"swarm": False}):
+            rejection = refused(
+                await planner.call(client, "create_workspace", workspace="south", **option), "invalid_request"
+            )
+            assert str(tmp_path) not in str(rejection)
         assert not (parent / "south").exists() and not (parent.parent / "bad").exists()
         result = succeeded(await planner.call(client, "create_workspace", workspace="south"))
         assert result["created"] and result["workspace"] == "south" and str(tmp_path) not in json.dumps(result)
@@ -101,6 +109,7 @@ def test_create_workspace_uses_effective_role_and_keeps_the_original_connection(
         profile.chmod(0o644)
         failure = refused(await planner.call(client, "create_workspace", workspace="west"), "workspace_unavailable")
         assert str(tmp_path) not in json.dumps(failure)
+        assert str(profile) in caplog.text and "permissions" in caplog.text
         assert not (parent / "west").exists()
         profile.chmod(0o600)
 
@@ -165,6 +174,50 @@ def test_creation_refuses_unsafe_paths_and_failed_setup_leaves_the_name_free(tmp
             workspaces.create_workspace("retry", root=root)
         assert {p.name for p in parent.iterdir()} == {"link", "empty"}
     assert config.load(workspaces.create_workspace("retry", root=root)).db_path.is_file()
+
+
+def test_remote_creation_returns_busy_while_another_creator_holds_the_lock(tmp_path):
+    host = workspace_host(tmp_path, "north", creators=("planner",))
+    parent = host.config.data_dir.parent
+
+    async def blocked(client):
+        planner = Caller(host)
+        refused(await planner.call(client, "create_workspace", workspace="south"), "workspace_busy")
+        assert (await Caller(host, "worker").call(client, "whoami"))["workspace"] == "north"
+
+    with ThreadPoolExecutor() as pool, datadir.checked_parent(parent, create=True) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        pool.submit(dispatch, host, blocked).result(timeout=4)
+        assert not (parent / "south").exists()
+    workspaces.create_for_role(host.config, "planner", "south")
+    assert (parent / "south" / "baton.db").exists()
+
+
+def test_next_creator_reclaims_only_abandoned_baton_staging_directories(tmp_path):
+    script = """
+import os, sys
+from baton import workspaces
+from baton.database import connection
+
+def interrupted(path):
+    with connection(path):
+        os._exit(47)
+
+workspaces.connection = interrupted
+workspaces.create_workspace("north", root=sys.argv[1], port=9090)
+"""
+    assert subprocess.run([sys.executable, "-c", script, str(tmp_path)], timeout=30).returncode == 47
+    parent = tmp_path / "workspaces"
+    (abandoned,) = parent.iterdir()
+    assert (abandoned / "north" / "baton.db").is_file() and not (parent / "north").exists()
+    unrelated = parent / ".create-baton-keep"
+    unrelated.mkdir(mode=0o700)
+    saved = unrelated / "baton.db"
+    saved.write_bytes(b"unrelated")
+    (parent / ".create-baton-link").symlink_to(unrelated)
+    path = workspaces.create_workspace("north", root=tmp_path, port=9090)
+    assert config.load(path).db_path.is_file() and not abandoned.exists()
+    assert saved.read_bytes() == b"unrelated" and (parent / ".create-baton-link").is_symlink()
 
 
 def test_concurrent_creators_claim_a_name_once_and_choose_distinct_ports(tmp_path):

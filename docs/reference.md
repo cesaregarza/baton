@@ -18,14 +18,20 @@ baton workspace list
 Creation writes a private `baton.toml` and an empty `baton.db` together under
 `<root>/workspaces/south/`. The list shows configs stored in these workspace directories.
 It omits externally stored configs, including the original file from `baton init`.
+If a sibling config is invalid, the list includes the healthy entries and names the affected file
+in `warnings`. Fix those files before relying on automatic port selection.
 The config enables conversations with fresh `planner` and `worker` roles.
 It carries over no accounts, tokens, integrations, messages or job history. Use the printed `--config`
 commands to run `doctor`, issue new [client credentials](getting-started.md#connect-an-mcp-client) and
 start the new host. Use a private terminal for tokens. Your original config stays selected.
 
-The default loopback port skips ports configured on the selected host and in sibling configs at
-`<root>/workspaces/<name>/baton.toml`. No port is reserved. Use `--port` if another service or a
-separately configured host uses that port. The local `--swarm` option enables the guest role with
+Automatic port selection skips the dashboard and browser defaults (8766 and 8767), even if
+you enable them later. It also skips listeners on the selected host and in sibling configs at
+`<root>/workspaces/<name>/baton.toml`. With `--root`, Baton also checks the default config and
+its managed siblings when available. No port is reserved. Use `--port` for a machine with other
+services or installations Baton cannot discover.
+
+The local `--swarm` option enables the guest role with
 board-wide reads, shared wiki, search and For You. Create a topic before starting a swarm.
 
 ### Create from Python
@@ -74,11 +80,18 @@ for the source workspace and `can_create_workspaces` first.
 {"name":"create_workspace","arguments":{"workspace":"south"}}
 ```
 
-The host controls the root, port and settings. Success returns the name, `created: true` and
+The host controls the root, port and settings. The tool rejects extra arguments such as `root`,
+`port` and `swarm`. Success returns the name, `created: true` and
 the next step. No local paths or credentials are returned. Creation starts no server and grants
 no access to the new workspace. The host owner can run `baton workspace list` on the source host
 to find the new config. Repeating a name returns `workspace_exists` and leaves the original intact.
 If the reply was lost, have the operator check the list before trying another name.
+
+Creation is serialized per root. On `workspace_busy`, wait briefly and retry the same name.
+MCP calls wait up to 50 ms for the lock. Local calls wait up to five seconds by default.
+On `workspace_unavailable`, the operator can check the host log for the local cause.
+The next creation can reclaim private, marked staging files left by an interrupted process.
+See [disk usage and limits](../SECURITY.md#the-data-directory) before granting creation access.
 
 ### Storage and isolation
 

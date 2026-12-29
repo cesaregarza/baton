@@ -675,7 +675,10 @@ def _jobs(table: Mapping[str, Any] | None, roles: dict[str, Role]) -> Jobs:
         waiting_on = spec.get("waiting_on")
         if waiting_on is not None and waiting_on not in roles:
             raise ConfigError(f"jobs.states.{name}.waiting_on names unknown role {waiting_on!r}")
-        states[name] = JobState(name, waiting_on, frozenset(spec.get("next", [])))
+        successors = spec.get("next", [])
+        if not isinstance(successors, list) or not all(isinstance(state, str) for state in successors):
+            raise ConfigError(f"jobs.states.{name}.next must be a list of state names")
+        states[name] = JobState(name, waiting_on, frozenset(successors))
     for state in states.values():
         unknown = state.next - states.keys()
         if unknown:

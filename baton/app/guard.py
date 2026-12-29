@@ -266,28 +266,23 @@ class Guard:
         with connection(self._config.db_path) as conn:
             aliases.admit_post(conn, self._config, principal, call["identity"])
 
-    async def refuse_author_fields(self, ctx: Any, call_next: Any) -> Any:
-        """Server middleware: refuse a tool call that names an author, before its arguments are validated.
-
-        The SDK would otherwise drop an unknown argument silently, so a client trying to speak as someone
-        else would never learn that it can't. The refusal is an MCP tool error carrying the usual
-        {"error", "detail"}, and nothing is stored.
-        """
+    async def refuse_unsupported_fields(self, ctx: Any, call_next: Any) -> Any:
+        """Refuse caller-supplied authors and workspace settings before the SDK silently drops them."""
         params = ctx.params if isinstance(getattr(ctx, "params", None), dict) else {}
         arguments = params.get("arguments")
-        if not isinstance(arguments, dict):
+        if getattr(ctx, "method", None) != "tools/call" or not isinstance(arguments, dict):
             return await call_next(ctx)
         named = sorted(set(arguments) & set(messages.AUTHOR_FIELDS))
-        if getattr(ctx, "method", None) != "tools/call" or not named:
-            return await call_next(ctx)
         name = str(params.get("name", ""))
-        refusal = self._refuse(
-            name,
-            _call_context(get_access_token()),
-            arguments,
-            "forbidden_field",
-            f"{named[0]} is not accepted: a message's author is always your credential's role",
-        )
+        if named:
+            code = "forbidden_field"
+            detail = f"{named[0]} is not accepted: a message's author is always your credential's role"
+        elif name == "create_workspace" and arguments.keys() - {"workspace", "token"}:
+            code = "invalid_request"
+            detail = "create_workspace accepts only workspace and an optional token. Set root, port or swarm locally."
+        else:
+            return await call_next(ctx)
+        refusal = self._refuse(name, _call_context(get_access_token()), arguments, code, detail)
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(refusal))], is_error=True)
 
     async def refuse_claim_validation(self, ctx: Any, call_next: Any) -> Any:

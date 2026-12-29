@@ -132,6 +132,7 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         """Create an empty sibling workspace. Requires can_create_workspaces on your named agent or human role.
 
         Use a new name of 1-32 lowercase ASCII letters, digits, underscores or hyphens, starting with a letter.
+        Only workspace and an optional binding token are accepted. On workspace_busy, retry the same name later.
         This creates no credentials and starts no server. Stay on this connection for the original workspace.
         """
         workspaces.create_for_role(self._config, role, workspace)

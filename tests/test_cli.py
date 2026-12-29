@@ -196,7 +196,7 @@ def test_create_empty_workspace_after_init_keeps_logins_and_messages_separate(tm
     assert child.db_path.is_file() and child.db_path != Path(first["database"])
     assert path.parent.stat().st_mode & 0o777 == 0o700
     assert all(file.stat().st_mode & 0o777 == 0o600 for file in (path, child.db_path))
-    assert child.public_url == "http://127.0.0.1:8766"
+    assert child.public_url == "http://127.0.0.1:8768"
     assert not child.tokens and not child.wiki.enabled and set(child.roles) == {"planner", "worker"}
     assert auth.static_token(child, first["tokens"]["planner"]) is None
     assert run(capsys, *shlex.split(made["next"][0])[1:])[1]["workspace"] == "research"
@@ -209,10 +209,46 @@ def test_create_empty_workspace_after_init_keeps_logins_and_messages_separate(tm
     assert Path(first["config"]).read_bytes() == original
     assert run(capsys, "doctor")[1]["workspace"] == "main"
     assert len(run(capsys, "read", "--as", "worker")[1]["messages"]) == 1
-    assert run(capsys, "workspace", "create", "other", "--port", "8766")[0] == 2
+    assert run(capsys, "workspace", "create", "other", "--port", "8768")[0] == 2
     code, listing = run(capsys, "workspace", "list")
     assert code == 0 and [entry["config"] for entry in listing["workspaces"]] == [str(path)]
     assert "token" not in json.dumps(listing)
+
+
+def test_automatic_ports_leave_room_for_signup_and_avoid_the_default_installation(tmp_path, capsys, monkeypatch):
+    from baton import config
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BATON_HOST", raising=False)
+    monkeypatch.delenv("BATON_CONFIG", raising=False)
+    assert run(capsys, "init")[0] == 0
+    create = ("workspace", "create")
+    siblings = [run(capsys, *create, name)[1] for name in ("north", "south")]
+    separate = run(capsys, *create, "separate", "--root", str(tmp_path / "other"))[1]
+    ports = [config.load(item["config"]).listen_port for item in (*siblings, separate)]
+    assert ports == [8768, 8769, 8770]
+    assert run(capsys, "signup", "open", "--as", "planner", "--seat-origin", "https://seat.example.test")[0] == 0
+    source = config.load()
+    assert source.seat.signup
+    assert {source.listen_port, source.seat.listen_port, source.dashboard.listen_port}.isdisjoint(ports)
+
+
+def test_workspace_list_reports_each_bad_file_and_creation_preserves_its_port(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("BATON_HOST", raising=False)
+    monkeypatch.delenv("BATON_CONFIG", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    files = [Path(run(capsys, "workspace", "create", name)[1]["config"]) for name in ("a", "b", "c")]
+    files[0].write_text(files[0].read_text() + "\n[for_you]\nnewer = true\n")
+    files[1].write_text(files[1].read_text() + "\n[jobs.states.open]\nnext = 3\n")
+    code, listing = run(capsys, "workspace", "list")
+    assert code == 0 and [row["workspace"] for row in listing["workspaces"]] == ["c"]
+    first, second = listing["warnings"]
+    assert str(files[0]) in first and "for_you.newer" in first
+    assert str(files[1]) in second and "jobs.states.open.next" in second
+    assert run(capsys, "workspace", "create", "d")[1]["endpoint"] == "http://127.0.0.1:8770/mcp"
+    # A later edit must invalidate the saved port even if the file size stays the same.
+    files[0].write_text(files[0].read_text().replace("8765", "8771"))
+    assert run(capsys, "workspace", "create", "e", "--port", "8771")[0] == 2
 
 
 def test_workspace_script_can_start_a_new_root_without_an_existing_config(tmp_path, capsys, monkeypatch):

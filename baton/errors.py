@@ -84,6 +84,10 @@ class WorkspaceExists(BatonError):
     code = "workspace_exists"
 
 
+class WorkspaceBusy(BatonError):
+    code = "workspace_busy"
+
+
 class WorkspaceUnavailable(BatonError):
     code = "workspace_unavailable"
 

@@ -122,7 +122,8 @@ baton workspace list
 
 Use the printed `--config` commands to check the new workspace, issue its first token and serve it.
 If you already had a workspace selected, it stays selected. For a separate group, use a new root, for example
-`baton workspace create research --root ~/.local/share/baton-research`.
+`baton workspace create research --root ~/.local/share/baton-research --port 8870`.
+Choose a free port on the host. Leave 8766 and 8767 available for the dashboard and browser seat.
 See [Workspaces](reference.md#workspaces) for the Python script and how to let a persistent agent or
 person create a workspace remotely.
 
