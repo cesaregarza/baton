@@ -166,6 +166,13 @@ budget including review. A preview cannot reserve spend. Maintain the grant thro
 Keep provider preparation and turn construction free of external effects. A bridge policy cannot
 isolate a client from the filesystem or network.
 
+For a credential with a [workspace profile](swarm-profiles.md), pass `profile=turn.profile` from
+`launcher.profiled` for that same credential. Anything but that validated object is refused. Each
+`request.profile` shows it to the authority, which must also cover it. The launcher confirms it with one
+pinned `whoami` before the record, pins its revision on every host request and saves it in the plan.
+A changed or different profile stops the dispatch there, held with no record, reservation or worker.
+A `returned` result requires the saved profile to match. Without `profile`, dispatch is unchanged.
+
 `idle` means the selector returned no work. `refused` means preflight failed. `held` covers a
 collision, refusal after reservation, failure or missing confirmation. Even a completed turn stays
 held if a send has an unknown outcome or the policy did not offer sends. Inspect the original record

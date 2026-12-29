@@ -543,6 +543,31 @@ def test_profiled_unlimited_reads_still_require_board_access(workspace, tmp_path
         assert denied.value.code == expected
 
 
+def test_a_one_shot_write_runs_only_under_the_current_pinned_revision(workspace, tmp_path):
+    path = tmp_path / "jobs.yaml"
+    path.write_text("profiles: {lead: {tier: 1}}")
+    host = workspace("delta", profiles={"manager": "lead"})
+    pinned = launcher.profiled(host.base, host.tokens["manager"], workspace="delta", name="lead").profile.snapshot()
+    bearer, revision = host.tokens["manager"], pinned["revision"]
+
+    def claim(name: str, pin: str | None):
+        asked = {"name": name, "passphrase": "synthetic"}
+        return remote._decode_result(remote.call_once(host.base, bearer, "claim_alias", asked, profile_revision=pin))
+
+    # Without a pin the host refuses before acting, and the refusal is the reply.
+    with pytest.raises(remote.RemoteRefusal) as denied:
+        claim("unpinned", None)
+    assert (denied.value.code, alias_count(host)) == ("forbidden", 0)
+    assert claim("pinned", revision)["binding_token"] and alias_count(host) == 1
+    path.write_text("profiles: {lead: {tier: 2}}")
+    with pytest.raises(remote.RemoteRefusal) as denied:
+        claim("stale", revision)
+    assert (denied.value.code, alias_count(host)) == ("forbidden", 1)
+    audit = [json.loads(line) for line in host.config.audit_path.read_text().splitlines()]
+    admitted = [row for row in audit if row["tool"] == "claim_alias" and row["outcome"] == "ok"]
+    assert [(row["swarm_profile"], row["profile_revision"]) for row in admitted] == [("lead", revision)]
+
+
 def test_preview_checks_guest_topics_without_reserving_a_seat_or_writing_a_record(
     workspace, tmp_path, monkeypatch, capsys
 ):

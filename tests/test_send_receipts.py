@@ -23,6 +23,7 @@ import baton
 from baton import remote
 from baton.cli import remote as remote_cli
 from baton.cli.main import main
+from baton.config.profiles import REVISION_HEADER
 from baton.messages import resolution
 from baton.swarm import bridge, receipts, recovery
 
@@ -178,7 +179,7 @@ def test_recovery_takes_no_equivocal_reply_or_inexact_number_as_proof():
         assert shown == {"status": "unknown", "reason": "malformed_answer"}, name
 
 
-def test_the_cli_keeps_older_receipts_direct_messages_and_refusals_and_never_sends_twice(message):
+def test_the_cli_keeps_older_receipts_direct_messages_and_refusals_and_never_sends_twice(message, monkeypatch):
     # The four keys an older host gives a conversation post, under a request ID the host made.
     older = {"message_id": swarm.NEW, "conversation_id": THREAD, "request_id": KEY, "created": True}
     host = Host(lambda _sent: replied(older), offers=())
@@ -220,6 +221,19 @@ def test_the_cli_keeps_older_receipts_direct_messages_and_refusals_and_never_sen
     assert len(lost.calls) == 1 and "may already be stored" in remote_cli.LOST
     closing = Host(lambda sent: replied(proved(sent)), breaks=True)
     assert message(closing, *FULL) == (0, proved(SENT)) and len(closing.calls) == 1
+
+    # A profile revision pinned on a one-shot call goes on its one request, which a lost reply never repeats.
+    pins: list[str | None] = []
+
+    def opened(_url: str, **given: Any) -> Any:
+        pins.append(given["http_client"].headers.get(REVISION_HEADER))
+        return contextlib.nullcontext()
+
+    lost, revision = Host(None, lose=True), "0" * 64
+    monkeypatch.setattr(transport, "streamable_http_client", opened)
+    monkeypatch.setattr(mcp, "Client", lambda _transport: lost)
+    reply = remote.call_once("http://127.0.0.1:9", "synthetic-token", "send_message", SENT, profile_revision=revision)
+    assert (reply, lost.calls, pins) == (None, [SENT], [revision])
 
 
 def test_no_error_repeats_the_message_or_the_token_back_from_the_host(message):
