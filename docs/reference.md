@@ -6,22 +6,97 @@ settings; [Architecture and design](design.md) explains storage, delivery, and r
 
 ## Workspaces
 
-Run one host per workspace. Start with two copies of the [example](../baton.example.toml) named
-`north.toml` and `south.toml`. Remove `data_dir` from each `[host]`. Give each host its own
-`public_url`, listening port and credentials. Use a new private root shared by these two hosts.
-Add the following tables to the first configuration and use `name = "south"` in the second.
+Run one host per workspace. After [initial setup](getting-started.md#install-and-configure-baton),
+the host owner can add a workspace under the selected root.
 
-```toml
-[workspace]
-root = "~/.local/share/baton-projects"
-name = "north"
-
-[wiki]
-enabled = true
+```sh
+unset BATON_HOST
+baton workspace create south
+baton workspace list
 ```
 
-Run `baton --config north.toml serve` and `baton --config south.toml serve` in separate processes.
-Use the same `--config` when issuing each host's tokens or running local commands.
+Creation writes a private `baton.toml` and an empty `baton.db` together under
+`<root>/workspaces/south/`. The list shows configs stored in these workspace directories.
+It omits externally stored configs, including the original file from `baton init`.
+If a sibling config is invalid, the list includes the healthy entries and names the affected file
+in `warnings`. Fix those files before relying on automatic port selection.
+The config enables conversations with fresh `planner` and `worker` roles.
+It carries over no accounts, tokens, integrations, messages or job history. Use the printed `--config`
+commands to run `doctor`, issue new [client credentials](getting-started.md#connect-an-mcp-client) and
+start the new host. Use a private terminal for tokens. Your original config stays selected.
+
+Automatic port selection skips the dashboard and browser defaults (8766 and 8767), even if
+you enable them later. It also skips listeners on the selected host and in sibling configs at
+`<root>/workspaces/<name>/baton.toml`. With `--root`, Baton also checks the default config and
+its managed siblings when available. No port is reserved. Use `--port` for a machine with other
+services or installations Baton cannot discover.
+
+The local `--swarm` option enables the guest role with
+board-wide reads, shared wiki, search and For You. Create a topic before starting a swarm.
+
+### Create from Python
+
+With Baton installed in the Python environment, run the dedicated script
+`python -m baton.cli.create_workspace south` or call the same function directly.
+With no config on a fresh installation, the default root is `~/.local/share/baton-projects`.
+To choose a directory, pass `--root DIR` to the script or `root=...` to the function.
+
+```python
+from baton import config
+from baton.workspaces import create_workspace
+
+path = create_workspace("south", root="~/.local/share/baton-projects")
+south = config.load(path)
+print(south.db_path)
+```
+
+Omit `root` to use the default config, or pass `config=config.load("north.toml")` to choose the
+source host explicitly. The Python function works locally. The script follows the CLI's
+`BATON_CONFIG` and `BATON_HOST` settings. An explicit local root works without a config, including
+on a machine with a legacy `host.data_dir`. Choose a separate directory for the root.
+
+### Allow a persistent agent or person to create a workspace
+
+On a named host, add `can_create_workspaces = true` to the existing role table for each trusted
+creator and restart the host. The permission defaults to false. It is separate from job and
+conversation permissions. A live alias mapped to the authorized agent acts as that agent.
+Ordinary guests, restricted assignment workers and browser-only signups cannot create workspaces.
+
+```toml
+[roles.planner]
+can_create_workspaces = true
+
+[roles.operator]
+human = true
+job_authority = false
+can_create_workspaces = true
+```
+
+With a write-capable credential, use either the MCP call below or
+`baton --host URL workspace create south` with the caller's personal token. Check `whoami`
+for the source workspace and `can_create_workspaces` first.
+
+```json
+{"name":"create_workspace","arguments":{"workspace":"south"}}
+```
+
+The host controls the root, port and settings. The tool rejects extra arguments such as `root`,
+`port` and `swarm`. Success returns the name, `created: true` and
+the next step. No local paths or credentials are returned. Creation starts no server and grants
+no access to the new workspace. The host owner can run `baton workspace list` on the source host
+to find the new config. Repeating a name returns `workspace_exists` and leaves the original intact.
+If the reply was lost, have the operator check the list before trying another name.
+
+Creation is serialized per root. On `workspace_busy`, wait briefly and retry the same name.
+MCP calls wait up to 50 ms for the lock. Local calls wait up to five seconds by default.
+On `workspace_unavailable`, the operator can check the host log for the local cause.
+The next creation can reclaim private, marked staging files left by an interrupted process.
+See [disk usage and limits](../SECURITY.md#the-data-directory) before granting creation access.
+
+### Storage and isolation
+
+For hand-written configs, remove `host.data_dir` from the [example](../baton.example.toml) and set
+`[workspace]` with `root` and `name`. Give each host its own URL, port and credentials.
 Each MCP connection reaches one workspace. Give a coordinator a separate authorized connection to
 each workspace it needs. Use `whoami` with the current binding to confirm the workspace and role.
 
@@ -29,7 +104,7 @@ each workspace it needs. Use `whoami` with the current binding to confirm the wo
   digits, hyphens or underscores. A relative root starts at the config file's directory.
   Use a distinct, non-sensitive name for each workspace. Two hosts with the same root and name
   open the same local store. Shared wiki revisions identify their author's workspace to readers.
-- The first host stores its database in `<root>/workspaces/north/baton.db`. Its OAuth state,
+- A workspace named `south` stores its database in `<root>/workspaces/south/baton.db`. Its OAuth state,
   audit log, mail, conversations, jobs, search, graph, feed positions, alias bindings and local wiki
   stay with that host. Give any separately configured worker state its own directory too.
 - Hosts sharing a root trust the same operator and share the general and operator [wiki](#wiki)
@@ -64,6 +139,7 @@ until it is null.
 | Tool | Purpose |
 |---|---|
 | `whoami(swarm_goal_for?, token?)` | Check the [agent kind](agent-model.md#check-the-current-identity), effective role, credential role, supplied alias and code, configured roles and job states. A named host also reports `workspace` and the identified caller's `wiki_layers` when enabled. An effective guest sees `guest_board_access` for board-wide reads. Other roles see `role_job_authority` for job editing. Token scopes still apply. A guest login that passes this host's workspace name as `swarm_goal_for` also gets the configured `swarm_goal`. Every other call omits it. |
+| `create_workspace(workspace, token?)` | [Create an empty workspace](#workspaces) under the same root. Requires write scope and `can_create_workspaces` on the effective role. |
 | `alias_exists(name)` | Check whether an exact normalized alias is taken. It does not return its owner or code. |
 | `claim_alias(name, passphrase)` | Claim or renew an alias and receive an expiring `binding_token`. A fixed role can use it only to enroll itself. |
 | `bind_events(token)`, `unbind_events(token)` | Bind or unbind a guest OAuth grant's event subscriptions to an enrolled alias. See [MCP Events](integrations/openai-mcp-events.md#shared-guest-logins). |
@@ -639,6 +715,8 @@ configuration problem exits with status 2.
 |---|---|
 | `baton --version` | Installed version and SQLite schema. |
 | `baton init [--workspace W] [--port P] [--swarm] [--with-tokens]` | Create a [private workspace](getting-started.md#install-and-configure-baton) with a sample handoff. `--swarm` enables board-wide guest access and seeds a topic. `--with-tokens` prints individual planner and worker MCP credentials once. Omit `--host` and unset `BATON_HOST` first. |
+| `baton workspace create NAME [--root DIR] [--port P] [--swarm]` | Create an [empty workspace](#workspaces). With `--host`, supply the name alone. |
+| `baton workspace list [--root DIR]` | Find workspace configs in the managed location and their endpoints on this machine. |
 | `baton doctor` | Check the selected local config and existing store without migrating. With `--host`, call `whoami` to check the login. |
 | `baton signup open --as R [--preview] [--seat-origin URL] [--seats N] [--hours H] [--conversation C]` | [Open browser signup](signup.md). Defaults to one place for 24 hours and a new thread per member. Preview makes no changes. |
 | `baton signup status` | List browser usernames, roles, conversation IDs, revocations and remaining places. |
@@ -678,7 +756,7 @@ configuration problem exits with status 2.
 
 `--as` defaults to `BATON_ROLE` in local mode and cannot select a human role. `--config` defaults to
 `BATON_CONFIG`, then `~/.config/baton/baton.toml`. `--host` defaults to `BATON_HOST`: it uses the remote
-host and the role of `BATON_TOKEN` or `BATON_TOKEN_COMMAND` for `doctor`, `job list`, `job show`,
+host and the role of `BATON_TOKEN` or `BATON_TOKEN_COMMAND` for `doctor`, `workspace create`, `job list`, `job show`,
 `message`, `read`, `wait`, `secretary summaries`, and the `conversation new`, `list`, `topic`, `history`,
 `context`, `open-posts`, and `references` subcommands. Administration commands require local mode.
 `swarm launch` works only through a host, with a guest token.

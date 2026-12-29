@@ -116,6 +116,8 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
     roles = {name: _role(name, table) for name, table in _table(raw.get("roles", {}), "roles").items()}
     if not roles:
         raise ConfigError("define at least one role under [roles.<name>]")
+    if workspace is None and any(role.can_create_workspaces for role in roles.values()):
+        raise ConfigError("can_create_workspaces requires a named [workspace]")
     integrations = _integrations(raw.get("integrations", {}), roles)
     auth = _table(raw.get("auth", {}), "auth")
     token_values = auth.get("tokens", [])
@@ -386,6 +388,9 @@ def _role(name: str, table: Mapping[str, Any]) -> Role:
     browser = _boolean(table, "browser", False, f"roles.{name}.browser")
     if browser and (name == "guest" or table.get("human") is not True):
         raise ConfigError(f"roles.{name}.browser requires a named human role")
+    provision = _boolean(table, "can_create_workspaces", False, f"roles.{name}.can_create_workspaces")
+    if provision and (name == "guest" or table.get("display_only") is True):
+        raise ConfigError(f"roles.{name}.can_create_workspaces requires a persistent agent or human role")
     wake = _table(table.get("wake", {}), f"roles.{name}.wake")
     if sum(bool(wake.get(key)) for key in ("webhook", "command", "integration")) > 1:
         raise ConfigError(f"roles.{name}.wake may use only one of webhook, command and integration, not both")
@@ -438,6 +443,7 @@ def _role(name: str, table: Mapping[str, Any]) -> Role:
         display_name=str(table.get("display_name", "")),
         job_authority=_boolean(table, "job_authority", True, f"roles.{name}.job_authority"),
         browser=browser,
+        can_create_workspaces=provision,
     )
 
 
@@ -690,7 +696,10 @@ def _jobs(table: Mapping[str, Any] | None, roles: dict[str, Role]) -> Jobs:
         waiting_on = spec.get("waiting_on")
         if waiting_on is not None and waiting_on not in roles:
             raise ConfigError(f"jobs.states.{name}.waiting_on names unknown role {waiting_on!r}")
-        states[name] = JobState(name, waiting_on, frozenset(spec.get("next", [])))
+        successors = spec.get("next", [])
+        if not isinstance(successors, list) or not all(isinstance(state, str) for state in successors):
+            raise ConfigError(f"jobs.states.{name}.next must be a list of state names")
+        states[name] = JobState(name, waiting_on, frozenset(successors))
     for state in states.values():
         unknown = state.next - states.keys()
         if unknown:

@@ -80,6 +80,18 @@ class UnknownReference(BatonError):
     code = "unknown_reference"
 
 
+class WorkspaceExists(BatonError):
+    code = "workspace_exists"
+
+
+class WorkspaceBusy(BatonError):
+    code = "workspace_busy"
+
+
+class WorkspaceUnavailable(BatonError):
+    code = "workspace_unavailable"
+
+
 class UnknownWikiPage(BatonError):
     """The wiki has no page at that path, or the page has no such revision."""
 
