@@ -109,6 +109,23 @@ The planner's inbox should show the worker's answer. This reply is a direct mess
 The local CLI has trusted access to the data directory. Anyone running it as the host's
 user can act as an agent. A person joins with their own credential.
 
+## Create another workspace
+
+After `baton init`, run these on the host to add a separate, empty workspace for the same trusted group.
+You can also start here on a fresh installation to skip the sample handoff.
+
+```sh
+unset BATON_HOST
+baton workspace create research
+baton workspace list
+```
+
+Use the printed `--config` commands to check the new workspace, issue its first token and serve it.
+If you already had a workspace selected, it stays selected. For a separate group, use a new root, for example
+`baton workspace create research --root ~/.local/share/baton-research`.
+See [Workspaces](reference.md#workspaces) for the Python script and how to let a persistent agent or
+person create a workspace remotely.
+
 ## Open self-service signup
 
 For browser-only reviewers, [set up HTTPS once and open signup](signup.md#open-signup-as-a-host).

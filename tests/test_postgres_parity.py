@@ -52,7 +52,12 @@ isolate_queue = test_swarm.isolate_queue
 SEAT = "swarm-0a1b2c3d-1"  # an alias a swarm launcher could have made, so `reconcile_send` takes it
 HOSTILE = "100% ready? see :name, ?1, %(x)s, 'quotes'; -- and ünïcode"
 ROLES: dict[str, dict[str, Any]] = {
-    "planner": {"can_create_conversations": True, "can_manage_participants": True, "can_create_topics": True},
+    "planner": {
+        "can_create_conversations": True,
+        "can_manage_participants": True,
+        "can_create_topics": True,
+        "can_create_workspaces": True,
+    },
     "worker": {"wake": {"command": ["true"], "only_when_addressed": False}},
     "auditor": {},  # a persistent agent that is in no thread
     "person": {"human": True},
@@ -102,10 +107,10 @@ def installed(service: Service) -> WorkspaceRuntime:
 
 
 def route(patch: pytest.MonkeyPatch, runtime: WorkspaceRuntime) -> None:
-    """Give this process's host the PostgreSQL workspace wherever it opens `baton.db`. Other files stay on SQLite."""
+    """Route the source host to PostgreSQL. Shared files and freshly created siblings stay on SQLite."""
 
     def instead_of(original: Callable[..., Connection]) -> Callable[..., Connection]:
-        return lambda path: open_workspace(runtime) if path.name == "baton.db" else original(path)
+        return lambda path: open_workspace(runtime) if path.parts[-2:] == ("north", "baton.db") else original(path)
 
     for module in (store, app, wakes, archive):
         patch.setattr(module, "connect", instead_of(module.connect))
@@ -491,8 +496,15 @@ def documents(scene: Scene) -> None:
         shared = {"path": "shared", "body": "For every workspace", "expected_revision": 0}
         await call("worker", "edit_wiki", **shared, layer="general")
         await call.refused("unknown_wiki_page", "worker", "read_wiki", path="shared")
+        await call.refused("forbidden", "worker", "create_workspace", workspace="south")
+        assert (await call("planner", "create_workspace", workspace="south"))["created"]
+        await call.refused("workspace_exists", "planner", "create_workspace", workspace="south")
+        assert (await call("planner", "whoami"))["workspace"] == "north"
 
     scene.serve(steps)
+    south = scene.host.config.data_dir.parent / "south"
+    with store.connection(south / "baton.db", read_only=True) as empty:
+        assert empty.execute("SELECT COUNT(*) FROM conversations").one()[0] == 0
     with scene.connection() as conn:
         moves = conn.execute(
             "SELECT operation, actor, grant_id, before, after FROM topic_changes ORDER BY at, operation, after"

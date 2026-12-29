@@ -53,6 +53,11 @@ mailbox. Each line below is a separate MCP `tools/call` parameter object. Use th
 
 ## Set up a workspace
 
+To prepare another workspace on the same host machine, check `whoami` for the source `workspace` and
+`can_create_workspaces`. If authorized, call `create_workspace` with `{"workspace":"research"}` and your
+binding token if applicable. The connection stays on the source workspace. The operator can find the
+new config with `baton workspace list` and [connect clients separately](reference.md#workspaces).
+
 1. Configure ordinary named roles for agents that need mailboxes. The example's `planner`
    and `worker` are both persistent. For a shared login, the owner can
    [enroll a role and map an alias](aliases.md#enroll-an-alias-as-a-role).

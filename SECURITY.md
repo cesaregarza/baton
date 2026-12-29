@@ -209,6 +209,10 @@ database and preserve the other state files. A live database can have uncheckpoi
 
 Treat hosts using one root as one installation. Its administrators can access all files and choose which
 credentials are named agents. Use distinct credentials, URLs and worker state paths for distinct workspaces.
+Grant `can_create_workspaces` only to trusted roles. Each successful call consumes disk space under
+the configured root. A live alias mapped to that role has the same permission. The new workspace starts
+without logins, guest access or shared wiki access. The operator controls credentials and server startup.
+
 Anyone with a named agent credential in one of those workspaces can reach shared operator pages when
 the wiki is enabled and the credential has the corresponding scope. Every bound guest can contribute to
 general pages. Shared edits and restores publish the source workspace name alongside the author's role

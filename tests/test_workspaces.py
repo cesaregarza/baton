@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import pytest
 import wiki_support as wiki
 from conftest import Host
-from test_aliases import dispatch
+from server_support import running_host
+from test_aliases import dispatch, rpc
+from test_cli import run
 from test_guest_posting import board, call, claim
 from test_wakes import Recorder
 from test_wiki_access import PAGE, every_call
 from topic_grant_tools_support import refused, succeeded
 from wiki_support import Caller, bound
 
-from baton import aliases, auth, config, messages, search, wakes
+from baton import aliases, auth, config, messages, search, wakes, workspaces
 from baton.config import Wake
 from baton.database import connection
+from baton.errors import WorkspaceExists
 from baton.wiki import pages as wiki_pages
 
 PRICING = "restaurants/pricing"
@@ -29,16 +33,16 @@ LINK_RULES = {
 }
 
 
-def workspace_host(tmp_path, name):
+def workspace_host(tmp_path, name, *, creators=()):
     made = {role: auth.new_token() for role in ("planner", "worker", "guest", "person")}
     cfg = config.parse(
         {
             "host": {"public_url": f"https://{name}.example.test"},
             "workspace": {"root": "lab", "name": name},
             "roles": {
-                "planner": {"can_create_conversations": True},
+                "planner": {"can_create_conversations": True, "can_create_workspaces": "planner" in creators},
                 "worker": {"job_authority": False},
-                "person": {"human": True},
+                "person": {"human": True, "can_create_workspaces": "person" in creators},
                 "guest": {"can_view_all_conversations": True},
             },
             "auth": {"tokens": [{"role": role, "sha256": entry[1]} for role, entry in made.items()]},
@@ -51,6 +55,129 @@ def workspace_host(tmp_path, name):
     )
     assert cfg.data_dir == tmp_path / "lab" / "workspaces" / name
     return Host(cfg, {role: entry[0] for role, entry in made.items()})
+
+
+def test_create_workspace_uses_effective_role_and_keeps_the_original_connection(tmp_path):
+    host = workspace_host(tmp_path, "north")
+    parent = host.config.data_dir.parent
+
+    async def tools(client):
+        result = await rpc(client, host, "tools/list", {}, role="planner")
+        return {tool["name"]: tool for tool in result["result"]["tools"]}
+
+    async def disabled(client):
+        assert "create_workspace" not in await tools(client)
+
+    dispatch(host, disabled)
+    host = workspace_host(tmp_path, "north", creators=("planner",))
+    with connection(host.config.db_path) as db:
+        aliases.arm_enrol(db, host.config, "planner")
+
+    async def create(client):
+        tool = (await tools(client))["create_workspace"]
+        assert not tool["annotations"]["readOnlyHint"]
+        assert set(tool["inputSchema"]["properties"]) == {"workspace", "token"}
+        for role in ("worker", "person", "guest"):
+            refused(await call(client, host, "create_workspace", {"workspace": "south"}, role=role), "forbidden")
+        guest = await bound(client, host)
+        refused(await guest.call(client, "create_workspace", workspace="south"), "forbidden")
+        planner = Caller(host)
+        me = await planner.call(client, "whoami")
+        assert me["can_create_workspaces"] and me["agent_kind"] == "persistent"
+        refused(await planner.call(client, "create_workspace", workspace="../bad"), "invalid_request")
+        assert not (parent / "south").exists() and not (parent.parent / "bad").exists()
+        result = succeeded(await planner.call(client, "create_workspace", workspace="south"))
+        assert result["created"] and result["workspace"] == "south" and str(tmp_path) not in json.dumps(result)
+        assert (await planner.call(client, "whoami"))["workspace"] == "north"
+        refused(await planner.call(client, "create_workspace", workspace="south"), "workspace_exists")
+        enrolled = await planner.call(client, "claim_alias", name="planner", passphrase=wiki.PASSPHRASE)
+        mapped = Caller(host, "guest", enrolled["binding_token"])
+        succeeded(await mapped.call(client, "create_workspace", workspace="east"))
+        with connection(host.config.db_path) as db:
+            aliases.unmap_alias(db, "planner")
+        refused(await mapped.call(client, "create_workspace", workspace="west"), "forbidden")
+        # An operator needs a local diagnostic for unsafe storage. A remote caller never gets the path.
+        profile = parent / "east" / "baton.toml"
+        profile.chmod(0o644)
+        failure = refused(await planner.call(client, "create_workspace", workspace="west"), "workspace_unavailable")
+        assert str(tmp_path) not in json.dumps(failure)
+        assert not (parent / "west").exists()
+        profile.chmod(0o600)
+
+    dispatch(host, create)
+    for name in ("east", "south"):
+        child = config.load(parent / name / "baton.toml")
+        assert child.db_path.is_file() and not child.tokens and not child.roles["planner"].can_create_workspaces
+        assert not child.wiki.enabled and not child.search.enabled and not child.oauth.enabled
+    lines = [json.loads(line) for line in host.config.audit_path.read_text().splitlines()]
+    assert [
+        (line["credential_role"], line["role"], line["workspace"])
+        for line in lines
+        if line["tool"] == "create_workspace" and line["outcome"] == "ok"
+    ] == [("planner", "planner", "south"), ("guest", "planner", "east")]
+
+
+def test_person_can_create_remotely_but_cannot_direct_host_files_or_list_other_hosts(
+    tmp_path, host_listener, capsys, monkeypatch
+):
+    host = workspace_host(tmp_path, "north", creators=("person",))
+    port = host_listener.getsockname()[1]
+    host.config = replace(host.config, public_url=f"http://127.0.0.1:{port}", listen_port=port)
+    monkeypatch.setenv("BATON_HOST", host.config.public_url)
+    monkeypatch.setenv("BATON_TOKEN", host.tokens["person"])
+    monkeypatch.delenv("BATON_TOKEN_COMMAND", raising=False)
+    monkeypatch.setenv("BATON_CONFIG", str(tmp_path / "missing.toml"))
+    create = ("workspace", "create", "pilot")
+    with running_host(host.config, host_listener):
+        for flags in (("--root", str(tmp_path / "other")), ("--port", "9010"), ("--swarm",)):
+            assert run(capsys, *create, *flags)[0] == 2
+        assert run(capsys, "--config", str(tmp_path / "local.toml"), *create)[0] == 2
+        assert run(capsys, "workspace", "list")[0] == 2
+        code, result = run(capsys, *create)
+        assert code == 0 and result["workspace"] == "pilot" and "config" not in result and "token" not in result
+        assert run(capsys, *create)[1]["error"] == "workspace_exists"
+    assert not (tmp_path / "other").exists()
+    assert (host.config.data_dir.parent / "pilot" / "baton.db").is_file()
+
+
+def test_creation_refuses_unsafe_paths_and_failed_setup_leaves_the_name_free(tmp_path, monkeypatch):
+    root = tmp_path / "projects"
+    parent = root / "workspaces"
+    for name, port in (("../escape", None), ("/tmp", None), ("upperCase", None), ("test", True), ("test", 65536)):
+        with pytest.raises(config.ConfigError):
+            workspaces.create_workspace(name, root=root, port=port)
+        assert not root.exists()
+    parent.mkdir(parents=True)
+    (parent / "empty").mkdir()
+    (parent / "link").symlink_to(tmp_path / "missing")
+    for name in ("empty", "link"):
+        with pytest.raises(WorkspaceExists):
+            workspaces.create_workspace(name, root=root)
+    assert (parent / "link").is_symlink() and not (tmp_path / "missing").exists()
+    assert not list((parent / "empty").iterdir())
+
+    def fail(path):
+        raise OSError(f"Cannot write to {path}")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workspaces, "connection", fail)
+        with pytest.raises(config.ConfigError):
+            workspaces.create_workspace("retry", root=root)
+        assert {p.name for p in parent.iterdir()} == {"link", "empty"}
+    assert config.load(workspaces.create_workspace("retry", root=root)).db_path.is_file()
+
+
+def test_concurrent_creators_claim_a_name_once_and_choose_distinct_ports(tmp_path):
+    def create(name):
+        try:
+            return config.load(workspaces.create_workspace(name, root=tmp_path)).listen_port
+        except WorkspaceExists:
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ports = list(pool.map(create, ["north", "south", "north", "east"]))
+    assert ports.count(None) == 1 and len(set(ports)) == 4
+    assert {p.name for p in (tmp_path / "workspaces").iterdir()} == {"north", "south", "east"}
 
 
 def test_shared_edits_and_restores_distinguish_the_same_role_on_two_hosts(tmp_path):

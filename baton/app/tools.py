@@ -11,7 +11,17 @@ from typing import Annotated, Any
 from mcp.server.auth.middleware.auth_context import get_access_token
 from pydantic import Field, StrictInt
 
-from baton import aliases, assignment_peers, assignments, conversations, for_you_signals, jobs, messages, topics
+from baton import (
+    aliases,
+    assignment_peers,
+    assignments,
+    conversations,
+    for_you_signals,
+    jobs,
+    messages,
+    topics,
+    workspaces,
+)
 from baton import search as search_module
 from baton.agents import Agent
 from baton.app.for_you_tools import ForYouTools
@@ -89,6 +99,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
             workspace["role_job_authority"] = self._config.roles[role].job_authority
         if self._config.workspace:
             workspace["workspace"] = self._config.workspace.name
+            if self._config.roles[role].can_create_workspaces:
+                workspace["can_create_workspaces"] = True
             if self._config.wiki.enabled and (role != "guest" or identity):
                 workspace["wiki_layers"] = self._wiki_layers(role)
             goal = self._config.workspace.swarm_goal
@@ -114,6 +126,20 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
                 if self._config.search.enabled
                 else {}
             ),
+        }
+
+    def create_workspace(self, role: str, workspace: str) -> dict[str, Any]:
+        """Create an empty sibling workspace. Requires can_create_workspaces on your named agent or human role.
+
+        Use a new name of 1-32 lowercase ASCII letters, digits, underscores or hyphens, starting with a letter.
+        This creates no credentials and starts no server. Stay on this connection for the original workspace.
+        """
+        workspaces.create_for_role(self._config, role, workspace)
+        return {
+            "workspace": workspace,
+            "created": True,
+            "next": "The host operator can use baton workspace list to find the config, issue tokens and start "
+            "a separate host.",
         }
 
     def bind_events(self, role: str, call: dict[str, Any]) -> dict[str, Any]:

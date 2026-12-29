@@ -61,6 +61,8 @@ class Role:
     job_authority: bool = True
     # Admit this human to the shared HTTPS browser interface when enabled.
     browser: bool = False
+    # Provision a new, empty sibling under this host's workspace root.
+    can_create_workspaces: bool = False
 
     @property
     def label(self) -> str:

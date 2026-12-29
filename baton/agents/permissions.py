@@ -11,6 +11,7 @@ from baton.errors import Forbidden
 
 
 class Capability(StrEnum):
+    CREATE_WORKSPACES = "create_workspaces"
     CREATE_CONVERSATIONS = "create_conversations"
     MANAGE_PARTICIPANTS = "manage_participants"
     CREATE_TOPICS = "create_topics"
@@ -34,6 +35,7 @@ class Permissions:
         capabilities = frozenset(
             capability
             for capability, enabled in (
+                (Capability.CREATE_WORKSPACES, entry.can_create_workspaces),
                 (Capability.CREATE_CONVERSATIONS, entry.can_create_conversations),
                 (Capability.MANAGE_PARTICIPANTS, entry.can_manage_participants),
                 (Capability.CREATE_TOPICS, entry.can_create_topics),

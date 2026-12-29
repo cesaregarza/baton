@@ -17,6 +17,7 @@ from test_messages import rid
 from baton import auth, cli, topics
 from baton.app import AUDITED_IDS, guard
 from baton.app.tool_policy import BY_NAME
+from baton.config.models import Workspace
 from baton.database import store
 
 SECRET = "synthetic enrol secret"
@@ -506,8 +507,12 @@ def test_a_refused_author_field_never_writes_the_token_to_audit(host):
 def every_tool(host):
     """Turn on every switch that registers a tool, so tools/list is the whole public surface."""
     config = host.config
+    workspace = Workspace("home", config.data_dir.parent)
     host.config = replace(
         config,
+        workspace=workspace,
+        data_dir=workspace.data_dir,
+        roles={**config.roles, "planner": replace(config.roles["planner"], can_create_workspaces=True)},
         conversations=replace(config.conversations, enabled=True),
         search=replace(config.search, enabled=True),
         wiki=replace(config.wiki, enabled=True),
@@ -595,6 +600,7 @@ def test_an_audit_line_names_an_id_only_in_the_grammar_of_its_field_and_tool(hos
         ("move_job", "request_id", rid("s" * 36)),
         ("reconcile_send", "request_id", made),
         ("send_message", "to", "worker"),
+        ("create_workspace", "workspace", "research-2"),
         ("send_message", "reply_to", "msg_0123456789abcdef"),
         ("read_history", "conversation_id", "conv_0123456789abcdef"),
         ("add_participant", "participant", "worker"),
@@ -620,6 +626,7 @@ def test_an_audit_line_names_an_id_only_in_the_grammar_of_its_field_and_tool(hos
         *(("create_job", "request_id", bad) for bad in ("\ud800", "caf\u00e9\u202e")),
         *(("create_job", "request_id", bad) for bad in (7, True, ["alpha-ask"], {"a": 1})),
         ("send_message", "to", "Not A Role"),
+        ("create_workspace", "workspace", "../other"),
         ("send_message", "reply_to", "msg_0123456789ABCDEF"),
         ("read_history", "conversation_id", "conv_1"),
         ("add_participant", "participant", ["worker"]),

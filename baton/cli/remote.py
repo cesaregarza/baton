@@ -19,6 +19,8 @@ def dispatch(args: argparse.Namespace) -> Any:
         raise ConfigError("--as has no effect with --host: the token decides the role")
     if args.command == "doctor":
         return call(args, "whoami", {})
+    if args.command == "workspace":
+        return _workspace(args)
     if args.command == "job":
         return remote_job(args)
     command = " ".join(
@@ -41,6 +43,14 @@ def dispatch(args: argparse.Namespace) -> Any:
     if command == "wait":
         return wait(args)
     return _conversation_or_refuse(command, args)
+
+
+def _workspace(args: argparse.Namespace) -> Any:
+    if args.config is not None:
+        raise ConfigError("For a local workspace omit --host and unset BATON_HOST. For remote use omit --config.")
+    if args.workspace_command != "create" or args.root is not None or args.port is not None or args.swarm:
+        raise ConfigError("With --host use workspace create NAME. Listing, --root, --port and --swarm are local.")
+    return call(args, "create_workspace", {"workspace": args.name})
 
 
 def _conversation_or_refuse(command: str, args: argparse.Namespace) -> Any:
@@ -69,7 +79,8 @@ def _conversation_or_refuse(command: str, args: argparse.Namespace) -> Any:
     }:
         return read_conversation(args)
     raise ConfigError(
-        f"`baton {command}` runs on the host only; with --host use doctor, job list/show, message, read, wait, "
+        f"`baton {command}` runs on the host only; with --host use doctor, workspace create, job list/show, "
+        "message, read, wait, "
         "conversation new, conversation list, conversation topic, conversation history, "
         "conversation open-posts, conversation references, conversation context or secretary summaries"
     )

@@ -10,8 +10,8 @@ data_dir = "~/.local/share/baton"
 # Extra browser origins allowed to call /mcp (rarely needed).
 # allowed_origins = ["https://client.example.com"]
 
-# Optional workspaces. Remove data_dir above to use this section. Start a second host with the same
-# root, a different name, a different port and its own credentials. See docs/reference.md#workspaces.
+# Optional workspaces. Remove data_dir above to use this section. Use baton workspace create NAME
+# to add an empty workspace under the same root. See docs/reference.md#workspaces.
 # [workspace]
 # root = "~/.local/share/baton-projects"
 # name = "research"
@@ -21,6 +21,8 @@ data_dir = "~/.local/share/baton"
 # Roles are the names agents act as. Each credential maps to exactly one role.
 [roles.planner]
 description = "Breaks work into jobs and reviews results"
+# With [workspace], allow this trusted role to create empty sibling workspaces over MCP.
+# can_create_workspaces = true
 
 [roles.worker]
 description = "Picks up jobs and reports back"
@@ -38,6 +40,7 @@ description = "Picks up jobs and reports back"
 # and its messages read as author_kind "human". See docs/people.md for human roles.
 # [roles.operator]
 # human = true
+# can_create_workspaces = true  # optional, requires [workspace] and a personal token
 # job_authority = false          # workspace jobs remain readable
 # browser = true                # allow this person to log in when the seat is enabled
 # display_name = "Alex Rivera"   # how pages name the role, such as a person's name; the role name when unset

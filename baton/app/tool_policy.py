@@ -93,6 +93,7 @@ class ToolPolicy:
 
 POLICIES = (
     ToolPolicy("whoami", guest="yes", effect="read", board=NO_POST, seat="offered"),
+    ToolPolicy("create_workspace", SCOPE_WRITE, False, "workspace", literal=True, effect="write"),
     ToolPolicy("alias_exists", guest="yes", effect="read", board=NO_POST),
     ToolPolicy("claim_alias", SCOPE_WRITE, False, guest="yes", effect="write"),
     ToolPolicy("bind_events", SCOPE_WRITE, False, effect="write"),
@@ -258,6 +259,7 @@ def registrations(*groups: str) -> tuple[tuple[str, str, bool], ...]:
 
 
 TOOLS = registrations("core")
+WORKSPACE_TOOLS = registrations("workspace")
 CONVERSATION_TOOLS = registrations("conversation", "reference")
 REFERENCE_TOOLS = registrations("reference")
 SEARCH_TOOLS = registrations("search")

@@ -15,6 +15,13 @@ def test_workspace_owns_the_whole_host_state_directory(tmp_path):
         assert {p.parent for p in (cfg.audit_path, cfg.oauth_state_path, cfg.revoked_tokens_path)} == {home}
 
     assert cfg.workspace.swarm_goal is None
+    assert not cfg.roles["planner"].can_create_workspaces
+    for role, flags in (("guest", {}), ("screen", {"display_only": True}), ("planner", {"can_create_workspaces": 1})):
+        roles = {role: {"can_create_workspaces": True, **flags}}
+        with pytest.raises(ConfigError, match="can_create_workspaces"):
+            parse({**BASE, "workspace": {"root": "lab", "name": "one"}, "roles": roles}, base=tmp_path)
+    with pytest.raises(ConfigError, match="can_create_workspaces"):
+        parse({**BASE, "roles": {"planner": {"can_create_workspaces": True}}}, base=tmp_path)
     goal = "g" * 20000
     with_goal = parse({**BASE, "workspace": {"name": "one", "root": "lab", "swarm_goal": goal}}, base=tmp_path)
     assert with_goal.workspace.swarm_goal == goal

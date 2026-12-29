@@ -24,6 +24,7 @@ from baton.app.tool_policy import REFERENCE_TOOLS as REFERENCE_TOOLS
 from baton.app.tool_policy import SEARCH_TOOLS as SEARCH_TOOLS
 from baton.app.tool_policy import TOOLS as TOOLS
 from baton.app.tool_policy import WIKI_TOOLS as WIKI_TOOLS
+from baton.app.tool_policy import WORKSPACE_TOOLS as WORKSPACE_TOOLS
 from baton.config import ROLE_NAME, Config
 from baton.derived.constants import STATEMENT_ID, STRAND_ID
 
@@ -128,6 +129,7 @@ _MINTED = "_[0-9a-f]{16}"  # what the host puts after an id's prefix
 # was sent to. An argument is whatever the caller sent, so anything else is written as INVALID_ID.
 INVALID_ID = "<invalid>"
 AUDITED_IDS: dict[str, Callable[[Config, str, Any], bool]] = {
+    "workspace": _shaped(ROLE_NAME),
     "to": _shaped(ROLE_NAME),
     "conversation_id": _shaped("conv" + _MINTED),
     "snapshot_id": _shaped("art" + _MINTED),
@@ -147,6 +149,7 @@ def enabled_tools(config: Config) -> tuple[tuple[str, str, bool], ...]:
     """Register in wire order. Graph reads follow search, independently of the background worker."""
     return (
         TOOLS
+        + (WORKSPACE_TOOLS if config.workspace and any(r.can_create_workspaces for r in config.roles.values()) else ())
         + (CONVERSATION_TOOLS if config.conversations.enabled else ())
         + (SEARCH_TOOLS + ARTIFACT_TOOLS + GRAPH_TOOLS if config.search.enabled else ())
         + (WIKI_TOOLS if config.wiki.enabled else ())

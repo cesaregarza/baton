@@ -176,6 +176,75 @@ def test_new_workspace_handoff_then_invite_and_revoke(tmp_path, capsys, monkeypa
     assert static_token(config, first["token"]) is None
 
 
+def test_create_empty_workspace_after_init_keeps_logins_and_messages_separate(tmp_path, capsys, monkeypatch):
+    import shlex
+
+    from baton import auth, config
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home directory"))
+    monkeypatch.delenv("BATON_CONFIG", raising=False)
+    monkeypatch.delenv("BATON_HOST", raising=False)
+    code, first = run(capsys, "init", "--with-tokens", "--swarm")
+    assert code == 0
+    original = Path(first["config"]).read_bytes()
+    create = ("workspace", "create", "research")
+    code, made = run(capsys, *create)
+    assert code == 0 and made["created"] and not made["guest_board_access"]
+    path = Path(made["config"])
+    child = config.load(path)
+    assert path == config.load().workspace.root / "workspaces" / "research" / "baton.toml"
+    assert child.db_path.is_file() and child.db_path != Path(first["database"])
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert all(file.stat().st_mode & 0o777 == 0o600 for file in (path, child.db_path))
+    assert child.public_url == "http://127.0.0.1:8766"
+    assert not child.tokens and not child.wiki.enabled and set(child.roles) == {"planner", "worker"}
+    assert auth.static_token(child, first["tokens"]["planner"]) is None
+    assert run(capsys, *shlex.split(made["next"][0])[1:])[1]["workspace"] == "research"
+    assert not run(capsys, "--config", str(path), "read", "--as", "worker")[1]["messages"]
+    code, issued = run(capsys, *shlex.split(made["next"][1])[1:])
+    assert code == 0 and auth.static_token(config.load(path), issued["token"])
+    assert auth.static_token(config.load(), issued["token"]) is None
+    assert run(capsys, *create)[1]["error"] == "workspace_exists"
+    assert auth.static_token(config.load(path), issued["token"])
+    assert Path(first["config"]).read_bytes() == original
+    assert run(capsys, "doctor")[1]["workspace"] == "main"
+    assert len(run(capsys, "read", "--as", "worker")[1]["messages"]) == 1
+    assert run(capsys, "workspace", "create", "other", "--port", "8766")[0] == 2
+    code, listing = run(capsys, "workspace", "list")
+    assert code == 0 and [entry["config"] for entry in listing["workspaces"]] == [str(path)]
+    assert "token" not in json.dumps(listing)
+
+
+def test_workspace_script_can_start_a_new_root_without_an_existing_config(tmp_path, capsys, monkeypatch):
+    from baton import config
+
+    root = tmp_path / 'a "quoted" root 🌐'
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BATON_")}
+    env["HOME"] = str(tmp_path)
+    script = [sys.executable, "-m", "baton.cli.create_workspace", "south", "--root", str(root)]
+    output = subprocess.check_output([*script, "--port", "9722", "--swarm"], env=env, cwd=tmp_path, timeout=30)
+    result = json.loads(output)
+    created = config.load(result["config"])
+    assert created.workspace.root == root and created.db_path.is_file()
+    assert created.listen_port == 9722 and created.wiki.enabled and created.roles["guest"].can_view_all_conversations
+    assert result["guest_board_access"] and not created.tokens and not (tmp_path / ".config").exists()
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BATON_HOST", raising=False)
+    monkeypatch.delenv("BATON_CONFIG", raising=False)
+    missing = str(tmp_path / "missing.toml")
+    default = tmp_path / ".local" / "share" / "baton-projects"
+    create = ["workspace", "create", "fresh"]
+    assert run(capsys, "--config", missing, *create)[0] == 2
+    monkeypatch.setenv("BATON_CONFIG", missing)
+    assert run(capsys, *create)[0] == 2 and not default.exists()
+    monkeypatch.delenv("BATON_CONFIG")
+    assert run(capsys, "workspace", "list") == (0, {"workspaces": []}) and not default.exists()
+    code, result = run(capsys, *create)
+    assert code == 0 and config.load(result["config"]).workspace.root == default
+    assert run(capsys, "workspace", "list")[1]["workspaces"][0]["config"] == result["config"]
+
+
 def test_uninitialized_host_checks_dont_create_a_store(tmp_path, capsys, monkeypatch) -> None:
     monkeypatch.delenv("BATON_HOST", raising=False)
     path = tmp_path / "config.toml"
@@ -185,6 +254,7 @@ def test_uninitialized_host_checks_dont_create_a_store(tmp_path, capsys, monkeyp
         f'data_dir = "{data}"\n[roles.planner]\ncan_create_conversations = true\n'
         "[roles.worker]\n[conversations]\nenabled = true\n"
     )
+    assert "--root" in run(capsys, "--config", str(path), "workspace", "create", "south")[1]["detail"]
     for command in (["doctor"], ["invite", "alex", "--as", "planner", "--preview"]):
         code, result = run(capsys, "--config", str(path), *command)
         assert code == 2 and str(data) in result["detail"] and not data.exists()
