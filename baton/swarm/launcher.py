@@ -32,6 +32,7 @@ from baton.clients.failure import Category, TransportError
 from baton.clients.native import run_process
 from baton.config import ROLE_NAME, ConfigError
 from baton.config.models import MAX_SWARM_GOAL, usable_swarm_goal
+from baton.config.profiles import Profile, from_snapshot
 from baton.errors import BatonError, Forbidden, InvalidRequest
 from baton.swarm import queue, receipts
 from baton.swarm import rollout as allocation
@@ -60,6 +61,64 @@ Work = tuple[tuple[Assignment, Seat, dict[str, Any]], ...]
 Prompts = dict[int, tuple[str, str, dict[str, Any]]]
 
 
+@dataclass(frozen=True, repr=False)
+class ProfiledTurn:
+    """One launcher's read access around a launch. Never pass this credential to a model."""
+
+    host: str
+    bearer: str
+    workspace: str
+    profile: Profile
+
+    def read(self, tool: str, arguments: dict[str, Any]) -> Any:
+        """Observe or verify through ordinary guest reads without supplying a different identity."""
+        from baton.app.tool_policy import BY_NAME
+
+        policy = BY_NAME.get(tool)
+        if (
+            not policy
+            or policy.effect != "read"
+            or policy.guest != "yes"
+            or arguments.keys() & {"token", "grant_token"}
+        ):
+            raise Forbidden("a management read must be an unbound guest read")
+        return remote.call(
+            self.host, self.bearer, tool, arguments, profile_revision=self.profile.snapshot()["revision"]
+        )
+
+    def launch(self, **options: Any) -> dict[str, Any]:
+        return launch(self.host, self.bearer, workspace=self.workspace, profile=self.profile, **options)
+
+
+def profiled(host: str, bearer: str, *, workspace: str, name: str) -> ProfiledTurn:
+    """Confirm the host's assignment before the first observation and pin it through readback."""
+    me = _ask(host, bearer, "whoami", {})
+    require_guest_seat(me, workspace)
+    return ProfiledTurn(host, bearer, workspace, _confirmed(me, name))
+
+
+def _confirmed(me: dict[str, Any], requested: str | Profile) -> Profile:
+    selected = from_snapshot(me.get("swarm_profile"))
+    name = requested.name if isinstance(requested, Profile) else requested
+    if selected is None or selected.name != name:
+        raise Forbidden("the host did not authorize this swarm profile for this launcher")
+    if isinstance(requested, Profile) and selected != requested:
+        raise Forbidden("the selected swarm profile changed")
+    return selected
+
+
+def _profiled_goal(
+    host: str, bearer: str, plan: dict[str, Any], goal: str | None, profile: str | Profile | None, record: str | None
+) -> str | None:
+    if profile is None:
+        return goal
+    if record is None:
+        raise InvalidRequest("a profiled launch needs --record")
+    resolved, me = _preflight(host, bearer, plan["workspace"], goal, profile)
+    plan["profile"] = me["swarm_profile"]
+    return resolved
+
+
 def launch(
     host: str,
     bearer: str,
@@ -81,6 +140,7 @@ def launch(
     candidate_client: Provider | None = None,
     recovery: Recovery | None = None,
     stage: Stage | None = None,
+    profile: str | Profile | None = None,
 ) -> dict[str, Any]:
     """Refuse a bad request before anything is bound, then run the seats and return one receipt for each.
 
@@ -103,6 +163,9 @@ def launch(
     `record`, are refused before anything is made or asked. So is a result form that needs a later schema
     than the one asked for (`ResultForm.record_schema`).
 
+    `profile` confirms the name assigned by the host to this guest credential. For reads before and after
+    launch, use `profiled` to pin one revision for the whole turn. Profiled launches require a record.
+
     `rollout` opts a recorded launch into random assignment to two workers. The ordinary worker is A.
     B may change the model, provider or additional brief, with a separate `candidate_client` only under a
     distinct provider name. The queue, assignment, policy and result form do not depend on the draw.
@@ -121,6 +184,7 @@ def launch(
     concurrency = _require_bounds(workspace, model, agents, goal, concurrency, timeout)
     run = _run_id(recovery, work, record_schema, rollout, stage)
     plan: dict[str, Any] = {"run": run, "workspace": workspace, "provider": provider, "model": model}
+    resolved_goal = _profiled_goal(host, bearer, plan, goal, profile, record)
     if stage is None:
         # Preserve ordinary launch ordering. Validate and freeze the draw before adapter callbacks.
         draw = _ordinary_draw(plan, work, agents, record, rollout)
@@ -149,7 +213,7 @@ def launch(
             workers,
             agents,
             seated,
-            goal,
+            resolved_goal,
             concurrency,
             timeout,
             stop or threading.Event(),
@@ -454,7 +518,20 @@ def _workers(
     plan: dict[str, Any], client: Provider, selection: Selection, candidate: Provider | None
 ) -> dict[str, _Worker]:
     """Resolve the two workers without granting either any new capability. Seal only references in the plan."""
-    workers = {"A": _Worker(client, plan["model"])}
+
+    def configured(provider: Provider) -> Provider:
+        if "profile" not in plan:
+            return provider
+        profile = from_snapshot(plan["profile"])
+        assert profile is not None
+        configure = getattr(provider, "with_profile", None)
+        if configure is not None:
+            return configure(profile)
+        if profile.reasoning is not None:
+            raise ConfigError("this provider cannot apply the profile's reasoning effort")
+        return provider
+
+    workers = {"A": _Worker(configured(client), plan["model"])}
     if selection is None:
         if candidate is not None:
             raise InvalidRequest("a candidate client needs a rollout")
@@ -470,7 +547,7 @@ def _workers(
             raise InvalidRequest("unknown candidate provider")
         other = _client(name, candidate)
     extra = Seat(brief=brief).prompt()
-    workers["B"] = _Worker(other, draw["B"]["model"], extra)
+    workers["B"] = _Worker(configured(other), draw["B"]["model"], extra)
     plan.update(provider="mixed", model="mixed", rollout=draw)
     return workers
 
@@ -524,7 +601,9 @@ def _seats(
         began = recorder.reading()
         prepared = _prepare(workers, directory)
         recorder.prepare(began, recorder.reading())
-        shared_goal = PROMPT.format(agents=agents, workspace=workspace, goal=_preflight(host, bearer, workspace, goal))
+        if "profile" not in plan:
+            goal, _ = _preflight(host, bearer, workspace, goal)
+        shared_goal = PROMPT.format(agents=agents, workspace=workspace, goal=goal)
         given = _prompts(recorder, shared_goal, agents, work, plan.get("rollout"), workers)
         if reporter.recovery is not None:
             planned()  # no lifecycle callback on resume until the original prompts have been verified
@@ -620,7 +699,8 @@ class _Dispatch:
         recovery = reporter.recovery
         try:
             name = f"swarm-{reporter.run}-{number}"
-            bound = _bind(self.host, self.bearer, self.workspace, name, recorder.seat_refusals)
+            revision = self.plan.get("profile", {}).get("revision")
+            bound = _bind(self.host, self.bearer, self.workspace, name, recorder.seat_refusals, revision)
             inspector = receipts.inspector_digest(bound["alias_id"])
             with self.lock:
                 if inspector in recorder.inspectors:
@@ -642,6 +722,8 @@ class _Dispatch:
             "bearer": self.bearer,
             "binding": bound["binding_token"],
         }
+        if revision is not None:
+            seat_file["profile_revision"] = revision
         seat_file |= recorder.seat_file(number, bound["alias_id"])
         seat_file |= _limits(self.work, number, self.workspace)
         credentials = _seat_files(self.directory / f"seat-{number}.json", seat_file)
@@ -819,6 +901,7 @@ def preview(
     timeout: float,
     record: str | None,
     rollout: dict[str, Any] | None,
+    profile: str | None = None,
 ) -> dict[str, Any]:
     """Read the host and validate a CLI plan. No provider commands, claims or record creation."""
     client = _client(provider, None)
@@ -830,9 +913,9 @@ def preview(
     shared = queue.configured()
     if record is not None:
         receipts.check_destination(Path(record), shared.path if shared else None)
-    me = _ask(host, bearer, "whoami", {} if goal is not None else {"swarm_goal_for": workspace})
-    _check_goal(me, workspace, goal)
-    listed = _ask(host, bearer, "list_topics", {}).get("topics")
+    _, me = _preflight(host, bearer, workspace, goal, profile)
+    selected = me.get("swarm_profile")
+    listed = _ask(host, bearer, "list_topics", {}, revision=selected["revision"] if selected else None).get("topics")
     if not isinstance(listed, list) or not all(isinstance(t, dict) for t in listed):
         raise InvalidRequest("Could not verify topics on this host")
     available = [t for t in listed if isinstance(t.get("members"), list) and len(t["members"]) >= 2]
@@ -842,9 +925,12 @@ def preview(
     if not available:
         warnings.append("For new threads, use create_topic with two named members and a role with can_create_topics.")
     if record is None:
-        warnings.append("Add --record to reopen this run in the dashboard.")
+        warnings.append(
+            "A profiled launch needs --record." if selected else "Add --record to reopen this run in the dashboard."
+        )
     return {
         "dry_run": True,
+        **({"profile": selected} if selected else {}),
         "workspace": workspace,
         "provider": provider,
         "agents": agents,
@@ -861,32 +947,39 @@ def preview(
     }
 
 
-def _preflight(host: str, bearer: str, workspace: str, goal: str | None) -> str:
-    """Check the login and workspace once, before any seat is bound, and settle the run's goal.
-
-    A launch with no goal of its own asks this same call for the workspace's standing goal.
-    """
-    me = _ask(host, bearer, "whoami", {} if goal is not None else {"swarm_goal_for": workspace})
-    return _check_goal(me, workspace, goal)
-
-
-def _check_goal(me: dict[str, Any], workspace: str, goal: str | None) -> str:
+def _preflight(
+    host: str, bearer: str, workspace: str, goal: str | None, profile: str | Profile | None = None
+) -> tuple[str, dict[str, Any]]:
+    """Confirm the host's assignment and settle the goal in one guest identity check."""
+    revision = profile.snapshot()["revision"] if isinstance(profile, Profile) else None
+    me = _ask(host, bearer, "whoami", {} if goal is not None else {"swarm_goal_for": workspace}, revision=revision)
     require_guest_seat(me, workspace)
+    if profile is not None:
+        me["swarm_profile"] = _confirmed(me, profile).snapshot()
+    elif "swarm_profile" in me:
+        raise Forbidden("this launcher needs --profile")
     goal = goal if goal is not None else me.get("swarm_goal")
     if goal is None or not usable_swarm_goal(goal):
         raise InvalidRequest(
             f"the host gave no usable swarm_goal for the workspace {workspace!r}; set it under [workspace] "
             "on the host, or pass --goal"
         )
-    return goal.strip()
+    return goal.strip(), me
 
 
 def _ask(
-    host: str, bearer: str, tool: str, arguments: dict[str, Any], allowed: frozenset[str] = receipts.SEAT_REFUSALS
+    host: str,
+    bearer: str,
+    tool: str,
+    arguments: dict[str, Any],
+    allowed: frozenset[str] = receipts.SEAT_REFUSALS,
+    *,
+    revision: str | None = None,
 ) -> Any:
     """Call the host. A refusal keeps the host's code when it is one of a fixed list, and never the host's words."""
     try:
-        answer = remote.call(host, bearer, tool, arguments)
+        pin: dict[str, Any] = {"profile_revision": revision} if revision else {}
+        answer = remote.call(host, bearer, tool, arguments, **pin)
     except BatonError as error:
         code = error.code if error.code in allowed else "host_error"
         raise remote.RemoteRefusal(code, f"the host refused or failed {tool}") from None
@@ -895,12 +988,16 @@ def _ask(
     return answer
 
 
-def _bind(host: str, bearer: str, workspace: str, name: str, allowed: frozenset[str]) -> dict[str, Any]:
+def _bind(
+    host: str, bearer: str, workspace: str, name: str, allowed: frozenset[str], revision: str | None = None
+) -> dict[str, Any]:
     """A new alias for one seat, with the host's own word on who its binding is. Nobody keeps its passphrase."""
-    bound = _ask(host, bearer, "claim_alias", {"name": name, "passphrase": secrets.token_urlsafe(32)}, allowed)
+    bound = _ask(
+        host, bearer, "claim_alias", {"name": name, "passphrase": secrets.token_urlsafe(32)}, allowed, revision=revision
+    )
     if not all(isinstance(bound.get(key), str) for key in ("alias_id", "alias", "code", "binding_token")):
         raise remote.RemoteRefusal("host_error", "the host gave no usable binding")
-    me = _ask(host, bearer, "whoami", {"token": bound["binding_token"]}, allowed)
+    me = _ask(host, bearer, "whoami", {"token": bound["binding_token"]}, allowed, revision=revision)
     require_guest_seat(me, workspace)
     if me.get("alias") != name or bound["alias"] != name:
         raise Forbidden("the host did not bind this seat's own alias")

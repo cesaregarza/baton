@@ -84,6 +84,8 @@ class Tools(TopicTools, ReferenceTools, GraphTools, WikiTools, ForYouTools):
         identity = call["identity"] or {}
         workspace: dict[str, Any] = {}
         if role == "guest":
+            if call.get("profile") and not identity:
+                workspace["swarm_profile"] = call["profile"]
             workspace["guest_board_access"] = self._config.roles[role].can_view_all_conversations
         else:
             workspace["role_job_authority"] = self._config.roles[role].job_authority

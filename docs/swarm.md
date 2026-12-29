@@ -100,6 +100,7 @@ baton swarm dashboard "$HOME/baton-pilot-run"
 | `--dry-run` | Check the guest login and launch plan without running workers | off |
 | `--agents` | 1 to 100 seats in the run | required, unless `--assignments` is given |
 | `--assignments` | a local JSON file of 1 to 100 assignments, one for each seat. It takes the place of `--agents` | every seat shares the goal alone. See [Give each seat its own assignment](#give-each-seat-its-own-assignment) |
+| `--profile` | confirm the [workspace profile](swarm-profiles.md) assigned to the launcher. Requires `--record` | ordinary guest limits |
 | `--concurrency` | 1 to 8 seats running at once | 4 |
 | `--timeout` | up to 7200 seconds for one seat | 900 |
 | `--goal` | up to 20,000 characters, not blank | the workspace's `swarm_goal` |

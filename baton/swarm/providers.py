@@ -38,6 +38,7 @@ from typing import Any, Protocol
 from baton.clients import native
 from baton.clients.failure import TransportError
 from baton.config import ConfigError
+from baton.config.profiles import EFFORTS, Profile
 
 # Runtime basics only. Baton's own variables, and so the launcher's token, never reach a model client.
 ENVIRONMENT = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR")
@@ -75,6 +76,7 @@ class Provider(Protocol):
         ...
 
 
+@dataclass(frozen=True)
 class Codex:
     """The Codex CLI, one `codex exec` per seat, with the seat's bridge as its only tools.
 
@@ -89,28 +91,42 @@ class Codex:
     COUNTERS = ("input_tokens", "cached_input_tokens", "output_tokens")
     DIGITS = 19  # the longest whole number read from the client's output, sign included
 
-    def prepare(self, model: str, scratch: Path) -> str:
+    reasoning: str | None = None
+
+    def with_profile(self, profile: Profile) -> Codex:
+        return Codex(profile.reasoning)
+
+    def prepare(self, model: str, scratch: Path) -> str | tuple[str, str]:
         env = self._environment()
         catalog = scratch / "codex-catalog.json"
         try:
             command = ["codex"]
             executable = native.resolve_executable(command, env)
-            native.prepare_catalog(command, executable, env, str(catalog), model)
+            efforts = native.prepare_catalog(command, executable, env, str(catalog), model)
         except TransportError:
             raise ConfigError(
                 "the codex provider needs the `codex` command on PATH and an entry for the model in "
                 "`codex debug models`"
             ) from None
-        return str(catalog)
+        if self.reasoning is None:
+            return str(catalog)
+        effort = self.reasoning
+        if effort == "max":
+            effort = next((level for level in reversed(EFFORTS) if level in efforts), "max")
+        if effort not in efforts:
+            raise ConfigError("the selected model does not advertise the requested reasoning effort")
+        return str(catalog), effort
 
-    def turn(self, prepared: str, model: str, prompt: str, mcp_server: list[str]) -> Turn:
+    def turn(self, prepared: str | tuple[str, str], model: str, prompt: str, mcp_server: list[str]) -> Turn:
         server = f"mcp_servers.{self.SERVER}"
+        catalog, effort = prepared if isinstance(prepared, tuple) else (prepared, None)
         overrides = (
             *native.CODEX_OVERRIDES,
+            *((f"model_reasoning_effort={json.dumps(effort)}",) if effort else ()),
             *(f"features.{name}=false" for name in (*native.CODEX_FEATURES, *self.ALSO_DISABLED)),
             "project_doc_max_bytes=0",
             # JSON strings and arrays of strings are valid TOML, which is what `-c` parses.
-            f"model_catalog_json={json.dumps(prepared)}",
+            f"model_catalog_json={json.dumps(catalog)}",
             f"{server}.command={json.dumps(mcp_server[0])}",
             f"{server}.args={json.dumps(mcp_server[1:])}",
             f"{server}.required=true",

@@ -8,6 +8,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -22,7 +23,7 @@ from baton import aliases, auth, datadir, messages, topics
 from baton.agents.permissions import Permissions
 from baton.app.reference_tools import LiteralArguments
 from baton.app.tool_policy import BY_NAME, ToolPolicy
-from baton.config import Config
+from baton.config import Config, ConfigError, profiles
 from baton.database.store import connection
 from baton.errors import BatonError, Forbidden, InvalidRequest
 from baton.wiki import pages as wiki_pages
@@ -120,10 +121,49 @@ class Guard:
 
     def __init__(self, config: Config) -> None:
         self._config = config
+        self._profiles = {
+            token.sha256: token.swarm_profile
+            for token in config.tokens
+            if token.role == "guest" and token.swarm_profile is not None
+        }
+        self._revision = ContextVar[str | None]("swarm_revision", default=None)
         self._audit_path = config.audit_path
         self._calls: dict[tuple[str, str], deque[float]] = {}
         self._validators: dict[str, Callable[[dict[str, Any]], Any]] = {}
         self._lock = threading.Lock()
+
+    async def profile_pin(self, ctx: ServerRequestContext, call_next: CallNext) -> HandlerResult:
+        """Transport the launcher's expected revision separately from all model arguments."""
+        expected = ctx.request.headers.get(profiles.REVISION_HEADER) if ctx.request else None
+        if expected is None:
+            return await call_next(ctx)
+        token = self._revision.set(expected)
+        try:
+            return await call_next(ctx)
+        finally:
+            self._revision.reset(token)
+
+    def _check_profile(self, call: dict[str, Any], name: str) -> None:
+        """Only the configured guest credential selects a profile. A pin can only refuse a change."""
+        authority = call["authority"]
+        selected = self._profiles.get(authority.get("sha256")) if authority.get("kind") == "token" else None
+        expected = self._revision.get()
+        if selected is None:
+            if expected is not None:
+                raise Forbidden("this credential has no swarm profile")
+            return
+        workspace = self._config.workspace
+        if call["role"] != "guest" or not workspace or not workspace.swarm_profiles:
+            raise Forbidden("swarm profiles are only for ephemeral guests")
+        try:
+            profile = profiles.load(workspace.swarm_profiles)[selected]
+        except (ConfigError, KeyError):
+            raise Forbidden("the configured swarm profile is unavailable") from None
+        snapshot = profile.snapshot()
+        discovery = name == "whoami" and expected is None and not call["identity"]
+        if not discovery and expected != snapshot["revision"]:
+            raise Forbidden("swarm profile revision does not match")
+        call["profile"] = snapshot
 
     def wrap(self, name: str, scope: str, body: Callable[..., Any]) -> Callable[..., Any]:
         policy = BY_NAME[name]
@@ -173,12 +213,7 @@ class Guard:
             return refuse(error.code, str(error), error.extra)
         if refusal is not None:
             return refuse("forbidden", refusal)
-        # Assignment read and checkpoint share one narrow authorization scope, but retain the existing
-        # read/write budgets through the catalog's read_only marker.
-        limit = HOURLY_LIMITS[scope]
-        if scope == auth.SCOPE_WORKER and not policy.read_only:
-            limit = HOURLY_LIMITS[auth.SCOPE_WRITE]
-        if not self._within_limit(call["role"], name, limit):
+        if not self._admit_tool(call, policy):
             return refuse("rate_limited", f"{name} is over its hourly limit")
         if passes_context:
             kwargs["call"] = call
@@ -188,6 +223,22 @@ class Guard:
             return refuse(error.code, str(error), error.extra)
         self._audit(name, call, kwargs, "ok", proof)
         return result
+
+    def _admit_tool(self, call: dict[str, Any], policy: ToolPolicy) -> bool:
+        # Only after binding: mapped aliases must use their effective role's ordinary allowance.
+        role = call["role"]
+        profile = call.get("profile")
+        if profile and policy.scope == auth.SCOPE_READ and policy.read_only:
+            reads = profile["reads_per_hour"]
+            if reads == "unlimited":
+                return True
+            if isinstance(reads, int):
+                return self._within_limit("profile:" + profile["name"], policy.name, reads)
+        # Assignment read and checkpoint share one narrow scope but retain separate read/write budgets.
+        scope = policy.scope
+        if scope == auth.SCOPE_WORKER and not policy.read_only:
+            scope = auth.SCOPE_WRITE
+        return self._within_limit(role, policy.name, HOURLY_LIMITS[scope])
 
     def _bind_and_check(
         self,
@@ -203,6 +254,7 @@ class Guard:
         refusal = self._capability(name, call, kwargs)
         if refusal is not None:
             return refusal
+        self._check_profile(call, name)
         self._bind_identity(policy, principal, call, kwargs)
         return None
 
@@ -409,6 +461,8 @@ class Guard:
             "outcome": outcome,
             **({"alias_id": identity["alias_id"], "alias_code": identity["code"]} if identity else {}),
         }
+        if profile := call.get("profile"):
+            line.update(swarm_profile=profile["name"], profile_revision=profile["revision"])
         directory = self._audit_path.parent
         with self._lock, datadir.opened(directory) as dir_fd:
             fd = datadir.open_file(

@@ -38,6 +38,8 @@ each workspace it needs. Use `whoami` with the current binding to confirm the wo
   including each workspace and both shared databases. See [data storage](../SECURITY.md#the-data-directory).
 - `swarm_goal` is optional text of up to 20,000 characters. A [swarm launch](swarm.md#the-goal) with no
   `--goal` gives it to every agent. A guest login can read it, so keep secrets out of it.
+- `swarm_profiles` optionally names a [YAML profile file](swarm-profiles.md). A static guest token can
+  be assigned one job with `swarm_profile`. Its unbound `whoami` returns the selected settings and revision.
 - Without `[workspace]`, existing installations keep their data directory and single local wiki.
   Adding a workspace starts a separate store. Baton never moves or publishes existing pages.
   To return to the old store, stop the new host and use the original configuration with this version.
@@ -662,7 +664,7 @@ configuration problem exits with status 2.
 | `baton events status\|unbind` | Inspect event subscriptions and receipts, or unbind a guest grant's event target. |
 | `baton seat logout-all` | End all browser-seat sessions. |
 | `baton swarm rehearse --record DIR` | Run two scripted workers on a disposable host and save a private record. |
-| `baton --host URL swarm launch [--dry-run] --workspace W --provider codex --model M (--agents N \| --assignments FILE) [--goal G] [--record DIR] [--rollout FILE]` | Use `--dry-run` to check a plan without starting workers. Run N guest agents with one goal on the host's workspace and print a receipt for each. `--goal` defaults to the workspace's `swarm_goal`. `--assignments` takes the place of `--agents` and gives each seat [its own assignment](swarm.md#give-each-seat-its-own-assignment) under the goal, from a local JSON file. `--record` also saves the run, step by step, in a new private directory. See [Launching a swarm](swarm.md). |
+| `baton --host URL swarm launch [--dry-run] [--profile NAME] --workspace W --provider codex --model M (--agents N \| --assignments FILE) [--goal G] [--record DIR] [--rollout FILE]` | Use `--dry-run` to check a plan without starting workers. Run N guest agents with one goal on the host's workspace and print a receipt for each. `--goal` defaults to the workspace's `swarm_goal`. `--assignments` takes the place of `--agents` and gives each seat [its own assignment](swarm.md#give-each-seat-its-own-assignment) under the goal, from a local JSON file. `--record` also saves the run, step by step, in a new private directory. See [Launching a swarm](swarm.md). |
 | `baton swarm dashboard [DIR] [--comparison TRIAL] [--reference KEY] [--port PORT] [--json]` | Read launch progress, failures and optional comparison scores on loopback. Choose a launch, comparison, or both. Use `--demo` instead of private records for the [built-in example](swarm-dashboard.md). Use `--json` without `--port` to print one snapshot and exit. |
 | `baton swarm compare preview\|launch\|resume\|report` | [Compare two scripted workers](swarm-comparison.md#try-ten-pairs) on paired or split inputs. Pin a key with `--reference` before launch for scoring. For live workers, use [`swarm launch --rollout FILE`](swarm-comparison.md#random-assignment-in-a-running-swarm) with `--record DIR`. |
 | `baton swarm inspect DIR` | Read a [saved run](swarm.md#saved-runs): each seat as `untouched`, `admitted`, `may_have_started` or `returned`, with its known `send_message` calls. Local and read-only. Works without a host, token or database, even with `BATON_HOST` set. |

@@ -14,6 +14,7 @@ from urllib.parse import parse_qsl, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import graph_worker as graph_worker_section
+from . import profiles
 from .models import (
     MAX_SWARM_GOAL,
     Aliases,
@@ -122,7 +123,8 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
         token_tables = iter(token_values)
     except TypeError:
         raise ConfigError("auth.tokens must be an array of tables") from None
-    tokens = tuple(_token(index, table, roles) for index, table in enumerate(token_tables))
+    available = profiles.load(workspace.swarm_profiles) if workspace and workspace.swarm_profiles else {}
+    tokens = tuple(_token(index, table, roles, available) for index, table in enumerate(token_tables))
     if len({token.sha256 for token in tokens}) != len(tokens):
         raise ConfigError("two auth.tokens entries share a digest")
     names = [token.name for token in tokens]
@@ -181,10 +183,19 @@ def parse(raw: dict[str, Any], *, base: Path = Path(".")) -> Config:
     )
 
 
+def _profiles_path(workspace: Mapping[str, Any], base: Path) -> Path | None:
+    if "swarm_profiles" not in workspace:
+        return None
+    path = workspace["swarm_profiles"]
+    if not isinstance(path, str) or not path.strip() or ".." in Path(path).parts:
+        raise ConfigError("workspace.swarm_profiles must be a YAML path without '..'")
+    return (base / Path(path).expanduser()).absolute()
+
+
 def _workspace(value: Any, base: Path) -> Workspace:
     table = _table(value, "workspace")
-    if not {"root", "name"} <= set(table) <= {"root", "name", "swarm_goal"}:
-        raise ConfigError("[workspace] requires root and name, and takes only swarm_goal beside them")
+    if not {"root", "name"} <= set(table) <= {"root", "name", "swarm_goal", "swarm_profiles"}:
+        raise ConfigError("[workspace] requires root and name, and also accepts swarm_goal and swarm_profiles")
     name, root, goal = table["name"], table["root"], table.get("swarm_goal")
     if "swarm_goal" in table and not usable_swarm_goal(goal):
         raise ConfigError(f"workspace.swarm_goal must be text of 1 to {MAX_SWARM_GOAL} characters, not blank")
@@ -195,7 +206,7 @@ def _workspace(value: Any, base: Path) -> Workspace:
     directory = base / Path(root).expanduser()
     if (directory / "baton.db").exists():
         raise ConfigError("workspace.root must be separate from an existing host.data_dir")
-    return Workspace(name, directory, goal)
+    return Workspace(name, directory, goal, _profiles_path(table, base))
 
 
 def _assignments(value: Any, roles: dict[str, Role]) -> Assignments:
@@ -611,14 +622,24 @@ def _integrations(tables: Mapping[str, Any], roles: dict[str, Role]) -> dict[str
     return enabled
 
 
-def _token(index: int, table: Mapping[str, Any], roles: dict[str, Role]) -> StaticToken:
+def _token(
+    index: int, table: Mapping[str, Any], roles: dict[str, Role], available: dict[str, profiles.Profile]
+) -> StaticToken:
     table = _table(table, f"auth.tokens[{index}]")
     name, role, digest = table.get("name", f"token-{index}"), table.get("role"), str(table.get("sha256", ""))
     if role not in roles:
         raise ConfigError(f"auth.tokens[{index}] names unknown role {role!r}")
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ConfigError(f"auth.tokens[{index}].sha256 must be a SHA-256 hex digest (see `baton token new`)")
-    return StaticToken(str(name), role, digest)
+    profile = None
+    if "swarm_profile" in table:
+        selected = table["swarm_profile"]
+        if role != "guest":
+            raise ConfigError("only a guest launcher token can have a swarm_profile")
+        if not isinstance(selected, str) or selected not in available:
+            raise ConfigError(f"auth.tokens[{index}] names an unknown swarm_profile")
+        profile = selected
+    return StaticToken(str(name), role, digest, profile)
 
 
 def _oauth(table: Mapping[str, Any], roles: dict[str, Role]) -> OAuth:

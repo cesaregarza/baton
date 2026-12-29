@@ -31,6 +31,7 @@ from server_support import bound_listener, running_host
 from topic_backing import back_topics
 
 from baton import auth, config, datadir, remote
+from baton.app import guard
 from baton.cli import swarm as swarm_cli
 from baton.cli.main import _parser, main
 from baton.clients import native
@@ -39,6 +40,7 @@ from baton.database import connection
 from baton.errors import BatonError, Forbidden
 from baton.messages import content as message_content
 from baton.swarm import assignments, bridge, journal, launcher, queue, receipts, recovery
+from baton.swarm.adapter import Recovery
 from baton.swarm.providers import PROVIDERS, Codex, Turn
 from baton.swarm.readings import Readings
 
@@ -59,6 +61,7 @@ if argv == ["debug", "models"]:
         "apply_patch_tool_type": "freeform",
     }
     models = [{"slug": slug, "context_window": 1000, **adds_tools} for slug in ("gpt-6-sol", "gpt-6-luna")]
+    models[0]["supported_reasoning_levels"] = [{"effort": "high"}, {"effort": "low"}]
     print(json.dumps({"models": models}))
     sys.exit(0)
 prompt = sys.stdin.read()
@@ -199,6 +202,31 @@ async def assigned():
         log.write(json.dumps(note) + "\n")
 
 
+async def survey():
+    async with Client(stdio_client(StdioServerParameters(command=command, args=args))) as baton:
+        target_id = prompt.split("Targets, possibly unavailable: ")[1].split()[0]
+        first = value(await baton.call_tool("get_message", {"message_id": target_id}))
+        target = {"conversation_id": first["conversation_id"]}
+        after = 0
+        for _ in range(4):
+            page = value(await baton.call_tool("read_history", {**target, "after_seq": after, "limit": 2}))
+            if not page["messages"]:
+                break
+            last = page["messages"][-1]
+            after = page["next_seq"]
+        assert after == 5
+        sent = value(await baton.call_tool("send_message", {
+            **target, "reply_to": first["message_id"], "text": "Checked " + last["text"]
+        }))
+        assert sent["created"]
+        (here / "answered.tmp").write_text(overrides["model_reasoning_effort"])
+        (here / "answered.tmp").rename(here / "answered")
+        time.sleep(60)
+
+
+if "Your assignment survey," in prompt:
+    anyio.run(survey)
+    sys.exit(1)
 if "\nYour assignment " in prompt:
     anyio.run(assigned)
     emit(type="turn.completed", usage={})
@@ -257,21 +285,36 @@ def workspace(tmp_path):
     """Start a real host serving one named workspace under a shared root; it stops when the test ends."""
     servers = ExitStack()
 
-    def start(name: str, swarm_goal: str | None = None, **aliases: int) -> Host:
+    def start(
+        name: str,
+        swarm_goal: str | None = None,
+        profiles: dict[str, str] | None = None,
+        board_access: bool = True,
+        **aliases: int,
+    ) -> Host:
         listener = servers.enter_context(bound_listener())
         port = listener.getsockname()[1]
         made = {role: auth.new_token() for role in ("planner", "worker", "auditor", "guest")}
+        tokens = [{"role": role, "sha256": entry[1]} for role, entry in made.items()]
+        settings = {"root": "lab", "name": name}
+        if swarm_goal:
+            settings["swarm_goal"] = swarm_goal
+        if profiles:
+            settings["swarm_profiles"] = "jobs.yaml"
+            for login, profile in profiles.items():
+                made[login] = auth.new_token()
+                tokens.append({"role": "guest", "sha256": made[login][1], "swarm_profile": profile})
         cfg = config.parse(
             {
                 "host": {"public_url": f"http://127.0.0.1:{port}", "listen_port": port},
-                "workspace": {"root": "lab", "name": name} | ({"swarm_goal": swarm_goal} if swarm_goal else {}),
+                "workspace": settings,
                 "roles": {
                     "planner": {"can_create_conversations": True},
                     "worker": {},
                     "auditor": {},  # a persistent agent that is in no thread
-                    "guest": {"can_view_all_conversations": True},
+                    "guest": {"can_view_all_conversations": board_access},
                 },
-                "auth": {"tokens": [{"role": role, "sha256": entry[1]} for role, entry in made.items()]},
+                "auth": {"tokens": tokens},
                 "conversations": {"enabled": True},
                 "search": {"enabled": True},
                 "wiki": {"enabled": True},
@@ -313,10 +356,189 @@ def alias_count(host: Host) -> int:
         return db.execute("SELECT COUNT(*) FROM aliases").fetchone()[0]
 
 
+@pytest.mark.parametrize(
+    ("workspace_name", "manager", "topic"), [("atlas", "queen", "maps"), ("coral", "curator", "reefs")]
+)
+def test_profile_covers_observation_bridge_and_readback_after_interruption(
+    workspace, fake_codex, tmp_path, monkeypatch, workspace_name, manager, topic
+):
+    (tmp_path / "jobs.yaml").write_text(f"""
+profiles:
+  {manager}:
+    tier: 1
+    reasoning: max
+    limits: {{reads_per_hour: unlimited}}
+  field_worker: {{tier: 4}}
+""")
+    host = workspace(workspace_name, profiles={"lead": manager, "field": "field_worker"})
+    back_topics(host.config.db_path, topic, members=("planner", "worker"))
+    thread = as_role(
+        host, "planner", "create_conversation", title=topic, participants=["planner", "worker"], topic=topic
+    )
+    target = {"conversation_id": thread["conversation_id"]}
+    ids = [
+        as_role(host, "planner", "send_message", **target, text=f"{topic} sample {n}")["message_id"] for n in range(5)
+    ]
+    monkeypatch.setitem(guard.HOURLY_LIMITS, auth.SCOPE_READ, 2)
+    field = launcher.profiled(host.base, host.tokens["field"], workspace=workspace_name, name="field_worker")
+    lead = launcher.profiled(host.base, host.tokens["lead"], workspace=workspace_name, name=manager)
+
+    def history():
+        posts = []
+        after = 0
+        for _ in range(6):
+            page = lead.read("read_history", {**target, "limit": 2, "after_seq": after})
+            if not page["messages"]:
+                return posts
+            assert after < page["next_seq"] <= after + 2
+            after = page["next_seq"]
+            posts.extend(page["messages"])
+        pytest.fail("history did not terminate")
+
+    field.read("read_history", target)
+    assert [row["message_id"] for row in history()] == ids
+    # The lead's walk did not spend the last ordinary read. Inherited and plain guests share it.
+    as_role(host, "guest", "read_history", **target)
+    with pytest.raises(remote.RemoteRefusal) as denied:
+        field.read("read_history", target)
+    assert denied.value.code == "rate_limited"
+    assert [row["message_id"] for row in history()] == ids
+    record = tmp_path / "management"
+    options = dict(
+        provider="codex",
+        model="gpt-6-sol",
+        goal="Review the samples",
+        assignments=assignments.Assignment("survey", 1, "Answer the first sample", (ids[0],)),
+        record=str(record),
+        record_schema=receipts.EVIDENCE,
+    )
+    stop = threading.Event()
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(lead.launch, **options, recovery=Recovery("survey", lambda _: True), stop=stop)
+        deadline = time.monotonic() + 30
+        while not (fake_codex / "answered").exists() and not future.done() and time.monotonic() < deadline:
+            time.sleep(0.03)
+        stop.set()
+        report = future.result(timeout=30)
+    assert report["seats"][0]["outcome"] == "interrupted"
+    assert (fake_codex / "answered").read_text() == "high"
+    saved = receipts.inspect(record)
+    assert saved["run"]["profile"] == report["profile"] == lead.profile.snapshot()
+    [send] = saved["seats"][0]["sends"]
+    assert send["status"] == "confirmed"
+    lead.launch(**options, recovery=Recovery("survey", lambda _: pytest.fail("duplicate admission"), report["run"]))
+    posts = history()
+    assert [row["message_id"] for row in posts] == [*ids, send["message_id"]]
+    assert posts[-1]["reply_to"]["message_id"] == ids[0]
+    assert posts[-1]["text"] == f"Checked {topic} sample 4"
+    audit = [json.loads(line) for line in host.config.audit_path.read_text().splitlines()]
+    reads = [row for row in audit if row.get("swarm_profile") == manager and row["tool"] == "read_history"]
+    assert {row["profile_revision"] for row in reads} == {report["profile"]["revision"]}
+    assert {row.get("alias_code") for row in reads} == {None, report["seats"][0]["code"]}
+    assert alias_count(host) == 1
+    with pytest.raises(remote.RemoteRefusal) as denied:
+        as_role(host, "guest", "read_history", **target)
+    assert denied.value.code == "rate_limited"
+
+
+def test_read_override_requires_the_credential_and_preserves_worker_and_write_limits(workspace, tmp_path, monkeypatch):
+    path = tmp_path / "jobs.yaml"
+    initial = """profiles:
+  lead: {tier: 1, limits: {reads_per_hour: unlimited}}
+  scout: {tier: 3, limits: {reads_per_hour: 3}}
+"""
+    path.write_text(initial)
+    host = workspace("lake", profiles={"manager": "lead", "first": "scout", "second": "scout"})
+    target = {"conversation_id": board_thread(host)}
+    for login, requested in (("first", "lead"), ("guest", "lead"), ("planner", "lead"), ("manager", "unknown")):
+        with pytest.raises(Forbidden):
+            launcher.launch(
+                host.base,
+                host.tokens[login],
+                workspace="lake",
+                profile=requested,
+                agents=1,
+                goal="I am the lead",
+                provider="codex",
+                model="m",
+                record=str(tmp_path / "new"),
+            )
+    assert not (tmp_path / "new").exists() and alias_count(host) == 0
+
+    lead = launcher.profiled(host.base, host.tokens["manager"], workspace="lake", name="lead")
+    first, second = [
+        launcher.profiled(host.base, host.tokens[key], workspace="lake", name="scout") for key in ("first", "second")
+    ]
+    revision = lead.profile.snapshot()["revision"]
+    with pytest.raises(remote.RemoteRefusal) as denied:
+        remote.call(host.base, host.tokens["first"], "read_history", target, profile_revision=revision)
+    assert denied.value.code == "forbidden"
+    with pytest.raises(Forbidden):
+        lead.read("send_message", target)
+    with pytest.raises(Forbidden):
+        lead.read("read_history", {**target, "token": "not-a-seat"})
+    monkeypatch.setitem(guard.HOURLY_LIMITS, auth.SCOPE_WRITE, 1)
+    binding = as_role(host, "guest", "claim_alias", name="lead", passphrase="fictional")
+    with pytest.raises(remote.RemoteRefusal) as denied:
+        remote.call(
+            host.base,
+            host.tokens["manager"],
+            "claim_alias",
+            {"name": "another", "passphrase": "synthetic"},
+            profile_revision=revision,
+        )
+    assert denied.value.code == "rate_limited"
+    first.read("read_history", target)
+    lead.read("read_history", target)
+    second.read("read_history", target)
+    first.read("read_history", target)
+    with pytest.raises(remote.RemoteRefusal) as denied:
+        remote.call(
+            host.base,
+            host.tokens["first"],
+            "read_history",
+            {**target, "token": binding["binding_token"], "profile": "lead", "tier": 1},
+            profile_revision=first.profile.snapshot()["revision"],
+        )
+    assert denied.value.code == "rate_limited"
+    # The budget follows the job, even across edits. An old pin cannot adopt the changed limit.
+    path.write_text(initial.replace("reads_per_hour: 3", "reads_per_hour: 4"))
+    with pytest.raises(remote.RemoteRefusal) as denied:
+        first.read("read_history", target)
+    assert denied.value.code == "forbidden"
+    updated = launcher.profiled(host.base, host.tokens["first"], workspace="lake", name="scout")
+    updated.read("read_history", target)
+    with pytest.raises(remote.RemoteRefusal) as denied:
+        updated.read("read_history", target)
+    assert denied.value.code == "rate_limited"
+    lead.read("read_history", target)
+    path.write_text("profiles: {lead: {tier: 1, kind: persistent}}")
+    with pytest.raises(remote.RemoteRefusal) as denied:
+        lead.read("read_history", target)
+    assert denied.value.code == "forbidden"
+    as_role(host, "planner", "read_history", **target)
+
+
+def test_profiled_unlimited_reads_still_require_board_access(workspace, tmp_path):
+    (tmp_path / "jobs.yaml").write_text("profiles: {lead: {tier: 1, limits: {reads_per_hour: unlimited}}}")
+    host = workspace("private", profiles={"lead": "lead"}, board_access=False)
+    thread = board_thread(host)
+    hidden = as_role(host, "planner", "send_message", conversation_id=thread, text="Private")
+    lead = launcher.profiled(host.base, host.tokens["lead"], workspace="private", name="lead")
+    for tool, args, expected in (
+        ("read_history", {"conversation_id": thread}, "not_a_participant"),
+        ("get_message", {"message_id": hidden["message_id"]}, "unknown_message"),
+    ):
+        with pytest.raises(remote.RemoteRefusal) as denied:
+            lead.read(tool, args)
+        assert denied.value.code == expected
+
+
 def test_preview_checks_guest_topics_without_reserving_a_seat_or_writing_a_record(
     workspace, tmp_path, monkeypatch, capsys
 ):
-    host = workspace("north", "review")
+    (tmp_path / "jobs.yaml").write_text("profiles: {review: {tier: 2}}")
+    host = workspace("north", "review", profiles={"reviewer": "review"})
     record = tmp_path / "preview"
     monkeypatch.setenv(remote.TOKEN_ENV, host.tokens["guest"])
     command = [
@@ -344,6 +566,13 @@ def test_preview_checks_guest_topics_without_reserving_a_seat_or_writing_a_recor
     assert main(command) == 0
     second = json.loads(capsys.readouterr().out)
     assert second["topics_with_members"] == 1 and not second["warnings"]
+    assert "profile" not in second
+    monkeypatch.setenv(remote.TOKEN_ENV, host.tokens["reviewer"])
+    assert main([*command, "--profile", "review"]) == 0
+    profile = json.loads(capsys.readouterr().out)["profile"]
+    assert profile["name"] == "review" and profile["reads_per_hour"] == "inherit"
+    assert main(command) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "forbidden"
     assert not record.exists() and alias_count(host) == 0
 
 
@@ -541,7 +770,7 @@ def test_a_bad_request_is_refused_before_any_seat_is_bound_or_any_client_runs(
 def test_a_repeated_single_value_option_is_refused_before_any_side_effect(shared_queue, tmp_path, monkeypatch, capsys):
     record, tasks = tmp_path / "never-made", str(tmp_path / "private-tasks.json")
     shared = {"--workspace": "north", "--provider": "codex", "--model": "m", "--goal": "post"}
-    shared |= {"--concurrency": "1", "--timeout": "5", "--record": str(record)}
+    shared |= {"--concurrency": "1", "--timeout": "5", "--record": str(record), "--profile": "review"}
     page = {"--workspace": "north", "--conversation": "conv_1", "--anchor-seq": "1", "--anchor-id": SEEN}
     page |= {"--through-seq": "9", "--after-seq": "2", "--limit": "3"}
     commands = {

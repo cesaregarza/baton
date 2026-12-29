@@ -74,6 +74,7 @@ class StaticToken:
     name: str
     role: str
     sha256: str
+    swarm_profile: str | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +166,7 @@ class Workspace:
     root: Path
     # The standing goal a swarm launch gives its agents when the launch names none. Guests can read it.
     swarm_goal: str | None = None
+    swarm_profiles: Path | None = None
 
     @property
     def data_dir(self) -> Path:
