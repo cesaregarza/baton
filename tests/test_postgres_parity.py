@@ -499,7 +499,8 @@ def documents(scene: Scene) -> None:
         await call.refused("forbidden", "worker", "create_workspace", workspace="south")
         assert (await call("planner", "create_workspace", workspace="south"))["created"]
         await call.refused("workspace_exists", "planner", "create_workspace", workspace="south")
-        assert (await call("planner", "whoami"))["workspace"] == "north"
+        # The same connection still sees the source workspace's local page.
+        assert (await call("planner", "read_wiki", path="ops"))["body"] == text
 
     scene.serve(steps)
     south = scene.host.config.data_dir.parent / "south"
