@@ -138,6 +138,17 @@ class Decision:
     reason: str
 
 
+def age_priority(*, waited: int, target: int, priority: int = 0) -> int:
+    """Add one million points per target interval waited, rounding down without a cap."""
+    if type(waited) is not int or waited < 0:
+        raise InvalidRequest("waited must be a nonnegative integer")
+    if type(target) is not int or target < 1:
+        raise InvalidRequest("target must be a positive integer")
+    if type(priority) is not int:
+        raise InvalidRequest("priority must be an integer")
+    return priority + waited * 1_000_000 // target
+
+
 def _reason(goal: Goal, seen: Observation, gaps: dict[str, Gap], item: Proposal) -> str | None:
     work, policy = item.assignment, goal.policy
     if item.workspace != goal.workspace:

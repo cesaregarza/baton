@@ -27,7 +27,7 @@ underscore, can change without notice.
 | `baton.swarm.adapter.SeatPlan` | What `seat` is given: `run`, `seat`, `agents`, `workspace` and the seat's `assignment`. |
 | `baton.swarm.adapter.INTERFACE` | The revision of this interface. It is 1. See [Interface revision](#interface-revision). |
 | `baton.swarm.policy.Policy` | One seat's limits. |
-| `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
+| `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision`, `age_priority` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
 | `baton.swarm.observer` | `Observer.create`, `Observer.advance`, `Observer.cursor`, `Cursor` and `Result` for a [private cursor](#keep-a-private-observer-cursor) over verified `feedback.Snapshot` inputs. |
 | `baton.swarm.reservation` | [Book one private child](#reserve-without-starting-a-worker) with `one`, `Offer`, `Request` and `parent_ref`. [Prepare the reserved assignment](#prepare-a-reserved-assignment) with `prepare`, `record_digest`, `Claim`, `Preparation` and `Prepared`. Check it with `inspect_claim` and `ClaimEvidence`. |
 | `baton.swarm.dispatch` | `one`, `Selection`, `Request` and `record_path` for [one reserved assignment](#dispatch-one-selected-assignment). |
@@ -75,6 +75,23 @@ input order. Only the first eligible proposal per key counts against simulated c
 reserves a slot, records a claim, contacts a provider, posts a result or authorizes execution or release.
 Repeated reads of the same snapshot give the same answer. The caller must establish snapshot completeness
 and freshness. Dispatch must check current authority and availability again at claim time.
+
+### Compare work with different check intervals
+
+For each proposal in a bounded dry run, you can set its existing `priority` with
+`planning.age_priority(waited=3, target=6, priority=100_000)`. This gives 600,000 points.
+The helper adds `waited * 1_000_000 // target` to a signed base (default zero). Equal fractions of
+an interval earn equal points, rounded down. A full interval earns 1,000,000 and there is no cap.
+
+Use trusted observations for elapsed time. Never take it from a model. Set `waited` to the
+nonnegative time since the last successful check or the first known gap. Choose any whole unit
+and use it for both `waited` and the positive check interval `target`. All three inputs must be
+integers, excluding booleans. Reset the wait after a successful check even if the evidence is
+unchanged. A dry run alone never resets it.
+
+Age every waiting class, including corrections and new work. Give urgent items finite boosts on
+the same scale so older work can overtake them. An unbounded stream of mandatory work can still
+consume every slot. The caller decides what to assign. Scores change only the order of consideration.
 
 ### Dispatch one selected assignment
 

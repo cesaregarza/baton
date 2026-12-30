@@ -713,6 +713,59 @@ def test_saved_proposals_replay_offline_with_native_assignment_identity(tmp_path
             planning.dry_run(goal, seen, [records[0], invalid])
 
 
+def test_age_priority_counts_whole_points_across_intervals():
+    score = planning.age_priority
+    assert score(waited=0, target=5, priority=-7) == -7
+    assert score(waited=5, target=5) == 1_000_000
+    assert score(waited=2, target=3) == score(waited=20, target=30) == 666_666
+    assert score(waited=7, target=2, priority=-1) == 3_499_999
+    assert score(waited=2**60 - 1, target=2**60) == 999_999
+    assert score(waited=2**60 + 1, target=1_000_000) == 2**60 + 1
+
+    for field, invalid in (
+        ("waited", (-1, False, 1.0)),
+        ("target", (0, -1, True, 1.0)),
+        ("priority", (True, 1.0, "1")),
+    ):
+        for value in invalid:
+            with pytest.raises(InvalidRequest, match=field):
+                score(**{"waited": 0, "target": 1, field: value})
+
+
+def test_waiting_checks_and_new_work_can_overtake_a_correction_in_one_slot(tmp_path, monkeypatch):
+    offline_planning(tmp_path, monkeypatch)
+    demo = load_example("plan.py")
+    sources = (demo.FIRST, demo.SECOND, SEEN, ASKED)
+    goal = replace(demo.GOAL, policy=replace(demo.GOAL.policy, messages=sources))
+    keys = ("buoys", "beacons", "correction", "new-reef")
+    gaps = tuple(planning.Gap(key, (source,), (), "read") for key, source in zip(keys, sources, strict=True))
+    seen = replace(demo.SEEN, gaps=gaps, held=frozenset(), free_slots=1)
+    buoys, beacons, correction, reef = demo.propose(goal, seen)
+
+    def eligible(hour, *, beacons_checked=0, buoys_checked=8):
+        def record(item, since, target, boost=0):
+            score = planning.age_priority(waited=hour - since, target=target, priority=boost)
+            return replace(item, priority=score).dump()
+
+        records = [
+            record(buoys, buoys_checked, 4),
+            record(beacons, beacons_checked, 8),
+            record(correction, 8, 16, 1_375_000),
+            record(reef, 8, 6, 250_000),
+        ]
+        first, *rest = planning.dry_run(goal, seen, records)
+        assert first.reason == "eligible"
+        assert [d.reason for d in rest] == ["queue_full"] * 3
+        return first.proposal.assignment.id
+
+    assert eligible(8) == "correction"
+    assert eligible(12) == "correction"
+    assert eligible(16) == "beacons"  # Both checks have waited two intervals. The key breaks the tie.
+    # At the same hour the caller reports a successful check with unchanged evidence.
+    assert eligible(16, beacons_checked=16) == "buoys"
+    assert eligible(20, beacons_checked=16, buoys_checked=17) == "new-reef"
+
+
 def test_dry_admission_uses_the_current_goal_and_observation_even_after_a_revision():
     demo = load_example("plan.py")
     goal, seen = demo.GOAL, demo.SEEN
@@ -760,7 +813,9 @@ def test_dry_admission_uses_the_current_goal_and_observation_even_after_a_revisi
     ready = replace(waiting, accepted=frozenset({"prior"}))
     assert reason(dependent, snapshot=ready) == "eligible"
     assert reason(dependent, snapshot=replace(ready, uncertain=ready.accepted)) == "dependency"
-    records = [east.dump(), replace(north, priority=2).dump()]
+    overdue = replace(east, priority=planning.age_priority(waited=100, target=1))
+    assert reason(overdue) == "held"
+    records = [overdue.dump(), replace(north, priority=overdue.priority + 1).dump()]
     for limit, refused in (({"free_slots": 1}, "queue_full"), ({"remaining_micros": 7}, "budget_exhausted")):
         decisions = planning.dry_run(goal, replace(seen, held=frozenset(), **limit), records)
         assert [(d.proposal.assignment.id, d.reason) for d in decisions] == [("north", "eligible"), ("east", refused)]
