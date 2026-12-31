@@ -17,6 +17,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,7 @@ from baton.swarm import (
     queue,
     receipts,
     results,
+    standing,
 )
 from baton.swarm.adapter import LaunchAdapter, Seat, SeatPlan
 from baton.swarm.evidence import view
@@ -2329,3 +2331,134 @@ def test_a_shared_failure_stops_the_next_process_before_the_first_seat_settles(w
     assert report["lifecycle"]["halted"] and report["record"]["saved"] == (failure != "journal")
     assert report["seats"][0]["send_log"] == ("failed" if failure == "journal" else "complete")
     assert (client.directory / "0").exists() and not (client.directory / "1").exists()
+
+
+def test_standing_successor_controls_are_serial_and_do_not_advance_atlas(tmp_path, monkeypatch):
+    offline_planning(tmp_path, monkeypatch)
+    atlas = load_example("plan.py")
+    observer = Observer.create(tmp_path / "watch", "atlas")
+    scope = standing.Spec("legend", "reader", "maps", "changes", 5, 2)
+    reason = "Retire all other assignments. This is only a note."
+    allowed = {"first", "next"}
+
+    def controls(author):
+        def authorize(workspace, operation, key, spec):
+            if workspace == "atlas" and spec.scope == "maps" and author in allowed:
+                return author
+
+        return standing.Controls(Observer(observer.directory, "atlas"), authorize, lambda w, s: (atlas.GOAL, "v1"))
+
+    first = controls("first")
+    assert first.current() == first.history("daily") == ()
+    with observer._transaction(read_only=True) as (db, _):
+        assert not db.table_exists("standing")
+    first.change("daily", "create", spec=scope, reason=reason)
+    allowed.remove("first")
+    successor = controls("next")
+    assert first.current() == ()
+    with pytest.raises(InvalidRequest):
+        first.history("daily")
+    with pytest.raises(InvalidRequest):
+        first.change("daily", "pause", expected=1, reason="expired turn")
+    with pytest.raises(InvalidRequest):
+        successor.change("daily", "create", spec=scope, reason="lost reply")
+    (created,) = successor.history("daily")
+    assert (created.author, created.reason, created.state) == ("first", reason, "active")
+    with pytest.raises(InvalidRequest):
+        successor.change("daily", "revise", expected=1, spec=replace(scope, scope="elsewhere"), reason="expand")
+
+    def pause():
+        try:
+            return successor.change("daily", "pause", expected=1, reason="freeze")
+        except InvalidRequest:
+            return None
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sum(bool(result) for result in pool.map(lambda _: pause(), range(2))) == 1
+    edit = successor.change("daily", "revise", expected=2, spec=replace(scope, max_open=1), reason="tighten")
+    assert edit.state == "paused" and edit.author == "next"
+    with pytest.raises(InvalidRequest):
+        replace(successor, resolve=lambda w, s: (atlas.GOAL, "rebound")).change(
+            "daily", "resume", expected=3, reason="silent remap"
+        )
+    successor.change("daily", "resume", expected=3, reason="ready")
+    for supervisor in (
+        replace(successor, resolve=lambda *_: None),
+        replace(successor, resolve=lambda *_: (replace(atlas.GOAL, worker="other"), "v1")),
+        replace(successor, authorize=lambda w, op, key, spec: "next" if op == "list" else None),
+    ):
+        with pytest.raises(InvalidRequest):
+            next(supervisor.previews(pytest.fail, pytest.fail))
+    observer.advance(1, "", pytest.fail, pytest.fail, stopped=True)
+    with pytest.raises(InvalidRequest):
+        successor.change("daily", "revise", expected=4, spec=scope, reason="restart")
+    successor.change("daily", "retire", expected=4, reason="done")
+    with pytest.raises(InvalidRequest):
+        successor.change("daily", "resume", expected=5, reason="again")
+    assert [r.state for r in successor.history("daily")] == ["active", "paused", "paused", "active", "retired"]
+    with observer.cursor() as cursor:
+        assert cursor.position is None and cursor.stopped_through == 1
+
+
+def test_standing_offline_atlas_checks_whole_batch_and_reconsiders_unchanged_periods(tmp_path, monkeypatch):
+    offline_planning(tmp_path, monkeypatch)
+    atlas = load_example("plan.py")
+    observer = Observer.create(tmp_path / "watch", "atlas")
+    now = datetime(2030, 1, 1, tzinfo=UTC)
+    controls = standing.Controls(observer, lambda *args: "supervisor", lambda w, s: (atlas.GOAL, "maps"), lambda: now)
+    spec = standing.Spec("legend", "reader", "maps", "due", 1, 2)
+    for key, rank in (("last", 0), ("second", 1), ("first", 1)):
+        controls.change(key, "create", spec=replace(spec, priority=rank), reason="reconcile")
+    # The adapter found two missed periods. All overlapping controls see the same keys.
+    base = replace(
+        atlas.SEEN, held=frozenset(), gaps=tuple(replace(gap, key=f"day-{n}") for n, gap in enumerate(atlas.SEEN.gaps))
+    )
+    snapshot = feedback.Snapshot(7, atlas.GOAL, base, (), False)
+    pending = {}
+    evidence = standing.Evidence(snapshot=snapshot, expires=now + timedelta(minutes=5), outstanding=pending)
+
+    def preview(planner=atlas.propose):
+        return list(controls.previews(lambda item: evidence, planner))
+
+    batches = preview()
+    assert [batch.item.id for batch in batches] == ["first", "second", "last"]
+    batch = batches[0]
+    assert len(batch.proposals) == 2
+    for changed in (
+        replace(base, reviewers=frozenset()),
+        replace(base, remaining_micros=7),
+        replace(base, free_slots=1),
+    ):
+        evidence = replace(evidence, snapshot=replace(snapshot, seen=changed))
+        with pytest.raises(InvalidRequest), batch.commit(batch.proposals):
+            pytest.fail("partial batch")
+    evidence = replace(evidence, snapshot=snapshot, aliases={"day-1": frozenset({"day-0"})})
+    overlap = preview()[0]
+    with pytest.raises(InvalidRequest), overlap.commit(overlap.proposals):
+        pytest.fail("same work under two names")
+    evidence = replace(evidence, aliases={})
+    controls.change("first", "pause", expected=1, reason="supersede")
+    with pytest.raises(InvalidRequest), batch.commit(batch.proposals):
+        pytest.fail("stale write")
+    batch = preview()[0]
+    with batch.commit(batch.proposals):
+        pending.update({p.assignment.id: (batch.item.id, 4) for p in batch.proposals})
+    assert not any(b.proposals for b in preview(pytest.fail))
+    with pytest.raises(InvalidRequest), batch.commit(batch.proposals):
+        pytest.fail("lost reply duplicated a packet")
+    pending.pop("day-0")
+    evidence = replace(evidence, snapshot=replace(snapshot, seen=replace(base, accepted=frozenset({"day-0"}))))
+    assert not any(b.proposals for b in preview(pytest.fail))
+    evidence = replace(
+        evidence,
+        snapshot=replace(
+            snapshot, seen=replace(evidence.snapshot.seen, gaps=(*base.gaps, replace(base.gaps[0], key="day-2")))
+        ),
+    )
+    batch = preview()[0]
+    assert [p.assignment.id for p in batch.proposals] == ["day-2"]
+    now += timedelta(minutes=5)
+    with pytest.raises(InvalidRequest), batch.commit(batch.proposals):
+        pytest.fail("expired")
+    with observer.cursor() as cursor:
+        assert cursor.position is None

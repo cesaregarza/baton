@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any
 
@@ -74,6 +75,8 @@ class Recovery:
     authorize: Callable[[SeatPlan], bool]
     resume: str | None = None
     before_start: Callable[[SeatPlan], bool] | None = None
+    _waiting: Callable[[], bool] | None = None
+    _spawn: Callable[[], AbstractContextManager[bool]] | None = None
 
 
 class SeatRefused(Exception):

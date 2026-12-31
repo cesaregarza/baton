@@ -10,7 +10,8 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,12 +21,14 @@ from typing import Any, Literal
 from baton import datadir
 from baton.config import ROLE_NAME
 from baton.config.profiles import Profile, from_snapshot
+from baton.database import Connection
 from baton.errors import InvalidRequest
 from baton.swarm import launcher, planning, queue, receipts
 from baton.swarm.adapter import LaunchAdapter, Recovery, Seat, SeatPlan
 from baton.swarm.pipeline import Stage
 from baton.swarm.policy import SEND
 from baton.swarm.providers import Provider
+from baton.swarm.standing import Batch
 
 
 @dataclass(frozen=True, kw_only=True, repr=False)
@@ -39,6 +42,7 @@ class Selection:
     expires: datetime
     aliases: frozenset[str] = frozenset()
     brief: str | None = None
+    standing: Batch | None = None
 
     @property
     def key(self) -> str:
@@ -113,6 +117,13 @@ def _validated(choice: Selection) -> Selection:
     _require(isinstance(choice.aliases, frozenset) and all(map(receipts.FIELDS["assignment_id"], choice.aliases)))
     _require(not any(seen.blocked(key) or key in seen.accepted or key in seen.completed for key in choice.aliases))
     _require(goal.workspace == stage.pipeline.workspace and not stage.exclusive_keys)
+    _require(stage._booking is None)
+    if choice.standing is not None:
+        batch = choice.standing
+        _require(batch.native is not None and batch.native[0] == stage.pipeline)
+        _require(batch.evidence.snapshot.goal == goal and batch.evidence.snapshot.seen == seen)
+        _require(choice.aliases == batch.evidence.aliases.get(choice.key, frozenset()))
+        _require(batch.proposals[:1] == (choice.proposal,))
     # The supervisor may reuse a mutable dictionary when rebuilding the private input mapping.
     frozen = replace(stage, private_inputs=MappingProxyType(dict(stage.private_inputs)))
     return replace(choice, stage=frozen, expires=expires)
@@ -189,12 +200,71 @@ class _Guard(LaunchAdapter):
         _require(os.path.samestat(self.root, _store(request.store)))
         _require(_utc(self.now()) < choice.expires and not self.stop.is_set())
 
+    def waiting(self) -> bool:
+        choice = self.request.selection
+        batch = choice.standing
+        assert batch is not None
+        try:
+            with batch.controls.observer._transaction(read_only=True) as (db, state):
+                batch._current(db, state)
+                batch._fresh(batch.evidence)
+                return _utc(self.now()) < choice.expires
+        except Exception:
+            return False
+
+    @contextmanager
+    def booking(self) -> Generator[Callable[[Connection], dict[str, Any]]]:
+        """Take the observer before the pipeline. The latter supplies its own locked connection."""
+        choice = self.request.selection
+        batch = choice.standing
+        assert batch is not None
+        with batch.controls.observer._transaction() as (db, state):
+
+            def confirm(lineage: Connection) -> dict[str, Any]:
+                _require(batch.native == (choice.stage.pipeline, self.request.store))
+                _require(self.authorize(self.request) is True)
+                batch._check(batch._current(db, state), (choice.proposal,), lineage)
+                self._current(self.request)
+                return {
+                    "id": batch.item.id,
+                    "revision": batch.item.revision,
+                    "ceiling_micros": choice.goal.ceiling_micros,
+                }
+
+            yield confirm
+
+    @contextmanager
+    def locked(self, request: Request) -> Generator[bool]:
+        choice = request.selection
+        batch = choice.standing
+        assert batch is not None
+        with batch.controls.observer._transaction() as (db, state), choice.stage.pipeline.transaction() as (lineage, _):
+            _require(self.authorize(request) is True)
+            batch._check(batch._current(db, state), (choice.proposal,), lineage, request.run)
+            self._queue(request)
+            _require(os.path.samestat(self.root, _store(request.store)) and not any(map(_occupied, self.other)))
+            _require(not self.stop.is_set() and _utc(self.now()) < choice.expires)
+            yield True
+
+    def spawn(self) -> AbstractContextManager[bool]:
+        return self.locked(replace(self.request, phase="start", run=self.plan.run, ticket=self.ticket))
+
     def check(self, phase: Literal["reserve", "admit", "start"], plan: SeatPlan | None = None) -> bool:
         request = self.request
         if phase != "reserve":
             _require(plan == self.plan and self.ticket is not None)
             request = replace(request, phase=phase, run=self.plan.run, ticket=self.ticket)
         self._current(request)
+        if request.selection.standing is not None:
+            # The batch reopens current evidence under both locks. Re-running the planner would
+            # select a different occurrence once this one is reserved.
+            if phase == "reserve" and request.profile is not None:
+                # Pinned credentials require a host identity check before local booking.
+                _require(self.authorize(request) is True)
+            if phase == "admit":
+                with self.locked(request):
+                    return True
+            return True  # booking and spawn have their own final locked checks
         _require(self.authorize(request) is True)
         current = self.select()
         _require(current is not None and _validated(current) == request.selection)
@@ -297,6 +367,9 @@ def one(
         if _occupied(path) or any(map(_occupied, guard.other)):
             return held
 
+        standing = choice.standing is not None
+        if standing and not guard.waiting():
+            return held
         guard.check("reserve")
         if any(map(_occupied, guard.other)):
             return held
@@ -315,9 +388,15 @@ def one(
             record=str(path),
             record_schema=receipts.EVIDENCE,
             adapter=guard,
-            stage=replace(choice.stage, exclusive_keys=choice.aliases | {choice.key}),
+            stage=replace(
+                choice.stage, exclusive_keys=choice.aliases | {choice.key}, _booking=guard.booking if standing else None
+            ),
             recovery=Recovery(
-                account, lambda plan: guard.check("admit", plan), before_start=lambda plan: guard.check("start", plan)
+                account,
+                lambda plan: guard.check("admit", plan),
+                before_start=lambda plan: guard.check("start", plan),
+                _waiting=guard.waiting if standing else None,
+                _spawn=guard.spawn if standing else None,
             ),
             profile=profile,
         )

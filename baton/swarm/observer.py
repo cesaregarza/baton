@@ -32,6 +32,13 @@ _SCHEMA = (
 )
 
 
+# Optional. Only the first accepted standing assignment creates it.
+_STANDING = """CREATE TABLE standing (
+    id TEXT, revision INTEGER, state TEXT, spec TEXT, binding TEXT, author TEXT, changed TEXT, reason TEXT,
+    PRIMARY KEY(id, revision)
+)"""
+
+
 @dataclass(frozen=True, repr=False)
 class Result[T]:
     status: str

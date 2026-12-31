@@ -28,6 +28,7 @@ underscore, can change without notice.
 | `baton.swarm.adapter.INTERFACE` | The revision of this interface. It is 1. See [Interface revision](#interface-revision). |
 | `baton.swarm.policy.Policy` | One seat's limits. |
 | `baton.swarm.planning` | `Goal`, `Gap`, `Observation`, `Proposal`, `Decision` and `dry_run` for [checking proposals offline](#check-planner-proposals-offline). |
+| `baton.swarm.standing` | [Standing assignments](#continue-a-standing-assignment) with `Controls`, `Spec`, `Revision`, `Evidence` and `Batch.commit`. |
 | `baton.swarm.observer` | `Observer.create`, `Observer.advance`, `Observer.cursor`, `Cursor` and `Result` for a [private cursor](#keep-a-private-observer-cursor) over verified `feedback.Snapshot` inputs. |
 | `baton.swarm.reservation` | [Book one private child](#reserve-without-starting-a-worker) with `one`, `Offer`, `Request` and `parent_ref`. [Prepare the reserved assignment](#prepare-a-reserved-assignment) with `prepare`, `record_digest`, `Claim`, `Preparation` and `Prepared`. Check it with `inspect_claim` and `ClaimEvidence`. |
 | `baton.swarm.dispatch` | `one`, `Selection`, `Request` and `record_path` for [one reserved assignment](#dispatch-one-selected-assignment). |
@@ -295,6 +296,113 @@ the [native launch records](swarm-resume.md) before deciding what happened. Pres
 archives on failure. Recreating or rolling back the store can lose STOP and duplicate previews.
 The observer makes no claim, retry, start or publication. A separate [dispatch](#dispatch-one-selected-assignment)
 must recheck current authority and STOP independently.
+
+## Continue a standing assignment
+
+Use `baton.swarm.standing` from a trusted supervisor. The adapter decides **when** evidence changes,
+which periods are due and how to catch up after an outage. A standing assignment says **what** may
+be considered on those wakes. A normal worker handles one occurrence. No agent has to stay alive.
+
+### Give a successor control
+
+Reopen the same `Observer` for this workspace. Construct `Controls` with local callbacks bound to
+the current authenticated caller. Never take these callbacks or the author's name from a proposal.
+
+- `authorize(workspace, operation, id, spec)` returns the authenticated author for a current grant,
+  or `None`. Check role, expiry, operation and scope each time. The operations are `list`, `inspect`,
+  `create`, `revise`, `pause`, `resume`, `retire` and a separate `execute` for the supervisor.
+  An edit needs authority over both the old and new scope. History needs access to every revision.
+- `resolve(workspace, spec)` looks up the approved goal, route, scope and trigger in current grants.
+  Return `(planning.Goal, meaning)` or `None`. Use an immutable version or digest for `meaning`
+  covering all bindings outside the Goal. Baton pins both. Give a changed meaning a new reference.
+  The goal includes the independent reviewer, policy and ceiling including review.
+
+```python
+from dataclasses import replace
+from baton.swarm import standing
+
+controls = standing.Controls(observer, authorize, resolve)
+spec = standing.Spec("legend", "reader", "maps", "daily", priority=5, max_open=2)
+created = controls.change("atlas", "create", spec=spec, reason="Check missed days too")
+
+# In a later session with independent permissions
+controls = standing.Controls(observer, successor_authority, resolve)
+current = controls.history("atlas")[-1]
+paused = controls.change("atlas", "pause", expected=current.revision, reason="Review backlog")
+edited = controls.change(
+    "atlas", "revise", expected=paused.revision, spec=replace(paused.spec, max_open=1), reason="One at a time"
+)
+controls.change("atlas", "resume", expected=edited.revision, reason="Ready")
+```
+
+`current()` lists visible heads. `history(id)` reads oldest first. After a lost reply reread that ID.
+Creation requires absence, later writes require the exact revision, an edit preserves pause and
+retirement is final. Reasons are private data. Only the first successful creation adds a table to
+`observer.db`. No control operation advances the cursor or clears owner STOP.
+
+### Pick one occurrence or guard a local batch
+
+On each wake, call `controls.previews(source, planner, native=(pipeline, store))` for native work,
+or omit `native` for a consumer with its own atomic store. Iterate until the first nonempty
+`batch.proposals`. Active assignments are ordered by descending priority then ID. After each
+commit or launch start again with fresh inputs. Missing controls, stale evidence, unavailable
+grants or failed checks must hold a configured route. Never fall through to ordinary dispatch.
+
+`source(revision)` returns a fresh `standing.Evidence` for that route with these fields.
+
+- `snapshot` is a trusted `feedback.Snapshot` with the resolved goal and scoped gaps. Preserve
+  all occupied keys, accepted prerequisites and current reviewers. Reuse one permanent occurrence
+  key across edits, repeats, overlapping scopes and restarts. Use a new key for a new due period.
+  `aliases` maps each occurrence key to a frozenset of its other names. Keep the map complete.
+- `expires` is an aware deadline. `outstanding` maps each unresolved external key to its standing
+  ID (or `None` for unrelated work) and worst-case micros including review. Use an empty mapping
+  only for known zero. The observation's free slots and remaining micros are the coordinated
+  workspace allowances **before** these commitments and the native standing and prepared
+  reservations in this pipeline. Deduct measured use and unrelated use once. Keep accepted work
+  visible across all revisions. Unknown availability blocks admission.
+- The planner runs outside the locks via `feedback.tick` and `planning.dry_run`. The same source
+  can become eligible again when a control changes or a slot frees up. Use `Observer.advance`
+  only for complete continuous histories. Keep partial batches on the consumer's own cursor.
+
+For native work, use the first proposal, the original snapshot, its aliases and the matching
+stage and brief in `dispatch.Selection(..., standing=batch)`. Return this selection from
+`dispatch.one`'s selector. Baton reloads the batch's evidence at booking, admission and start.
+The separate dispatch authority checks the host, account, provider, model, queue and store as
+usual. A profiled route checks the reserve grant before host preflight and again under the booking
+lock. Keep all grant and evidence callbacks local, bounded and free of external effects.
+Booking takes the observer lock before the pipeline lock. Both are released before queue waits
+or host calls. A waiter checks for withdrawal outside the queue lock. The final local guard
+ends immediately after process creation. A pause that wins prevents the start. A child already
+started finishes under the original revision. The private decision seals its origin and original
+cost ceiling. Proposal v1, prompts and receipts are unchanged. Prepared children and host-issued
+work have separate entry points.
+
+For offline work, prepare the exact proposals outside the guard. Under the consumer's writer
+lock, reload the latest local state through `source` and guard just the atomic publication.
+
+```python
+with catalog_writer():
+    with batch.commit(proposals):
+        publish_local_head(prepared)
+```
+
+A failure before entry publishes nothing. Never acquire the consumer lock from a Baton callback.
+Store the original standing ID and revision with each issued occurrence. Recover lost replies
+from that store. Neither the guard nor the preview issues packets, reserves seats or moves a cursor.
+
+### Reconcile and roll back
+
+Pass `scoped={standing_id: observation}` to `progress.report` for current deferred key digests
+and independently reviewed outcomes. An absent observation leaves deferred work unknown.
+Reports retain retired assignments and show pending, running, awaiting review, accepted, held,
+proven non-start (`not_started`) and uncertain attempts. Running means the live supervisor has a
+possible start marker. A missing ticket alone proves nothing. Reconcile stranded work against
+the original stores. Even a proven non-start keeps its key and aliases reserved.
+
+Upgrade **all** readers and writers before enabling a route. Share the original observer, pipeline,
+private records, queue and coordinated limits across writers. Older writers cannot protect
+standing aliases. To roll back, disable the consumer first, quiesce writers, reconcile outstanding
+work and keep all stores. Keep old writers away from protected keys.
 
 ## Compare a proposed amount to a limit
 

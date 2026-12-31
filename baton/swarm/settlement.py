@@ -177,8 +177,12 @@ def matches(row: Row, details: dict[str, Any], record: dict[str, Any], workspace
 
 def launch_seal(pipeline: Pipeline, row: Row, details: dict[str, Any], run: dict[str, Any]) -> str:
     plan = {k: run[k] for k in ("workspace", "provider", "model")} | {"run": run["id"]}
+    if "profile" in run:
+        plan["profile"] = run["profile"]
     sealed = [pipeline.run, plan, details["stage"], details["baseline"], [row["signature"]], None]
-    return digest([*sealed, details["aliases"], details["reservation"]])
+    return digest(
+        [*sealed, details["aliases"], details["standing"] if "standing" in details else details["reservation"]]
+    )
 
 
 def _seal(pipeline: Pipeline, row: Row, details: dict[str, Any], run: dict[str, Any]) -> None:

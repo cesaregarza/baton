@@ -195,11 +195,15 @@ def _wait(
     lease: ExitStack,
     entered: Callable[[str], None] | None,
     halted: threading.Event | None,
+    waiting_check: Callable[[], bool] | None = None,
 ) -> int | None:
     """Wait in line for capacity. `entered` is told the new ticket's ID, outside the lock, before it can turn active."""
     registered = None
     with _directory(queue.path) as directory:
         while not stop.is_set() and not (halted and halted.is_set()):
+            # The check may take a supervisor lock. Never call it under the directory flock.
+            if waiting_check is not None and waiting_check() is not True:
+                return None
             new = False
             if _lock(directory, fcntl.LOCK_EX):
                 try:
@@ -234,6 +238,7 @@ def reserve(
     entered: Callable[[str], None] | None = None,
     *,
     halted: threading.Event | None = None,
+    waiting_check: Callable[[], bool] | None = None,
 ) -> Generator[tuple[int, ...] | None]:
     """Yield the descriptors to pass to one client, or None if cancelled while waiting.
 
@@ -245,7 +250,7 @@ def reserve(
         yield ()
         return
     with ExitStack() as lease:
-        fd = _wait(queue, workspace, stop, lease, entered, halted)
+        fd = _wait(queue, workspace, stop, lease, entered, halted, waiting_check)
         yield None if fd is None else (fd,)
 
 
