@@ -2155,6 +2155,12 @@ def test_standing_terminal_review_releases_one_slot_across_scopes(recurring, job
     assert selected is not None and selected.standing.item.id == "new"
     for key in ("a", "old"):
         assert offer(job, select=lambda k=key: vacancy(recurring.pipeline, k, revision=2))["status"] == "held"
+        # A stale acceptance in the new scope cannot overrule the origin's decision.
+        gap = replace(following.seen.gaps[0], dependencies=(key,))
+        dependent = replace(following.seen, gaps=(gap,), accepted=frozenset({key}))
+        recurring.scoped["new"] = dependent
+        assert bool(recurring.pick(replace(following, seen=dependent))) == bool(accepted)
+    recurring.scoped["new"] = following.seen
 
     # A newly observed hold under a sealed alias must also win at booking.
     for field in ("pending", "held", "uncertain"):

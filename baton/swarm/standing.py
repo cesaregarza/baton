@@ -251,9 +251,10 @@ class Batch:
             pipeline, store = self.native
             _require(pipeline.workspace == goal.workspace)
             assert db is not None
-            usage = progress._Usage(run, commitments, protected)
+            usage = progress._Usage(run, commitments, protected, set(seen.accepted))
             _require(evidence.scoped is None or evidence.scoped.get(self.item.id) == seen)
             progress._inventory(db, pipeline, store, [], snapshot, usage, scoped=evidence.scoped)
+            seen = replace(seen, accepted=frozenset(usage.accepted))
             if usage.own:
                 _require(usage.own == self.proposals[0].assignment.id)
                 # Only discount a matching sealed, live attempt. dry_run charges it once below.

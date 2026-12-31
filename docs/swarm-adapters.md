@@ -358,7 +358,8 @@ grants or failed checks must hold a configured route. Never fall through to ordi
   Include paused and retired origins in this workspace. The active entry must equal `snapshot.seen`.
   A missing origin keeps its returns charged. Omit `scoped` only if every snapshot carries
   workspace-wide pending, held, uncertain, completed and accepted keys across all origins.
-  Refresh the evidence in the same form at every check.
+  Refresh the evidence in the same form at every check. A native standing prerequisite needs
+  acceptance in both the originating assignment's observation and the dependent route's snapshot.
 - `expires` is an aware deadline. `outstanding` maps each unresolved external key to its standing
   ID (or `None` for unrelated work) and worst-case micros including review. Use an empty mapping
   only for known zero. The observation's free slots and remaining micros are the coordinated

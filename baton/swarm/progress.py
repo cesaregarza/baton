@@ -297,6 +297,7 @@ class _Usage:
     current: str | None
     outstanding: dict[str, tuple[str | None, int]]
     protected: set[str]
+    accepted: set[str]
     own: str | None = None
 
     def include(self, key: str, details: _Summary, item: _Summary, status: str) -> None:
@@ -316,6 +317,8 @@ class _Usage:
                 self.own = key
                 return
             self.outstanding[key] = amount
+        if "standing" in item and item["phase"] != "accepted":
+            self.accepted.difference_update(names)
         self.protected.update(names)
 
 
