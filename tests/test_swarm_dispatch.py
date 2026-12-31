@@ -2060,7 +2060,7 @@ def recurring(tmp_path, job, host, monkeypatch):
     spec = standing.Spec("vacancies", "reader", "listings", "changes", 1, 1)
     controls.change("jobs", "create", spec=spec, reason="watch")
     pipeline = choice.stage.pipeline
-    state = SimpleNamespace(controls=controls, pipeline=pipeline, spec=spec, choice=choice, outstanding={})
+    state = SimpleNamespace(controls=controls, pipeline=pipeline, spec=spec, choice=choice, outstanding={}, scoped=None)
 
     def pick(selected=None):
         def source(item):
@@ -2070,6 +2070,7 @@ def recurring(tmp_path, job, host, monkeypatch):
                 expires=current.expires,
                 outstanding=state.outstanding,
                 aliases={current.key: current.aliases},
+                scoped=state.scoped,
             )
 
         current = selected or state.choice
@@ -2105,11 +2106,92 @@ def test_standing_vacancy_keeps_the_original_decision_after_retirement(recurring
         report = recurring.report(scoped={"jobs": latest})
         assert report["attempts"][0]["phase"] == phase
         assert report["standing"]["jobs"]["outstanding"] == int(phase != "accepted")
+    # A returned seat can outlive the supervisor that would have finished the run.
+    log = job["store"] / result["record"] / receipts.RUN_LOG
+    original = log.read_bytes()
+    log.write_bytes(b"".join(original.splitlines(keepends=True)[:-1]))
+    assert receipts.inspect(log.parent)["run"]["state"] == "unfinished"
+    report = recurring.report(scoped={"jobs": latest})
+    assert report["attempts"][0]["phase"] == "uncertain" and report["committed_micros"] == 4
+    log.write_bytes(original)
     # A changed private attribution can no longer release capacity, even with a trusted review.
     with recurring.pipeline.transaction() as (db, _):
         db.execute("UPDATE decisions SET details=json_set(details,'$.standing.revision',2)")
     report = recurring.report(scoped={"jobs": latest})
     assert report["attempts"][0]["phase"] == "uncertain" and report["incomplete"]
+
+
+@pytest.mark.parametrize("disposition", ["failed", "rejected", "accepted"])
+def test_standing_terminal_review_releases_one_slot_across_scopes(recurring, job, monkeypatch, disposition):
+    first = recurring.pick(vacancy(recurring.pipeline, "a", aliases=frozenset({"old"})))
+    if disposition == "failed":
+        monkeypatch.setattr(job["client"], "turn", lambda *_: Turn(["/bin/false"], {}, b""))
+        job["client"].problem = "other"
+    result = offer(job, select=lambda: first)
+    assert result["state"] == "returned"
+    assert result["outcome"] == ("failed" if disposition == "failed" else "completed")
+    following = vacancy(recurring.pipeline, "b")
+    following = replace(following, seen=replace(following.seen, free_slots=1, remaining_micros=4))
+    assert recurring.pick(following) is None
+    report = recurring.report()
+    assert report["attempts"][0]["phase"] == ("held" if disposition == "failed" else "awaiting_review")
+    assert report["committed_micros"] == 4
+
+    # The adapter has reconciled a failure or received an independent review.
+    accepted = frozenset({"a"}) if disposition == "accepted" else frozenset()
+    settled = replace(following.seen, completed=frozenset({"a"}), accepted=accepted)
+    if disposition == "failed":
+        assert recurring.pick(replace(following, seen=replace(settled, accepted=settled.completed))) is None
+    same = recurring.pick(replace(following, seen=settled))
+    assert same is not None and same.standing.proposals == (following.proposal,)
+    recurring.controls.change("jobs", "retire", expected=1, reason="handoff")
+    recurring.controls.change("new", "create", spec=replace(recurring.spec, scope="elsewhere"), reason="watch")
+    assert "a" not in following.seen.occupied()
+    recurring.scoped = {"jobs": settled, "new": following.seen}
+    report = recurring.report(scoped=recurring.scoped)
+    assert report["attempts"][0]["phase"] == ("accepted" if accepted else "closed")
+    assert report["standing"]["jobs"]["outstanding"] == report["committed_micros"] == 0
+    selected = recurring.pick(following)
+    assert selected is not None and selected.standing.item.id == "new"
+    for key in ("a", "old"):
+        assert offer(job, select=lambda k=key: vacancy(recurring.pipeline, k, revision=2))["status"] == "held"
+
+    # A newly observed hold under a sealed alias must also win at booking.
+    for field in ("pending", "held", "uncertain"):
+        recurring.scoped["jobs"] = replace(settled, **{field: frozenset({"old"})})
+        assert recurring.report(scoped=recurring.scoped)["committed_micros"] == 4
+        assert offer(job, select=lambda: selected)["status"] == "held"
+    assert len(recurring.pipeline.report()["attempts"]) == 1
+    recurring.scoped["jobs"] = settled
+    job["client"].problem = None
+    monkeypatch.setattr(job["client"], "turn", lambda *_: Turn(["/bin/true"], {}, b""))
+    assert offer(job, select=lambda: selected)["status"] == "returned"
+    assert recurring.report(scoped=recurring.scoped)["committed_micros"] == 4
+
+
+def test_standing_scoped_review_cannot_fall_back_to_a_different_origin(recurring, job):
+    first = recurring.pick()
+    assert offer(job, select=lambda: first)["status"] == "returned"
+    recurring.controls.change("jobs", "retire", expected=1, reason="handoff")
+    recurring.controls.change("new", "create", spec=recurring.spec, reason="watch")
+    next_job = vacancy(recurring.pipeline, "other")
+    seen = replace(next_job.seen, free_slots=1, accepted=frozenset({first.key}))
+    next_job = replace(next_job, seen=seen)
+    recurring.scoped = {"new": seen}
+    assert recurring.pick(next_job) is None
+    assert recurring.report(scoped=recurring.scoped)["committed_micros"] == 4
+    recurring.scoped["jobs"] = replace(seen, workspace="elsewhere")
+    with pytest.raises(InvalidRequest):
+        recurring.pick(next_job)
+    recurring.scoped = {"jobs": seen, "new": first.seen}
+    with pytest.raises(InvalidRequest):
+        recurring.pick(next_job)
+    recurring.scoped["new"] = seen
+    selected = recurring.pick(next_job)
+    assert selected is not None
+    recurring.scoped = None
+    assert offer(job, select=lambda: selected)["status"] == "held"
+    assert len(recurring.pipeline.report()["attempts"]) == 1
 
 
 @pytest.mark.parametrize("limit", ["assignment", "workspace", "budget"])
@@ -2259,7 +2341,11 @@ def test_standing_stranded_start_retains_capacity_without_a_queue_ticket(recurri
     report = recurring.report()
     assert report["attempts"][0]["phase"] == "uncertain"
     assert report["committed_micros"] == choice.goal.ceiling_micros
-    assert recurring.pick(vacancy(recurring.pipeline, "other")) is None
+    other = vacancy(recurring.pipeline, "other")
+    assert recurring.pick(other) is None
+    seen = replace(other.seen, completed=frozenset({choice.key}))
+    assert recurring.pick(replace(other, seen=seen)) is None
+    assert recurring.report(scoped={"jobs": seen})["attempts"][0]["phase"] == "uncertain"
 
 
 def test_standing_skips_occupied_alias_and_waits_for_review_without_another_wake(recurring, job):
@@ -2277,6 +2363,8 @@ def test_standing_skips_occupied_alias_and_waits_for_review_without_another_wake
         return next(recurring.controls.previews(source, DEMO.propose, native=batch.native)).proposals
 
     assert not pick()
+    snapshot = replace(snapshot, seen=replace(seen, completed=frozenset({"north"})))
+    assert not pick()  # Closure alone cannot satisfy the spare gap's dependency.
     snapshot = replace(snapshot, seen=replace(seen, accepted=frozenset({"north"})))
     (proposal,) = pick()
     assert proposal.assignment.id == "spare"

@@ -177,6 +177,8 @@ def _standing(pipeline: Pipeline, row: Row, details: _Summary, record: _Summary,
     if "reservation" in details or row["seal"] != settlement.launch_seal(pipeline, row, details, record["run"]):
         raise InvalidRequest("standing origin does not match the launch")
     (seat,) = record["seats"]
+    if seat["state"] == "returned" and record["run"]["state"] != "finished":
+        raise InvalidRequest("standing return needs a finished record")
     if (
         record["run"]["state"] == "finished"
         and seat["outcome"] is not None
@@ -257,18 +259,27 @@ def _claim(identity: str, details: _Summary, pins: list[str], latest: Snapshot |
     }
 
 
-def _phase(item: _Summary, path: Path, status: str, key: str, seen: planning.Observation | None) -> str:
+def _disposition(outcome: str, names: set[str], seen: planning.Observation | None) -> str:
+    """Only an explicit, unblocked disposition can release a matched return."""
+    if seen is not None:
+        if names & seen.uncertain:
+            return "uncertain"
+        if names & seen.held:
+            return "held"
+        if not names & seen.pending:
+            if names & seen.accepted:
+                return "accepted" if outcome == "completed" else "held"
+            if names & seen.completed:
+                return "closed"
+    return "awaiting_review" if outcome == "completed" else "held"
+
+
+def _phase(item: _Summary, path: Path, status: str, names: set[str], seen: planning.Observation | None) -> str:
     if status == "matched":
         if item.get("nonstart"):
             return "not_started"
-        if item["outcome"] == "completed":
-            if seen:
-                blocked = seen.blocked(key)
-                if blocked in ("held", "uncertain"):
-                    return blocked
-                if key in seen.accepted and not blocked:
-                    return "accepted"
-            return "awaiting_review"
+        if item["state"] == "returned" and item["outcome"] in ("completed", "failed"):
+            return _disposition(item["outcome"], names, seen)
         if item["outcome"] is not None:
             return "held"
     if status in ("divergent", "uncertain") and item.get("outcome") is None:
@@ -317,6 +328,8 @@ def _inventory(
     usage: _Usage | None = None,
     scoped: Mapping[str, planning.Observation] | None = None,
 ) -> _Summary:
+    if scoped is not None and any(seen.workspace != pipeline.workspace for seen in scoped.values()):
+        raise InvalidRequest("standing observation belongs to another workspace")
     settlement.store_identity(store)
     prefix = pipeline.workspace + "."
     paths = {p.name.removeprefix(prefix): p for p in store.iterdir() if p.name.startswith(prefix)}
@@ -364,7 +377,8 @@ def _inventory(
         if details and "standing" in details:
             origin = details["standing"]
             seen = scoped.get(origin["id"]) if scoped is not None else latest.seen if latest else None
-            item.update(standing=origin, phase=_phase(item, store / (prefix + key), status, key, seen))
+            names = {key, *details.get("aliases", ())}
+            item.update(standing=origin, phase=_phase(item, store / (prefix + key), status, names, seen))
         if usage and details:
             usage.include(key, details, item, status)
             if "reservation" in details and item["key_digest"] in unresolved:
@@ -389,7 +403,7 @@ def _inventory(
 
 
 def _open(item: _Summary) -> bool:
-    return "standing" in item and item["phase"] not in ("accepted", "not_started")
+    return "standing" in item and item["phase"] not in ("accepted", "closed", "not_started")
 
 
 def _overview(
@@ -429,9 +443,7 @@ def report(
 ) -> _Summary:
     """Read existing private records only. The caller supplies a pure, authenticated historical replay."""
     try:
-        if observer.workspace != pipeline.workspace or any(
-            s.workspace != observer.workspace for s in (scoped or {}).values()
-        ):
+        if observer.workspace != pipeline.workspace:
             raise InvalidRequest("workspace mismatch")
         with observer._transaction(read_only=True) as (db, state):
             timeline, pins, latest = _history(db, observer.workspace, replay)

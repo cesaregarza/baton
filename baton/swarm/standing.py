@@ -77,11 +77,15 @@ class Evidence:
     # Other unresolved work by occurrence key -> (standing ID or None, worst-case micros).
     outstanding: Mapping[str, tuple[str | None, int]]
     aliases: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    # Same per-origin observations as progress.report, including retired assignments.
+    scoped: Mapping[str, planning.Observation] | None = None
 
     def __post_init__(self) -> None:
         for key, names in self.aliases.items():
             _require(machine_id(key) and isinstance(names, frozenset) and all(map(machine_id, names)))
         object.__setattr__(self, "aliases", MappingProxyType(dict(self.aliases)))
+        if self.scoped is not None:
+            object.__setattr__(self, "scoped", MappingProxyType(dict(self.scoped)))
 
 
 type _Source = Callable[[Revision], Evidence]
@@ -248,7 +252,8 @@ class Batch:
             _require(pipeline.workspace == goal.workspace)
             assert db is not None
             usage = progress._Usage(run, commitments, protected)
-            progress._inventory(db, pipeline, store, [], snapshot, usage)
+            _require(evidence.scoped is None or evidence.scoped.get(self.item.id) == seen)
+            progress._inventory(db, pipeline, store, [], snapshot, usage, scoped=evidence.scoped)
             if usage.own:
                 _require(usage.own == self.proposals[0].assignment.id)
                 # Only discount a matching sealed, live attempt. dry_run charges it once below.
@@ -284,6 +289,7 @@ class Batch:
             used.update(names)
         fresh = self.source(self.item)
         _require(fresh.aliases == self.evidence.aliases)
+        _require((fresh.scoped is None) == (self.evidence.scoped is None))
         snapshot = self._available(goal, fresh, db, run, len(proposals))
         decisions = planning.dry_run(goal, snapshot.seen, (p.dump() for p in proposals))
         _require(all(d.reason == "eligible" for d in decisions))

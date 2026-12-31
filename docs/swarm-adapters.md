@@ -354,6 +354,11 @@ grants or failed checks must hold a configured route. Never fall through to ordi
   all occupied keys, accepted prerequisites and current reviewers. Reuse one permanent occurrence
   key across edits, repeats, overlapping scopes and restarts. Use a new key for a new due period.
   `aliases` maps each occurrence key to a frozenset of its other names. Keep the map complete.
+- For native dispatch, supply the same `scoped={standing_id: observation}` as `progress.report`.
+  Include paused and retired origins in this workspace. The active entry must equal `snapshot.seen`.
+  A missing origin keeps its returns charged. Omit `scoped` only if every snapshot carries
+  workspace-wide pending, held, uncertain, completed and accepted keys across all origins.
+  Refresh the evidence in the same form at every check.
 - `expires` is an aware deadline. `outstanding` maps each unresolved external key to its standing
   ID (or `None` for unrelated work) and worst-case micros including review. Use an empty mapping
   only for known zero. The observation's free slots and remaining micros are the coordinated
@@ -377,6 +382,10 @@ started finishes under the original revision. The private decision seals its ori
 cost ceiling. Proposal v1, prompts and receipts are unchanged. Prepared children and host-issued
 work have separate entry points.
 
+Each native check reads the pipeline history and private receipts. Booking, admission and
+start do this under both locks. Measure lock time as histories grow. Offline guards skip this
+scan and check the consumer's supplied inputs and outstanding commitments.
+
 For offline work, prepare the exact proposals outside the guard. Under the consumer's writer
 lock, reload the latest local state through `source` and guard just the atomic publication.
 
@@ -394,10 +403,17 @@ from that store. Neither the guard nor the preview issues packets, reserves seat
 
 Pass `scoped={standing_id: observation}` to `progress.report` for current deferred key digests
 and independently reviewed outcomes. An absent observation leaves deferred work unknown.
-Reports retain retired assignments and show pending, running, awaiting review, accepted, held,
-proven non-start (`not_started`) and uncertain attempts. Running means the live supervisor has a
+Reports retain retired assignments and show pending, running, awaiting review, accepted, closed,
+held, proven non-start (`not_started`) and uncertain attempts. Running means the live supervisor has a
 possible start marker. A missing ticket alone proves nothing. Reconcile stranded work against
-the original stores. Even a proven non-start keeps its key and aliases reserved.
+the original stores.
+
+For a matched, finished return, put the occurrence in `accepted` only after independent
+acceptance. After authorized closure of a confirmed failure or independently rejected result,
+put it in `completed` alone. This shows as `closed` and frees capacity without satisfying
+prerequisites. Never infer this decision from a worker's `completed` receipt. Pending, held
+or uncertain evidence on any sealed name prevents release. Preserve the key and aliases
+even after closure or proven non-start. Only a new occurrence can run.
 
 Upgrade **all** readers and writers before enabling a route. Share the original observer, pipeline,
 private records, queue and coordinated limits across writers. Older writers cannot protect
