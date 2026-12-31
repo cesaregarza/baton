@@ -692,6 +692,13 @@ class _Dispatch:
             self.reporter.halted.set()
         return not self.reporter.halted.is_set()
 
+    @contextmanager
+    def spawning(self, descriptors: tuple[int, ...]) -> Generator[bool]:
+        recovery = self.reporter.recovery
+        assert recovery and recovery._spawn
+        with recovery._spawn() as allowed:
+            yield allowed and queue.held(self.shared, descriptors) and self.recorder.can_start()
+
     def admitted(
         self, number: int, receipt: dict[str, Any], descriptors: tuple[int, ...], plan: SeatPlan | None
     ) -> dict[str, Any]:
@@ -756,6 +763,7 @@ class _Dispatch:
                 lambda: strict.append(monotonic.now()),
                 reporter.halted if recovery else None,
                 lambda: self.ready(descriptors, plan),
+                functools.partial(self.spawning, descriptors) if recovery and recovery._spawn else None,
             )
         recorder.settle(number, receipt["outcome"] in ("timed_out", "interrupted"), *strict)
         if recorder.shared_refusal:
@@ -807,7 +815,9 @@ def _capacity(
             raise queue.Unavailable("the launch adapter did not keep this seat's queue entry")
 
     halted = reporter.halted if reporter.recovery else None
-    with queue.reserve(shared, workspace, stop, entered, halted=halted) as descriptors:
+    check = reporter.recovery._waiting if reporter.recovery else None
+    reserve = functools.partial(queue.reserve, waiting_check=check) if check else queue.reserve
+    with reserve(shared, workspace, stop, entered, halted=halted) as descriptors:
         ready = descriptors is not None and not stop.is_set()
         if ready and halted is not None and descriptors is not None:
             ready = plan is not None and recorder.saved and reporter.authorize(plan)
@@ -1053,6 +1063,7 @@ def _turn(
     settled: Callable[[], None] | None = None,
     halted: threading.Event | None = None,
     ready: Callable[[], bool] | None = None,
+    spawn: Callable[[], AbstractContextManager[bool]] | None = None,
 ) -> dict[str, Any]:
     """Run the seat's one turn in the empty directory made beside its credentials, and say how it ended.
 
@@ -1086,7 +1097,8 @@ def _turn(
 
     began = spare(clock)
     try:
-        result = run_process(
+        run = functools.partial(run_process, spawn=spawn) if spawn else run_process
+        result = run(
             turn.argv,
             stdin=turn.stdin,
             env=turn.env,

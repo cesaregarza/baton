@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -22,12 +24,27 @@ import test_swarm_adapter
 import test_swarm_rollout
 
 from baton import remote
+from baton.clients import native
 from baton.config.profiles import Profile
+from baton.database import StoreBusy
+from baton.database.files import open_private
 from baton.errors import InvalidRequest
-from baton.swarm import dispatch, execution, feedback, launcher, planning, progress, queue, receipts, reservation
+from baton.swarm import (
+    dispatch,
+    execution,
+    feedback,
+    launcher,
+    planning,
+    progress,
+    queue,
+    receipts,
+    reservation,
+    standing,
+)
 from baton.swarm.observer import Cursor, Observer
 from baton.swarm.pipeline import Pipeline, PrivateOutput, Stage
 from baton.swarm.policy import Policy
+from baton.swarm.providers import Turn
 from baton.swarm.queue import reserve
 
 workspace = test_swarm.workspace
@@ -2031,3 +2048,405 @@ def test_process_clearance_or_incomplete_marker_evidence_prevents_release(produc
     assert execution.settle_not_started(**proof, authorize=pytest.fail)["status"] == "held"
     assert "not_started" not in pipeline.report()["attempts"][-1]
     assert execution.receipt(**proof)["status"] == run()["status"] == "held"
+
+
+@pytest.fixture
+def recurring(tmp_path, job, host, monkeypatch):
+    monkeypatch.setattr(launcher, "run_process", native.run_process)
+    monkeypatch.setattr(job["client"], "turn", lambda *args: Turn(["/bin/true"], {}, b""))
+    choice = job["select"]()
+    observer = Observer.create(tmp_path / "watch", "north")
+    controls = standing.Controls(observer, lambda *args: "successor", lambda w, s: (choice.goal, "v1"), job["now"])
+    spec = standing.Spec("vacancies", "reader", "listings", "changes", 1, 1)
+    controls.change("jobs", "create", spec=spec, reason="watch")
+    pipeline = choice.stage.pipeline
+    state = SimpleNamespace(controls=controls, pipeline=pipeline, spec=spec, choice=choice, outstanding={}, scoped=None)
+
+    def pick(selected=None):
+        def source(item):
+            current = selected or state.choice
+            return standing.Evidence(
+                snapshot=feedback.Snapshot(1, current.goal, current.seen, (), False),
+                expires=current.expires,
+                outstanding=state.outstanding,
+                aliases={current.key: current.aliases},
+                scoped=state.scoped,
+            )
+
+        current = selected or state.choice
+        batch = next(controls.previews(source, DEMO.propose, native=(pipeline, job["store"])))
+        return replace(current, standing=batch) if batch.proposals else None
+
+    state.pick = pick
+    state.report = partial(
+        progress.report, observer=observer, pipeline=pipeline, store=job["store"], replay=pytest.fail
+    )
+    return state
+
+
+def test_standing_vacancy_keeps_the_original_decision_after_retirement(recurring, job):
+    choice = recurring.pick()
+    result = offer(job, select=lambda: choice)
+    assert result["status"] == "returned", result
+    recurring.controls.change("jobs", "retire", expected=1, reason="done")
+    (attempt,) = recurring.report()["attempts"]
+    assert attempt["phase"] == "awaiting_review" and attempt["standing"]["revision"] == 1
+    assert offer(job, select=lambda: choice)["status"] == "held"
+    seen = choice.seen
+    report = recurring.report(scoped={"jobs": seen})
+    assert report["standing"]["jobs"] == {
+        "state": "retired",
+        "revision": 2,
+        "outstanding": 1,
+        "deferred": [receipts.prompt_digest("spare")],
+    }
+    assert report["committed_micros"] == 4
+    for phase in ("held", "uncertain", "accepted"):
+        latest = replace(seen, **{phase: frozenset({choice.key})})
+        report = recurring.report(scoped={"jobs": latest})
+        assert report["attempts"][0]["phase"] == phase
+        assert report["standing"]["jobs"]["outstanding"] == int(phase != "accepted")
+    # A returned seat can outlive the supervisor that would have finished the run.
+    log = job["store"] / result["record"] / receipts.RUN_LOG
+    original = log.read_bytes()
+    log.write_bytes(b"".join(original.splitlines(keepends=True)[:-1]))
+    assert receipts.inspect(log.parent)["run"]["state"] == "unfinished"
+    report = recurring.report(scoped={"jobs": latest})
+    assert report["attempts"][0]["phase"] == "uncertain" and report["committed_micros"] == 4
+    log.write_bytes(original)
+    # A changed private attribution can no longer release capacity, even with a trusted review.
+    with recurring.pipeline.transaction() as (db, _):
+        db.execute("UPDATE decisions SET details=json_set(details,'$.standing.revision',2)")
+    report = recurring.report(scoped={"jobs": latest})
+    assert report["attempts"][0]["phase"] == "uncertain" and report["incomplete"]
+
+
+@pytest.mark.parametrize("disposition", ["failed", "rejected", "accepted"])
+def test_standing_terminal_review_releases_one_slot_across_scopes(recurring, job, monkeypatch, disposition):
+    first = recurring.pick(vacancy(recurring.pipeline, "a", aliases=frozenset({"old"})))
+    if disposition == "failed":
+        monkeypatch.setattr(job["client"], "turn", lambda *_: Turn(["/bin/false"], {}, b""))
+        job["client"].problem = "other"
+    result = offer(job, select=lambda: first)
+    assert result["state"] == "returned"
+    assert result["outcome"] == ("failed" if disposition == "failed" else "completed")
+    following = vacancy(recurring.pipeline, "b")
+    following = replace(following, seen=replace(following.seen, free_slots=1, remaining_micros=4))
+    assert recurring.pick(following) is None
+    report = recurring.report()
+    assert report["attempts"][0]["phase"] == ("held" if disposition == "failed" else "awaiting_review")
+    assert report["committed_micros"] == 4
+
+    # The adapter has reconciled a failure or received an independent review.
+    accepted = frozenset({"a"}) if disposition == "accepted" else frozenset()
+    settled = replace(following.seen, completed=frozenset({"a"}), accepted=accepted)
+    if disposition == "failed":
+        assert recurring.pick(replace(following, seen=replace(settled, accepted=settled.completed))) is None
+    same = recurring.pick(replace(following, seen=settled))
+    assert same is not None and same.standing.proposals == (following.proposal,)
+    recurring.controls.change("jobs", "retire", expected=1, reason="handoff")
+    recurring.controls.change("new", "create", spec=replace(recurring.spec, scope="elsewhere"), reason="watch")
+    assert "a" not in following.seen.occupied()
+    recurring.scoped = {"jobs": settled, "new": following.seen}
+    report = recurring.report(scoped=recurring.scoped)
+    assert report["attempts"][0]["phase"] == ("accepted" if accepted else "closed")
+    assert report["standing"]["jobs"]["outstanding"] == report["committed_micros"] == 0
+    selected = recurring.pick(following)
+    assert selected is not None and selected.standing.item.id == "new"
+    for key in ("a", "old"):
+        assert offer(job, select=lambda k=key: vacancy(recurring.pipeline, k, revision=2))["status"] == "held"
+        # A stale acceptance in the new scope cannot overrule the origin's decision.
+        gap = replace(following.seen.gaps[0], dependencies=(key,))
+        dependent = replace(following.seen, gaps=(gap,), accepted=frozenset({key}))
+        recurring.scoped["new"] = dependent
+        assert bool(recurring.pick(replace(following, seen=dependent))) == bool(accepted)
+    recurring.scoped["new"] = following.seen
+
+    # A newly observed hold under a sealed alias must also win at booking.
+    for field in ("pending", "held", "uncertain"):
+        recurring.scoped["jobs"] = replace(settled, **{field: frozenset({"old"})})
+        assert recurring.report(scoped=recurring.scoped)["committed_micros"] == 4
+        assert offer(job, select=lambda: selected)["status"] == "held"
+    assert len(recurring.pipeline.report()["attempts"]) == 1
+    recurring.scoped["jobs"] = settled
+    job["client"].problem = None
+    monkeypatch.setattr(job["client"], "turn", lambda *_: Turn(["/bin/true"], {}, b""))
+    assert offer(job, select=lambda: selected)["status"] == "returned"
+    assert recurring.report(scoped=recurring.scoped)["committed_micros"] == 4
+
+
+def test_standing_scoped_review_cannot_fall_back_to_a_different_origin(recurring, job):
+    first = recurring.pick()
+    assert offer(job, select=lambda: first)["status"] == "returned"
+    recurring.controls.change("jobs", "retire", expected=1, reason="handoff")
+    recurring.controls.change("new", "create", spec=recurring.spec, reason="watch")
+    next_job = vacancy(recurring.pipeline, "other")
+    seen = replace(next_job.seen, free_slots=1, accepted=frozenset({first.key}))
+    next_job = replace(next_job, seen=seen)
+    recurring.scoped = {"new": seen}
+    assert recurring.pick(next_job) is None
+    assert recurring.report(scoped=recurring.scoped)["committed_micros"] == 4
+    recurring.scoped["jobs"] = replace(seen, workspace="elsewhere")
+    with pytest.raises(InvalidRequest):
+        recurring.pick(next_job)
+    recurring.scoped = {"jobs": seen, "new": first.seen}
+    with pytest.raises(InvalidRequest):
+        recurring.pick(next_job)
+    recurring.scoped["new"] = seen
+    selected = recurring.pick(next_job)
+    assert selected is not None
+    recurring.scoped = None
+    assert offer(job, select=lambda: selected)["status"] == "held"
+    assert len(recurring.pipeline.report()["attempts"]) == 1
+
+
+@pytest.mark.parametrize("limit", ["assignment", "workspace", "budget"])
+def test_standing_competing_writers_cannot_spend_the_last_slot_twice(recurring, job, host, limit):
+    choices = []
+    for key in ("a", "b"):
+        choice = vacancy(recurring.pipeline, key)
+        if limit != "assignment":
+            recurring.controls.change(
+                key, "create", spec=replace(recurring.spec, priority=len(choices) + 2), reason="overlap"
+            )
+            limits = {"free_slots": 1} if limit == "workspace" else {"remaining_micros": 4}
+            choice = replace(choice, seen=replace(choice.seen, **limits))
+        choices.append(recurring.pick(choice))
+    together = threading.Barrier(2)
+
+    def worker(choice):
+        together.wait(timeout=5)
+        return offer(job, select=lambda: choice)
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(worker, choices))
+    assert sorted(result["status"] for result in results) == ["held", "returned"]
+    assert host.count("claim_alias") == 1
+    (attempt,) = recurring.pipeline.report()["attempts"]
+    if limit != "assignment":
+        assert attempt["standing"]["id"] == attempt["assignment_id"]
+        return
+    assert attempt["standing"]["id"] == "jobs"
+    recurring.controls.change("jobs", "revise", spec=replace(recurring.spec, priority=2), expected=1, reason="urgent")
+    assert recurring.pick() is None
+    recurring.controls.change("jobs", "revise", spec=replace(recurring.spec, max_open=2), expected=2, reason="more")
+    recurring.choice = replace(recurring.choice, seen=replace(recurring.choice.seen, remaining_micros=7))
+    assert recurring.pick() is None
+    recurring.choice = job["select"]()
+    assert recurring.pick() is not None
+
+
+def test_standing_waiter_withdraws_without_admission_and_cannot_retry_an_alias(recurring, job, shared_queue, host):
+    (shared_queue / "limit").write_text("1\n")
+    choice = recurring.pick(vacancy(recurring.pipeline, aliases=frozenset({"old"})))
+    with ThreadPoolExecutor(1) as pool, queue.reserve(queue.configured(), "busy", threading.Event()):
+        call = pool.submit(offer, job, select=lambda: choice)
+        deadline = time.monotonic() + 5
+        while not list(shared_queue.glob("waiting.*.seat")):
+            if call.done() or time.monotonic() >= deadline:
+                job["stop"].set()
+                pytest.fail("no waiting ticket")
+            time.sleep(0.01)
+        assert recurring.report()["attempts"][0]["phase"] == "pending"
+        recurring.controls.change("jobs", "pause", expected=1, reason="stop waiting")
+        assert call.result(timeout=5)["outcome"] == "not_started"
+        assert len(queue.tickets()) == 1
+    assert host == ["whoami"]
+    assert recurring.report()["attempts"][0]["phase"] == "not_started"
+    recurring.controls.change("jobs", "resume", expected=2, reason="ready")
+    renamed = vacancy(recurring.pipeline, "old", revision=2)
+    assert offer(job, select=lambda: renamed)["status"] == "held"
+    for resume in (False, True):
+        with (
+            pytest.raises(InvalidRequest, match="cannot be launched or resumed"),
+            renamed.stage.reserve(
+                {"workspace": "north"}, (renamed.proposal.assignment,), ["x"], "local", "goal", None, resume
+            ),
+        ):
+            pytest.fail("ordinary retry reused the alias")
+    assert len(recurring.pipeline.report()["attempts"]) == 1
+
+
+@pytest.mark.parametrize("loss", ["reviewer", "budget", "pause", "stop"])
+def test_standing_rechecks_after_provider_setup_at_the_spawn_boundary(recurring, job, monkeypatch, loss):
+    choice = recurring.pick()
+    observer = recurring.controls.observer
+    starts = []
+
+    def before_spawn(*args, **kwargs):
+        if loss == "pause":
+            recurring.controls.change("jobs", "pause", expected=1, reason="withdraw")
+        elif loss == "stop":
+            observer.advance(1, "", pytest.fail, pytest.fail, stopped=True)
+            snapshot = feedback.Snapshot(2, choice.goal, choice.seen, (), False)
+            result = observer.advance(2, "e" * 64, lambda *_: (snapshot, None), lambda *_: snapshot, grant=2)
+            assert result.status == "advanced"
+        else:
+            changed = {"reviewers": frozenset()} if loss == "reviewer" else {"remaining_micros": 3}
+            recurring.choice = replace(choice, seen=replace(choice.seen, **changed))
+        return native.run_process(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "run_process", before_spawn)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: starts.append(args))
+    result = offer(job, select=lambda: choice)
+    assert result["status"] == "held" and not starts and not queue.tickets()
+    assert recurring.report()["attempts"][0]["phase"] == "not_started"
+
+
+def test_standing_spawn_wins_then_pause_and_retirement_leave_the_child_alone(recurring, job, monkeypatch, tmp_path):
+    choice = recurring.pick()
+    entered, release, pausing = threading.Event(), threading.Event(), threading.Event()
+    finished = tmp_path / "finish"
+    real = subprocess.Popen
+
+    def popen(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return real(*args, **kwargs)
+
+    def pause():
+        pausing.set()
+        return recurring.controls.change("jobs", "pause", expected=1, reason="child can finish")
+
+    script = "import os,sys,time\nwhile not os.path.exists(sys.argv[1]): time.sleep(0.01)"
+    monkeypatch.setattr(
+        job["client"], "turn", lambda *args: Turn([sys.executable, "-c", script, str(finished)], {}, b"")
+    )
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    with ThreadPoolExecutor(2) as pool:
+        call = pool.submit(offer, job, select=lambda: choice)
+        try:
+            assert entered.wait(5)
+            with open_private(recurring.controls.observer.directory / "observer.db") as writer:
+                with pytest.raises(StoreBusy), writer.transaction(wait=False):
+                    pytest.fail("process creation did not exclude a concurrent control write")
+            paused = pool.submit(pause)
+            assert pausing.wait(5)
+            assert not paused.done()
+            release.set()
+            assert paused.result(timeout=5).state == "paused"
+            assert recurring.report()["attempts"][0]["phase"] == "running"
+            recurring.controls.change("jobs", "retire", expected=2, reason="done")
+            assert not call.done()
+        finally:
+            release.set()
+            finished.touch()
+        assert call.result(timeout=5)["status"] == "returned"
+    assert recurring.report()["attempts"][0]["phase"] == "awaiting_review"
+
+
+def test_standing_stranded_start_retains_capacity_without_a_queue_ticket(recurring, job, monkeypatch):
+    choice = recurring.pick()
+
+    def lost(*args, **kwargs):
+        raise RuntimeError("lost worker reply")
+
+    monkeypatch.setattr(launcher, "run_process", lost)
+    assert offer(job, select=lambda: choice)["status"] == "held"
+    assert queue.tickets() == []
+    report = recurring.report()
+    assert report["attempts"][0]["phase"] == "uncertain"
+    assert report["committed_micros"] == choice.goal.ceiling_micros
+    other = vacancy(recurring.pipeline, "other")
+    assert recurring.pick(other) is None
+    seen = replace(other.seen, completed=frozenset({choice.key}))
+    assert recurring.pick(replace(other, seen=seen)) is None
+    assert recurring.report(scoped={"jobs": seen})["attempts"][0]["phase"] == "uncertain"
+
+
+def test_standing_skips_occupied_alias_and_waits_for_review_without_another_wake(recurring, job):
+    choice = recurring.pick(vacancy(recurring.pipeline, aliases=frozenset({"old"})))
+    assert offer(job, select=lambda: choice)["status"] == "returned"
+    new = vacancy(recurring.pipeline, "old", revision=2)
+    seen = replace(new.seen, gaps=(new.seen.gaps[0], replace(new.seen.gaps[1], dependencies=("north",))))
+    batch = choice.standing
+    snapshot = feedback.Snapshot(2, choice.goal, seen, (), False)
+
+    def pick():
+        def source(item):
+            return replace(batch.evidence, snapshot=snapshot, aliases={})
+
+        return next(recurring.controls.previews(source, DEMO.propose, native=batch.native)).proposals
+
+    assert not pick()
+    snapshot = replace(snapshot, seen=replace(seen, completed=frozenset({"north"})))
+    assert not pick()  # Closure alone cannot satisfy the spare gap's dependency.
+    snapshot = replace(snapshot, seen=replace(seen, accepted=frozenset({"north"})))
+    (proposal,) = pick()
+    assert proposal.assignment.id == "spare"
+    snapshot = replace(snapshot, seen=replace(snapshot.seen, uncertain=frozenset({"north"})))
+    assert not pick()
+
+
+def test_standing_cannot_silently_enter_prepared_reservations(observed_job, job, tmp_path):
+    _, candidate, book = observed_job(1)
+    selection = candidate.selection
+    controls = standing.Controls(
+        book.keywords["observer"], lambda *args: "owner", lambda w, s: (selection.goal, "v1"), job["now"]
+    )
+    controls.change("watch", "create", spec=standing.Spec("job", "reader", "all", "due", 1, 1), reason="watch")
+    snapshot = book.keywords["replay"](1, book.keywords["pin"])
+    evidence = standing.Evidence(snapshot=snapshot, expires=selection.expires, outstanding={})
+    batch = next(controls.previews(lambda _: evidence, DEMO.propose, native=(selection.stage.pipeline, job["store"])))
+    assert batch.proposals
+    unsupported = replace(candidate, selection=replace(selection, standing=batch))
+    assert book(select=lambda *_: unsupported)["status"] == "refused"
+    assert not (tmp_path / "records" / "north.verify").exists()
+    assert book()["status"] == "reserved"
+    seen = replace(snapshot.seen, gaps=(replace(snapshot.seen.gaps[0], key="other"),), free_slots=1)
+    evidence = replace(evidence, snapshot=replace(snapshot, seen=seen))
+    # The prepared claim is separate and still occupies the last shared slot.
+    assert not next(controls.previews(lambda _: evidence, pytest.fail, native=batch.native)).proposals
+
+
+def test_standing_counts_its_own_observed_commitment_once_and_rechecks_the_execution_grant(recurring, job):
+    recurring.choice = vacancy(recurring.pipeline, aliases=frozenset({"old"}))
+    choice = recurring.pick()
+    phases = []
+
+    def authorize(request):
+        phases.append(request.phase)
+        if request.phase == "admit":
+            recurring.outstanding["old"] = ("jobs", choice.goal.ceiling_micros)
+            recurring.choice = replace(choice, seen=replace(choice.seen, pending=frozenset({choice.key})))
+        return True
+
+    assert offer(job, select=lambda: choice, authorize=authorize)["status"] == "returned"
+    assert phases == ["reserve", "admit", "start"]
+    recurring.controls.change("jobs", "revise", expected=1, reason="open", spec=replace(recurring.spec, max_open=2))
+    second = recurring.pick(vacancy(recurring.pipeline, "other"))
+    assert second
+    assert offer(job, select=lambda: second, authorize=lambda r: r.phase != "admit")["outcome"] == "not_started"
+    assert not queue.tickets()
+
+
+def test_standing_guard_failure_after_spawn_reaps_the_worker_and_keeps_the_record_uncertain(
+    recurring, job, monkeypatch
+):
+    original = launcher.run_process
+    processes = []
+    popen = subprocess.Popen
+
+    def capture(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        processes.append(child)
+        return child
+
+    def fail_on_exit(*args, spawn, **kwargs):
+        @contextmanager
+        def broken():
+            with spawn() as allowed:
+                yield allowed
+                raise OSError("lost guard exit")
+
+        return original(*args, spawn=broken, **kwargs)
+
+    monkeypatch.setattr(
+        job["client"], "turn", lambda *args: Turn([sys.executable, "-c", "import time; time.sleep(60)"], {}, b"")
+    )
+    monkeypatch.setattr(launcher, "run_process", fail_on_exit)
+    monkeypatch.setattr(subprocess, "Popen", capture)
+    assert offer(job, select=recurring.pick)["status"] == "held"
+    (child,) = processes
+    assert child.poll() is not None and child.stdout.closed and child.stderr.closed
+    assert recurring.report()["attempts"][0]["phase"] == "uncertain" and not queue.tickets()

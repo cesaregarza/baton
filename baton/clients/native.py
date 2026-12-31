@@ -14,6 +14,8 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -90,6 +92,50 @@ def _kill_group(process: subprocess.Popen) -> None:
         pass
 
 
+def _start(
+    argv: list[str],
+    executable: str | None,
+    cwd: str,
+    env: dict[str, str],
+    stop: threading.Event | None,
+    halted: threading.Event | None,
+    pass_fds: tuple[int, ...],
+    spawn: Callable[[], AbstractContextManager[bool]] | None,
+) -> subprocess.Popen[bytes] | None:
+    """Hold a local authorization guard only through process creation."""
+    process = None
+    try:
+        with spawn() if spawn else nullcontext(True) as allowed:
+            if allowed is not True or (stop is not None and stop.is_set()) or (halted is not None and halted.is_set()):
+                return None
+            process = subprocess.Popen(
+                argv,
+                executable=executable,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=pass_fds,
+            )
+    except BaseException as error:
+        if process is not None:
+            # A failed guard exit cannot orphan a child or be reported as proof of non-start.
+            with process:
+                _kill_group(process)
+            if isinstance(error, TransportError):
+                raise RuntimeError("authorization guard failed after spawn") from error
+            raise
+        if not isinstance(error, OSError):
+            if spawn is not None and isinstance(error, Exception):
+                return None
+            raise
+        raise TransportError(Category.TRANSPORT, f"native client could not start ({type(error).__name__})") from None
+    return process
+
+
 def run_process(
     argv: list[str],
     *,
@@ -102,6 +148,7 @@ def run_process(
     stop: threading.Event | None = None,
     halted: threading.Event | None = None,
     pass_fds: tuple[int, ...] = (),
+    spawn: Callable[[], AbstractContextManager[bool]] | None = None,
 ) -> ProcessResult:
     """Run argv in its own session with bounded pipes; over-bound output, the deadline or `stop` kills the group.
 
@@ -112,23 +159,9 @@ def run_process(
     Its `halted` event prevents a new start but leaves an already running process alone.
     """
     started = time.monotonic()
-    if (stop is not None and stop.is_set()) or (halted is not None and halted.is_set()):
+    process = _start(argv, executable, cwd, env, stop, halted, pass_fds, spawn)
+    if process is None:
         return ProcessResult(None, b"", b"", 0.0, False, False, cancelled=True)
-    try:
-        process = subprocess.Popen(
-            argv,
-            executable=executable,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=cwd,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
-            pass_fds=pass_fds,
-        )
-    except OSError as error:
-        raise TransportError(Category.TRANSPORT, f"native client could not start ({type(error).__name__})") from None
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
     stdin_pipe = process.stdin
     chunks: dict[str, list[bytes]] = {"stdout": [], "stderr": []}

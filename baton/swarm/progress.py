@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from baton import datadir
 from baton.database import Connection, Row
 from baton.errors import InvalidRequest
 from baton.swarm import observer as cursor
-from baton.swarm import queue, receipts, reservation, settlement
+from baton.swarm import planning, queue, receipts, reservation, settlement, standing
 from baton.swarm.feedback import Snapshot
 from baton.swarm.pipeline import Pipeline
 from baton.swarm.pipeline.lineage import machine_id
@@ -169,6 +171,23 @@ def _planned(pipeline: Pipeline, row: Row, details: _Summary, path: Path) -> boo
     )
 
 
+def _standing(pipeline: Pipeline, row: Row, details: _Summary, record: _Summary, result: _Summary) -> None:
+    if "standing" not in details:
+        return
+    if "reservation" in details or row["seal"] != settlement.launch_seal(pipeline, row, details, record["run"]):
+        raise InvalidRequest("standing origin does not match the launch")
+    (seat,) = record["seats"]
+    if seat["state"] == "returned" and record["run"]["state"] != "finished":
+        raise InvalidRequest("standing return needs a finished record")
+    if (
+        record["run"]["state"] == "finished"
+        and seat["outcome"] is not None
+        and seat["state"] in ("untouched", "admitted")
+    ):
+        settlement._nonstart(seat)
+        result["nonstart"] = True
+
+
 def _inspect(
     db: Connection,
     pipeline: Pipeline,
@@ -191,6 +210,7 @@ def _inspect(
         if parents is None:
             return "mismatch"
         result["parent_runs"] = parents
+        _standing(pipeline, row, details, record, result)
         if "reservation" in details:
             if row["disputed"]:
                 return "disputed"
@@ -239,7 +259,80 @@ def _claim(identity: str, details: _Summary, pins: list[str], latest: Snapshot |
     }
 
 
-def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str], latest: Snapshot | None) -> _Summary:
+def _disposition(outcome: str, names: set[str], seen: planning.Observation | None) -> str:
+    """Only an explicit, unblocked disposition can release a matched return."""
+    if seen is not None:
+        if names & seen.uncertain:
+            return "uncertain"
+        if names & seen.held:
+            return "held"
+        if not names & seen.pending:
+            if names & seen.accepted:
+                return "accepted" if outcome == "completed" else "held"
+            if names & seen.completed:
+                return "closed"
+    return "awaiting_review" if outcome == "completed" else "held"
+
+
+def _phase(item: _Summary, path: Path, status: str, names: set[str], seen: planning.Observation | None) -> str:
+    if status == "matched":
+        if item.get("nonstart"):
+            return "not_started"
+        if item["state"] == "returned" and item["outcome"] in ("completed", "failed"):
+            return _disposition(item["outcome"], names, seen)
+        if item["outcome"] is not None:
+            return "held"
+    if status in ("divergent", "uncertain") and item.get("outcome") is None:
+        # The live supervisor owns the directory lock. A missing ticket or dead writer proves nothing.
+        with datadir.opened(path, create=False) as fd:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "running" if item.get("state") == "may_have_started" else "pending"
+    return "uncertain"
+
+
+@dataclass
+class _Usage:
+    current: str | None
+    outstanding: dict[str, tuple[str | None, int]]
+    protected: set[str]
+    accepted: set[str]
+    own: str | None = None
+
+    def include(self, key: str, details: _Summary, item: _Summary, status: str) -> None:
+        names = {key, *details.get("aliases", ())}
+        if "standing" in details and status in ("unlinked", "mismatch", "ambiguous", "missing", "unreadable"):
+            raise InvalidRequest("cannot confirm standing commitment")
+        if _open(item):
+            origin = details["standing"]
+            amount = origin["id"], origin["ceiling_micros"]
+            for alias in names & self.outstanding.keys():
+                if self.outstanding.pop(alias) != amount:
+                    raise InvalidRequest("conflicting standing commitment")
+            if self.current is not None and item["run"] == self.current:
+                if item["phase"] not in ("pending", "running") or not item["planned"]:
+                    raise InvalidRequest("cannot verify current standing reservation")
+                self.protected.difference_update(names)
+                self.own = key
+                return
+            self.outstanding[key] = amount
+        if "standing" in item and item["phase"] != "accepted":
+            self.accepted.difference_update(names)
+        self.protected.update(names)
+
+
+def _inventory(
+    db: Connection,
+    pipeline: Pipeline,
+    store: Path,
+    pins: list[str],
+    latest: Snapshot | None,
+    usage: _Usage | None = None,
+    scoped: Mapping[str, planning.Observation] | None = None,
+) -> _Summary:
+    if scoped is not None and any(seen.workspace != pipeline.workspace for seen in scoped.values()):
+        raise InvalidRequest("standing observation belongs to another workspace")
     settlement.store_identity(store)
     prefix = pipeline.workspace + "."
     paths = {p.name.removeprefix(prefix): p for p in store.iterdir() if p.name.startswith(prefix)}
@@ -252,6 +345,7 @@ def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str],
         for identity, details in decisions.items()
         if "reservation" in details and not settlement.confirmed(db, pipeline, store, identity, details)
     ]
+    unresolved = {claim["key_digest"] for claim in claims}
     attempts = db.execute(
         """SELECT a.*, l.seal, d.signature,
                   (SELECT count(*) FROM lineage
@@ -261,7 +355,7 @@ def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str],
     ).fetchall()
     keys = Counter(_assignment(row["identity"])[0] for row in attempts)
     records: _Producers = {}
-    rows = []
+    rows: list[_Summary] = []
     # A private output must have a matched, earlier producer in this same inventory.
     for row in attempts:
         key, version = _assignment(row["identity"])
@@ -283,11 +377,22 @@ def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str],
             status = "missing"
         else:
             status = _inspect(db, pipeline, row, details, paths[key], item, records)
+        if details and "standing" in details:
+            origin = details["standing"]
+            seen = scoped.get(origin["id"]) if scoped is not None else latest.seen if latest else None
+            names = {key, *details.get("aliases", ())}
+            item.update(standing=origin, phase=_phase(item, store / (prefix + key), status, names, seen))
+        if usage and details:
+            usage.include(key, details, item, status)
+            if "reservation" in details and item["key_digest"] in unresolved:
+                usage.outstanding[key] = None, details["reservation"]["ceiling_micros"]
         rows.append(item | {"receipt": status})
     launches = {row["run"] for row in db.execute("SELECT run FROM launches")}
     unattached = len(decisions.keys() - {row["identity"] for row in attempts})
     unused = len(launches - {row["run"] for row in attempts})
     orphans = sorted(receipts.prompt_digest(k) for k in paths.keys() - keys.keys())
+    if usage and (unattached or unused or orphans or usage.current and not usage.own):
+        raise InvalidRequest("reconcile stranded work before standing admission")
     return {
         "attempts": rows,
         "unattached_decisions": unattached,
@@ -295,11 +400,50 @@ def _inventory(db: Connection, pipeline: Pipeline, store: Path, pins: list[str],
         "orphan_records": orphans,
         "incomplete": bool(unattached or unused or orphans) or any(r["receipt"] != "matched" for r in rows),
         "reservations": claims,
-        "committed_micros": sum(claim["ceiling_micros"] for claim in claims),
+        "committed_micros": sum(claim["ceiling_micros"] for claim in claims)
+        + sum(item["standing"]["ceiling_micros"] for item in rows if _open(item)),
     }
 
 
-def report(*, observer: cursor.Observer, pipeline: Pipeline, store: Path, replay: _Replay) -> _Summary:
+def _open(item: _Summary) -> bool:
+    return "standing" in item and item["phase"] not in ("accepted", "closed", "not_started")
+
+
+def _overview(
+    db: Connection, lineage: Connection, native: _Summary, scoped: Mapping[str, planning.Observation] | None
+) -> None:
+    heads = standing._heads(db)
+    if not heads:
+        return
+    protected = {
+        row[0]
+        for row in lineage.execute(
+            """SELECT substr(identity,1,instr(identity,'/')-1) FROM decisions UNION
+           SELECT alias.value FROM decisions d, json_each(d.details,'$.aliases') alias"""
+        )
+    }
+    counts = Counter(item["standing"]["id"] for item in native["attempts"] if _open(item))
+    assignments = {}
+    for item in heads:
+        seen = scoped.get(item.id) if scoped else None
+        deferred = None
+        if seen is not None:
+            gaps = {gap.key for gap in seen.gaps} - protected - seen.occupied()
+            deferred = sorted(receipts.prompt_digest(k) for k in gaps)
+        assignments[item.id] = dict(
+            state=item.state, revision=item.revision, outstanding=counts[item.id], deferred=deferred
+        )
+    native["standing"] = assignments
+
+
+def report(
+    *,
+    observer: cursor.Observer,
+    pipeline: Pipeline,
+    store: Path,
+    replay: _Replay,
+    scoped: Mapping[str, planning.Observation] | None = None,
+) -> _Summary:
     """Read existing private records only. The caller supplies a pure, authenticated historical replay."""
     try:
         if observer.workspace != pipeline.workspace:
@@ -307,7 +451,8 @@ def report(*, observer: cursor.Observer, pipeline: Pipeline, store: Path, replay
         with observer._transaction(read_only=True) as (db, state):
             timeline, pins, latest = _history(db, observer.workspace, replay)
             with pipeline.transaction(read_only=True) as (lineage, _):
-                native = _inventory(lineage, pipeline, store, pins, latest)
+                native = _inventory(lineage, pipeline, store, pins, latest, scoped=scoped)
+                _overview(db, lineage, native, scoped)
             stopped = state["stopped_through"]
             if stopped is not None and type(stopped) is not int:
                 raise InvalidRequest("invalid stop cutoff")

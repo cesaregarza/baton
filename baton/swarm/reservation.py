@@ -80,6 +80,7 @@ def parent_ref(outcome: Outcome) -> str:
 
 
 def _verified(offer: Offer, snapshot: Snapshot, pin: str) -> Offer:
+    _require(offer.selection.standing is None)
     choice = dispatch._validated(offer.selection)
     parent, item = offer.parent, choice.proposal
     _require((choice.goal, choice.seen) == (snapshot.goal, snapshot.seen))

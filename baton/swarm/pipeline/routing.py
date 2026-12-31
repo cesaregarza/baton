@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -75,7 +75,8 @@ def _overlap(db: Connection, keys: frozenset[str], *, planned_only: bool) -> boo
         db.execute(
             """SELECT 1 FROM decisions AS d, json_each(d.details, '$.aliases') AS alias
                WHERE alias.value IN (SELECT value FROM json_each(?))
-               AND (?=0 OR json_extract(d.details, '$.reservation') IS NOT NULL) LIMIT 1""",
+               AND (?=0 OR json_extract(d.details, '$.reservation') IS NOT NULL
+                    OR json_type(d.details, '$.standing') IS NOT NULL) LIMIT 1""",
             (json.dumps(sorted(keys)), int(planned_only)),
         ).fetchone()
         is not None
@@ -95,6 +96,8 @@ class Stage:
     private_inputs: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     # Single-assignment dispatch supplies all equivalent keys. Ordinary stages still allow explicit retries.
     exclusive_keys: frozenset[str] = frozenset()
+
+    _booking: Callable[[], AbstractContextManager[Callable[[Connection], dict[str, Any]]]] | None = None
 
     def _unused(self, db: Connection, work: tuple[Assignment, ...]) -> None:
         """Serialize the cross-version check with the decision and the exclusive launch record create."""
@@ -181,13 +184,16 @@ class Stage:
         """Keep the write lock through creation of the native record. Commit before any host or client call."""
         if self.pipeline.workspace != plan["workspace"] or not self.private_inputs.keys() <= {one.id for one in work}:
             raise InvalidRequest("pipeline inputs must match the assigned workspace and seats")
-        with self.pipeline.transaction() as (db, config):
+        if self._booking and (not self.exclusive_keys or resume or spec is not None):
+            raise InvalidRequest("a standing assignment requires exclusive dispatch")
+        with self._booking() if self._booking else nullcontext() as check, self.pipeline.transaction() as (db, config):
+            standing = check(db) if check else None
             if self.exclusive_keys:
                 self._unused(db, work)
             elif _overlap(db, frozenset(one.id for one in work), planned_only=True):
                 raise InvalidRequest("a planned reservation cannot be launched or resumed")
             self._pin(db, config["host"], plan | {"host": digest(host)}, goal)
-            draw = self._book(db, plan, work, bindings, spec, config["seed"], resume)
+            draw = self._book(db, plan, work, bindings, spec, config["seed"], resume, standing=standing)
             yield draw
 
     def _book(
@@ -200,6 +206,7 @@ class Stage:
         seed: int,
         resume: bool,
         reservation: dict[str, Any] | None = None,
+        standing: dict[str, Any] | None = None,
     ) -> Selection:
         names = {one.id for one in work}
         settings, brief = None, None
@@ -229,6 +236,9 @@ class Stage:
         if reservation is not None:
             choices[0][2]["reservation"] = reservation
             sealed.append(reservation)
+        if standing is not None:
+            choices[0][2]["standing"] = standing
+            sealed.append(standing)
         plan["pipeline"] = digest(sealed)
         _save(db, plan, choices, draw, resume)
         return (draw, brief) if draw else None
